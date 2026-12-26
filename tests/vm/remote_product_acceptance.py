@@ -75,6 +75,13 @@ REQUIRED_OBSERVED_CHECKS = frozenset({
     "tunnel_cut_revoked_local_and_remote",
     "shell_attach_zero_forwards",
     "delete_purge_workspace_observed",
+    "first_screen_at_pty_size",
+    "pty_resize_observed",
+    "answer_tool_and_clean_exit",
+    "second_start_reuses_workspace",
+    "attach_only_kill_disconnected",
+    "full_cut_revoked_local_and_remote",
+    "ctrl_p_and_inside_term_and_ro_xdg",
 })
 
 
@@ -477,6 +484,104 @@ def verify_observed_teardown(
         ),
         "shell_attach_zero_forwards": verify_shell_attach_zero_forwards(shell_ssh_argv),
         "delete_purge_workspace_observed": not post_delete_pods and not workspace_dir_exists,
+    }
+
+
+def verify_observed_tui_and_workspace(
+    *,
+    pty_rows: int,
+    pty_cols: int,
+    observed_initial_size: tuple[int, int],
+    initial_screen_complete: bool,
+    resized_size: tuple[int, int],
+    resize_redraw_observed: bool,
+    answer_observed: bool,
+    tool_file_observed: bool,
+    clean_exit_rc: int,
+    second_start_saw_tool_file: bool,
+) -> dict[str, bool]:
+    """Verify first-screen PTY sizing, live TIOCSWINSZ/SIGWINCH redraw, tool round-trip, and reuse."""
+    return {
+        "first_screen_at_pty_size": (
+            pty_rows > 0
+            and pty_cols > 0
+            and observed_initial_size == (pty_rows, pty_cols)
+            and initial_screen_complete
+        ),
+        "pty_resize_observed": (
+            resized_size != observed_initial_size
+            and resized_size[0] > 0
+            and resized_size[1] > 0
+            and resize_redraw_observed
+        ),
+        "answer_tool_and_clean_exit": answer_observed and tool_file_observed and clean_exit_rc == 0,
+        "second_start_reuses_workspace": second_start_saw_tool_file,
+    }
+
+
+def verify_observed_disconnect_checks(
+    *,
+    attach_kill_rc: int,
+    attach_kill_slots_revoked: bool,
+    attach_kill_relays_revoked: bool,
+    attach_kill_pod_kept: bool,
+    attach_kill_workspace_kept: bool,
+    attach_kill_recovery_cmds: Sequence[str],
+    opencode_before: tuple[int, int],
+    opencode_after_10s: tuple[int, int],
+    post_cut_seconds: float,
+    full_cut_local_revoked: bool,
+    full_cut_remote_revoked: bool,
+    full_cut_pod_and_ws_kept: bool,
+) -> dict[str, bool]:
+    """Verify attach-only kill preserves exact OpenCode PID+starttime 10s post-cut and full cut revokes all relays."""
+    joined_cmds = "\n".join(attach_kill_recovery_cmds)
+    has_recovery = all(flag in joined_cmds for flag in (" -l", " -x", " -d"))
+    same_opencode = (
+        post_cut_seconds >= 10.0
+        and opencode_before[0] > 0
+        and opencode_before[1] > 0
+        and opencode_after_10s == opencode_before
+    )
+    return {
+        "attach_only_kill_disconnected": (
+            attach_kill_rc == 255
+            and attach_kill_slots_revoked
+            and attach_kill_relays_revoked
+            and attach_kill_pod_kept
+            and attach_kill_workspace_kept
+            and has_recovery
+            and same_opencode
+        ),
+        "full_cut_revoked_local_and_remote": (
+            full_cut_local_revoked and full_cut_remote_revoked and full_cut_pod_and_ws_kept
+        ),
+    }
+
+
+def verify_observed_ctrl_p_and_inside_env(
+    *,
+    ctrl_p_reached_tui: bool,
+    ctrl_p_detached_podman: bool,
+    ctrl_c_observed: bool,
+    inside_term: str,
+    expected_term: str,
+    inside_xdg_config_home: str,
+    inside_xdg_ro: bool,
+    child_shell_xdg_unset: bool,
+) -> dict[str, bool]:
+    """Verify Ctrl-P, Ctrl-C under --sig-proxy=false, TERM, RO /etc/opencode-xdg, and child shell XDG restore."""
+    return {
+        "ctrl_p_and_inside_term_and_ro_xdg": (
+            ctrl_p_reached_tui
+            and not ctrl_p_detached_podman
+            and ctrl_c_observed
+            and bool(expected_term)
+            and inside_term == expected_term
+            and inside_xdg_config_home == "/etc/opencode-xdg"
+            and inside_xdg_ro
+            and child_shell_xdg_unset
+        ),
     }
 
 

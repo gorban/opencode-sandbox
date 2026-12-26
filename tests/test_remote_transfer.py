@@ -1576,7 +1576,20 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             def _fake_agent_ctx(*_a, **_kw):
                 yield fake_agent
 
-            def _run_sess(intent: remote_session.RemoteLaunchIntent) -> tuple[int, list[str], list[str]]:
+            class _SessAttendedTerm:
+                def attended(self) -> bool:
+                    return True
+
+                def write(self, _msg: str) -> None:
+                    pass
+
+                def choose(self, _prompt: str, _options: list[str]) -> int:
+                    return 0
+
+                def confirm(self, _prompt: str) -> bool:
+                    return True
+
+            def _run_sess(intent: remote_session.RemoteLaunchIntent, *, attended: bool = True) -> tuple[int, list[str], list[str]]:
                 outs: list[str] = []
                 errs: list[str] = []
                 with patch.object(remote_session, "load_remote_profile", return_value=profile), \
@@ -1589,6 +1602,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                         state_dir=state_dir,
                         sandbox_root=sb,
                         home=home,
+                        terminal=_SessAttendedTerm() if attended else None,
                         out_write=outs.append,
                         err_write=errs.append,
                         deps=remote_session.RemoteSessionDeps(
@@ -1700,7 +1714,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                         return {"pod": {}, "relays": []}
                     if op == "start-relays-and-verify":
                         return {"relays": []}
-                    if op == "start-agent-and-activate-grants":
+                    if op == "create-agent-and-inspect":
                         return {"agent_container_id": "d" * 64, "agent_inspect": {}}
                     return {"file_count": 1, "total_bytes": 10}
 
@@ -1738,7 +1752,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             self.assertTrue(ops_by_name["prepare-session"][0]["push_workspace"])
             self.assertEqual(ops_by_name["push-workspace"][0]["tar_bytes"], len(pulled_tar))
             self.assertEqual(ops_by_name["push-workspace"][1], pulled_tar)
-            self.assertEqual(ops_by_name["start-agent-and-activate-grants"][0]["cwd"], "/sandbox/pkg")
+            self.assertEqual(ops_by_name["create-agent-and-inspect"][0]["cwd"], "/sandbox/pkg")
 
             # Handshake without push_tar_bytes and default /sandbox omits push-workspace and cwd
             recorded_ops.clear()
@@ -1766,7 +1780,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                 )
             ops_no_push = {op: p for op, p, _ in recorded_ops}
             self.assertNotIn("push-workspace", ops_no_push)
-            self.assertNotIn("cwd", ops_no_push["start-agent-and-activate-grants"])
+            self.assertNotIn("cwd", ops_no_push["create-agent-and-inspect"])
 
             # Worker falsely returning workspace_reused=True when push_tar_bytes is requested fails closed
             with self.assertRaises(remote_session.RemoteSessionError) as reuse_err:
@@ -1809,6 +1823,9 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             )
 
             class _StubTerminal:
+                def attended(self) -> bool:
+                    return True
+
                 def write(self, _msg: str) -> None:
                     pass
 
@@ -2029,6 +2046,19 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             def _forbid_agent(*_a, **_kw):
                 raise AssertionError("managed_ssh_agent must not run on invalid local transfer inputs")
 
+            class _AttendedFailFastTerm:
+                def attended(self) -> bool:
+                    return True
+
+                def write(self, _msg: str) -> None:
+                    pass
+
+                def choose(self, _prompt: str, _options: list[str]) -> int:
+                    return 0
+
+                def confirm(self, _prompt: str) -> bool:
+                    return True
+
             for bad_intent in (
                 remote_session.RemoteLaunchIntent(None, "dev1", "launch", push_workspace=str(sb)),
                 remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=None),
@@ -2045,6 +2075,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                         state_dir=state_dir,
                         sandbox_root=sb,
                         home=home,
+                        terminal=_AttendedFailFastTerm(),
                         err_write=errs.append,
                         deps=remote_session.RemoteSessionDeps(
                             ip_resolver=_forbid_dns,

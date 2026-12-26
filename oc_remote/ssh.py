@@ -29,6 +29,7 @@ _DEFAULT_SSH_BIN = "/usr/bin/ssh"
 _DEFAULT_SSH_ADD_BIN = "/usr/bin/ssh-add"
 _DEFAULT_PODMAN_BIN = "/usr/bin/podman"
 _PODMAN_BIN_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z", re.ASCII)
+_TERM_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z", re.ASCII)
 _SYSTEM_PATH = "/usr/bin:/bin"
 _OPT_REQUEST_TTY_NO = "RequestTTY=no"
 _OPT_CLEAR_FWD_YES = "ClearAllForwardings=yes"
@@ -194,15 +195,25 @@ def resolve_and_pin_host_ip(
     return validated[0]
 
 
-def stripped_ssh_env(*, home: Path, ssh_auth_sock: Path) -> dict[str, str]:
+def stripped_ssh_env(
+    *,
+    home: Path,
+    ssh_auth_sock: Path,
+    term: str | None = None,
+) -> dict[str, str]:
     """Build a minimal deterministic environment for OpenSSH subprocesses."""
-    return {
+    env = {
         "PATH": _SYSTEM_PATH,
         "HOME": str(home),
         "SSH_AUTH_SOCK": str(ssh_auth_sock),
         "LC_ALL": "C",
         "SSH_ASKPASS_REQUIRE": "never",
     }
+    if term is not None:
+        if not isinstance(term, str) or not _TERM_RE.fullmatch(term):
+            raise SshTransportError("TERM must be 1-64 ASCII characters in [A-Za-z0-9._+-]")
+        env["TERM"] = term
+    return env
 
 
 def base_ssh_argv(

@@ -1,7 +1,7 @@
 """Workstation multi-provider remote sandbox session supervisor and CLI lifecycle."""
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, suppress, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -90,6 +90,7 @@ from .transfer import (
     extract_pulled_files,
     pack_outbound_workspace,
     validate_and_store_patch,
+    validate_outbound_workspace,
     validate_pull_files_dest,
 )
 from .ssh import (
@@ -113,12 +114,21 @@ _MAX_SLOTS = RELAY_PORT_MAX - RELAY_PORT_MIN + 1
 _MAX_REMOTE_SOCK_BYTES = 95
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _MCS_RE = re.compile(r"\As0:c(\d{1,4}),c(\d{1,4})\Z", re.ASCII)
+_TERM_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z", re.ASCII)
+_DEFAULT_AGENT_TERM = "xterm-256color"
 _SANDBOX_DIR = "/sandbox"
+_OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
+_OPENCODE_XDG_LABEL_KEYS = frozenset({
+    _OPENCODE_XDG_MOUNT,
+    f"{_OPENCODE_XDG_MOUNT}/opencode",
+    f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
+})
 _SHORT_TMP_ROOT = Path("/", "tmp")
 _RUN_HOST_ROOT = Path("/", "run", "host")
 _MOUNTINFO_PATH = Path("/", "proc", "self", "mountinfo")
 _HOST_USR_BIN = Path("/", "usr", "bin")
-_REQUIRED_AGENT_MOUNTS = frozenset({_SANDBOX_DIR, "/etc/opencode/opencode.json"})
+_REQUIRED_AGENT_MOUNTS = frozenset({_SANDBOX_DIR, "/etc/opencode/opencode.json", _OPENCODE_XDG_MOUNT})
 _CLAUDE_SHIM_MOUNT = "/run/oc-claude/shim"
 _CLAUDE_ROUTES_MOUNT = "/etc/oc-claude/routes.json"
 _CLAUDE_EMPTY_CFG_MOUNT = "/run/oc-claude/empty-config"
@@ -128,15 +138,22 @@ _CLAUDE_REQUIRED_ENV_VALUES: Mapping[str, str] = {
     "CLAUDE_CONFIG_DIR": _CLAUDE_EMPTY_CFG_MOUNT,
     "OPENCODE_DISABLE_CLAUDE_CODE": "true",
 }
-_AGENT_EXACT_ENV_VALUES: Mapping[str, str] = {
+_BASE_REQUIRED_AGENT_ENV_VALUES: Mapping[str, str] = {
     "OPENCODE_CONFIG": "/etc/opencode/opencode.json",
     "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
     "OPENCODE_DISABLE_MODELS_FETCH": "true",
     "OPENCODE_DISABLE_FREE_MODELS": "true",
     "OPENCODE_DISABLE_AUTOUPDATE": "true",
     "OPENCODE_DISABLE_CLAUDE_CODE": "true",
-    "OPENCODE_CLAUDE_PATH": _CLAUDE_SHIM_MOUNT,
+    "XDG_CONFIG_HOME": _OPENCODE_XDG_MOUNT,
+    "BASH_ENV": f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
+    "ENV": f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
 }
+_AGENT_START_TIMEOUT_S = 180.0
+_AGENT_START_POLL_INTERVAL_S = 0.25
+_AGENT_START_PROGRESS_AFTER_S = 5.0
+_AGENT_START_RPC_TIMEOUT_S = 20.0
+_BARE_REMOTE_RE = re.compile(r"--remote(?![=A-Za-z0-9_-])", re.ASCII)
 _ADMITTED_CLAUDE_LINE_RE = re.compile(r"\AProvider [^\[\]]+ \[claude--[a-z0-9_-]+\]: auth=", re.ASCII)
 _FORBIDDEN_AGENT_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_", "CLAUDE_", "SSH_AUTH_SOCK")
 _REQUIRED_RELAY_MOUNTS = frozenset({"/source", "/provider", "/grant", "/proof"})
@@ -257,41 +274,168 @@ class RemoteSessionError(RuntimeError):
         super().__init__(f"{self.cause}; {self.next_step}")
 
 
-def format_remote_error(exc: BaseException) -> str:
-    """Format any remote pre-start or runtime error as one plain cause + next-step sentence."""
-    if isinstance(exc, RemoteSessionError):
-        return f"Remote launch failed: {exc.cause}; {exc.next_step}."
+def _is_attended_terminal(terminal: object) -> bool:
+    attended_fn = getattr(terminal, "attended", None) if terminal is not None else None
+    return bool(attended_fn()) if callable(attended_fn) else False
+
+
+def _resolve_agent_term(env: Mapping[str, str] | None = None) -> str:
+    raw = (os.environ if env is None else env).get("TERM", "")
+    return raw if isinstance(raw, str) and _TERM_RE.fullmatch(raw) else _DEFAULT_AGENT_TERM
+
+
+def _safe_remote_context(remote_name: str | None, instance: str | None) -> tuple[str | None, str | None]:
+    safe_remote: str | None = None
+    if remote_name is not None:
+        try:
+            safe_remote = validate_remote_name(remote_name)
+        except RemoteConfigError:
+            safe_remote = None
+    safe_instance: str | None = None
+    if instance is not None:
+        try:
+            safe_instance = validate_instance_name(instance)
+        except RemoteConfigError:
+            safe_instance = None
+    return safe_remote, safe_instance
+
+
+def _rewrite_remote_placeholders(text: str, *, remote_flag: str, instance: str | None) -> str:
+    rendered = _BARE_REMOTE_RE.sub(remote_flag, text)
+    if instance is not None:
+        rendered = rendered.replace("-i <INST>", f"-i {instance}")
+    else:
+        rendered = rendered.replace(" -i <INST>", "")
+    return rendered
+
+
+def _format_worker_error(exc: WorkerError, *, remote_flag: str, inst_arg: str) -> str:
+    msg = sanitize_ascii(exc.message)
+    code = exc.code
+    if code == "instance_already_active":
+        return (
+            f"Remote worker error ({msg}); "
+            f"attach with 'oc-sandbox {remote_flag}{inst_arg} -x' or remove with 'oc-sandbox {remote_flag}{inst_arg} -d'."
+        )
+    if code == "agent_container_not_found":
+        return (
+            f"Remote worker error ({msg}); "
+            f"inspect with 'oc-sandbox {remote_flag} -l' or start with 'oc-sandbox {remote_flag}{inst_arg}'."
+        )
+    if code in ("workspace_not_found", "workspace_invalid"):
+        return (
+            f"Remote worker error ({msg}); "
+            f"list with 'oc-sandbox {remote_flag} -l' or launch 'oc-sandbox {remote_flag}{inst_arg}' first."
+        )
+    if code == "invalid_cwd":
+        return (
+            f"Remote worker error ({msg}); "
+            f"verify the directory exists in the remote workspace or retry 'oc-sandbox {remote_flag}{inst_arg}' without -C."
+        )
+    if code == "competing_claude_credentials":
+        return (
+            f"Remote worker error ({msg}); "
+            f"remove competing Claude credential files from the remote workspace or reset with "
+            f"'oc-sandbox {remote_flag}{inst_arg} -d --purge-workspace'."
+        )
+    return (
+        f"Remote worker error ({msg}); "
+        f"inspect remote instances with 'oc-sandbox {remote_flag} -l' or clean up with "
+        f"'oc-sandbox {remote_flag}{inst_arg} -d'."
+    )
+
+
+def _format_provider_refusal(exc: LaunchRefusedError | ProviderIntegrityError, *, remote_flag: str, inst_arg: str) -> str:
+    code = getattr(exc, "code", "")
+    if isinstance(exc, LaunchRefusedError) and code in ("cancelled", "exposure_hold_declined"):
+        return f"Remote launch cancelled; re-run 'oc-sandbox {remote_flag}{inst_arg}' when ready."
+    if isinstance(exc, LaunchRefusedError) and code == "launch_config_drift":
+        return (
+            "Provider configuration or selection changed; "
+            f"re-run 'oc-sandbox {remote_flag}{inst_arg}' to start a fresh launch."
+        )
+    detail = sanitize_ascii(str(exc), max_len=480)
+    if "oc-sandbox " in detail or "providers.toml" in detail:
+        return f"Remote launch refused: {detail}"
+    return (
+        f"Remote launch refused ({detail}); "
+        "check ~/.config/oc-sandbox/providers.toml or run 'oc-sandbox openai connect <label>'."
+    )
+
+
+def _format_remote_infra_error(
+    exc: BaseException,
+    *,
+    safe_remote: str | None,
+    safe_instance: str | None,
+    remote_flag: str,
+    inst_arg: str,
+    action: str,
+) -> str | None:
     if isinstance(exc, RemoteConfigError):
+        env_name = f"remote-ssh.{safe_remote}.env" if safe_remote else "remote-ssh.env"
         return (
             f"Remote SSH profile error ({sanitize_ascii(str(exc))}); "
-            "check ~/.config/oc-sandbox/remote-ssh.env permissions (0600), keys, and known_hosts pin."
+            f"check ~/.config/oc-sandbox/{env_name} permissions (0600), keys, and known_hosts pin, "
+            f"then run 'oc-sandbox {remote_flag} --preflight'."
         )
     if isinstance(exc, SshTransportError):
         return (
             f"SSH transport failed ({sanitize_ascii(str(exc))}); "
-            "verify your SSH agent key and remote host reachability, then run --remote --preflight."
+            f"verify your SSH agent key and remote host reachability, then run 'oc-sandbox {remote_flag} --preflight'."
         )
     if isinstance(exc, PreflightError):
-        remediation = sanitize_ascii(exc.remediation) if exc.remediation else _NEXT_PREFLIGHT
+        raw_rem = sanitize_ascii(exc.remediation) if exc.remediation else f"run 'oc-sandbox {remote_flag} --preflight' to verify remote host prerequisites"
+        remediation = _rewrite_remote_placeholders(raw_rem, remote_flag=remote_flag, instance=safe_instance)
         return f"Remote preflight failed ({sanitize_ascii(str(exc))}); {remediation}."
     if isinstance(exc, BundleError):
         return (
             f"Remote runner bundle failed ({sanitize_ascii(str(exc))}); "
-            "verify your local checkout integrity and re-run --remote --preflight."
+            f"verify your local checkout integrity and re-run 'oc-sandbox {remote_flag} --preflight'."
         )
     if isinstance(exc, TransferError):
-        return (
-            f"Remote workspace transfer failed ({sanitize_ascii(str(exc))}); "
-            "check the workspace path, destination, and transfer size limits."
+        retry_hint = (
+            f"retry with 'oc-sandbox {remote_flag}{inst_arg} pull-files --dest <new-dir>'"
+            if action == "pull-files"
+            else f"check the workspace path and limits, then retry 'oc-sandbox {remote_flag}{inst_arg}'"
         )
+        return f"Remote workspace transfer failed ({sanitize_ascii(str(exc))}); {retry_hint}."
+    return None
+
+
+def format_remote_error(
+    exc: BaseException,
+    *,
+    remote_name: str | None = None,
+    instance: str | None = None,
+    action: str = "launch",
+) -> str:
+    """Format any remote pre-start or runtime error as one plain cause + next-step sentence."""
+    safe_remote, safe_instance = _safe_remote_context(remote_name, instance)
+    remote_flag = _remote_cli_flag(safe_remote)
+    inst_arg = f" -i {safe_instance}" if safe_instance is not None else ""
+    prefix = "Remote launch failed" if action == "launch" else "Remote command failed"
+    if isinstance(exc, RemoteSessionError):
+        next_step = _rewrite_remote_placeholders(exc.next_step, remote_flag=remote_flag, instance=safe_instance)
+        return f"{prefix}: {exc.cause}; {next_step}."
+    infra_msg = _format_remote_infra_error(
+        exc,
+        safe_remote=safe_remote,
+        safe_instance=safe_instance,
+        remote_flag=remote_flag,
+        inst_arg=inst_arg,
+        action=action,
+    )
+    if infra_msg is not None:
+        return infra_msg
     if isinstance(exc, WorkerError):
-        if exc.code == "instance_already_active":
-            return (
-                f"Remote worker error ({sanitize_ascii(exc.message)}); "
-                "attach with --remote -i <INST> -x or remove it with --remote -i <INST> -d."
-            )
-        return f"Remote worker error ({sanitize_ascii(exc.message)}); {_NEXT_CLEANUP}."
-    return f"Remote session failed ({sanitize_ascii(str(exc))}); {_NEXT_PREFLIGHT}."
+        return _format_worker_error(exc, remote_flag=remote_flag, inst_arg=inst_arg)
+    if isinstance(exc, (LaunchRefusedError, ProviderIntegrityError)):
+        return _format_provider_refusal(exc, remote_flag=remote_flag, inst_arg=inst_arg)
+    return (
+        f"Remote session failed ({sanitize_ascii(str(exc))}); "
+        f"run 'oc-sandbox {remote_flag} --preflight' to verify remote host prerequisites."
+    )
 
 
 def _atomic_write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -829,10 +973,12 @@ def _verify_agent_mounts(mounts: object, *, expect_claude: bool = False) -> None
     for m in mounts:
         if not isinstance(m, dict):
             _fail_posture("malformed agent mount entry")
+        _require_posture(m.get("Type") == "bind", "non-bind agent mount refused")
         raw_dest = m.get("Destination")
         if not isinstance(raw_dest, str) or not raw_dest.startswith("/"):
             _fail_posture("malformed agent mount destination")
         dest = posixpath.normpath(raw_dest)
+        _require_posture(dest not in destinations, f"duplicate agent mount {dest}")
         _require_posture(dest in expected_mounts, f"unexpected agent mount {dest}")
         opts = set(_require_str_list(m.get("Options"), f"malformed agent mount options on {dest}"))
         if dest == _SANDBOX_DIR:
@@ -854,11 +1000,17 @@ def _verify_agent_mounts(mounts: object, *, expect_claude: bool = False) -> None
     _require_posture(destinations == expected_mounts, "incomplete agent mount set")
 
 
-def _verify_agent_env(env_entries: Sequence[str], *, expect_claude: bool) -> None:
+def _verify_agent_env(
+    env_entries: Sequence[str],
+    *,
+    expect_claude: bool,
+    expected_term: str = _DEFAULT_AGENT_TERM,
+) -> None:
     seen: dict[str, str] = {}
     for entry in env_entries:
         key, sep, value = entry.partition("=")
         _require_posture(bool(sep) and key not in seen, f"invalid or duplicate agent env var {key}")
+        _require_posture(key != "OPENCODE_CONFIG_DIR", "forbidden agent env var OPENCODE_CONFIG_DIR")
         seen[key] = value
         if expect_claude and key == "CLAUDE_CONFIG_DIR" and value == _CLAUDE_EMPTY_CFG_MOUNT:
             continue
@@ -867,8 +1019,15 @@ def _verify_agent_env(env_entries: Sequence[str], *, expect_claude: bool) -> Non
             and not any(key.startswith(pref) for pref in _FORBIDDEN_AGENT_ENV_PREFIXES),
             f"forbidden provider env var {key} in agent",
         )
-        expected_val = _AGENT_EXACT_ENV_VALUES.get(key)
-        _require_posture(expected_val is None or value == expected_val, f"invalid agent env var {key}")
+    _require_posture(
+        all(seen.get(k) == v for k, v in _BASE_REQUIRED_AGENT_ENV_VALUES.items()),
+        "missing or invalid required base agent env vars",
+    )
+    term_val = seen.get("TERM")
+    _require_posture(
+        isinstance(term_val, str) and bool(_TERM_RE.fullmatch(term_val)) and term_val == expected_term,
+        "missing or invalid agent TERM env var",
+    )
     if expect_claude:
         _require_posture(
             all(seen.get(k) == v for k, v in _CLAUDE_REQUIRED_ENV_VALUES.items()),
@@ -876,7 +1035,7 @@ def _verify_agent_env(env_entries: Sequence[str], *, expect_claude: bool) -> Non
         )
 
 
-def _verify_agent_claude_attestation(
+def _verify_agent_claude_prestart(
     agent_inspect: Mapping[str, object],
     *,
     agent_mcs_level: str,
@@ -893,6 +1052,21 @@ def _verify_agent_claude_attestation(
         and isinstance(actual_sha, str)
         and hmac.compare_digest(actual_sha, expected_shim_sha256),
         "agent claude shim sha256 mismatch",
+    )
+
+
+def _verify_agent_claude_attestation(
+    agent_inspect: Mapping[str, object],
+    *,
+    agent_mcs_level: str,
+    expected_shim_sha256: str | None,
+    relay_mcs_levels: Sequence[str],
+) -> None:
+    _verify_agent_claude_prestart(
+        agent_inspect,
+        agent_mcs_level=agent_mcs_level,
+        expected_shim_sha256=expected_shim_sha256,
+        relay_mcs_levels=relay_mcs_levels,
     )
     labels = agent_inspect.get("claude_mount_labels")
     expected_file = f"system_u:object_r:container_file_t:{agent_mcs_level}"
@@ -911,9 +1085,15 @@ def verify_agent_inspection(
     expect_claude: bool = False,
     expected_shim_sha256: str | None = None,
     relay_mcs_levels: Sequence[str] = (),
+    expected_term: str = _DEFAULT_AGENT_TERM,
 ) -> None:
-    """Phase C: verify agent container posture and zero relay-secret mounts or provider env vars."""
+    """Phase C-pre: verify created agent posture, mounts, env, and unconditional opencode-xdg staging."""
     item = _inspect_item(agent_inspect.get("agent_inspect"))
+    state = item.get("State")
+    _require_posture(
+        isinstance(state, dict) and state.get("Status") == "created",
+        "agent container must be in created state before attach",
+    )
     _require_posture(item.get("Image") == agent_image_id, "agent image ID mismatch")
     expected_proc = f"system_u:system_r:container_t:{agent_mcs_level}"
     _require_posture(item.get("ProcessLabel") == expected_proc, "agent ProcessLabel mismatch")
@@ -929,10 +1109,79 @@ def verify_agent_inspection(
     )
     _verify_agent_mounts(item.get("Mounts"), expect_claude=expect_claude)
     env_entries = _require_str_list(cfg.get("Env"), "agent Env malformed")
-    _verify_agent_env(env_entries, expect_claude=expect_claude)
+    _verify_agent_env(env_entries, expect_claude=expect_claude, expected_term=expected_term)
+    _require_posture(agent_inspect.get("opencode_xdg_valid") is True, "agent opencode-xdg custody check failed")
+    _require_posture(agent_inspect.get("opencode_xdg_empty") is True, "agent opencode-xdg/opencode must be empty")
+    if expect_claude:
+        _verify_agent_claude_prestart(
+            agent_inspect,
+            agent_mcs_level=agent_mcs_level,
+            expected_shim_sha256=expected_shim_sha256,
+            relay_mcs_levels=relay_mcs_levels,
+        )
+
+
+def _verify_poststart_identity(
+    post_res: Mapping[str, object],
+    *,
+    expected_agent_container_id: str | None,
+    agent_image_id: str | None,
+) -> None:
+    raw_insp = post_res.get("agent_inspect")
+    _require_posture(raw_insp is not None, "post-start agent_inspect missing")
+    item = _inspect_item(raw_insp)
+    state = item.get("State")
+    _require_posture(
+        isinstance(state, dict) and state.get("Status") == "running",
+        "post-start agent inspect posture mismatch",
+    )
+    if expected_agent_container_id is not None:
+        _require_posture(
+            post_res.get("agent_container_id") == expected_agent_container_id
+            and item.get("Id") == expected_agent_container_id,
+            "post-start agent container ID mismatch",
+        )
+    if agent_image_id is not None:
+        _require_posture(
+            post_res.get("agent_image_id") == agent_image_id
+            and item.get("Image") == agent_image_id,
+            "post-start agent image ID mismatch",
+        )
+
+
+def verify_agent_poststart(
+    post_res: Mapping[str, object],
+    *,
+    agent_mcs_level: str,
+    expect_claude: bool = False,
+    expected_shim_sha256: str | None = None,
+    relay_mcs_levels: Sequence[str] = (),
+    expected_agent_container_id: str | None = None,
+    agent_image_id: str | None = None,
+) -> None:
+    """Phase C-post: unconditionally verify live /proc label, identity, and post-:Z mount xattrs before activating grants."""
+    _require_posture(post_res.get("status") == "running", "agent container is not running")
+    _verify_poststart_identity(
+        post_res,
+        expected_agent_container_id=expected_agent_container_id,
+        agent_image_id=agent_image_id,
+    )
+    expected_proc = f"system_u:system_r:container_t:{agent_mcs_level}"
+    _require_posture(post_res.get("process_label") == expected_proc, "agent live /proc label mismatch")
+    _require_posture(post_res.get("opencode_xdg_valid") is True, "post-start opencode-xdg custody check failed")
+    _require_posture(post_res.get("opencode_xdg_empty") is True, "post-start opencode-xdg/opencode must be empty")
+    xdg_labels = post_res.get("opencode_xdg_mount_labels")
+    expected_file = f"system_u:object_r:container_file_t:{agent_mcs_level}"
+    if not isinstance(xdg_labels, dict) or set(xdg_labels) != _OPENCODE_XDG_LABEL_KEYS:
+        _fail_posture("agent opencode-xdg mount labels incomplete")
+    for dest, label in xdg_labels.items():
+        _require_posture(
+            isinstance(label, str) and label == expected_file,
+            f"agent opencode-xdg mount {dest} label mismatch",
+        )
     if expect_claude:
         _verify_agent_claude_attestation(
-            agent_inspect,
+            post_res,
             agent_mcs_level=agent_mcs_level,
             expected_shim_sha256=expected_shim_sha256,
             relay_mcs_levels=relay_mcs_levels,
@@ -1060,6 +1309,9 @@ def _run_attach_with_watchdog(
         while True:
             rc = attach_proc.poll()
             if rc is not None:
+                if rc == 255:
+                    _revoke_and_close_slots(handles)
+                    return rc, _STATE_DISCONNECTED
                 return rc, "normal_exit"
             if (
                 tunnel_proc.poll() is not None
@@ -1317,14 +1569,27 @@ def _bundle_claude_shim_sha256(bundle: RemoteBundle) -> str:
         ) from exc
 
 
-class _RemoteDisclosureTerminal:
-    """Proxy LaunchTerminal emitting the remote-admin disclosure right before launch confirmation."""
+def _format_general_remote_disclosure(remote_host: str) -> str:
+    host = sanitize_ascii(remote_host) if remote_host else "the remote host"
+    return (
+        f"Remote custody disclosure ({host}): long-lived provider credentials, OAuth/refresh tokens, "
+        "SSH keys, subscription budgets, and durable holds stay on this workstation. While this remote "
+        f"session is open, the remote SSH user or root on {host} can view conversation prompts, replies, "
+        "and tool results, read or modify the remote workspace, and invoke active forwarded provider "
+        "slots within active session limits and TTL until exit or revocation."
+    )
 
-    def __init__(self, base, *, has_claude: Callable[[], bool]) -> None:
+
+class _RemoteDisclosureTerminal:
+    """Proxy LaunchTerminal emitting remote-admin custody disclosures right before launch confirmation."""
+
+    def __init__(self, base, *, has_claude: Callable[[], bool], remote_host: str = "") -> None:
         self._base = base
         self._has_claude = has_claude
+        self._remote_host = sanitize_ascii(remote_host) if remote_host else ""
         self._admitted_claude = False
-        self._disclosed = False
+        self.general_disclosed = False
+        self.claude_disclosed = False
 
     def write(self, message: str) -> None:
         if _ADMITTED_CLAUDE_LINE_RE.match(message):
@@ -1332,14 +1597,13 @@ class _RemoteDisclosureTerminal:
         self._base.write(message)
 
     def confirm(self, prompt: str) -> bool:
-        if (
-            not self._disclosed
-            and self._has_claude()
-            and self._admitted_claude
-            and prompt.startswith("Start interactive ")
-        ):
-            self._disclosed = True
-            self._base.write(_REMOTE_CLAUDE_DISCLOSURE)
+        if prompt.startswith("Start interactive "):
+            if not self.general_disclosed:
+                self.general_disclosed = True
+                self._base.write(_format_general_remote_disclosure(self._remote_host))
+            if not self.claude_disclosed and self._has_claude() and self._admitted_claude:
+                self.claude_disclosed = True
+                self._base.write(_REMOTE_CLAUDE_DISCLOSURE)
         return bool(self._base.confirm(prompt))
 
     def __getattr__(self, name: str):
@@ -1418,6 +1682,7 @@ def _spawn_attach_process(
     subcmd: str,
     target_id: str,
     ssh_bin: str = "/usr/bin/ssh",
+    term: str | None = None,
 ) -> subprocess.Popen[bytes]:
     argv = attach_ssh_argv(
         profile,
@@ -1429,7 +1694,7 @@ def _spawn_attach_process(
     )
     return subprocess.Popen(
         argv,
-        env=stripped_ssh_env(home=home, ssh_auth_sock=agent.ssh_auth_sock),
+        env=stripped_ssh_env(home=home, ssh_auth_sock=agent.ssh_auth_sock, term=term),
     )
 
 
@@ -1531,6 +1796,18 @@ class _HandshakeSessionSpec:
     push_tar_bytes: bytes | None = None
     cwd: str = _SANDBOX_DIR
     claude_routes: Mapping[str, object] | None = None
+    agent_term: str = _DEFAULT_AGENT_TERM
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AgentPrestartResult:
+    """Verified pre-start agent context carried into attach-tui and Phase C-post."""
+
+    agent_container_id: str
+    agent_mcs_level: str
+    relay_mcs_levels: tuple[str, ...]
+    expect_claude: bool
+    expected_shim_sha256: str | None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1704,8 +1981,7 @@ def _confirm_remote_image_build(
     )
     if assume_yes and not for_launch:
         return
-    attended_fn = getattr(terminal, "attended", None) if terminal is not None else None
-    is_attended = bool(attended_fn()) if callable(attended_fn) else (terminal is not None)
+    is_attended = _is_attended_terminal(terminal)
     confirm_fn = getattr(terminal, "confirm", None) if terminal is not None else None
     if not is_attended or not callable(confirm_fn):
         raise RemoteSessionError(
@@ -1841,6 +2117,7 @@ def _run_remote_build_images_flow(
     terminal,
     out_write: Callable[[str], None],
     for_launch: bool,
+    before_install: Callable[[], None] | None = None,
 ) -> PreflightResult:
     remote_flag = _remote_cli_flag(intent.remote_name)
     host = sanitize_ascii(profile.host)
@@ -1863,6 +2140,8 @@ def _run_remote_build_images_flow(
         terminal=terminal,
         out_write=out_write,
     )
+    if before_install is not None:
+        before_install()
     _install_bundle_if_needed(ssh, bundle)
     built_ids = _stream_remote_build_images(
         ssh=ssh,
@@ -1885,6 +2164,43 @@ def _run_remote_build_images_flow(
     return pf_after
 
 
+def _run_exec_action(
+    *,
+    intent: RemoteLaunchIntent,
+    instance: str,
+    conn: _RemoteConnection,
+    paths: _RemoteWorkstationPaths,
+    err_write: Callable[[str], None],
+    deps: RemoteSessionDeps,
+    terminal,
+    env: Mapping[str, str] | None,
+) -> int:
+    _install_bundle_if_needed(conn.ssh, conn.bundle)
+    proc = deps.attach_spawner(
+        conn.profile,
+        conn.resolved_ip,
+        conn.agent,
+        home=paths.home,
+        bundle_hash=conn.bundle.bundle_hash,
+        subcmd="attach-shell",
+        target_id=instance,
+        ssh_bin=deps.ssh_bin,
+        term=_resolve_agent_term(env),
+    )
+    try:
+        rc = proc.wait()
+        if rc != 0 and not _is_attended_terminal(terminal):
+            remote_flag = _remote_cli_flag(intent.remote_name)
+            err_write(
+                "Remote shell attach (-x) failed without an interactive terminal; "
+                f"run 'oc-sandbox {remote_flag} -i {instance} -x' from an interactive terminal."
+            )
+        return rc
+    finally:
+        terminate_process_group(proc, grace_s=1.0)
+        _close_proc_pipes(proc)
+
+
 def _dispatch_non_launch_action(
     *,
     intent: RemoteLaunchIntent,
@@ -1892,8 +2208,10 @@ def _dispatch_non_launch_action(
     conn: _RemoteConnection,
     paths: _RemoteWorkstationPaths,
     out_write: Callable[[str], None],
+    err_write: Callable[[str], None],
     deps: RemoteSessionDeps,
     terminal=None,
+    env: Mapping[str, str] | None = None,
 ) -> int:
     if intent.action == "preflight":
         pf = deps.preflight_runner(conn.ssh, conn.bundle)
@@ -1957,22 +2275,16 @@ def _dispatch_non_launch_action(
         )
         return 0
     if intent.action == "exec":
-        _install_bundle_if_needed(conn.ssh, conn.bundle)
-        proc = deps.attach_spawner(
-            conn.profile,
-            conn.resolved_ip,
-            conn.agent,
-            home=paths.home,
-            bundle_hash=conn.bundle.bundle_hash,
-            subcmd="attach-shell",
-            target_id=instance,
-            ssh_bin=deps.ssh_bin,
+        return _run_exec_action(
+            intent=intent,
+            instance=instance,
+            conn=conn,
+            paths=paths,
+            err_write=err_write,
+            deps=deps,
+            terminal=terminal,
+            env=env,
         )
-        try:
-            return proc.wait()
-        finally:
-            terminate_process_group(proc, grace_s=1.0)
-            _close_proc_pipes(proc)
     if intent.action == "pull-patch":
         return _run_pull_patch_action(
             instance=instance,
@@ -1998,24 +2310,42 @@ def _dispatch_non_launch_action(
     raise RemoteSessionError("invalid_action", f"Unsupported remote action '{intent.action}'", _NEXT_PREFLIGHT)
 
 
-def _prepare_local_transfer_inputs(
+def _validate_local_action_inputs(
     intent: RemoteLaunchIntent,
     *,
     script_dir: Path,
     sandbox_root: Path,
     home: Path,
-) -> bytes | None:
-    """Validate local pull-files --dest or pack --push-workspace before DNS or SSH agent unlock."""
+) -> tuple[str, str] | None:
+    """Validate local options and local folders before terminal, DNS, or SSH agent checks."""
     if intent.action == "pull-files":
         if not intent.pull_dest:
             raise TransferError("pull-files requires --dest NEW_DIR")
         forbidden = default_forbidden_pull_dest_roots(home_dir=home, script_dir=script_dir, sandbox_root=sandbox_root)
         validate_pull_files_dest(Path(intent.pull_dest), home_dir=home, forbidden_roots=forbidden)
         return None
-    if intent.action == "launch" and intent.push_workspace:
-        tar_bytes, _ = pack_outbound_workspace(Path(intent.push_workspace), sandbox_root=sandbox_root)
-        return tar_bytes
+    if intent.action == "launch":
+        cwd_pair = _derive_remote_cwd(intent.cwd)
+        if intent.push_workspace:
+            validate_outbound_workspace(Path(intent.push_workspace), sandbox_root=sandbox_root)
+        return cwd_pair
     return None
+
+
+def _verify_upfront_attended_terminal(intent: RemoteLaunchIntent, instance: str, terminal: object) -> None:
+    remote_flag = _remote_cli_flag(intent.remote_name)
+    if intent.action == "launch" and not _is_attended_terminal(terminal):
+        raise RemoteSessionError(
+            "unattended_terminal",
+            "Remote launch requires an interactive terminal",
+            f"re-run 'oc-sandbox {remote_flag} -i {instance}' from an interactive terminal",
+        )
+    if intent.action == "build-images" and not intent.assume_yes and not _is_attended_terminal(terminal):
+        raise RemoteSessionError(
+            "unattended_terminal",
+            "Remote image build requires confirmation in an interactive terminal",
+            f"run 'oc-sandbox {remote_flag} --build-images' in an interactive terminal or pass -y",
+        )
 
 
 def run_remote_session(
@@ -2054,15 +2384,22 @@ def run_remote_session(
                 sandbox_root=sandbox_root,
                 ssh_keygen_bin=active_deps.ssh_keygen_bin,
             )
-            push_tar_bytes = _prepare_local_transfer_inputs(
+            launch_cwd = _validate_local_action_inputs(
                 intent,
                 script_dir=script_dir,
                 sandbox_root=sandbox_root,
                 home=resolved_home,
             )
+            _verify_upfront_attended_terminal(intent, instance, terminal)
+            push_tar_bytes = (
+                pack_outbound_workspace(Path(intent.push_workspace), sandbox_root=sandbox_root)[0]
+                if intent.action == "launch" and intent.push_workspace
+                else None
+            )
             planned_launch: _PlannedRemoteLaunch | None = None
             if intent.action == "launch":
-                rel_cwd, derived_cwd = _derive_remote_cwd(intent.cwd)
+                assert launch_cwd is not None
+                rel_cwd, derived_cwd = launch_cwd
                 active_adapters = _resolve_remote_adapters(
                     adapters,
                     config_dir=config_dir,
@@ -2077,6 +2414,7 @@ def run_remote_session(
                     adapters=active_adapters,
                     provider_config=provider_config,
                     terminal=terminal,
+                    remote_host=sanitize_ascii(profile.host),
                 )
                 if claude_routes is not None:
                     active_deps.claude_preflight_runner(
@@ -2113,8 +2451,10 @@ def run_remote_session(
                         conn=conn,
                         paths=paths,
                         out_write=out_write,
+                        err_write=err_write,
                         deps=active_deps,
                         terminal=terminal,
+                        env=env,
                     )
                 assert planned_launch is not None
                 return _execute_remote_launch(
@@ -2123,11 +2463,13 @@ def run_remote_session(
                     conn=conn,
                     paths=paths,
                     out_write=out_write,
+                    err_write=err_write,
                     planned=planned_launch,
                     deps=active_deps,
                     sig_guard=sig_guard,
                     push_tar_bytes=push_tar_bytes,
                     terminal=terminal,
+                    env=env,
                 )
         except _SessionStopRequested as exc:
             return 128 + exc.signum
@@ -2142,7 +2484,14 @@ def run_remote_session(
             LaunchRefusedError,
             ValueError,
         ) as exc:
-            err_write(format_remote_error(exc))
+            err_write(
+                format_remote_error(
+                    exc,
+                    remote_name=intent.remote_name,
+                    instance=intent.instance,
+                    action=intent.action,
+                )
+            )
             return 1
 
 
@@ -2228,6 +2577,7 @@ def _plan_remote_slots_checked(
     provider_config,
     terminal,
     sandbox_root: Path | None = None,
+    remote_host: str = "",
 ) -> tuple[object, dict[str, int], dict[str, str], dict[str, object], dict[str, object] | None, Callable[[], None]]:
     cfg, cfg_digest = _load_remote_provider_config(config_dir, sandbox_root, provider_config)
     snapshot = _RemoteAdmissionSnapshot(
@@ -2248,7 +2598,11 @@ def _plan_remote_slots_checked(
             saw_claude_ready = True
         return checked
 
-    wrapped_terminal = _RemoteDisclosureTerminal(terminal, has_claude=lambda: saw_claude_ready)
+    clean_host = sanitize_ascii(remote_host) if remote_host else ""
+    wrapped_terminal = _RemoteDisclosureTerminal(
+        terminal, has_claude=lambda: saw_claude_ready, remote_host=clean_host,
+    )
+    ws_desc = f"{clean_host}:{intent.cwd}" if clean_host else intent.cwd
     plan = plan_interactive_launch(
         instance_name=instance,
         cwd=intent.cwd,
@@ -2258,18 +2612,29 @@ def _plan_remote_slots_checked(
         adapters=adapters,
         terminal=wrapped_terminal,
         preflight=_track_preflight,
+        workspace_description=ws_desc,
     )
-
-    def _verify_snapshot() -> None:
-        snapshot.verify(adapters)
-
-    _verify_snapshot()
     if not plan.admitted or len(plan.admitted) > _MAX_SLOTS:
         raise RemoteSessionError(
             "invalid_slot_count",
             f"Admitted provider slot count ({len(plan.admitted)}) must be between 1 and {_MAX_SLOTS}",
             "configure between 1 and 16 qualified providers before launching",
         )
+    if not wrapped_terminal.general_disclosed:
+        raise ProviderIntegrityError(
+            "remote_disclosure_missing",
+            "Remote custody disclosure was not displayed before launch confirmation.",
+        )
+    if any(item.spec.kind == _CLAUDE_KIND for item in plan.admitted) and not wrapped_terminal.claude_disclosed:
+        raise ProviderIntegrityError(
+            "remote_claude_disclosure_missing",
+            "Remote Claude custody disclosure was not displayed before launch confirmation.",
+        )
+
+    def _verify_snapshot() -> None:
+        snapshot.verify(adapters)
+
+    _verify_snapshot()
     slot_ports = {item.spec.scoped_id: RELAY_PORT_MIN + idx for idx, item in enumerate(plan.admitted)}
     slot_tokens = {item.spec.scoped_id: secrets.token_urlsafe(32) for item in plan.admitted}
     use_claude_agent = getattr(adapters.get(_CLAUDE_KIND), "uses_claude_agent_provider", False) is True
@@ -2323,7 +2688,7 @@ def _run_remote_handshake(
     spec: _HandshakeSessionSpec,
     record_path: Path,
     launch_state: _LaunchState,
-) -> None:
+) -> _AgentPrestartResult:
     ctrl.send_bootstrap(
         build_stdin_bootstrap(
             bundle_hash=bundle.bundle_hash,
@@ -2408,7 +2773,11 @@ def _run_remote_handshake(
         relay_mcs_levels=relay_mcs,
         agent_mcs_level=agent_mcs,
     )
-    agent_params: dict[str, object] = {"opencode_json": dict(opencode_cfg), "agent_mem": spec.agent_mem}
+    agent_params: dict[str, object] = {
+        "opencode_json": dict(opencode_cfg),
+        "agent_mem": spec.agent_mem,
+        "term": spec.agent_term,
+    }
     if spec.cwd != _SANDBOX_DIR:
         agent_params["cwd"] = spec.cwd
     expect_claude = spec.claude_routes is not None
@@ -2416,8 +2785,9 @@ def _run_remote_handshake(
     if expect_claude:
         agent_params["claude_routes"] = dict(spec.claude_routes)  # type: ignore[arg-type]
         expected_shim_sha256 = _bundle_claude_shim_sha256(bundle)
-    agent_res = ctrl.call("start-agent-and-activate-grants", agent_params)
-    launch_state.agent_started = True
+    agent_res = ctrl.call("create-agent-and-inspect", agent_params)
+    raw_cid = agent_res.get("agent_container_id")
+    _require_posture(isinstance(raw_cid, str) and bool(_HEX64_RE.fullmatch(raw_cid)), "invalid agent_container_id")
     verify_agent_inspection(
         agent_res,
         agent_image_id=spec.agent_img,
@@ -2426,6 +2796,102 @@ def _run_remote_handshake(
         expect_claude=expect_claude,
         expected_shim_sha256=expected_shim_sha256,
         relay_mcs_levels=relay_mcs,
+        expected_term=spec.agent_term,
+    )
+    return _AgentPrestartResult(
+        agent_container_id=str(raw_cid),
+        agent_mcs_level=agent_mcs,
+        relay_mcs_levels=tuple(relay_mcs),
+        expect_claude=expect_claude,
+        expected_shim_sha256=expected_shim_sha256,
+    )
+
+
+def _check_prestart_procs_alive(
+    attach_proc: subprocess.Popen[bytes],
+    tunnel_proc: subprocess.Popen[bytes],
+    control_proc: subprocess.Popen[bytes],
+) -> None:
+    attach_rc = attach_proc.poll()
+    if attach_rc is not None:
+        raise RemoteSessionError(
+            "attach_exited_before_start",
+            f"Remote attach SSH exited ({attach_rc}) before the agent container started",
+            _NEXT_CLEANUP,
+        )
+    if tunnel_proc.poll() is not None or control_proc.poll() is not None:
+        raise RemoteSessionError(
+            "transport_exited_before_start",
+            "Remote SSH tunnel or control channel closed before the agent container started",
+            _NEXT_CLEANUP,
+        )
+
+
+def _wait_for_agent_started(
+    *,
+    ctrl: RemoteControlClient,
+    attach_proc: subprocess.Popen[bytes],
+    tunnel_proc: subprocess.Popen[bytes],
+    control_proc: subprocess.Popen[bytes],
+    agent_container_id: str,
+    host: str,
+    err_write: Callable[[str], None],
+    timeout_s: float = _AGENT_START_TIMEOUT_S,
+    poll_interval_s: float = _AGENT_START_POLL_INTERVAL_S,
+    progress_after_s: float = _AGENT_START_PROGRESS_AFTER_S,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, object]:
+    """Poll single-shot verify-agent-started up to 180s for :Z relabeling; exit immediately if attach/tunnel dies."""
+    start_t = monotonic()
+    deadline = start_t + timeout_s
+    progress_shown = False
+    clean_host = sanitize_ascii(host)
+    while True:
+        _check_prestart_procs_alive(attach_proc, tunnel_proc, control_proc)
+        res = ctrl.call(
+            "verify-agent-started",
+            {"agent_container_id": agent_container_id},
+            reply_timeout_s=_AGENT_START_RPC_TIMEOUT_S,
+        )
+        if res.get("status") == "running":
+            return res
+        _check_prestart_procs_alive(attach_proc, tunnel_proc, control_proc)
+        now = monotonic()
+        if now >= deadline:
+            raise RemoteSessionError(
+                "agent_start_timeout",
+                f"Timed out after {int(timeout_s)}s waiting for agent container to start on {clean_host} "
+                "(SELinux :Z workspace relabeling on a large workspace or slow disk may still be running)",
+                _NEXT_CLEANUP,
+            )
+        if not progress_shown and res.get("status") == "created" and (now - start_t) >= progress_after_s:
+            progress_shown = True
+            err_write(f"\rPreparing the workspace on {clean_host} ...\r")
+        sleep(min(poll_interval_s, max(0.0, deadline - now)))
+
+
+def _restore_terminal_after_attach(terminal: object) -> None:
+    if not _is_attended_terminal(terminal):
+        return
+    writer = getattr(terminal, "write", None)
+    if callable(writer):
+        with suppress(OSError):
+            writer("\x1b[?1049l\x1b[?25h\r")
+
+
+def _notify_incomplete_retire(
+    *,
+    host: str,
+    remote_flag: str,
+    instance: str,
+    err_write: Callable[[str], None],
+) -> None:
+    target = f" on {sanitize_ascii(host)}" if host else ""
+    err_write(
+        f"Remote cleanup{target} did not finish in time; the remote pod or workspace may still exist. "
+        f"Inspect with 'oc-sandbox {remote_flag} -l' or clean up with "
+        f"'oc-sandbox {remote_flag} -i {instance} -d'."
     )
 
 
@@ -2443,7 +2909,7 @@ def _retire_after_session(
     instance: str,
     profile_key: str,
     agent_started: bool = True,
-) -> None:
+) -> bool:
     _revoke_and_close_slots(handles)
     terminate_process_group(attach_proc, grace_s=1.0)
     _close_proc_pipes(attach_proc)
@@ -2473,6 +2939,7 @@ def _retire_after_session(
         )
     terminate_process_group(control_proc, grace_s=1.0)
     _close_proc_pipes(control_proc)
+    return not (should_retire and pod_id is not None and not retired_ok)
 
 
 def _report_exit_workspace_summary(
@@ -2484,6 +2951,7 @@ def _report_exit_workspace_summary(
     workspace_dir: str,
     workspace_reused: bool,
     out_write: Callable[[str], None],
+    remote_flag: str = "--remote",
 ) -> None:
     if not workspace_dir:
         return
@@ -2504,7 +2972,9 @@ def _report_exit_workspace_summary(
     out_write(
         f"Remote workspace kept on {sanitize_ascii(profile.host)} at {sanitize_ascii(workspace_dir)} "
         f"({reuse_note}; {ws_count} workspace(s) kept for instance '{instance}'). "
-        f"Fetch results with --remote -i {instance} pull-patch or pull-files --dest <NEW_DIR>."
+        "OpenCode conversation history in the remote container is not kept after exit. "
+        f"Fetch results with 'oc-sandbox {remote_flag} -i {instance} pull-patch' or "
+        f"'oc-sandbox {remote_flag} -i {instance} pull-files --dest <new-dir>'."
     )
 
 
@@ -2526,11 +2996,16 @@ def _execute_remote_launch(
     sig_guard: _RemoteSignalGuard,
     push_tar_bytes: bytes | None = None,
     terminal=None,
+    err_write: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr),
+    env: Mapping[str, str] | None = None,
 ) -> int:
+    remote_flag = _remote_cli_flag(intent.remote_name)
+    agent_term = _resolve_agent_term(env)
     with acquire_local_instance_lock(
         paths.state_dir, conn.profile.profile_key, instance, sandbox_root=paths.sandbox_root,
     ) as record_path:
         pf = deps.preflight_runner(conn.ssh, conn.bundle)
+        planned.verify_snapshot()
         agent_img = pf.image_ids.get("agent", "")
         relay_img = pf.image_ids.get("relay", "")
         if not agent_img or not relay_img:
@@ -2544,6 +3019,7 @@ def _execute_remote_launch(
                 terminal=terminal,
                 out_write=out_write,
                 for_launch=True,
+                before_install=planned.verify_snapshot,
             )
             agent_img = pf.image_ids["agent"]
             relay_img = pf.image_ids["relay"]
@@ -2585,7 +3061,7 @@ def _execute_remote_launch(
             try:
                 control_proc = conn.ssh.open_control_process()
                 ctrl = RemoteControlClient(control_proc)
-                _run_remote_handshake(
+                prestart = _run_remote_handshake(
                     ctrl=ctrl,
                     ssh=conn.ssh,
                     bundle=conn.bundle,
@@ -2604,10 +3080,43 @@ def _execute_remote_launch(
                         push_tar_bytes=push_tar_bytes,
                         cwd=intent.cwd,
                         claude_routes=planned.claude_routes,
+                        agent_term=agent_term,
                     ),
                     record_path=record_path,
                     launch_state=launch_state,
                 )
+                assert launch_state.tunnel_proc is not None
+                launch_state.attach_proc = deps.attach_spawner(
+                    conn.profile,
+                    conn.resolved_ip,
+                    conn.agent,
+                    home=paths.home,
+                    bundle_hash=conn.bundle.bundle_hash,
+                    subcmd="attach-tui",
+                    target_id=session_id,
+                    ssh_bin=deps.ssh_bin,
+                    term=agent_term,
+                )
+                post_res = _wait_for_agent_started(
+                    ctrl=ctrl,
+                    attach_proc=launch_state.attach_proc,
+                    tunnel_proc=launch_state.tunnel_proc,
+                    control_proc=control_proc,
+                    agent_container_id=prestart.agent_container_id,
+                    host=conn.profile.host,
+                    err_write=err_write,
+                )
+                verify_agent_poststart(
+                    post_res,
+                    agent_mcs_level=prestart.agent_mcs_level,
+                    expect_claude=prestart.expect_claude,
+                    expected_shim_sha256=prestart.expected_shim_sha256,
+                    relay_mcs_levels=prestart.relay_mcs_levels,
+                    expected_agent_container_id=prestart.agent_container_id,
+                    agent_image_id=agent_img,
+                )
+                ctrl.call("activate-grants", {"agent_container_id": prestart.agent_container_id})
+                launch_state.agent_started = True
                 _activate_slot_routes(handles)
                 write_session_record(
                     record_path,
@@ -2619,17 +3128,6 @@ def _execute_remote_launch(
                         "state": "active",
                     },
                 )
-                launch_state.attach_proc = deps.attach_spawner(
-                    conn.profile,
-                    conn.resolved_ip,
-                    conn.agent,
-                    home=paths.home,
-                    bundle_hash=conn.bundle.bundle_hash,
-                    subcmd="attach-tui",
-                    target_id=session_id,
-                    ssh_bin=deps.ssh_bin,
-                )
-                assert launch_state.tunnel_proc is not None
                 rc, disconnect_reason = _run_attach_with_watchdog(
                     launch_state.attach_proc,
                     launch_state.tunnel_proc,
@@ -2639,14 +3137,15 @@ def _execute_remote_launch(
                 )
                 if disconnect_reason == _STATE_DISCONNECTED:
                     out_write(
-                        f"SSH connection lost; workstation inference revoked. "
-                        f"Inspect with --remote -l, shell with --remote -i {instance} -x, "
-                        f"or clean up with --remote -i {instance} -d."
+                        "SSH connection lost; workstation inference revoked. "
+                        f"Inspect with 'oc-sandbox {remote_flag} -l', "
+                        f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
+                        f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
                     )
                 return rc
             finally:
                 sig_guard.begin_cleanup()
-                _retire_after_session(
+                retire_clean = _retire_after_session(
                     ctrl=ctrl,
                     control_proc=control_proc,
                     tunnel_proc=launch_state.tunnel_proc,
@@ -2660,6 +3159,15 @@ def _execute_remote_launch(
                     profile_key=conn.profile.profile_key,
                     agent_started=launch_state.agent_started,
                 )
+                if launch_state.attach_proc is not None and disconnect_reason != "normal_exit":
+                    _restore_terminal_after_attach(terminal)
+                if not retire_clean:
+                    _notify_incomplete_retire(
+                        host=conn.profile.host,
+                        remote_flag=remote_flag,
+                        instance=instance,
+                        err_write=err_write,
+                    )
                 if disconnect_reason == "normal_exit":
                     _report_exit_workspace_summary(
                         ssh=conn.ssh,
@@ -2669,6 +3177,7 @@ def _execute_remote_launch(
                         workspace_dir=launch_state.workspace_dir,
                         workspace_reused=launch_state.workspace_reused,
                         out_write=out_write,
+                        remote_flag=remote_flag,
                     )
                 for summary_line in budget_coord.post_exit_summary_lines():
                     out_write(f"[budget] {summary_line}")

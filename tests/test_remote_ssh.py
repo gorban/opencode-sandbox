@@ -553,6 +553,11 @@ class RemoteSshTransportTests(unittest.TestCase):
                 "SSH_ASKPASS_REQUIRE": "never",
             },
         )
+        env_term = stripped_ssh_env(home=self.root, ssh_auth_sock=self.sock_path, term="xterm-256color")
+        self.assertEqual(env_term["TERM"], "xterm-256color")
+        for bad_term in ("", "-bad", ".bad", "xterm;id", "xterm\n256", "a" * 65):
+            with self.assertRaises(SshTransportError):
+                stripped_ssh_env(home=self.root, ssh_auth_sock=self.sock_path, term=bad_term)
         base = base_ssh_argv(self.profile, "10.0.0.9")
         for opt in (
             "IdentityAgent=SSH_AUTH_SOCK",

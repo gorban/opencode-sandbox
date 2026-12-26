@@ -2168,6 +2168,10 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
             self.assertTrue(any("--build-images" in ln for ln in out_pf))
 
             # 2. --build-images when already up to date exits 0 with zero writes!
+            class _AttendedUpToDateTerm:
+                def attended(self) -> bool:
+                    return True
+
             out_up: list[str] = []
             with mock.patch.object(session.HardenedSshClient, "run_exec") as m_exec:
                 rc_up = session.run_remote_session(
@@ -2178,6 +2182,7 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
                     sandbox_root=sb_dir,
                     home=tpath,
                     out_write=out_up.append,
+                    terminal=_AttendedUpToDateTerm(),
                     env={"SSH_AUTH_SOCK": str(agent_sock)},
                     deps=session.RemoteSessionDeps(
                         ssh_keygen_bin=str(fake_kg),
@@ -2510,7 +2515,7 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
                             claude_routes=None,
                             derived_cwd="",
                             verify_snapshot=mock.Mock(
-                                side_effect=session.RemoteSessionError("stop_here", "stop", "none")
+                                side_effect=[None, session.RemoteSessionError("stop_here", "stop", "none")]
                             ),
                         ),
                         deps=session.RemoteSessionDeps(

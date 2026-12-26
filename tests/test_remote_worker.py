@@ -70,6 +70,7 @@ class FakePodman:
         self.ready_paths: dict[str, Path] = {}
         self.write_ready_on_start = True
         self.relay_pid = "4242"
+        self.agent_state: dict[str, object] = {"Status": "running", "Running": True, "Pid": 5555}
 
     def __call__(self, podman_bin: str, args: tuple[str, ...]) -> str:
         self.calls.append((podman_bin, *args))
@@ -112,7 +113,10 @@ class FakePodman:
         if args[:2] == ("container", "inspect"):
             if "{{.State.Pid}}" in args:
                 return self.relay_pid + "\n"
-            return json.dumps([{"Id": args[-1], "Image": _IMG_RELAY if args[-1] == _RELAY_CID_0 else _IMG_AGENT}])
+            cid = args[-1]
+            if cid == _RELAY_CID_0:
+                return json.dumps([{"Id": cid, "Image": _IMG_RELAY}])
+            return json.dumps([{"Id": cid, "Image": _IMG_AGENT, "State": dict(self.agent_state)}])
         if args[0] == "rm":
             return args[-1] + "\n"
         if args[0] == "ps":
@@ -516,7 +520,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             sup.op_start_relays_and_verify({})
         self.assertEqual(err_b.exception.code, "invalid_phase")
         with self.assertRaises(WorkerError) as err_c:
-            sup.op_start_agent_and_activate_grants({"opencode_json": {"model": "x"}})
+            sup.op_create_agent_and_inspect({"opencode_json": {"model": "x"}})
         self.assertEqual(err_c.exception.code, "invalid_phase")
 
         # Verify REAL oc_openai.managed.relay.Lease recognizes pending -> active -> terminal
@@ -531,16 +535,33 @@ class RemoteWorkerUnitTests(unittest.TestCase):
 
         # Phase C still refused before Phase B completes
         with self.assertRaises(WorkerError) as err_c2:
-            sup.op_start_agent_and_activate_grants({"opencode_json": {"model": "x"}})
+            sup.op_create_agent_and_inspect({"opencode_json": {"model": "x"}})
         self.assertEqual(err_c2.exception.code, "invalid_phase")
 
         # 4. Phase B start relays and verify
         post = sup.op_start_relays_and_verify({})
         self.assertEqual(post["relays"][0]["ready_mac_hex"], _READY_MAC)  # type: ignore[index]
 
-        # 5. Phase C start agent and activate grants -> verify all managed OpenCode security env vars & flags!
-        agent_res = sup.op_start_agent_and_activate_grants({"opencode_json": {"model": "x"}, "agent_mem": "2g"})
-        self.assertTrue(agent_res["grants_active"])
+        # 5. Phase C-pre create agent and inspect (grants stay inactive until verify-agent-started + activate-grants!)
+        agent_res = sup.op_create_agent_and_inspect({"opencode_json": {"model": "x"}, "agent_mem": "2g"})
+        self.assertEqual(agent_res["agent_container_id"], _AGENT_CID)
+        self.assertTrue(agent_res["opencode_xdg_valid"])
+        self.assertTrue(agent_res["opencode_xdg_empty"])
+        self.assertEqual(lease.status(), "pending")
+        with self.assertRaises(WorkerError) as err_act_early:
+            sup.op_activate_grants({})
+        self.assertEqual(err_act_early.exception.code, "agent_not_verified")
+        # Phase C-post verify started, then activate grants
+        ver_res = sup.op_verify_agent_started({})
+        self.assertEqual(ver_res["status"], "running")
+        self.assertTrue(ver_res["opencode_xdg_valid"])
+        self.assertTrue(ver_res["opencode_xdg_empty"])
+        self.assertEqual(
+            set(ver_res["opencode_xdg_mount_labels"]),  # type: ignore[arg-type]
+            {"/etc/opencode-xdg", "/etc/opencode-xdg/opencode", "/etc/opencode-xdg/restore-xdg.sh"},
+        )
+        act_res = sup.op_activate_grants({})
+        self.assertTrue(act_res["grants_active"])
         self.assertEqual(lease.status(), "active")
         agent_create_call = next(c for c in fake_pm.calls if c[1] == "create" and "oc.role=agent" in c)
         for required_tok in (
@@ -1128,7 +1149,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         # attach argv builders
         self.assertEqual(
             build_attach_exec_argv("attach-tui", _SESS_32, podman_run=fake_pm),
-            ["/usr/bin/podman", "attach", _AGENT_CID],
+            ["/usr/bin/podman", "start", "-ai", "--sig-proxy=false", "--detach-keys=", _AGENT_CID],
         )
         with self.assertRaises(WorkerError):
             build_attach_exec_argv("bad-sub", "live1", podman_run=fake_pm)
@@ -1334,21 +1355,21 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             sup_http.op_inspect_relays_prestart({})
             sup_http.op_start_relays_and_verify({})
             with self.assertRaises(WorkerError) as e_forbid:
-                sup_http.op_start_agent_and_activate_grants(
+                sup_http.op_create_agent_and_inspect(
                     {"opencode_json": {"provider": {}}, "claude_routes": {"models": {}, "default_route": {}}}
                 )
             self.assertEqual(e_forbid.exception.code, "invalid_claude_routes")
             with self.assertRaises(WorkerError) as e_prov:
-                sup_http.op_start_agent_and_activate_grants(
+                sup_http.op_create_agent_and_inspect(
                     {"opencode_json": {"providers": {"claude-agent": {"models": {}}}}}
                 )
             self.assertEqual(e_prov.exception.code, "invalid_claude_routes")
             with self.assertRaises(WorkerError) as e_prov2:
-                sup_http.op_start_agent_and_activate_grants(
+                sup_http.op_create_agent_and_inspect(
                     {"opencode_json": {"provider": {"claude-agent": {"models": {}}}}}
                 )
             self.assertEqual(e_prov2.exception.code, "invalid_claude_routes")
-            rep_h = sup_http.op_start_agent_and_activate_grants({"opencode_json": {"providers": {"openai": {}}}})
+            rep_h = sup_http.op_create_agent_and_inspect({"opencode_json": {"providers": {"openai": {}}}})
             self.assertNotIn("claude_mount_labels", rep_h)
             self.assertFalse((sup_http.session_dir / "agent-claude").exists())  # type: ignore[operator]
         finally:
@@ -1417,7 +1438,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             ]
             for bad_routes, bad_oc in bad_cases:
                 with self.assertRaises(WorkerError) as err:
-                    sup.op_start_agent_and_activate_grants({"opencode_json": bad_oc, "claude_routes": bad_routes})
+                    sup.op_create_agent_and_inspect({"opencode_json": bad_oc, "claude_routes": bad_routes})
                 self.assertEqual(err.exception.code, "invalid_claude_routes")
 
             # Conflicting worker_token for two models sharing the same claude_t2c port rejected
@@ -1468,7 +1489,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             os.chmod(pre_ec, 0o700)
             (pre_ec / "leaked").write_text("x", encoding="utf-8")
             with self.assertRaises(WorkerError) as err_nonempty:
-                sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
+                sup.op_create_agent_and_inspect({"opencode_json": valid_oc, "claude_routes": valid_routes})
             self.assertEqual(err_nonempty.exception.code, "invalid_empty_config")
             self.assertFalse(sup.agent_create_attempted)
             (pre_ec / "leaked").unlink()
@@ -1477,24 +1498,30 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             orig_sources = sup.relay_source_files
             sup.relay_source_files = {k: v for k, v in orig_sources.items() if k != "t2c_shim.py"}
             with self.assertRaises(WorkerError) as err_shim:
-                sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
+                sup.op_create_agent_and_inspect({"opencode_json": valid_oc, "claude_routes": valid_routes})
             self.assertEqual(err_shim.exception.code, "missing_claude_shim")
             sup.relay_source_files = orig_sources
 
-            # Valid launch stages exact files, mounts, env, and returns Phase C attestation from on-disk shim
-            reply = sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
-            self.assertTrue(reply["grants_active"])
-            self.assertEqual(reply["claude_shim_sha256"], _hashlib.sha256(shim_bytes).hexdigest())
-            self.assertTrue(reply["claude_empty_config_empty"])
+            # Valid launch stages exact files, mounts, env, and returns Phase C-post attestation after start
+            sup.read_proc_label = lambda _pid: f"system_u:system_r:container_t:{sup.agent_mcs_level}"
+            create_reply = sup.op_create_agent_and_inspect({"opencode_json": valid_oc, "claude_routes": valid_routes})
+            self.assertEqual(create_reply["agent_container_id"], _AGENT_CID)
+            self.assertFalse(sup.agent_started_verified)
+            ver_reply = sup.op_verify_agent_started({})
+            self.assertEqual(ver_reply["status"], "running")
+            self.assertEqual(ver_reply["claude_shim_sha256"], _hashlib.sha256(shim_bytes).hexdigest())
+            self.assertTrue(ver_reply["claude_empty_config_empty"])
             expected_lbl = f"system_u:object_r:container_file_t:{sup.agent_mcs_level}"
             self.assertEqual(
-                reply["claude_mount_labels"],
+                ver_reply["claude_mount_labels"],
                 {
                     "/run/oc-claude/shim": expected_lbl,
                     "/etc/oc-claude/routes.json": expected_lbl,
                     "/run/oc-claude/empty-config": expected_lbl,
                 },
             )
+            act_reply = sup.op_activate_grants({})
+            self.assertTrue(act_reply["grants_active"])
             ac_dir = sup.session_dir / "agent-claude"  # type: ignore[operator]
             self.assertEqual(stat.S_IMODE((ac_dir / "shim").lstat().st_mode), 0o500)
             self.assertEqual(stat.S_IMODE((ac_dir / "routes.json").lstat().st_mode), 0o400)
@@ -1763,7 +1790,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             mid = "oc-claude-0123456789abcdef"
             tok = "tok_" + "a" * 32
             with self.assertRaises(WorkerError) as err_l3:
-                sup.op_start_agent_and_activate_grants(
+                sup.op_create_agent_and_inspect(
                     {
                         "cwd": "/sandbox/proj",
                         "opencode_json": {"providers": {"claude-agent": {"models": {mid: {}}}}},
@@ -1992,6 +2019,275 @@ class RemoteWorkerUnitTests(unittest.TestCase):
                     s.close()
             with os.fdopen(lifetime_fd, "rb") as _fh:
                 pass
+
+    def test_remote_start_gate2_term_xdg_and_two_phase_verify_start(self) -> None:
+        """Gate 2: TERM validation, opencode-xdg dir_fd custody, attach-tui vs attach-shell, and verify-agent-started edges."""
+        # 1. _validate_agent_term strict regex
+        for good_term in ("xterm-256color", "tmux-256color", "vt100", "screen.xterm-256color", "alacritty+256color"):
+            self.assertEqual(worker_mod._validate_agent_term(good_term), good_term)
+        self.assertEqual(worker_mod._validate_agent_term(None), "xterm-256color")
+        for bad_term in ("", "-lead", ".lead", "xterm;id", "bad space", "a" * 65, 123):
+            with self.assertRaises(WorkerError) as e_t:
+                worker_mod._validate_agent_term(bad_term)
+            self.assertEqual(e_t.exception.code, "invalid_term")
+
+        # 2. _stage_opencode_xdg_dir and _verify_opencode_xdg_dir_fd tampering rejection
+        sdir = self.root / "xdg-sess"
+        sdir.mkdir(mode=0o700)
+        sup_xdg = RemoteSessionSupervisor(work_root=self.work_root, relay_source_files={})
+        sup_xdg.session_dir = sdir
+        xdg_dir = sup_xdg._stage_opencode_xdg_dir()
+        self.assertEqual(stat.S_IMODE(xdg_dir.lstat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((xdg_dir / "opencode").lstat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((xdg_dir / "restore-xdg.sh").lstat().st_mode), 0o400)
+        worker_mod._verify_opencode_xdg_dir_fd(xdg_dir)
+
+        # Tamper cases: extra entry, non-empty opencode/, bad mode on restore-xdg.sh, tampered contents, symlink
+        extra = xdg_dir / "sneaky"
+        extra.write_text("x", encoding="utf-8")
+        with self.assertRaises(WorkerError):
+            worker_mod._verify_opencode_xdg_dir_fd(xdg_dir)
+        extra.unlink()
+
+        (xdg_dir / "opencode" / "evil.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(worker_mod._verify_opencode_xdg_dir_fd(xdg_dir), (True, False))
+        (xdg_dir / "opencode" / "evil.json").unlink()
+
+        (xdg_dir / "restore-xdg.sh").chmod(0o600)
+        with self.assertRaises(WorkerError):
+            worker_mod._verify_opencode_xdg_dir_fd(xdg_dir)
+        (xdg_dir / "restore-xdg.sh").write_bytes(b"evil\n")
+        (xdg_dir / "restore-xdg.sh").chmod(0o400)
+        with self.assertRaises(WorkerError):
+            worker_mod._verify_opencode_xdg_dir_fd(xdg_dir)
+        (xdg_dir / "restore-xdg.sh").unlink()
+        (xdg_dir / "restore-xdg.sh").symlink_to(self.base_seccomp)
+        with self.assertRaises(WorkerError):
+            worker_mod._verify_opencode_xdg_dir_fd(xdg_dir)
+
+        sym_xdg = self.root / "sym-xdg"
+        sym_xdg.symlink_to(xdg_dir)
+        with self.assertRaises(WorkerError):
+            worker_mod._verify_opencode_xdg_dir_fd(sym_xdg)
+
+        # 3. build_attach_exec_argv: attach-tui queries created+running and uses start -ai --sig-proxy=false --detach-keys=; attach-shell keeps running-only exec
+        ps_calls: list[tuple[str, ...]] = []
+
+        def _rec_pm(_bin: str, args: tuple[str, ...]) -> str:
+            ps_calls.append(args)
+            return _AGENT_CID + "\n"
+
+        tui_argv = build_attach_exec_argv("attach-tui", _SESS_32, podman_run=_rec_pm)
+        self.assertEqual(tui_argv, ["/usr/bin/podman", "start", "-ai", "--sig-proxy=false", "--detach-keys=", _AGENT_CID])
+        self.assertIn("-a", ps_calls[-1])
+        self.assertIn("status=created", ps_calls[-1])
+
+        sh_argv = build_attach_exec_argv("attach-shell", "dev1", podman_run=_rec_pm)
+        self.assertEqual(sh_argv[:3], ["/usr/bin/podman", "exec", "-it"])
+        self.assertNotIn("-a", ps_calls[-1])
+
+        # 4. op_verify_agent_started single-shot states: created -> poll, exited/stopped/dead -> fail-fast, wrong image -> fail, bad pid -> fail, running -> verified
+        fake_pm = FakePodman()
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={"session_relay.py": b"#h\n", "relay.py": b"#r\n"},
+            podman_run=fake_pm,
+            set_sock_con=lambda _c: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: f"system_u:object_r:container_file_t:{sup.agent_mcs_level}",
+            read_proc_label=lambda _pid: f"system_u:system_r:container_t:{sup.agent_mcs_level}",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": _SESS_32, "sid12": _SESS_32[:12], "instance": "g2phase",
+                "slot_count": 1, "ttl_seconds": 300, "agent_image_id": _IMG_AGENT, "relay_image_id": _IMG_RELAY,
+            }
+        )
+        srv = _make_unix_server(Path(prep["remote_ssh_in_socks"][0]))  # type: ignore[index]
+        try:
+            sup.op_bind_bridges_and_create_relays(
+                {"slots": [{"index": 0, "port": 8401, "incarnation": "i0", "generation": 1, "proof_hex": _PROOF_HEX}]}
+            )
+            sup.op_inspect_relays_prestart({})
+            sup.op_start_relays_and_verify({})
+            with self.assertRaises(WorkerError) as e_pre:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_pre.exception.code, "invalid_phase")
+
+            fake_pm.agent_state = {"Status": "created", "Running": False, "Pid": 0}
+            sup.op_create_agent_and_inspect({"opencode_json": {"providers": {"openai": {}}}, "term": "tmux-256color"})
+            agent_create = [c for c in fake_pm.calls if c[1] == "create" and "oc.role=agent" in c][-1]
+            self.assertIn("TERM=tmux-256color", agent_create)
+            self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", agent_create)
+            self.assertIn("BASH_ENV=/etc/opencode-xdg/restore-xdg.sh", agent_create)
+            self.assertIn("ENV=/etc/opencode-xdg/restore-xdg.sh", agent_create)
+            self.assertFalse(any(t.startswith("OPENCODE_CONFIG_DIR=") for t in agent_create))
+
+            # Single-shot "created" reply
+            self.assertEqual(sup.op_verify_agent_started({}), {"status": "created", "agent_container_id": _AGENT_CID})
+            self.assertFalse(sup.agent_started_verified)
+
+            # Fail-fast on dead statuses
+            for dead_st in ("exited", "stopped", "dead"):
+                fake_pm.agent_state = {"Status": dead_st, "Running": False, "Pid": 0}
+                with self.assertRaises(WorkerError) as e_dead:
+                    sup.op_verify_agent_started({})
+                self.assertEqual(e_dead.exception.code, "agent_exited_before_start")
+
+            # Bad PID rejected
+            fake_pm.agent_state = {"Status": "running", "Running": True, "Pid": 0}
+            with self.assertRaises(WorkerError) as e_pid:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_pid.exception.code, "invalid_agent_pid")
+
+            # Image mismatch rejected
+            orig_pm = sup.podman_run
+            sup.podman_run = lambda _b, _a: json.dumps([{"Id": _AGENT_CID, "Image": "f" * 64, "State": {"Status": "running", "Running": True, "Pid": 5555}}])
+            with self.assertRaises(WorkerError) as e_img:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_img.exception.code, "agent_image_mismatch")
+            sup.podman_run = orig_pm
+
+            # Running + valid PID -> verified; mismatched agent_container_id on activate-grants rejected, matching succeeds
+            fake_pm.agent_state = {"Status": "running", "Running": True, "Pid": 5555}
+            v_ok = sup.op_verify_agent_started({})
+            self.assertEqual(v_ok["status"], "running")
+            self.assertTrue(sup.agent_started_verified)
+            with self.assertRaises(WorkerError) as e_cid:
+                sup.op_activate_grants({"agent_container_id": "0" * 64})
+            self.assertEqual(e_cid.exception.code, "invalid_phase")
+            a_ok = sup.op_activate_grants({"agent_container_id": _AGENT_CID})
+            self.assertTrue(a_ok["grants_active"])
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            srv.close()
+
+    def test_remote_start_gate2_r2_verify_atomicity_and_inspect_timeout(self) -> None:
+        """Gate 2 r2: atomic promotion (Claude attestation & xdg_empty) + bounded :Z inspect timeout."""
+        # 1. _default_podman_run converts subprocess.TimeoutExpired into WorkerError("podman_timeout")
+        fake_bin = self.root / "fake-pm-to"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o700)
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["pm"], 3.0)):
+            with self.assertRaises(WorkerError) as e_to:
+                worker_mod._default_podman_run(str(fake_bin), ("container", "inspect", _AGENT_CID), timeout_s=3.0)
+        self.assertEqual(e_to.exception.code, "podman_timeout")
+
+        # 2. Failed Claude attestation or non-empty opencode-xdg/opencode must NOT promote agent_started_verified
+        shim_bytes = b"#!/usr/bin/env python3\nprint('ok')\n"
+        fake_pm = FakePodman()
+        relay_cids = iter(["4" * 64, "8" * 64])
+        orig_call = fake_pm.__call__
+
+        def _pm_wrap(podman_bin: str, args: tuple[str, ...]) -> str:
+            if args[0] == "create" and "oc.role=provider-relay" in args:
+                cid = next(relay_cids)
+                for tok in args:
+                    if tok.startswith("path="):
+                        fake_pm.ready_paths[cid] = Path(tok.split("=", 1)[1])
+                return cid + "\n"
+            return orig_call(podman_bin, args)
+
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={
+                "session_relay.py": b"#h\n",
+                "relay.py": b"#r\n",
+                "t2c_relay.py": b"#c\n",
+                "t2c_shim.py": shim_bytes,
+            },
+            podman_run=_pm_wrap,
+            set_sock_con=lambda _c: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: f"system_u:object_r:container_file_t:{sup.agent_mcs_level}",
+            read_proc_label=lambda _pid: f"system_u:system_r:container_t:{sup.agent_mcs_level}",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": _SESS_32, "sid12": _SESS_32[:12], "instance": "r2atom",
+                "slot_count": 1, "ttl_seconds": 300, "agent_image_id": _IMG_AGENT, "relay_image_id": _IMG_RELAY,
+            }
+        )
+        srv = _make_unix_server(Path(prep["remote_ssh_in_socks"][0]))  # type: ignore[index]
+        try:
+            sup.op_bind_bridges_and_create_relays(
+                {"slots": [{"index": 0, "port": 8402, "incarnation": "i0", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "claude_t2c"}]}
+            )
+            sup.op_inspect_relays_prestart({})
+            sup.op_start_relays_and_verify({})
+            mid = "oc-claude-0123456789abcdef"
+            tok = "tok_" + "a" * 32
+            sup.op_create_agent_and_inspect(
+                {
+                    "opencode_json": {"providers": {"claude-agent": {"models": {mid: {}}}}},
+                    "claude_routes": {"models": {mid: {"port": 8402, "worker_token": tok}}, "default_route": {"port": 8402, "worker_token": tok}},
+                }
+            )
+            # (a) Inspect timeout during :Z relabeling returns created+busy without failing
+            orig_run = sup.podman_run
+            sup.podman_run = lambda _b, _a: (_ for _ in ()).throw(WorkerError("podman_timeout", "timed out"))
+            self.assertEqual(
+                sup.op_verify_agent_started({}),
+                {"status": "created", "busy": True, "agent_container_id": _AGENT_CID},
+            )
+            self.assertFalse(sup.agent_started_verified)
+            # Default podman_run path also passes bounded verify_inspect_timeout_s
+            sup.podman_run = worker_mod._default_podman_run
+            sup.podman_bin = str(fake_bin)
+            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["pm"], 3.0)) as mrun:
+                self.assertEqual(
+                    sup.op_verify_agent_started({}),
+                    {"status": "created", "busy": True, "agent_container_id": _AGENT_CID},
+                )
+            self.assertEqual(mrun.call_args.kwargs["timeout"], worker_mod._VERIFY_INSPECT_TIMEOUT_S)
+            # Non-timeout inspect error still raises WorkerError
+            sup.podman_run = lambda _b, _a: (_ for _ in ()).throw(WorkerError("podman_error", "daemon dead"))
+            with self.assertRaises(WorkerError) as e_pe:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_pe.exception.code, "podman_error")
+            sup.podman_run = orig_run
+
+            # (b) Non-empty opencode-xdg/opencode fails closed without promoting
+            fake_pm.agent_state = {"Status": "running", "Running": True, "Pid": 5555}
+            assert sup.opencode_xdg_dir is not None
+            leaked_xdg = sup.opencode_xdg_dir / "opencode" / "leaked.json"
+            leaked_xdg.write_text("{}", encoding="utf-8")
+            with self.assertRaises(WorkerError) as e_xdg:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_xdg.exception.code, "invalid_opencode_xdg")
+            self.assertFalse(sup.agent_started_verified)
+            self.assertEqual(sup.agent_container_id, "")
+            with self.assertRaises(WorkerError) as e_act1:
+                sup.op_activate_grants({"agent_container_id": _AGENT_CID})
+            self.assertEqual(e_act1.exception.code, "agent_not_verified")
+            leaked_xdg.unlink()
+
+            # (c) Tampered Claude shim fails _collect_claude_attestation WITHOUT promoting agent_started_verified!
+            assert sup.claude_staged_paths is not None
+            shim_path = sup.claude_staged_paths[0]
+            os.chmod(shim_path, 0o600)
+            with self.assertRaises(WorkerError) as e_sh:
+                sup.op_verify_agent_started({})
+            self.assertEqual(e_sh.exception.code, "invalid_claude_shim_custody")
+            self.assertFalse(sup.agent_started_verified)
+            self.assertEqual(sup.agent_container_id, "")
+            with self.assertRaises(WorkerError) as e_act2:
+                sup.op_activate_grants({"agent_container_id": _AGENT_CID})
+            self.assertEqual(e_act2.exception.code, "agent_not_verified")
+
+            # (d) Restoring valid shim mode -> op_verify_agent_started succeeds, includes agent_image_id, and promotes
+            os.chmod(shim_path, 0o500)
+            rep_ok = sup.op_verify_agent_started({})
+            self.assertEqual(rep_ok["status"], "running")
+            self.assertEqual(rep_ok["agent_image_id"], _IMG_AGENT)
+            self.assertTrue(sup.agent_started_verified)
+            self.assertEqual(sup.agent_container_id, _AGENT_CID)
+            self.assertTrue(sup.op_activate_grants({"agent_container_id": _AGENT_CID})["grants_active"])
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            srv.close()
 
 
 if __name__ == "__main__":

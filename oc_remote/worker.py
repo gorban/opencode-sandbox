@@ -38,7 +38,15 @@ _READY_LINE_RE = re.compile(r"OC_RELAY_READY\s+([0-9a-f]{64})")
 _INCARNATION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z", re.ASCII)
 _WS_CHILD_RE = re.compile(r"^ws-[0-9a-f]{12}\Z", re.ASCII)
 _CWD_PART_RE = re.compile(r"^[A-Za-z0-9._@+-]+\Z", re.ASCII)
-_TERM_RE = re.compile(r"^[A-Za-z0-9_./+:-]{1,64}\Z", re.ASCII)
+_TERM_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z", re.ASCII)
+_DEFAULT_AGENT_TERM = "xterm-256color"
+_OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
+_OPENCODE_XDG_RESTORE_SCRIPT = (
+    b'if [ "${XDG_CONFIG_HOME:-}" = "/etc/opencode-xdg" ]; then unset XDG_CONFIG_HOME; fi\n'
+)
+_VERIFY_INSPECT_TIMEOUT_S = 3.0
+_AGENT_DEAD_STATUSES = frozenset({"exited", "stopped", "dead", "removing"})
 _CLAUDE_OPAQUE_MODEL_RE = re.compile(r"^oc-claude-[0-9a-f]{16}\Z", re.ASCII)
 _RELAY_KIND_HTTP = "http"
 _RELAY_KIND_CLAUDE_T2C = "claude_t2c"
@@ -654,6 +662,8 @@ def _default_podman_run(podman_bin: str, args: Sequence[str], timeout_s: float =
             check=False,
             env=_sanitized_podman_env(),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkerError("podman_timeout", "Podman command timed out") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise WorkerError("podman_exec_failed", "Failed to execute podman") from exc
     if proc.returncode != 0:
@@ -957,6 +967,7 @@ class RemoteSessionSupervisor:
     runtime_root_resolver: Callable[[], Path] = resolve_short_runtime_root
     tunnel_wait_s: float = 10.0
     ready_wait_s: float = 10.0
+    verify_inspect_timeout_s: float = _VERIFY_INSPECT_TIMEOUT_S
 
     session_id: str = ""
     sid12: str = ""
@@ -977,7 +988,11 @@ class RemoteSessionSupervisor:
     workspace_pushed: bool = False
     previous_active_json: bytes | None = None
     agent_create_attempted: bool = False
+    agent_created_id: str = ""
     agent_container_id: str = ""
+    agent_started_verified: bool = False
+    opencode_xdg_dir: Path | None = None
+    claude_staged_paths: tuple[Path, Path, Path] | None = None
     slots: list[_SlotRuntime] = field(default_factory=list)
     relays_inspected: bool = False
     relays_verified: bool = False
@@ -1358,8 +1373,8 @@ class RemoteSessionSupervisor:
         finally:
             os.close(dfd)
 
-    def _collect_claude_attestation(
-        self, shim_path: Path, routes_path: Path, empty_cfg_dir: Path,
+    def _collect_claude_prestart_attestation(
+        self, shim_path: Path, empty_cfg_dir: Path,
     ) -> dict[str, object]:
         efd = _open_private_dir_fd(empty_cfg_dir)
         try:
@@ -1368,18 +1383,33 @@ class RemoteSessionSupervisor:
             os.close(efd)
         shim_sha256 = self._hash_staged_shim_on_disk(shim_path)
         return {
-            "claude_mount_labels": {
-                "/run/oc-claude/shim": self.read_xattr(shim_path),
-                "/etc/oc-claude/routes.json": self.read_xattr(routes_path),
-                "/run/oc-claude/empty-config": self.read_xattr(empty_cfg_dir),
-            },
             "claude_shim_sha256": shim_sha256,
             "claude_empty_config_empty": empty_ok,
         }
 
-    def op_start_agent_and_activate_grants(self, params: Mapping[str, object]) -> dict[str, object]:
+    def _collect_claude_attestation(
+        self, shim_path: Path, routes_path: Path, empty_cfg_dir: Path,
+    ) -> dict[str, object]:
+        attestation = self._collect_claude_prestart_attestation(shim_path, empty_cfg_dir)
+        attestation["claude_mount_labels"] = {
+            "/run/oc-claude/shim": self.read_xattr(shim_path),
+            "/etc/oc-claude/routes.json": self.read_xattr(routes_path),
+            "/run/oc-claude/empty-config": self.read_xattr(empty_cfg_dir),
+        }
+        return attestation
+
+    def _stage_opencode_xdg_dir(self) -> Path:
+        assert self.session_dir is not None
+        xdg_dir = _ensure_private_chain(self.session_dir, ("opencode-xdg",))
+        _ensure_private_chain(xdg_dir, ("opencode",))
+        restore_path = xdg_dir / _OPENCODE_XDG_RESTORE_NAME
+        _atomic_write_bytes(restore_path, _OPENCODE_XDG_RESTORE_SCRIPT, mode=0o400)
+        _verify_opencode_xdg_dir_fd(xdg_dir)
+        return xdg_dir
+
+    def op_create_agent_and_inspect(self, params: Mapping[str, object]) -> dict[str, object]:
         _require(
-            bool(self.slots) and self.relays_verified and not self.agent_container_id,
+            bool(self.slots) and self.relays_verified and not self.agent_created_id and not self.agent_container_id,
             _ERR_INVALID_PHASE,
             "Relays must be started and verified before creating agent",
         )
@@ -1393,6 +1423,7 @@ class RemoteSessionSupervisor:
         _require(isinstance(opencode_json, dict), "invalid_opencode_json", "opencode_json must be a JSON object")
         _require(isinstance(agent_mem, str) and bool(_MEM_RE.fullmatch(agent_mem)), "invalid_agent_mem", "Invalid agent_mem")
         agent_cwd = _validate_agent_cwd(params.get("cwd"), self.workspace_dir)
+        agent_term = _validate_agent_term(params.get("term"))
 
         claude_ports = {slot.port for slot in self.slots if slot.relay_kind == _RELAY_KIND_CLAUDE_T2C}
         claude_routes_bytes = _validate_claude_routes(
@@ -1409,6 +1440,7 @@ class RemoteSessionSupervisor:
         agent_cfg_dir = _ensure_private_chain(self.session_dir, ("agent-cfg",))  # type: ignore[arg-type]
         cfg_file = agent_cfg_dir / "opencode.json"
         _atomic_write_bytes(cfg_file, json.dumps(opencode_json, sort_keys=True).encode("utf-8"), mode=0o400)
+        xdg_dir = self._stage_opencode_xdg_dir()
 
         claude_staged: tuple[Path, Path, Path] | None = None
         extra_mounts: list[str] = []
@@ -1440,34 +1472,151 @@ class RemoteSessionSupervisor:
             f"--memory={agent_mem}", f"--memory-swap={agent_mem}",
             _VOLUME_OPT, f"{self.workspace_dir}:/sandbox:rw,Z,nosuid,nodev",
             _VOLUME_OPT, f"{cfg_file}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
+            _VOLUME_OPT, f"{xdg_dir}:{_OPENCODE_XDG_MOUNT}:ro,Z,nosuid,nodev,noexec",
             *extra_mounts,
             "-w", agent_cwd,
             _ENV_OPT, f"OC_INSTANCE={self.instance}",
             _ENV_OPT, f"PATH={_AGENT_PATH}",
+            _ENV_OPT, f"TERM={agent_term}",
             _ENV_OPT, "OPENCODE_CONFIG=/etc/opencode/opencode.json",
             _ENV_OPT, "OPENCODE_CONFIG_PROJECT_DISABLE=true",
             _ENV_OPT, "OPENCODE_DISABLE_MODELS_FETCH=true",
             _ENV_OPT, "OPENCODE_DISABLE_FREE_MODELS=true",
             _ENV_OPT, "OPENCODE_DISABLE_AUTOUPDATE=true",
             _ENV_OPT, "OPENCODE_DISABLE_CLAUDE_CODE=true",
+            _ENV_OPT, f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+            _ENV_OPT, f"BASH_ENV={_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
+            _ENV_OPT, f"ENV={_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
             *extra_env,
             self.agent_image_id,
         ).strip()
         _validate_hex(cid, _HEX64_RE, "agent_container_id")
-        self._pm("start", cid)
-        self.agent_container_id = cid
+        self.agent_created_id = cid
+        self.opencode_xdg_dir = xdg_dir
+        self.claude_staged_paths = claude_staged
         agent_inspect = json.loads(self._pm("container", "inspect", cid))
+        xdg_valid, xdg_empty = _verify_opencode_xdg_dir_fd(xdg_dir)
+        reply: dict[str, object] = {
+            "agent_container_id": cid,
+            "agent_inspect": agent_inspect,
+            "opencode_xdg_valid": xdg_valid,
+            "opencode_xdg_empty": xdg_empty,
+            "grants_active": False,
+        }
+        if claude_staged is not None:
+            reply.update(self._collect_claude_prestart_attestation(claude_staged[0], claude_staged[2]))
+        return reply
 
+    def _inspect_agent_for_verify(self) -> list[dict[str, object]] | None:
+        args = ("container", "inspect", self.agent_created_id)
+        try:
+            if self.podman_run is _default_podman_run:
+                raw = _default_podman_run(self.podman_bin, args, timeout_s=self.verify_inspect_timeout_s)
+            else:
+                raw = self.podman_run(self.podman_bin, args)
+        except WorkerError as exc:
+            if exc.code == "podman_timeout":
+                return None
+            raise
+        agent_inspect = json.loads(raw)
+        _require(
+            isinstance(agent_inspect, list) and len(agent_inspect) == 1 and isinstance(agent_inspect[0], dict),
+            "invalid_agent_inspect",
+            "Expected single container inspect object for remote agent",
+        )
+        return agent_inspect
+
+    def op_verify_agent_started(self, params: Mapping[str, object]) -> dict[str, object]:
+        _require(
+            not self.retired
+            and bool(self.slots)
+            and self.relays_verified
+            and bool(self.agent_created_id)
+            and self.opencode_xdg_dir is not None,
+            _ERR_INVALID_PHASE,
+            "Agent container must be created before verifying start",
+        )
+        req_cid = params.get("agent_container_id")
+        if req_cid is not None:
+            _require(
+                req_cid == self.agent_created_id,
+                _ERR_INVALID_PHASE,
+                "Requested agent_container_id does not match created agent",
+            )
+        agent_inspect = self._inspect_agent_for_verify()
+        if agent_inspect is None:
+            return {"status": "created", "busy": True, "agent_container_id": self.agent_created_id}
+        entry = agent_inspect[0]
+        state = entry.get("State")
+        _require(isinstance(state, dict), "invalid_agent_inspect", "Agent inspect missing State object")
+        status = state.get("Status")
+        if status == "created":
+            return {"status": "created", "agent_container_id": self.agent_created_id}
+        if isinstance(status, str) and status in _AGENT_DEAD_STATUSES:
+            raise WorkerError(
+                "agent_exited_before_start",
+                f"Remote agent container transitioned to '{status}' before starting",
+            )
+        _require(status == "running", "agent_unexpected_status", f"Unexpected remote agent status: {status}")
+        _require(
+            entry.get("Image") == self.agent_image_id,
+            "agent_image_mismatch",
+            "Running remote agent image does not match prepared image",
+        )
+        pid = state.get("Pid")
+        _require(type(pid) is int and pid > 0, "invalid_agent_pid", "Running remote agent has invalid PID")
+        process_label = self.read_proc_label(pid)
+        xdg_dir = self.opencode_xdg_dir
+        assert xdg_dir is not None
+        xdg_valid, xdg_empty = _verify_opencode_xdg_dir_fd(xdg_dir)
+        _require(
+            xdg_valid and xdg_empty,
+            "invalid_opencode_xdg",
+            "Staged opencode-xdg/opencode directory must be empty before activating grants",
+        )
+        xdg_labels = {
+            _OPENCODE_XDG_MOUNT: self.read_xattr(xdg_dir),
+            f"{_OPENCODE_XDG_MOUNT}/opencode": self.read_xattr(xdg_dir / "opencode"),
+            f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}": self.read_xattr(
+                xdg_dir / _OPENCODE_XDG_RESTORE_NAME
+            ),
+        }
+        reply: dict[str, object] = {
+            "status": "running",
+            "agent_container_id": self.agent_created_id,
+            "agent_image_id": self.agent_image_id,
+            "agent_inspect": agent_inspect,
+            "process_label": process_label,
+            "opencode_xdg_valid": xdg_valid,
+            "opencode_xdg_empty": xdg_empty,
+            "opencode_xdg_mount_labels": xdg_labels,
+        }
+        if self.claude_staged_paths is not None:
+            reply.update(self._collect_claude_attestation(*self.claude_staged_paths))
+        self.agent_container_id = self.agent_created_id
+        self.agent_started_verified = True
+        return reply
+
+    def op_activate_grants(self, params: Mapping[str, object]) -> dict[str, object]:
+        _require(
+            not self.retired and self.agent_started_verified and bool(self.agent_container_id),
+            "agent_not_verified",
+            "Remote agent container must be verified running before activating grants",
+        )
+        req_cid = params.get("agent_container_id")
+        if req_cid is not None:
+            _require(
+                req_cid == self.agent_container_id,
+                _ERR_INVALID_PHASE,
+                "Requested agent_container_id does not match verified agent",
+            )
         for slot in self.slots:
             _atomic_write_bytes(
                 slot.slot_dir / "grant" / "state",
                 grant_record_bytes(slot.incarnation, slot.generation, "active"),
                 mode=0o400,
             )
-        reply: dict[str, object] = {"agent_container_id": cid, "agent_inspect": agent_inspect, "grants_active": True}
-        if claude_staged is not None:
-            reply.update(self._collect_claude_attestation(*claude_staged))
-        return reply
+        return {"agent_container_id": self.agent_container_id, "grants_active": True}
 
     def revoke_relays_fail_closed(self, *, remove_pod: bool, purge_workspace: bool = False) -> None:
         """Immediately revoke all relay grants, close bridges, release LOCK_EX, and stop relays."""
@@ -1532,7 +1681,7 @@ class RemoteSessionSupervisor:
             return "Session not prepared for workspace push"
         if self.workspace_reused:
             return "Workspace push refused on reused workspace"
-        if self.agent_container_id:
+        if self.agent_created_id or self.agent_container_id:
             return "Workspace push refused after agent creation"
         if self.workspace_pushed:
             return "Workspace already pushed for session"
@@ -1734,7 +1883,9 @@ def serve_session_loop(
         "bind-bridges-and-create-relays": supervisor.op_bind_bridges_and_create_relays,
         "inspect-relays-prestart": supervisor.op_inspect_relays_prestart,
         "start-relays-and-verify": supervisor.op_start_relays_and_verify,
-        "start-agent-and-activate-grants": supervisor.op_start_agent_and_activate_grants,
+        "create-agent-and-inspect": supervisor.op_create_agent_and_inspect,
+        "verify-agent-started": supervisor.op_verify_agent_started,
+        "activate-grants": supervisor.op_activate_grants,
         "retire": supervisor.op_retire,
     }
     fd = _stream_fileno(in_stream)
@@ -2181,6 +2332,56 @@ def scan_remote_workspace_claude_credentials(
     return tuple(sorted(findings))
 
 
+def _validate_agent_term(raw_term: object) -> str:
+    if raw_term is None:
+        return _DEFAULT_AGENT_TERM
+    _require(
+        isinstance(raw_term, str) and bool(_TERM_RE.fullmatch(raw_term)),
+        "invalid_term",
+        "Remote agent TERM must be 1-64 ASCII characters in [A-Za-z0-9._+-]",
+    )
+    return str(raw_term)
+
+
+def _verify_opencode_xdg_dir_fd(xdg_dir: Path) -> tuple[bool, bool]:
+    uid = os.geteuid()
+    xdg_fd = _open_private_dir_fd(xdg_dir)
+    try:
+        entries = set(os.listdir(xdg_fd))
+        _require(
+            entries == {"opencode", _OPENCODE_XDG_RESTORE_NAME},
+            "invalid_opencode_xdg",
+            "Staged opencode-xdg directory has unexpected entries",
+        )
+        sub_fd = _open_private_dir_fd("opencode", parent_fd=xdg_fd)
+        try:
+            empty_ok = not os.listdir(sub_fd)
+        finally:
+            os.close(sub_fd)
+        try:
+            rfd = os.open(_OPENCODE_XDG_RESTORE_NAME, _REG_OPEN_FLAGS, dir_fd=xdg_fd)
+        except OSError as exc:
+            raise WorkerError("invalid_opencode_xdg", "Staged restore-xdg.sh could not be opened safely") from exc
+        try:
+            st = os.fstat(rfd)
+            _require(
+                stat.S_ISREG(st.st_mode)
+                and st.st_uid == uid
+                and st.st_nlink == 1
+                and stat.S_IMODE(st.st_mode) == 0o400
+                and st.st_size == len(_OPENCODE_XDG_RESTORE_SCRIPT),
+                "invalid_opencode_xdg",
+                "Staged restore-xdg.sh failed custody checks",
+            )
+            raw = _read_bounded_fd(rfd, len(_OPENCODE_XDG_RESTORE_SCRIPT))
+            _require(raw == _OPENCODE_XDG_RESTORE_SCRIPT, "invalid_opencode_xdg", "Staged restore-xdg.sh contents mismatch")
+        finally:
+            os.close(rfd)
+    finally:
+        os.close(xdg_fd)
+    return True, empty_ok
+
+
 def _validate_agent_cwd(raw_cwd: object, workspace_dir: Path) -> str:
     if raw_cwd is None or raw_cwd == _SANDBOX_DIR:
         return _SANDBOX_DIR
@@ -2338,13 +2539,17 @@ def build_attach_exec_argv(
     podman_bin: str = _DEFAULT_PODMAN_BIN,
     podman_run: Callable[[str, Sequence[str]], str] = _default_podman_run,
 ) -> list[str]:
-    """Locate verified remote agent container and build podman exec/attach argv."""
+    """Locate verified remote agent container and build podman exec/start-attach argv."""
     if subcmd == "attach-tui":
         session_id = _validate_hex(target_id, _HEX32_RE, "session_id")
         label_filter = f"label=oc.session={session_id}"
+        ps_prefix = ("ps", "-a", _FILTER_OPT, "status=created")
+        not_found_msg = "Expected exactly one created remote agent container"
     elif subcmd == "attach-shell":
         inst = validate_instance_name(target_id)
         label_filter = f"label=oc.instance={inst}"
+        ps_prefix = ("ps", _FILTER_OPT, "status=running")
+        not_found_msg = "Expected exactly one running remote agent container"
     else:
         raise WorkerError("invalid_attach_subcmd", "Unsupported attach subcommand")
     raw_cids = [
@@ -2352,17 +2557,18 @@ def build_attach_exec_argv(
         for line in podman_run(
             podman_bin,
             (
-                "ps", _FILTER_OPT, f"label={_LABEL_SANDBOX}",
+                *ps_prefix,
+                _FILTER_OPT, f"label={_LABEL_SANDBOX}",
                 _FILTER_OPT, f"label={_LABEL_REMOTE}", _FILTER_OPT, "label=oc.role=agent",
                 _FILTER_OPT, label_filter, _FMT_OPT, "{{.ID}}", "--no-trunc",
             ),
         ).splitlines()
         if line.strip()
     ]
-    _require(len(raw_cids) == 1, "agent_container_not_found", "Expected exactly one running remote agent container")
+    _require(len(raw_cids) == 1, "agent_container_not_found", not_found_msg)
     cid = _validate_hex(raw_cids[0], _HEX64_RE, "agent_container_id")
     if subcmd == "attach-tui":
-        return [podman_bin, "attach", cid]
+        return [podman_bin, "start", "-ai", "--sig-proxy=false", "--detach-keys=", cid]
     return [podman_bin, "exec", "-it", "-w", _SANDBOX_DIR, cid, "/bin/sh"]
 
 

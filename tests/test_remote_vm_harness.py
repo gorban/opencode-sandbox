@@ -1209,12 +1209,94 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
             ):
                 self.assertFalse(rpa.verify_shell_attach_zero_forwards(bad_ssh), msg=f"should reject {bad_ssh!r}")
 
+            tui_checks = rpa.verify_observed_tui_and_workspace(
+                pty_rows=40,
+                pty_cols=120,
+                observed_initial_size=(40, 120),
+                initial_screen_complete=True,
+                resized_size=(50, 140),
+                resize_redraw_observed=True,
+                answer_observed=True,
+                tool_file_observed=True,
+                clean_exit_rc=0,
+                second_start_saw_tool_file=True,
+            )
+            self.assertTrue(all(tui_checks.values()))
+            self.assertFalse(
+                rpa.verify_observed_tui_and_workspace(
+                    pty_rows=40, pty_cols=120, observed_initial_size=(24, 80), initial_screen_complete=True,
+                    resized_size=(24, 80), resize_redraw_observed=False, answer_observed=True,
+                    tool_file_observed=True, clean_exit_rc=1, second_start_saw_tool_file=False,
+                )["first_screen_at_pty_size"]
+            )
+            disc_checks = rpa.verify_observed_disconnect_checks(
+                attach_kill_rc=255,
+                attach_kill_slots_revoked=True,
+                attach_kill_relays_revoked=True,
+                attach_kill_pod_kept=True,
+                attach_kill_workspace_kept=True,
+                attach_kill_recovery_cmds=[
+                    "oc-sandbox --remote -l",
+                    "oc-sandbox --remote -i vmtest -x",
+                    "oc-sandbox --remote -i vmtest -d",
+                ],
+                opencode_before=(4242, 987654),
+                opencode_after_10s=(4242, 987654),
+                post_cut_seconds=10.5,
+                full_cut_local_revoked=True,
+                full_cut_remote_revoked=True,
+                full_cut_pod_and_ws_kept=True,
+            )
+            self.assertTrue(all(disc_checks.values()))
+            # Changed OpenCode PID or starttime or <10s wait fails attach_only_kill_disconnected
+            for bad_after, bad_wait in (
+                ((4243, 987654), 10.5),
+                ((4242, 999999), 10.5),
+                ((4242, 987654), 5.0),
+            ):
+                bad_disc = rpa.verify_observed_disconnect_checks(
+                    attach_kill_rc=255,
+                    attach_kill_slots_revoked=True,
+                    attach_kill_relays_revoked=True,
+                    attach_kill_pod_kept=True,
+                    attach_kill_workspace_kept=True,
+                    attach_kill_recovery_cmds=["oc-sandbox --remote -l", "oc-sandbox --remote -i vmtest -x", "oc-sandbox --remote -i vmtest -d"],
+                    opencode_before=(4242, 987654),
+                    opencode_after_10s=bad_after,
+                    post_cut_seconds=bad_wait,
+                    full_cut_local_revoked=True,
+                    full_cut_remote_revoked=True,
+                    full_cut_pod_and_ws_kept=True,
+                )
+                self.assertFalse(bad_disc["attach_only_kill_disconnected"])
+            ctrl_p_checks = rpa.verify_observed_ctrl_p_and_inside_env(
+                ctrl_p_reached_tui=True,
+                ctrl_p_detached_podman=False,
+                ctrl_c_observed=True,
+                inside_term="xterm-256color",
+                expected_term="xterm-256color",
+                inside_xdg_config_home="/etc/opencode-xdg",
+                inside_xdg_ro=True,
+                child_shell_xdg_unset=True,
+            )
+            self.assertTrue(all(ctrl_p_checks.values()))
+            self.assertFalse(
+                rpa.verify_observed_ctrl_p_and_inside_env(
+                    ctrl_p_reached_tui=True, ctrl_p_detached_podman=True, ctrl_c_observed=False,
+                    inside_term="xterm", expected_term="xterm-256color", inside_xdg_config_home="/tmp",
+                    inside_xdg_ro=False, child_shell_xdg_unset=False,
+                )["ctrl_p_and_inside_term_and_ro_xdg"]
+            )
+
             all_checks = {
                 "unmodified_product_script": True,
                 "before_build_refusal_and_zero_writes": before_ok,
                 **build_checks,
                 **live_checks,
                 **td,
+                **tui_checks,
+                **disc_checks,
+                **ctrl_p_checks,
             }
             receipt = {"schema": rpa.RECEIPT_SCHEMA, "passed": True, "checks": all_checks}
             rpa.verify_observed_receipt(receipt)

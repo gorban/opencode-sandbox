@@ -385,6 +385,22 @@ def _pack_dir_entries(
         _pack_regular_file(dfd, name, child_parts, tf, max_files=max_files, max_bytes=max_bytes, counters=counters)
 
 
+def validate_outbound_workspace(
+    subdir: Path,
+    *,
+    sandbox_root: Path,
+) -> Path:
+    """Validate an outbound --push-workspace directory locally without packing files."""
+    sb_real = _walk_trusted_dir(sandbox_root)
+    sub_real = _walk_trusted_dir(subdir)
+    if sub_real == sb_real or not sub_real.is_relative_to(sb_real):
+        raise TransferError("outbound workspace must be a strict subdirectory of sandbox_root")
+    bridge_dir = sb_real / ".bridge"
+    if sub_real == bridge_dir or sub_real.is_relative_to(bridge_dir):
+        raise TransferError("outbound workspace must not include .bridge")
+    return sub_real
+
+
 def pack_outbound_workspace(
     subdir: Path,
     *,
@@ -393,13 +409,7 @@ def pack_outbound_workspace(
     max_bytes: int = MAX_TRANSFER_BYTES,
 ) -> tuple[bytes, TransferSummary]:
     """Pack a trusted sandbox subdirectory into deterministic USTAR tar bytes without running git."""
-    sb_real = _walk_trusted_dir(sandbox_root)
-    sub_real = _walk_trusted_dir(subdir)
-    if sub_real == sb_real or not sub_real.is_relative_to(sb_real):
-        raise TransferError("outbound workspace must be a strict subdirectory of sandbox_root")
-    bridge_dir = sb_real / ".bridge"
-    if sub_real == bridge_dir or sub_real.is_relative_to(bridge_dir):
-        raise TransferError("outbound workspace must not include .bridge")
+    sub_real = validate_outbound_workspace(subdir, sandbox_root=sandbox_root)
 
     buf = io.BytesIO()
     counters = [0, 0, 0, 0]

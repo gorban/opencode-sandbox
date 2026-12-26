@@ -204,6 +204,10 @@ def _run_remote_mode(host_mode: str) -> int:
         from oc_openai.cli import StreamTerminal
         from oc_remote.session import run_remote_cli_intent
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
+    except UnverifiedCacheError as exc:
+        msg = _format_cache_refusal(exc.cache_dir)
+        print(msg or _SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
+        return 1
     except (ImportError, OSError, ValueError):
         print(_SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
         return 1

@@ -337,8 +337,11 @@ def _valid_agent_inspect(
     seccomp: str,
     mcs: str,
     *,
+    cid: str = _AGENT_CID,
     env_extra: Sequence[str] = (),
     expect_claude: bool = False,
+    status: str = "created",
+    pid: int = 0,
 ) -> dict[str, object]:
     claude_env = (
         ("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config")
@@ -346,26 +349,36 @@ def _valid_agent_inspect(
         else ()
     )
     mounts = [
-        {"Destination": "/sandbox", "RW": True, "Options": ["rw", "Z", "nosuid", "nodev"]},
-        {"Destination": "/etc/opencode/opencode.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+        {"Type": "bind", "Destination": "/sandbox", "RW": True, "Options": ["rw", "Z", "nosuid", "nodev"]},
+        {"Type": "bind", "Destination": "/etc/opencode/opencode.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+        {"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
     ]
     if expect_claude:
         mounts.extend(
             [
-                {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev"]},
-                {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
-                {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+                {"Type": "bind", "Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev"]},
+                {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+                {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
             ]
         )
     return {
+        "Id": cid,
         "Image": agent_img,
         "ProcessLabel": f"system_u:system_r:container_t:{mcs}",
+        "State": {"Status": status, "Running": status == "running", "Pid": pid},
         "Config": {
             "Env": [
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "OPENCODE_CONFIG=/etc/opencode/opencode.json",
                 "OPENCODE_CONFIG_PROJECT_DISABLE=true",
+                "OPENCODE_DISABLE_MODELS_FETCH=true",
+                "OPENCODE_DISABLE_FREE_MODELS=true",
+                "OPENCODE_DISABLE_AUTOUPDATE=true",
                 "OPENCODE_DISABLE_CLAUDE_CODE=true",
+                "TERM=xterm-256color",
+                "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                "ENV=/etc/opencode-xdg/restore-xdg.sh",
                 *claude_env,
                 *env_extra,
             ]
@@ -401,6 +414,7 @@ class _SimulatedRemotePodman:
         self.agent_opencode_cfg: dict[str, object] = {}
         self.agent_claude_routes: dict[str, object] | None = None
         self.agent_has_claude: bool = False
+        self.agent_started: bool = False
         self.agent_env: list[str] = []
         self.active_pods: dict[str, dict[str, str]] = {}
 
@@ -470,7 +484,16 @@ class _SimulatedRemotePodman:
                     [_valid_relay_inspect(_IMG_RELAY, self.seccomp_holder[0], self.relay_mcs_holder[idx], relay_script=self.relay_scripts[idx])]
                 )
             return json.dumps(
-                [_valid_agent_inspect(_IMG_AGENT, self.seccomp_holder[0], self.agent_mcs_holder[0], expect_claude=self.agent_has_claude)]
+                [
+                    _valid_agent_inspect(
+                        _IMG_AGENT,
+                        self.seccomp_holder[0],
+                        self.agent_mcs_holder[0],
+                        expect_claude=self.agent_has_claude,
+                        status="running" if self.agent_started else "created",
+                        pid=6000 if self.agent_started else 0,
+                    )
+                ]
             )
         if args[0] == "rm":
             return args[-1] + "\n"
@@ -623,10 +646,14 @@ class RemoteSessionTests(unittest.TestCase):
             return derive_remote_seccomp_profile(dest, base_profile_path=self.base_seccomp)
 
         def read_xattr(path: Path) -> str:
-            idx = int(path.parent.name[1:])
-            return f"system_u:object_r:container_file_t:{relay_mcs_holder[idx]}"
+            if path.parent.name.startswith("s") and path.parent.name[1:].isdigit():
+                idx = int(path.parent.name[1:])
+                return f"system_u:object_r:container_file_t:{relay_mcs_holder[idx]}"
+            return f"system_u:object_r:container_file_t:{agent_mcs_holder[0]}"
 
         def read_proc_label(pid: int) -> str:
+            if pid == 6000:
+                return f"system_u:system_r:container_t:{agent_mcs_holder[0]}"
             idx = pid - 5000
             return f"system_u:system_r:container_t:{relay_mcs_holder[idx]}"
 
@@ -710,6 +737,7 @@ class RemoteSessionTests(unittest.TestCase):
             pid = 999903
 
             def __init__(self) -> None:
+                sim_pm.agent_started = True
                 self._done = threading.Event()
                 self._rc = 0
                 threading.Thread(target=self._run_remote_agent, daemon=True).start()
@@ -730,6 +758,9 @@ class RemoteSessionTests(unittest.TestCase):
 
             def _run_remote_agent(self) -> None:
                 try:
+                    wait_end = time.monotonic() + 5.0
+                    while not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots)) and time.monotonic() < wait_end:
+                        time.sleep(0.01)
                     if cut_tunnel:
                         time.sleep(0.05)
                         tunnel_alive[0] = False
@@ -894,6 +925,7 @@ class RemoteSessionTests(unittest.TestCase):
                     state_dir=self.state_dir,
                     sandbox_root=self.sb_dir,
                     home=self.home,
+                    terminal=_FakeTerminal(),
                     out_write=out.append,
                     err_write=err.append,
                     env={"SSH_AUTH_SOCK": str(self.agent_sock)},
@@ -920,6 +952,7 @@ class RemoteSessionTests(unittest.TestCase):
                     state_dir=self.state_dir,
                     sandbox_root=self.sb_dir,
                     home=self.home,
+                    terminal=_FakeTerminal(),
                     out_write=out.append,
                     err_write=err.append,
                     env={"SSH_AUTH_SOCK": str(self.agent_sock)},
@@ -978,6 +1011,7 @@ class RemoteSessionTests(unittest.TestCase):
                     state_dir=self.state_dir,
                     sandbox_root=self.sb_dir,
                     home=self.home,
+                    terminal=_FakeTerminal(),
                     out_write=out.append,
                     err_write=err.append,
                     env={"SSH_AUTH_SOCK": str(self.agent_sock)},
@@ -1052,8 +1086,10 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertIn("verify remote host", format_remote_error(PreflightError("code", "msg")))
         self.assertIn("Remote runner bundle failed", format_remote_error(BundleError("corrupt")))
         self.assertIn("Remote worker error", format_remote_error(WorkerError("w", "boom")))
-        self.assertIn("--remote -i <INST> -x", format_remote_error(WorkerError("instance_already_active", "busy")))
-        self.assertIn("--remote -i <INST> -d", format_remote_error(WorkerError("instance_already_active", "busy")))
+        self.assertIn("oc-sandbox --remote -x", format_remote_error(WorkerError("instance_already_active", "busy")))
+        self.assertIn("oc-sandbox --remote -d", format_remote_error(WorkerError("instance_already_active", "busy")))
+        self.assertIn("oc-sandbox --remote=work -i dev1 -x", format_remote_error(WorkerError("instance_already_active", "busy"), remote_name="work", instance="dev1"))
+        self.assertIn("oc-sandbox --remote=work -i dev1 -d", format_remote_error(WorkerError("instance_already_active", "busy"), remote_name="work", instance="dev1"))
         self.assertIn("Remote session failed", format_remote_error(ValueError("other")))
         with self.assertRaises(RemoteSessionError) as e_list_bad:
             sess_mod._format_list_lines("not-a-list", {})
@@ -1247,22 +1283,23 @@ class RemoteSessionTests(unittest.TestCase):
                 seccomp_path="/s",
                 agent_mcs_level="s0:c1,c2",
             )
-        for bad_agent in (
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "ProcessLabel": "system_u:system_r:spc_t:s0:c1,c2"},
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "HostConfig": {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2")["HostConfig"], "Privileged": True}},  # type: ignore[dict-item]
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": "not-a-list"},
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": ["not-a-dict"]},
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": [{"Destination": "relative", "RW": True, "Options": ["nosuid", "nodev"]}]},
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": [{"Destination": "/provider/provider.sock", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]}]},
-            {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Config": {"Env": 123}},
+        for bad_agent, expected_substr in (
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "ProcessLabel": "system_u:system_r:spc_t:s0:c1,c2"}, "agent ProcessLabel mismatch"),
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "HostConfig": {**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2")["HostConfig"], "Privileged": True}}, "Privileged must be false"),  # type: ignore[dict-item]
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": "not-a-list"}, "agent mounts missing"),
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": ["not-a-dict"]}, "malformed agent mount entry"),
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": [{"Type": "bind", "Destination": "relative", "RW": True, "Options": ["nosuid", "nodev"]}]}, "malformed agent mount destination"),
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Mounts": [{"Type": "bind", "Destination": "/provider/provider.sock", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]}]}, "unexpected agent mount /provider/provider.sock"),
+            ({**_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"), "Config": {"Env": 123}}, "agent Env malformed"),
         ):
-            with self.assertRaises(RemoteSessionError):
+            with self.assertRaises(RemoteSessionError) as e_bad_a:
                 verify_agent_inspection(
                     {"agent_inspect": bad_agent},
                     agent_image_id=_IMG_AGENT,
                     seccomp_path="/s",
                     agent_mcs_level="s0:c1,c2",
                 )
+            self.assertIn(expected_substr, e_bad_a.exception.cause)
 
         # _parse_mcs_pair invalid inputs & _atomic_write_private short-write + cleanup on error
         with self.assertRaises(RemoteSessionError):
@@ -1660,7 +1697,7 @@ class RemoteSessionTests(unittest.TestCase):
             (json.dumps(req) + "\n").encode("utf-8")
             for req in (
                 {"v": 1, "id": 1, "op": "no-such-op", "params": {}},
-                {"v": 1, "id": 2, "op": "start-agent-and-activate-grants", "params": {}},
+                {"v": 1, "id": 2, "op": "create-agent-and-inspect", "params": {}},
             )
         )
         srv_res = subprocess.run(
@@ -2655,6 +2692,8 @@ class RemoteSessionTests(unittest.TestCase):
         lbl = "system_u:object_r:container_file_t:s0:c1,c2"
         good_reply = {
             "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True),
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
             "claude_empty_config_empty": True,
             "claude_shim_sha256": shim_sha,
             "claude_mount_labels": {
@@ -2691,8 +2730,6 @@ class RemoteSessionTests(unittest.TestCase):
             ({**good_reply, "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True, env_extra=("CLAUDE_API_KEY=sk",))}, ["s0:c3,c4"]),
             ({**good_reply, "claude_empty_config_empty": False}, ["s0:c3,c4"]),
             ({**good_reply, "claude_shim_sha256": "0" * 64}, ["s0:c3,c4"]),
-            ({**good_reply, "claude_mount_labels": {"/run/oc-claude/shim": lbl}}, ["s0:c3,c4"]),
-            ({**good_reply, "claude_mount_labels": {**good_reply["claude_mount_labels"], "/run/oc-claude/shim": "bad"}}, ["s0:c3,c4"]),  # type: ignore[dict-item]
             (good_reply, ["s0:c1,c2"]),
         ):
             with self.assertRaises(RemoteSessionError):
@@ -2704,6 +2741,42 @@ class RemoteSessionTests(unittest.TestCase):
                     expect_claude=True,
                     expected_shim_sha256=shim_sha,
                     relay_mcs_levels=bad_relays,
+                )
+        good_post = {
+            "status": "running",
+            "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", status="running", pid=6000)],
+            "process_label": "system_u:system_r:container_t:s0:c1,c2",
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
+            "opencode_xdg_mount_labels": {
+                "/etc/opencode-xdg": lbl,
+                "/etc/opencode-xdg/opencode": lbl,
+                "/etc/opencode-xdg/restore-xdg.sh": lbl,
+            },
+            "claude_empty_config_empty": True,
+            "claude_shim_sha256": shim_sha,
+            "claude_mount_labels": dict(good_reply["claude_mount_labels"]),  # type: ignore[arg-type]
+        }
+        sess_mod.verify_agent_poststart(
+            good_post,
+            agent_mcs_level="s0:c1,c2",
+            expect_claude=True,
+            expected_shim_sha256=shim_sha,
+            relay_mcs_levels=["s0:c3,c4"],
+        )
+        for bad_post in (
+            {**good_post, "claude_mount_labels": {"/run/oc-claude/shim": lbl}},
+            {**good_post, "claude_mount_labels": {**good_reply["claude_mount_labels"], "/run/oc-claude/shim": "bad"}},  # type: ignore[dict-item]
+            {**good_post, "opencode_xdg_mount_labels": {"/etc/opencode-xdg": lbl}},
+            {**good_post, "process_label": "system_u:system_r:container_t:s0:c9,c9"},
+        ):
+            with self.assertRaises(RemoteSessionError):
+                sess_mod.verify_agent_poststart(
+                    bad_post,
+                    agent_mcs_level="s0:c1,c2",
+                    expect_claude=True,
+                    expected_shim_sha256=shim_sha,
+                    relay_mcs_levels=["s0:c3,c4"],
                 )
 
         # _bundle_claude_shim_sha256 valid + error branches
@@ -2866,8 +2939,8 @@ class RemoteSessionTests(unittest.TestCase):
                 podman_run=sim_pm,
                 set_sock_con=lambda _c: None,
                 seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
-                read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
-                read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
+                read_xattr=lambda p: f"system_u:object_r:container_file_t:{relay_mcs_holder[int(p.parent.name[1:])] if (p.parent.name.startswith('s') and p.parent.name[1:].isdigit()) else agent_mcs_holder[0]}",
+                read_proc_label=lambda pid: f"system_u:system_r:container_t:{agent_mcs_holder[0] if pid == 6000 else relay_mcs_holder[pid - 5000]}",
                 runtime_root_resolver=lambda: rt_base,
                 tunnel_wait_s=1.0,
                 ready_wait_s=1.0,
@@ -2899,7 +2972,10 @@ class RemoteSessionTests(unittest.TestCase):
 
             tool_outcome: list[dict[str, object]] = []
 
-            def _fake_attach(*_a, **_k):
+            def _run_fake_attach_body() -> None:
+                wait_end = time.monotonic() + 5.0
+                while not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots)) and time.monotonic() < wait_end:
+                    time.sleep(0.01)
                 # Simulate remote agent running real t2c_shim.py through real t2c_relay.py -> UnixSocketBridge -> SSH -> ClaudeT2cBroker!
                 claude_slot = next(s for s in sup.slots if s.relay_kind == "claude_t2c")
                 routes_path = sup.session_dir / "agent-claude" / "routes.json"  # type: ignore[operator]
@@ -3127,8 +3203,24 @@ class RemoteSessionTests(unittest.TestCase):
                     for s in (rproc.stdout, rproc.stderr):
                         if s is not None:
                             s.close()
+
+            def _fake_attach(*_a, **_k):
+                sim_pm.agent_started = True
+                done_ev = threading.Event()
+                err_box: list[BaseException] = []
+
+                def _worker() -> None:
+                    try:
+                        _run_fake_attach_body()
+                    except BaseException as exc:
+                        err_box.append(exc)
+                    finally:
+                        done_ev.set()
+
+                threading.Thread(target=_worker, daemon=True).start()
                 ap = mock.MagicMock(pid=999932)
-                ap.poll.side_effect = [0]
+                ap.poll.side_effect = lambda: (1 if err_box else 0) if done_ev.is_set() else None
+                ap.wait.side_effect = lambda timeout=None: (done_ev.wait(timeout=timeout), 1 if err_box else 0)[1]
                 return ap
 
             disclosure_order: list[str] = []
@@ -3292,8 +3384,8 @@ class RemoteSessionTests(unittest.TestCase):
             podman_run=sim_pm,
             set_sock_con=lambda _c: None,
             seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
-            read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
-            read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
+            read_xattr=lambda p: f"system_u:object_r:container_file_t:{relay_mcs_holder[int(p.parent.name[1:])] if (p.parent.name.startswith('s') and p.parent.name[1:].isdigit()) else agent_mcs_holder[0]}",
+            read_proc_label=lambda pid: f"system_u:system_r:container_t:{agent_mcs_holder[0] if pid == 6000 else relay_mcs_holder[pid - 5000]}",
             runtime_root_resolver=lambda: rt_base,
             tunnel_wait_s=1.0,
             ready_wait_s=1.0,
@@ -3451,8 +3543,8 @@ class RemoteSessionTests(unittest.TestCase):
             podman_run=sim_pm,
             set_sock_con=lambda _c: None,
             seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
-            read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
-            read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
+            read_xattr=lambda p: f"system_u:object_r:container_file_t:{relay_mcs_holder[int(p.parent.name[1:])] if (p.parent.name.startswith('s') and p.parent.name[1:].isdigit()) else agent_mcs_holder[0]}",
+            read_proc_label=lambda pid: f"system_u:system_r:container_t:{agent_mcs_holder[0] if pid == 6000 else relay_mcs_holder[pid - 5000]}",
             runtime_root_resolver=lambda: rt_base,
             tunnel_wait_s=1.0,
             ready_wait_s=1.0,
@@ -3482,7 +3574,10 @@ class RemoteSessionTests(unittest.TestCase):
 
         marker_path = work_d / "mid_turn.marker"
 
-        def _drop_attach(*_a, **_k):
+        def _run_drop_attach_body() -> None:
+            wait_end = time.monotonic() + 5.0
+            while not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots)) and time.monotonic() < wait_end:
+                time.sleep(0.01)
             claude_slot = next(s for s in sup.slots if s.relay_kind == "claude_t2c")
             routes_obj = json.loads((sup.session_dir / "agent-claude" / "routes.json").read_text(encoding="utf-8"))  # type: ignore[operator]
             opaque_model = next(iter(routes_obj["models"]))
@@ -3630,8 +3725,24 @@ class RemoteSessionTests(unittest.TestCase):
                 for s in (rproc.stdout, rproc.stderr):
                     if s is not None:
                         s.close()
+
+        def _drop_attach(*_a, **_k):
+            sim_pm.agent_started = True
+            done_ev = threading.Event()
+            err_box: list[BaseException] = []
+
+            def _worker() -> None:
+                try:
+                    _run_drop_attach_body()
+                except BaseException as exc:
+                    err_box.append(exc)
+                finally:
+                    done_ev.set()
+
+            threading.Thread(target=_worker, daemon=True).start()
             ap = mock.MagicMock(pid=999952)
-            ap.poll.side_effect = [0]
+            ap.poll.side_effect = lambda: (1 if err_box else 0) if done_ev.is_set() else None
+            ap.wait.side_effect = lambda timeout=None: (done_ev.wait(timeout=timeout), 1 if err_box else 0)[1]
             return ap
 
         drop_out_lines: list[str] = []
@@ -4103,6 +4214,813 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(rc_fa3, 1)
         self.assertEqual(ip_calls_fa3, [], f"F-A3: ip_resolver reached despite competing outbound creds; errs={errs_fa3}")
         self.assertTrue(any("competing Claude credential" in e for e in errs_fa3), errs_fa3)
+
+    def test_remote_start_gate2_upfront_tty_disclosure_errors_wait_and_disconnect(self) -> None:
+        """Gate 2: real-entry TTY/UnverifiedCacheError, disclosure, 3-point snapshot, format_remote_error, wait loop, disconnect 255."""
+        from oc_providers.catalog import LaunchRefusedError
+        from oc_providers.contracts import ProviderIntegrityError
+
+        repo_root = Path(__file__).resolve().parents[1]
+        entry_script = repo_root / "oc-openai-session.py"
+
+        # 1. Real-entry ./oc-sandbox -> oc-openai-session.py --remote-session non-TTY refusal BEFORE --push-workspace copy + -x / --build-images
+        oc_sandbox = repo_root / "oc-sandbox"
+        push_src = self.sb_dir / "proj-nontty"
+        push_src.mkdir(mode=0o700)
+        (push_src / "a.txt").write_text("hi\n", encoding="utf-8")
+        work_env = self.cfg_dir / "remote-ssh.work.env"
+        work_env.write_text(
+            f"OC_SSH_TARGET=dev@remote.example.test\nOC_SSH_KNOWN_HOSTS={self.kh_file}\n",
+            encoding="utf-8",
+        )
+        work_env.chmod(0o600)
+        for cli_args, expected_phrase in (
+            (["--remote=work", "-i", "dev1", "--push-workspace", str(push_src)], "Remote launch requires an interactive terminal; re-run 'oc-sandbox --remote=work -i dev1'"),
+            (["--remote=work", "--build-images"], "Remote image build requires confirmation in an interactive terminal; run 'oc-sandbox --remote=work --build-images'"),
+        ):
+            res = subprocess.run(
+                [str(oc_sandbox), *cli_args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, (cli_args, res.stderr))
+            self.assertIn(expected_phrase, res.stderr)
+
+        # Gate 1 r2 R1-8: -x (exec) is EXEMPT from upfront non-TTY refusal; reaches SSH/exec and gives clear message if attach fails non-interactively
+        res_x_entry = subprocess.run(
+            [str(oc_sandbox), "--remote=work", "-i", "dev1", "-x"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_x_entry.returncode, 1)
+        self.assertNotIn("requires an interactive terminal", res_x_entry.stderr)
+
+        # In-process _verify_upfront_attended_terminal checks (launch and build-images w/o -y refused; exec and build-images -y allowed)
+        for unatt_intent in (
+            RemoteLaunchIntent("work", "dev1", "launch"),
+            RemoteLaunchIntent("work", "dev1", "build-images", assume_yes=False),
+        ):
+            with self.assertRaises(RemoteSessionError) as e_up:
+                sess_mod._verify_upfront_attended_terminal(unatt_intent, "dev1", None)
+            self.assertEqual(e_up.exception.code, "unattended_terminal")
+        for allowed_intent in (
+            RemoteLaunchIntent("work", "dev1", "exec"),
+            RemoteLaunchIntent("work", "dev1", "build-images", assume_yes=True),
+        ):
+            sess_mod._verify_upfront_attended_terminal(allowed_intent, "dev1", None)
+
+        # When exec (-x) attach exits non-zero without an attended terminal, emit clear terminal message
+        exec_errs: list[str] = []
+        fail_att = mock.MagicMock(pid=999988)
+        fail_att.wait.return_value = 1
+        fail_att.poll.return_value = 1
+        with mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b"{}", stderr=b"")):
+            rc_x_fail = run_remote_session(
+                RemoteLaunchIntent("work", "dev1", "exec"),
+                script_dir=self.root,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+                sandbox_root=self.sb_dir,
+                home=self.home,
+                terminal=None,
+                err_write=exec_errs.append,
+                env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+                deps=sess_mod.RemoteSessionDeps(
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                    ip_resolver=lambda _h: "10.20.30.40",
+                    bundle_builder=lambda _s: self.fake_bundle,
+                    attach_spawner=lambda *_a, **_k: fail_att,
+                ),
+            )
+        self.assertEqual(rc_x_fail, 1)
+        self.assertTrue(
+            any("Remote shell attach (-x) failed without an interactive terminal" in e and "--remote=work -i dev1 -x" in e for e in exec_errs),
+            exec_errs,
+        )
+
+        # 2. Real-entry Item 4.1: oc-openai-session.py _run_remote_mode surfaces exact rm -r -- remediation on UnverifiedCacheError
+        import importlib.util as _imp_util
+
+        spec = _imp_util.spec_from_file_location("oc_openai_session_g2", entry_script)
+        assert spec is not None and spec.loader is not None
+        entry_mod = _imp_util.module_from_spec(spec)
+        spec.loader.exec_module(entry_mod)
+        fake_cache_dir = self.root / "fake-cache-pkg" / "oc_remote" / "__pycache__"
+        fake_cache_dir.mkdir(parents=True, mode=0o700)
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(entry_mod, "_admission_parent", return_value=1234),
+            mock.patch.object(entry_mod, "_read_remote_intent", return_value={}),
+            mock.patch.object(entry_mod.os, "close"),
+            mock.patch.object(entry_mod, "_load_package", side_effect=entry_mod.UnverifiedCacheError(fake_cache_dir)),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc_cache = entry_mod._run_remote_mode("local")
+        self.assertEqual(rc_cache, 1)
+        self.assertIn(f"rm -r -- {fake_cache_dir}", err_buf.getvalue())
+        self.assertNotIn("supervisor unavailable", err_buf.getvalue())
+
+        # Also test fallback to generic message if cache_dir is malformed (control char)
+        bad_cache_dir = Path("/tmp/bad\x01/__pycache__")
+        err_buf2 = io.StringIO()
+        with (
+            mock.patch.object(entry_mod, "_admission_parent", return_value=1234),
+            mock.patch.object(entry_mod, "_read_remote_intent", return_value={}),
+            mock.patch.object(entry_mod.os, "close"),
+            mock.patch.object(entry_mod, "_load_package", side_effect=entry_mod.UnverifiedCacheError(bad_cache_dir)),
+            contextlib.redirect_stderr(err_buf2),
+        ):
+            rc_cache2 = entry_mod._run_remote_mode("local")
+        self.assertEqual(rc_cache2, 1)
+        self.assertIn("supervisor unavailable", err_buf2.getvalue())
+
+        # 3. Item 2: _confirm_remote_image_build fails closed on non-attended terminal without calling confirm()
+        class _UnattendedTerm:
+            def __init__(self) -> None:
+                self.confirmed = False
+
+            def attended(self) -> bool:
+                return False
+
+            def write(self, _m: str) -> None:
+                pass
+
+            def confirm(self, _p: str) -> bool:
+                self.confirmed = True
+                return True
+
+        unatt = _UnattendedTerm()
+        prof = RemoteProfile("work", self.env_file, "dev", "remote.example.test", 22, self.kh_file, "/usr/bin/podman", "env", None, None)
+        with self.assertRaises(RemoteSessionError) as e_unatt:
+            sess_mod._confirm_remote_image_build(
+                profile=prof,
+                remote_flag="--remote=work",
+                roles_with_reasons=[("agent", "missing")],
+                assume_yes=False,
+                for_launch=True,
+                terminal=unatt,
+                out_write=lambda _s: None,
+            )
+        self.assertEqual(e_unatt.exception.code, "missing_remote_images")
+        self.assertFalse(unatt.confirmed)
+
+        # 4. Item 3: General remote-admin disclosure fires for non-Claude providers with Workspace: <host>:<cwd>, and missing disclosure fails closed
+        oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        oa_cfg = ProviderConfig(instances=oa.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={})
+        term_oa = _FakeTerminal()
+        plan_oa, *_ = sess_mod._plan_remote_slots_checked(
+            intent=RemoteLaunchIntent("work", "dev1", "launch", cwd="/sandbox/app"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters={"openai": oa},
+            provider_config=oa_cfg,
+            terminal=term_oa,
+            remote_host="remote.example.test",
+        )
+        self.assertEqual(len(plan_oa.admitted), 1)
+        self.assertTrue(any("Remote custody disclosure (remote.example.test)" in m and "remote SSH user or root" in m for m in term_oa.messages), term_oa.messages)
+        self.assertTrue(any("remote.example.test:/sandbox/app" in m for m in term_oa.messages), term_oa.messages)
+        self.assertFalse(any("Remote Claude custody disclosure" in m for m in term_oa.messages))
+
+        from types import SimpleNamespace as _NS
+
+        fake_admitted = _NS(admitted=(_NS(spec=_NS(kind="openai")),))
+        with mock.patch.object(sess_mod, "plan_interactive_launch", return_value=fake_admitted):
+            with self.assertRaises(ProviderIntegrityError):
+                sess_mod._plan_remote_slots_checked(
+                    intent=RemoteLaunchIntent("work", "dev1", "launch"),
+                    instance="dev1",
+                    config_dir=self.cfg_dir,
+                    adapters={"openai": oa},
+                    provider_config=oa_cfg,
+                    terminal=_FakeTerminal(),
+                    remote_host="remote.example.test",
+                )
+        # Missing Claude disclosure when Claude is admitted fails closed even if general disclosure fired
+        fake_cl_admitted = _NS(admitted=(_NS(spec=_NS(kind="claude")),))
+
+        def _fake_plan_gen_only(*_a, terminal, **_kw):
+            terminal.confirm("Start interactive OpenCode session for instance 'dev1'?")
+            terminal.confirm("Start interactive OpenCode session for instance 'dev1'?")
+            return fake_cl_admitted
+
+        with mock.patch.object(sess_mod, "plan_interactive_launch", side_effect=_fake_plan_gen_only):
+            with self.assertRaises(ProviderIntegrityError) as e_cl_disc:
+                sess_mod._plan_remote_slots_checked(
+                    intent=RemoteLaunchIntent("work", "dev1", "launch"),
+                    instance="dev1",
+                    config_dir=self.cfg_dir,
+                    adapters={"openai": oa},
+                    provider_config=oa_cfg,
+                    terminal=_FakeTerminal(),
+                    remote_host="remote.example.test",
+                )
+        self.assertEqual(e_cl_disc.exception.code, "remote_claude_disclosure_missing")
+
+        # Item 5: _run_remote_build_images_flow invokes before_install() right after [y/N] and BEFORE bundle install
+        pf_missing = PreflightResult(
+            runtime_root="/run/user/1000", podman_version="5.4.0", selinux_enforcing=True,
+            disk_free_bytes=10 * 1024**3, image_ids={}, image_status={"agent": "missing", "relay": "missing"},
+        )
+        with (
+            mock.patch.object(sess_mod, "_install_bundle_if_needed") as m_inst,
+            self.assertRaises(LaunchRefusedError),
+        ):
+            sess_mod._run_remote_build_images_flow(
+                intent=RemoteLaunchIntent("work", "dev1", "launch"),
+                profile=prof,
+                ssh=mock.MagicMock(),
+                bundle=self.fake_bundle,
+                pf=pf_missing,
+                preflight_runner=lambda _s, _b: self.fake_pf,
+                terminal=_FakeTerminal(),
+                out_write=lambda _s: None,
+                for_launch=True,
+                before_install=lambda: (_ for _ in ()).throw(LaunchRefusedError("launch_config_drift", "changed")),
+            )
+        m_inst.assert_not_called()
+
+        # 5. Item 6: format_remote_error strict revalidation, action-aware prefixes, LaunchRefusedError, PreflightError ledger_corrupt
+        self.assertNotIn("bad;rm", format_remote_error(WorkerError("instance_already_active", "busy"), remote_name="bad;rm", instance="bad/inst"))
+        self.assertNotIn("<INST>", format_remote_error(WorkerError("instance_already_active", "busy"), remote_name="work", instance="dev1"))
+        self.assertIn("Remote launch failed:", format_remote_error(RemoteSessionError("c", "boom", "next"), action="launch"))
+        self.assertIn("Remote command failed:", format_remote_error(RemoteSessionError("c", "boom", "next"), action="exec"))
+        self.assertIn("Remote command failed:", format_remote_error(RemoteSessionError("c", "boom", "next"), action="build-images"))
+        self.assertIn("Remote command failed:", format_remote_error(RemoteSessionError("c", "boom", "next"), action="delete"))
+        self.assertIn("oc-sandbox --remote=work -l", format_remote_error(WorkerError("agent_container_not_found", "gone"), remote_name="work", instance="dev1"))
+        self.assertIn("without -C", format_remote_error(WorkerError("invalid_cwd", "bad"), remote_name="work", instance="dev1"))
+        self.assertIn("cancelled", format_remote_error(LaunchRefusedError("cancelled", "user cancelled"), remote_name="work", instance="dev1"))
+        lr_msg = format_remote_error(LaunchRefusedError("no_providers", "No providers ready."), remote_name="work", action="launch")
+        self.assertNotIn("--preflight", lr_msg)
+        lc_msg = format_remote_error(
+            PreflightError("ledger_corrupt", "corrupt", remediation="run 'oc-sandbox --remote --build-images'"),
+            remote_name="work",
+        )
+        self.assertIn("oc-sandbox --remote=work --build-images", lc_msg)
+
+        # 6. Item 4.3 Phase C-pre negative controls: mandatory State.Status=="created", non-bind, duplicate, OPENCODE_CONFIG_DIR, bad TERM, bad opencode_xdg
+        self.assertEqual(sess_mod._rewrite_remote_placeholders("flag --remote-foo and --remote -l", remote_flag="--remote=work", instance="dev1"), "flag --remote-foo and --remote=work -l")
+        base_ok = {
+            "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2"),
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
+        }
+        verify_agent_inspection(base_ok, agent_image_id=_IMG_AGENT, seccomp_path="/s", agent_mcs_level="s0:c1,c2")
+        no_state_insp = _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2")
+        no_state_insp.pop("State")
+        bad_nonbind = _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2")
+        bad_nonbind["Mounts"][0]["Type"] = "volume"  # type: ignore[index]
+        bad_dup = _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2")
+        bad_dup["Mounts"].append(dict(bad_dup["Mounts"][0]))  # type: ignore[union-attr]
+        for bad_cpre, expected_cause in (
+            ({**base_ok, "agent_inspect": no_state_insp}, "created state before attach"),
+            ({**base_ok, "agent_inspect": {**no_state_insp, "State": "bad"}}, "created state before attach"),
+            ({**base_ok, "agent_inspect": {**no_state_insp, "State": {}}}, "created state before attach"),
+            ({**base_ok, "agent_inspect": bad_nonbind}, "non-bind agent mount refused"),
+            ({**base_ok, "agent_inspect": bad_dup}, "duplicate agent mount"),
+            ({**base_ok, "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", env_extra=("OPENCODE_CONFIG_DIR=/sandbox",))}, "OPENCODE_CONFIG_DIR"),
+            ({**base_ok, "opencode_xdg_valid": False}, "opencode-xdg custody"),
+            ({**base_ok, "opencode_xdg_empty": False}, "opencode-xdg/opencode must be empty"),
+            ({**base_ok, "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", status="running", pid=6000)}, "created state before attach"),
+        ):
+            with self.assertRaises(RemoteSessionError) as e_cp:
+                verify_agent_inspection(bad_cpre, agent_image_id=_IMG_AGENT, seccomp_path="/s", agent_mcs_level="s0:c1,c2")
+            self.assertIn(expected_cause, e_cp.exception.cause)
+        with self.assertRaises(RemoteSessionError):
+            verify_agent_inspection(base_ok, agent_image_id=_IMG_AGENT, seccomp_path="/s", agent_mcs_level="s0:c1,c2", expected_term="vt100")
+
+        # Phase C-post identity verification (agent_container_id, agent_image_id, agent_inspect)
+        lbl_post = "system_u:object_r:container_file_t:s0:c1,c2"
+        post_id_ok = {
+            "status": "running",
+            "agent_container_id": _AGENT_CID,
+            "agent_image_id": _IMG_AGENT,
+            "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", status="running", pid=6000)],
+            "process_label": "system_u:system_r:container_t:s0:c1,c2",
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
+            "opencode_xdg_mount_labels": {
+                "/etc/opencode-xdg": lbl_post,
+                "/etc/opencode-xdg/opencode": lbl_post,
+                "/etc/opencode-xdg/restore-xdg.sh": lbl_post,
+            },
+        }
+        sess_mod.verify_agent_poststart(
+            post_id_ok, agent_mcs_level="s0:c1,c2", expected_agent_container_id=_AGENT_CID, agent_image_id=_IMG_AGENT,
+        )
+        post_id_no_insp = {k: v for k, v in post_id_ok.items() if k != "agent_inspect"}
+        for bad_post_id, expected_post_cause in (
+            (post_id_no_insp, "agent_inspect missing"),
+            ({**post_id_ok, "agent_container_id": "0" * 64}, "container ID mismatch"),
+            ({**post_id_ok, "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", cid="0" * 64, status="running", pid=6000)]}, "container ID mismatch"),
+            ({**post_id_ok, "agent_image_id": "0" * 64}, "image ID mismatch"),
+            ({**post_id_ok, "agent_inspect": [_valid_agent_inspect("0" * 64, "/s", "s0:c1,c2", status="running", pid=6000)]}, "image ID mismatch"),
+            ({**post_id_ok, "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", status="created", pid=0)]}, "inspect posture mismatch"),
+        ):
+            with self.assertRaises(RemoteSessionError) as e_pi:
+                sess_mod.verify_agent_poststart(
+                    bad_post_id, agent_mcs_level="s0:c1,c2", expected_agent_container_id=_AGENT_CID, agent_image_id=_IMG_AGENT,
+                )
+            self.assertIn(expected_post_cause, e_pi.exception.cause)
+
+        # 7. Option (a) _wait_for_agent_started: single stderr progress line after 5s while created, dead attach/tunnel abort, 180s timeout
+        lbl = "system_u:object_r:container_file_t:s0:c1,c2"
+        post_ok = {
+            "status": "running",
+            "process_label": "system_u:system_r:container_t:s0:c1,c2",
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
+            "opencode_xdg_mount_labels": {
+                "/etc/opencode-xdg": lbl,
+                "/etc/opencode-xdg/opencode": lbl,
+                "/etc/opencode-xdg/restore-xdg.sh": lbl,
+            },
+        }
+        replies = iter([{"status": "created"}, {"status": "created"}, {"status": "created"}, post_ok])
+        fake_ctrl = mock.MagicMock()
+        fake_ctrl_proc = mock.MagicMock()
+        fake_ctrl_proc.poll.return_value = None
+        fake_ctrl.call.side_effect = lambda *_a, **_k: next(replies)
+        fake_att = mock.MagicMock()
+        fake_att.poll.return_value = None
+        fake_tun = mock.MagicMock()
+        fake_tun.poll.return_value = None
+        clock = iter([0.0, 0.5, 6.0, 6.5, 7.0, 7.5, 8.0])
+        prog_lines: list[str] = []
+        res_post = sess_mod._wait_for_agent_started(
+            ctrl=fake_ctrl,
+            attach_proc=fake_att,
+            tunnel_proc=fake_tun,
+            control_proc=fake_ctrl_proc,
+            agent_container_id=_AGENT_CID,
+            host="remote.example.test",
+            err_write=prog_lines.append,
+            monotonic=lambda: next(clock),
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(res_post["status"], "running")
+        self.assertEqual(len(prog_lines), 1)
+        self.assertIn("Preparing the workspace on remote.example.test", prog_lines[0])
+
+        # Dead attach_proc aborts immediately
+        dead_att = mock.MagicMock()
+        dead_att.poll.return_value = 255
+        with self.assertRaises(RemoteSessionError) as e_att:
+            sess_mod._wait_for_agent_started(
+                ctrl=fake_ctrl, attach_proc=dead_att, tunnel_proc=fake_tun, control_proc=fake_ctrl_proc,
+                agent_container_id=_AGENT_CID, host="remote.example.test", err_write=lambda _s: None,
+            )
+        self.assertEqual(e_att.exception.code, "attach_exited_before_start")
+
+        # Dead tunnel_proc aborts immediately
+        dead_tun = mock.MagicMock()
+        dead_tun.poll.return_value = 1
+        with self.assertRaises(RemoteSessionError) as e_tun:
+            sess_mod._wait_for_agent_started(
+                ctrl=fake_ctrl, attach_proc=fake_att, tunnel_proc=dead_tun, control_proc=fake_ctrl_proc,
+                agent_container_id=_AGENT_CID, host="remote.example.test", err_write=lambda _s: None,
+            )
+        self.assertEqual(e_tun.exception.code, "transport_exited_before_start")
+
+        # 180s timeout produces clear :Z relabeling message
+        t_clock = iter([0.0, 181.0, 181.0])
+        fake_ctrl_to = mock.MagicMock()
+        fake_ctrl_to.call.return_value = {"status": "created"}
+        with self.assertRaises(RemoteSessionError) as e_to:
+            sess_mod._wait_for_agent_started(
+                ctrl=fake_ctrl_to, attach_proc=fake_att, tunnel_proc=fake_tun, control_proc=fake_ctrl_proc,
+                agent_container_id=_AGENT_CID, host="remote.example.test", err_write=lambda _s: None,
+                monotonic=lambda: next(t_clock), sleep=lambda _s: None,
+            )
+        self.assertEqual(e_to.exception.code, "agent_start_timeout")
+        self.assertIn(":Z", e_to.exception.cause)
+
+        # 8. Disconnect (attach rc == 255) -> _run_attach_with_watchdog returns _STATE_DISCONNECTED; _retire_after_session keeps pod & marks disconnected
+        att_255 = mock.MagicMock()
+        att_255.poll.return_value = 255
+        tun_ok = mock.MagicMock()
+        tun_ok.poll.return_value = None
+        ctrl_ok = mock.MagicMock()
+        ctrl_ok.poll.return_value = None
+        rc_255, reason_255 = sess_mod._run_attach_with_watchdog(att_255, tun_ok, ctrl_ok, ())
+        self.assertEqual((rc_255, reason_255), (255, sess_mod._STATE_DISCONNECTED))
+
+        rec_p = self.state_dir / "disc.json"
+        rec_p.write_text(json.dumps({"state": "active", "instance": "dev1"}), encoding="utf-8")
+        ctrl_disc = mock.MagicMock()
+        with mock.patch.object(sess_mod, "terminate_process_group"):
+            sess_mod._retire_after_session(
+                ctrl=ctrl_disc,
+                control_proc=ctrl_ok,
+                tunnel_proc=tun_ok,
+                attach_proc=att_255,
+                handles=(),
+                disconnect_reason=sess_mod._STATE_DISCONNECTED,
+                pod_id=_POD_ID,
+                record_path=rec_p,
+                session_id="a" * 32,
+                instance="dev1",
+                profile_key="work",
+                agent_started=True,
+            )
+        ctrl_disc.call.assert_not_called()
+        self.assertEqual(json.loads(rec_p.read_text(encoding="utf-8"))["state"], sess_mod._STATE_DISCONNECTED)
+
+        # Normal exit summary mentions conversation history is not kept and exact remote_flag
+        norm_outs: list[str] = []
+        fake_ssh_sum = mock.MagicMock()
+        with mock.patch.object(sess_mod, "_run_one_shot_worker", return_value={"instances": [{"instance": "dev1", "workspace_count": 2}]}):
+            sess_mod._report_exit_workspace_summary(
+                ssh=fake_ssh_sum,
+                bundle=self.fake_bundle,
+                profile=prof,
+                instance="dev1",
+                workspace_dir="/var/tmp/ws-1",
+                workspace_reused=False,
+                out_write=norm_outs.append,
+                remote_flag="--remote=work",
+            )
+        joined_norm = "\n".join(norm_outs)
+        self.assertIn("conversation history", joined_norm.lower())
+        self.assertIn("oc-sandbox --remote=work -i dev1 pull-patch", joined_norm)
+        self.assertIn("oc-sandbox --remote=work -i dev1 pull-files", joined_norm)
+
+    def test_remote_start_gate2_r2_slow_relabel_over_20s_cleanup_and_snapshot(self) -> None:
+        """Gate 2 r2: >20s :Z inspect blocking succeeds with 1 progress line, alternate-screen reset, truthful retire timeout, and no-build post-install verify_snapshot."""
+        # 1. Worker + workstation poll loop survives >20s of blocked `podman container inspect` (8 x 3s = 24s) during :Z relabeling!
+        work_d = self.root / "r2-slow-z"
+        work_d.mkdir(mode=0o700)
+        rt_base = work_d / "rt"
+        rt_base.mkdir(mode=0o700)
+        work_root = work_d / "work"
+        work_root.mkdir(mode=0o700)
+        seccomp_holder = [""]
+        relay_mcs_holder: list[str] = []
+        agent_mcs_holder = [""]
+        sim_pm = _SimulatedRemotePodman(
+            seccomp_path_holder=seccomp_holder,
+            relay_mcs_holder=relay_mcs_holder,
+            agent_mcs_holder=agent_mcs_holder,
+        )
+        inspect_timeouts_left = [8]
+
+        def _slow_z_pm(podman_bin: str, args: Sequence[str]) -> str:
+            if args[:2] == ("container", "inspect") and args[-1] == _AGENT_CID and sim_pm.agent_started and inspect_timeouts_left[0] > 0:
+                inspect_timeouts_left[0] -= 1
+                raise WorkerError("podman_timeout", "Podman command timed out")
+            return sim_pm(podman_bin, args)
+
+        sup = RemoteSessionSupervisor(
+            work_root=work_root,
+            relay_source_files={"session_relay.py": b"#h\n", "relay.py": b"#r\n"},
+            podman_run=_slow_z_pm,
+            set_sock_con=lambda _c: None,
+            seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
+            read_xattr=lambda p: f"system_u:object_r:container_file_t:{relay_mcs_holder[int(p.parent.name[1:])] if (p.parent.name.startswith('s') and p.parent.name[1:].isdigit()) else agent_mcs_holder[0]}",
+            read_proc_label=lambda pid: f"system_u:system_r:container_t:{agent_mcs_holder[0] if pid == 6000 else relay_mcs_holder[pid - 5000]}",
+            runtime_root_resolver=lambda: rt_base,
+            tunnel_wait_s=1.0,
+            ready_wait_s=1.0,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": "a" * 32, "sid12": "a" * 12, "instance": "slowz",
+                "slot_count": 1, "ttl_seconds": 300, "agent_image_id": _IMG_AGENT, "relay_image_id": _IMG_RELAY,
+            }
+        )
+        agent_mcs_holder[0] = str(prep["agent_mcs_level"])
+        relay_mcs_holder[:] = [str(m) for m in prep["relay_mcs_levels"]]  # type: ignore[union-attr]
+        srv = _make_unix_server(Path(prep["remote_ssh_in_socks"][0]))  # type: ignore[index]
+        try:
+            sup.op_bind_bridges_and_create_relays(
+                {"slots": [{"index": 0, "port": 8401, "incarnation": "i0", "generation": 1, "proof_hex": "6" * 64}]}
+            )
+            sup.op_inspect_relays_prestart({})
+            sup.op_start_relays_and_verify({})
+            sup.op_create_agent_and_inspect({"opencode_json": {"providers": {"openai": {}}}})
+            sim_pm.agent_started = True  # attach-tui started podman start -ai; first 8 inspects block 3s each (>20s total!)
+
+            virtual_now = [0.0]
+
+            class _SupCtrl:
+                def call(self, op: str, params: Mapping[str, object], *, reply_timeout_s: float = 15.0) -> dict[str, object]:
+                    self.last_timeout = reply_timeout_s
+                    if op == "verify-agent-started":
+                        res = sup.op_verify_agent_started(params)
+                        if res.get("busy"):
+                            virtual_now[0] += 3.0
+                        return res
+                    raise AssertionError(op)
+
+            fake_att = mock.MagicMock()
+            fake_att.poll.return_value = None
+            fake_tun = mock.MagicMock()
+            fake_tun.poll.return_value = None
+            fake_cp = mock.MagicMock()
+            fake_cp.poll.return_value = None
+            prog_msgs: list[str] = []
+            post_res = sess_mod._wait_for_agent_started(
+                ctrl=_SupCtrl(),  # type: ignore[arg-type]
+                attach_proc=fake_att,
+                tunnel_proc=fake_tun,
+                control_proc=fake_cp,
+                agent_container_id=_AGENT_CID,
+                host="remote.example.test",
+                err_write=prog_msgs.append,
+                monotonic=lambda: virtual_now[0],
+                sleep=lambda s: virtual_now.__setitem__(0, virtual_now[0] + s),
+            )
+            self.assertEqual(post_res["status"], "running")
+            self.assertGreater(virtual_now[0], 20.0)
+            self.assertEqual(len(prog_msgs), 1)
+            self.assertTrue(prog_msgs[0].startswith("\rPreparing the workspace on remote.example.test"))
+            self.assertTrue(prog_msgs[0].endswith("\r"))
+            sess_mod.verify_agent_poststart(
+                post_res,
+                agent_mcs_level=agent_mcs_holder[0],
+                expected_agent_container_id=_AGENT_CID,
+                agent_image_id=_IMG_AGENT,
+            )
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            srv.close()
+
+        # 2. Alternate-screen restore on post-attach failure AND truthful cleanup-incomplete message when retire RPC fails/times out
+        term_rst = _FakeTerminal()
+        ctrl_fail = mock.MagicMock()
+        ctrl_fail.call.side_effect = RemoteSessionError("retire_timeout", "timed out", "retry")
+        ctrl_p = mock.MagicMock()
+        ctrl_p.poll.return_value = None
+        att_p = mock.MagicMock()
+        rec_p = self.state_dir / "retire-to.json"
+        cleanup_errs: list[str] = []
+        with mock.patch.object(sess_mod, "terminate_process_group"):
+            retire_clean = sess_mod._retire_after_session(
+                ctrl=ctrl_fail,
+                control_proc=ctrl_p,
+                tunnel_proc=None,
+                attach_proc=att_p,
+                handles=(),
+                disconnect_reason="error",
+                pod_id=_POD_ID,
+                record_path=rec_p,
+                session_id="b" * 32,
+                instance="dev1",
+                profile_key="work",
+                agent_started=False,
+            )
+        self.assertFalse(retire_clean)
+        sess_mod._restore_terminal_after_attach(term_rst)
+        sess_mod._restore_terminal_after_attach(None)
+        from types import SimpleNamespace as _NoWriteNS
+
+        sess_mod._restore_terminal_after_attach(_NoWriteNS(attended=lambda: True))
+        sess_mod._notify_incomplete_retire(
+            host="remote.example.test",
+            remote_flag="--remote=work",
+            instance="dev1",
+            err_write=cleanup_errs.append,
+        )
+        self.assertTrue(any("\x1b[?1049l\x1b[?25h" in m for m in term_rst.messages), term_rst.messages)
+        self.assertEqual(len(cleanup_errs), 1)
+        self.assertIn("did not finish in time", cleanup_errs[0])
+        self.assertIn("oc-sandbox --remote=work -i dev1 -d", cleanup_errs[0])
+
+        # 3. Post-install planned.verify_snapshot() runs in the NO-build (else:) branch before opening provider slots
+        from oc_providers.catalog import LaunchRefusedError
+
+        snap_calls = [0]
+
+        def _snap_2nd_drifts() -> None:
+            snap_calls[0] += 1
+            if snap_calls[0] == 2:
+                raise LaunchRefusedError("launch_config_drift", "changed during install")
+
+        from types import SimpleNamespace as _NS
+
+        oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        planned_nb = sess_mod._PlannedRemoteLaunch(
+            plan=_NS(admitted=(_NS(spec=_NS(kind="openai")),)),
+            active_adapters={"openai": oa},
+            slot_ports=(8401,),
+            slot_tokens=("tok_" + "a" * 32,),
+            opencode_cfg={"providers": {}},
+            claude_routes=None,
+            derived_cwd="/sandbox",
+            verify_snapshot=_snap_2nd_drifts,
+        )
+        prof = RemoteProfile("work", self.env_file, "dev", "remote.example.test", 22, self.kh_file, "/usr/bin/podman", "env", None, None)
+        conn_nb = sess_mod._RemoteConnection(
+            profile=prof, resolved_ip="10.0.0.1", agent=ManagedAgent(self.agent_sock, "env", None),
+            ssh=mock.MagicMock(), bundle=self.fake_bundle,
+        )
+        paths_nb = sess_mod._RemoteWorkstationPaths(
+            script_dir=self.root, config_dir=self.cfg_dir, state_dir=self.state_dir,
+            sandbox_root=self.sb_dir, home=self.home,
+        )
+        with (
+            mock.patch.object(sess_mod, "_install_bundle_if_needed") as m_inst_nb,
+            mock.patch.object(sess_mod, "_open_workstation_slots") as m_open_nb,
+            self.assertRaises(LaunchRefusedError),
+        ):
+            sess_mod._execute_remote_launch(
+                intent=RemoteLaunchIntent("work", "dev1", "launch"),
+                instance="dev1",
+                conn=conn_nb,
+                paths=paths_nb,
+                out_write=lambda _s: None,
+                err_write=lambda _s: None,
+                planned=planned_nb,
+                deps=sess_mod.RemoteSessionDeps(preflight_runner=lambda _s, _b: self.fake_pf),
+                sig_guard=sess_mod._RemoteSignalGuard(),
+                terminal=_FakeTerminal(),
+            )
+        m_inst_nb.assert_called_once()
+        m_open_nb.assert_not_called()
+        self.assertEqual(snap_calls[0], 2)
+
+        # 4. _execute_remote_launch calls _notify_incomplete_retire when _retire_after_session returns False
+        planned_inc = sess_mod._PlannedRemoteLaunch(
+            plan=_NS(admitted=(_NS(spec=_NS(kind="openai")),)),
+            active_adapters={"openai": oa},
+            slot_ports=(8401,),
+            slot_tokens=("tok_" + "a" * 32,),
+            opencode_cfg={"providers": {}},
+            claude_routes=None,
+            derived_cwd="/sandbox",
+            verify_snapshot=lambda: None,
+        )
+        inc_errs: list[str] = []
+        with (
+            mock.patch.object(sess_mod, "_install_bundle_if_needed"),
+            mock.patch.object(sess_mod, "_open_workstation_slots", return_value=[(mock.MagicMock(), {})]),
+            mock.patch.object(sess_mod, "_run_remote_handshake", side_effect=RemoteSessionError("boom", "hand failed", "retry")),
+            mock.patch.object(sess_mod, "_retire_after_session", return_value=False),
+            self.assertRaises(RemoteSessionError),
+        ):
+            sess_mod._execute_remote_launch(
+                intent=RemoteLaunchIntent("work", "dev1", "launch"),
+                instance="dev1",
+                conn=conn_nb,
+                paths=paths_nb,
+                out_write=lambda _s: None,
+                err_write=inc_errs.append,
+                planned=planned_inc,
+                deps=sess_mod.RemoteSessionDeps(preflight_runner=lambda _s, _b: self.fake_pf),
+                sig_guard=sess_mod._RemoteSignalGuard(),
+                terminal=_FakeTerminal(),
+            )
+        self.assertEqual(len(inc_errs), 1)
+        self.assertIn("did not finish in time", inc_errs[0])
+
+    def test_remote_start_r3_check_order_and_poststart_identity_strict(self) -> None:
+        """Offline profile/option/folder checks precede terminal check, which precedes packing/DNS/SSH; post-start agent_inspect and Id are mandatory."""
+        dns_called = False
+        agent_called = False
+
+        def _forbid_dns(_host: str) -> str:
+            nonlocal dns_called
+            dns_called = True
+            raise AssertionError("DNS resolver must not run")
+
+        def _forbid_agent(*_a, **_k):
+            nonlocal agent_called
+            agent_called = True
+            raise AssertionError("managed_ssh_agent must not run")
+
+        deps = sess_mod.RemoteSessionDeps(
+            ssh_keygen_bin=str(self.fake_keygen),
+            ssh_add_bin=str(self.fake_ssh_add),
+            ip_resolver=_forbid_dns,
+            bundle_builder=lambda _s: self.fake_bundle,
+        )
+
+        # 1. Missing profile without terminal -> reports profile error (NOT terminal error) for both launch and --build-images
+        for action in ("launch", "build-images"):
+            errs: list[str] = []
+            with mock.patch.object(sess_mod, "managed_ssh_agent", side_effect=_forbid_agent):
+                rc = run_remote_session(
+                    RemoteLaunchIntent("missingprof", "dev1", action, assume_yes=False),
+                    script_dir=self.root,
+                    config_dir=self.cfg_dir,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                    terminal=None,
+                    err_write=errs.append,
+                    deps=deps,
+                )
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("Remote SSH profile error" in e for e in errs), (action, errs))
+            self.assertFalse(any("requires an interactive terminal" in e for e in errs), (action, errs))
+
+        # 2. Valid profile + bad local folder without terminal -> reports local folder error before terminal check
+        work_env = self.cfg_dir / "remote-ssh.r3prof.env"
+        work_env.write_text(
+            f"OC_SSH_TARGET=dev@remote.example.test\nOC_SSH_KNOWN_HOSTS={self.kh_file}\n",
+            encoding="utf-8",
+        )
+        work_env.chmod(0o600)
+        bad_dir_errs: list[str] = []
+        with mock.patch.object(sess_mod, "managed_ssh_agent", side_effect=_forbid_agent):
+            rc_bad_dir = run_remote_session(
+                RemoteLaunchIntent("r3prof", "dev1", "launch", push_workspace=str(self.home / "outside")),
+                script_dir=self.root,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+                sandbox_root=self.sb_dir,
+                home=self.home,
+                terminal=None,
+                err_write=bad_dir_errs.append,
+                deps=deps,
+            )
+        self.assertEqual(rc_bad_dir, 1)
+        self.assertFalse(any("requires an interactive terminal" in e for e in bad_dir_errs), bad_dir_errs)
+
+        # 3. Valid profile + valid local folder without terminal -> reports terminal error BEFORE packing, DNS, or SSH agent
+        valid_push = self.sb_dir / "r3-valid-push"
+        valid_push.mkdir(mode=0o700)
+        (valid_push / "f.txt").write_text("ok\n", encoding="utf-8")
+        pack_called = False
+
+        def _forbid_pack(*_a, **_k):
+            nonlocal pack_called
+            pack_called = True
+            raise AssertionError("pack_outbound_workspace must not run without a terminal")
+
+        for intent, expected_msg in (
+            (RemoteLaunchIntent("r3prof", "dev1", "launch", push_workspace=str(valid_push)), "Remote launch requires an interactive terminal"),
+            (RemoteLaunchIntent("r3prof", "dev1", "build-images", assume_yes=False), "Remote image build requires confirmation in an interactive terminal"),
+        ):
+            t_errs: list[str] = []
+            with (
+                mock.patch.object(sess_mod, "pack_outbound_workspace", side_effect=_forbid_pack),
+                mock.patch.object(sess_mod, "managed_ssh_agent", side_effect=_forbid_agent),
+            ):
+                rc_t = run_remote_session(
+                    intent,
+                    script_dir=self.root,
+                    config_dir=self.cfg_dir,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                    terminal=None,
+                    err_write=t_errs.append,
+                    deps=deps,
+                )
+            self.assertEqual(rc_t, 1)
+            self.assertTrue(any(expected_msg in e for e in t_errs), (intent.action, t_errs))
+        self.assertFalse(pack_called)
+        self.assertFalse(dns_called)
+        self.assertFalse(agent_called)
+
+        # 4. _verify_poststart_identity requires agent_inspect and checks item Id unconditionally
+        lbl = "system_u:object_r:container_file_t:s0:c1,c2"
+        post_base = {
+            "status": "running",
+            "agent_container_id": _AGENT_CID,
+            "agent_image_id": _IMG_AGENT,
+            "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", cid=_AGENT_CID, status="running", pid=6000)],
+            "process_label": "system_u:system_r:container_t:s0:c1,c2",
+            "opencode_xdg_valid": True,
+            "opencode_xdg_empty": True,
+            "opencode_xdg_mount_labels": {
+                "/etc/opencode-xdg": lbl,
+                "/etc/opencode-xdg/opencode": lbl,
+                "/etc/opencode-xdg/restore-xdg.sh": lbl,
+            },
+        }
+        sess_mod.verify_agent_poststart(
+            post_base, agent_mcs_level="s0:c1,c2", expected_agent_container_id=_AGENT_CID, agent_image_id=_IMG_AGENT,
+        )
+        with self.assertRaises(RemoteSessionError) as e_miss:
+            sess_mod.verify_agent_poststart(
+                {k: v for k, v in post_base.items() if k != "agent_inspect"},
+                agent_mcs_level="s0:c1,c2",
+                expected_agent_container_id=_AGENT_CID,
+                agent_image_id=_IMG_AGENT,
+            )
+        self.assertIn("agent_inspect missing", e_miss.exception.cause)
+        with self.assertRaises(RemoteSessionError) as e_id:
+            sess_mod.verify_agent_poststart(
+                {
+                    **post_base,
+                    "agent_inspect": [_valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", cid="f" * 64, status="running", pid=6000)],
+                },
+                agent_mcs_level="s0:c1,c2",
+                expected_agent_container_id=_AGENT_CID,
+                agent_image_id=_IMG_AGENT,
+            )
+        self.assertIn("container ID mismatch", e_id.exception.cause)
 
 
 class PrintedFormTests(unittest.TestCase):
