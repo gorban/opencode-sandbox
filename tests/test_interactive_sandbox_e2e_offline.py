@@ -2095,8 +2095,24 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, "Expected rc=2 refusal for `claude connect work`")
             self.assertEqual(
                 proc.stderr.strip(),
-                "oc-sandbox: usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}",
+                "oc-sandbox: usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}",
             )
+            # P3-1: bash --ttl-days rejects 64-bit wrap (2^64 + 1) and out-of-range values before Python
+            for bad_ttl in ("18446744073709551617", "31", "0", "07"):
+                proc_ttl = subprocess.run(
+                    ["/bin/bash", str(script), "claude", "attest-billing", "work", "--ttl-days", bad_ttl],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(proc_ttl.returncode, 2, f"Expected rc=2 for --ttl-days {bad_ttl}: {proc_ttl.stderr}")
+                self.assertTrue(
+                    proc_ttl.stderr.strip().startswith("oc-sandbox: usage:"),
+                    f"Expected shell wrapper refusal for --ttl-days {bad_ttl}, got: {proc_ttl.stderr!r}",
+                )
+                self.assertFalse(stub_log.exists(), f"Host stub should not run for bad --ttl-days {bad_ttl}")
             # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
             # and refuses the mismatched scratch HOME before any host tool or network step.
             proc_g = subprocess.run(

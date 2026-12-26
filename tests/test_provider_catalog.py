@@ -4822,6 +4822,44 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(any("Claude policy for claude/personal: tools=on" in line for line in term.lines))
         self.assertTrue(any("Claude policy for claude/work: tools=off" in line for line in term.lines))
+        self.assertTrue(any("side-calls" in line and "Extra Usage toggle directly" in line for line in term.lines))
+
+        # Point 14 + Point 17 billing attestation disclosure variants: normal off, <3d renewal reminder, and paid overage warning
+        import time as _time
+        from types import SimpleNamespace
+        from oc_claude.t2c_profiles import BillingAttestation
+
+        now_u = int(_time.time())
+        att_ok = BillingAttestation(1, "personal", "a" * 64, False, False, now_u - 86_400, now_u + 10 * 86_400)
+        att_soon = BillingAttestation(1, "personal", "a" * 64, False, False, now_u - 28 * 86_400, now_u + 2 * 86_400)
+        att_over = BillingAttestation(1, "work", "b" * 64, True, True, now_u - 86_400, now_u + 6 * 86_400)
+        for att_p, expect_soon in ((att_ok, False), (att_soon, True)):
+            t_b = _FakeTerminal(confirms=[True])
+            ad_b = _FakeAdapter(
+                "claude",
+                preflights={
+                    "personal": InstancePreflight(
+                        cl_p, ReadinessState.READY, ("claude-sonnet-4-6",),
+                        route_policy="t2c", handle=SimpleNamespace(billing_attestation=att_p),
+                    ),
+                    "work": InstancePreflight(
+                        cl_w, ReadinessState.READY, ("claude-sonnet-4-6",),
+                        route_policy="t2c", handle=SimpleNamespace(billing_attestation=att_over),
+                    ),
+                },
+            )
+            ad_b.uses_claude_agent_provider = True
+            plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg, adapters={"claude": ad_b}, terminal=t_b,
+            )
+            self.assertTrue(any("extra_usage=attested-off" in line for line in t_b.lines))
+            self.assertTrue(any("extra_usage=operator-approved-overage" in line for line in t_b.lines))
+            self.assertTrue(any("WARNING: Paid Extra Usage overage is enabled for claude/work" in line for line in t_b.lines))
+            self.assertEqual(
+                any("expires in fewer than 3 days" in line for line in t_b.lines),
+                expect_soon,
+            )
 
         ports = {"claude--personal": 8401, "claude--work": 8402}
         tokens = {"claude--personal": "tok-p", "claude--work": "tok-w"}

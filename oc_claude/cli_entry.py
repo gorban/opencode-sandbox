@@ -14,7 +14,10 @@ _ALLOWED_NON_PY: frozenset[tuple[str, str]] = frozenset({
     ("oc_claude", "native_namespace.c"),
     ("oc_egress", "conformance/rule4_vectors.json"),
 })
-_USAGE = "usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}"
+_USAGE = (
+    "usage: oc-sandbox claude "
+    "{connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
+)
 
 
 def trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -89,6 +92,23 @@ def _default_closed_auth_runner(_bin_dir: Path, _cfg_dir: Path):
     raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
 
 
+def _parse_attest_billing_args(rest: list[str]) -> tuple[str, int | None] | None:
+    if len(rest) == 1:
+        return rest[0], None
+    if (
+        len(rest) == 3
+        and rest[1] == "--ttl-days"
+        and 1 <= len(rest[2]) <= 2
+        and rest[2].isascii()
+        and rest[2].isdigit()
+        and not rest[2].startswith("0")
+    ):
+        days = int(rest[2])
+        if 1 <= days <= 30:
+            return rest[0], days
+    return None
+
+
 def _dispatch(
     subcommand: str,
     rest: list[str],
@@ -108,6 +128,23 @@ def _dispatch(
         if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
             raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
         manager.connect(rest[0], install_root=Path(rest[2]), auth_runner=auth_runner, stream=stdout)
+        return 0
+    if subcommand == "attest-billing":
+        parsed = _parse_attest_billing_args(rest)
+        if parsed is None:
+            return _usage(stderr)
+        from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
+        from oc_claude.t2c_profiles import ClaudeProfileError
+
+        if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
+            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+        label, ttl_days = parsed
+        manager.attest_billing(
+            label,
+            ttl_days=ttl_days,
+            stream=stdout,
+            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+        )
         return 0
     if subcommand == "recover-hold" and len(rest) == 1:
         return manager.recover_hold(rest[0], stream=stdout)

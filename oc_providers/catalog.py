@@ -7,6 +7,7 @@ from enum import Enum
 import hmac
 import inspect
 import re
+import time
 from typing import Protocol
 
 from .config import (
@@ -603,6 +604,37 @@ def _report_admitted_models(
         )
 
 
+def _write_claude_policy_disclosure(terminal: LaunchTerminal, item: InstancePreflight) -> None:
+    cap_5h = item.spec.rolling_5h_tokens or CLAUDE_ROLLING_5H_DEFAULT
+    cap_7d = item.spec.rolling_7d_tokens or CLAUDE_ROLLING_7D_DEFAULT
+    att = getattr(item.handle, "billing_attestation", None)
+    att_suffix = (
+        f", extra_usage={att.mode} (expires {att.expiry_iso_date()})"
+        if att is not None
+        else ""
+    )
+    terminal.write(
+        f"Claude policy for {item.spec.qualified_name}: tools={item.spec.tools}, "
+        f"rolling caps {cap_5h:,} tokens/5h, {cap_7d:,} tokens/7d{att_suffix}."
+    )
+    if att is not None:
+        if att.extra_usage_enabled:
+            terminal.write(
+                f"WARNING: Paid Extra Usage overage is enabled for {item.spec.qualified_name} "
+                f"(operator-approved until {att.expiry_iso_date()}); usage beyond your subscription "
+                "may incur pay-as-you-go charges."
+            )
+        elif att.needs_renewal_reminder(int(time.time())):
+            terminal.write(
+                f"Notice: Claude billing attestation for {item.spec.qualified_name} expires in fewer than 3 days "
+                f"({att.expiry_iso_date()}); renew with `oc-sandbox claude attest-billing {item.spec.label}`."
+            )
+    terminal.write(
+        f"Claude usage notice for {item.spec.qualified_name}: one OpenCode prompt can use additional Claude "
+        "side-calls (title, summary, or compaction) and oc-sandbox cannot read Anthropic's Extra Usage toggle directly."
+    )
+
+
 def _write_launch_limits_disclosure(
     terminal: LaunchTerminal,
     launch_defaults: LaunchDefaults,
@@ -628,12 +660,7 @@ def _write_launch_limits_disclosure(
                 f"up to {eff_req} req, {eff_conc} concurrent, {eff_tok:,} tokens."
             )
         if item.spec.kind == "claude":
-            cap_5h = item.spec.rolling_5h_tokens or CLAUDE_ROLLING_5H_DEFAULT
-            cap_7d = item.spec.rolling_7d_tokens or CLAUDE_ROLLING_7D_DEFAULT
-            terminal.write(
-                f"Claude policy for {item.spec.qualified_name}: tools={item.spec.tools}, "
-                f"rolling caps {cap_5h:,} tokens/5h, {cap_7d:,} tokens/7d."
-            )
+            _write_claude_policy_disclosure(terminal, item)
 
 
 def plan_interactive_launch(

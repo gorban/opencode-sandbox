@@ -1969,7 +1969,8 @@ class RemoteSessionTests(unittest.TestCase):
         os.chmod(work_dir, 0o700)
         cfg_root = work_dir / "cfg"
         sbox_root = work_dir / "sbox"
-        state_parent = work_dir / "state"
+        state_parent = Path(tempfile.mkdtemp(prefix="oc-cs-"))
+        self._stack.callback(shutil.rmtree, str(state_parent), True)
         state_root = state_parent / "claude"
         home_dir = work_dir / "home"
         inst_root = work_dir / f"inst-{secrets.token_hex(6)}"
@@ -1988,7 +1989,19 @@ class RemoteSessionTests(unittest.TestCase):
             cd = work_dir / f"ccfg-{lbl}"
             cd.mkdir(mode=0o700, exist_ok=True)
             os.chmod(cd, 0o700)
+            pdir = state_root / "profiles" / lbl
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(state_root / "profiles", 0o700)
+            os.chmod(pdir, 0o700)
             ak = derive_keyed_account_key("claude", skey, f"acct-{lbl}".encode("ascii"))
+            from oc_claude import t2c_profiles as _t2c_prof
+            _t2c_prof.write_billing_attestation(
+                pdir,
+                _t2c_prof.prompt_billing_attestation(
+                    label=lbl, account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox_root,
+            )
             snaps[lbl] = t2c_session_adapter.ClaudeProfileSnapshot(
                 label=lbl,
                 account_hold_key=ak,
@@ -2126,6 +2139,35 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(rc_held, 1)
         self.assertEqual(dns_hits[0], 0)
         self.assertIn("oc-sandbox claude recover-hold work", errs_held[0])
+
+        # 2b. Missing billing attestation refuses `--remote --provider claude/work` OFFLINE (0 DNS/SSH)
+        ad_nobill, _, _ = self._make_real_claude_adapter(work_dir=self.root / "remote-nobill")
+        (ad_nobill._state_root / "profiles" / "work" / "billing-attestation.json").unlink()
+        errs_nobill: list[str] = []
+        rc_nobill = run_remote_session(
+            RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
+            script_dir=self.root,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            sandbox_root=self.sb_dir,
+            home=self.home,
+            err_write=errs_nobill.append,
+            adapters={"claude": ad_nobill},
+            provider_config=ProviderConfig(
+                instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),),
+                launch=LaunchDefaults(mini=False),
+                provider_defaults={},
+            ),
+            terminal=_FakeTerminal(),
+            deps=sess_mod.RemoteSessionDeps(
+                ip_resolver=lambda _h: (dns_hits.__setitem__(0, dns_hits[0] + 1), "10.0.0.1")[1],
+                ssh_keygen_bin=str(self.fake_keygen),
+                ssh_add_bin=str(self.fake_ssh_add),
+            ),
+        )
+        self.assertEqual(rc_nobill, 1)
+        self.assertEqual(dns_hits[0], 0)
+        self.assertIn("oc-sandbox claude attest-billing work", errs_nobill[0])
 
         # 4. --provider openai with READY Claude emits NO disclosure & mounts zero Claude paths
         ad_ready, _, _ = self._make_real_claude_adapter(

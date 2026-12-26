@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import errno
 import fcntl
+import hmac
 import json
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ from oc_providers.ordinary_holds import (
 
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
-from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal
+from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal, _strict_parse_settings_json
 from .t2c_namespace import _REFRESH_LOCK
 from .t2c_pin import (
     ClaudeBinaryPin,
@@ -54,10 +56,28 @@ _STATE_READY = "ready"
 _STATE_DISCONNECTING = "disconnecting"
 _PROFILE_FILE = "profile.json"
 _ENROLLING_FILE = "enrolling.json"
+_BILLING_ATTESTATION_FILE = "billing-attestation.json"
 _HISTORY_FILE = "account-history.json"
 _REG_LOCK = ".registration.lock"
 _MAX_PROFILE_BYTES = 32 * 1024
+_MAX_BILLING_ATTESTATION_BYTES = 4 * 1024
 _MAX_HISTORY_BYTES = 256 * 1024
+BILLING_ATTESTATION_VERSION = 1
+BILLING_ATTESTED_OFF_DEFAULT_TTL_DAYS = 30
+BILLING_OVERAGE_DEFAULT_TTL_DAYS = 7
+BILLING_ATTESTATION_MAX_TTL_DAYS = 30
+BILLING_ATTESTATION_WARNING_WINDOW_SECONDS = 3 * 86_400
+BILLING_ATTESTATION_FUTURE_SKEW_SECONDS = 300
+BILLING_OVERAGE_ACCEPTANCE_PHRASE = "I ACCEPT EXTRA USAGE CHARGES"
+_BILLING_ATTESTATION_KEYS = frozenset({
+    "version",
+    "label",
+    "account_hold_key",
+    "extra_usage_enabled",
+    "allow_extra_usage_overage",
+    "attested_at_unix",
+    "expires_at_unix",
+})
 _MAX_TREE_DEPTH = 16
 _DAMAGED_HOLD_REASONS = frozenset({
     "ordinary_hold_corrupt",
@@ -102,6 +122,46 @@ class AuthStatusResult:
     canonical_account_id: str | None = None
     auth_method: str = "oauth"
     models: tuple[str, ...] = APPROVED_CLAUDE_MODELS
+
+
+@dataclass(frozen=True, slots=True)
+class BillingAttestation:
+    """Host-trusted, expiring, account-bound operator Extra Usage billing attestation."""
+
+    version: int
+    label: str
+    account_hold_key: str
+    extra_usage_enabled: bool
+    allow_extra_usage_overage: bool
+    attested_at_unix: int
+    expires_at_unix: int
+
+    @property
+    def mode(self) -> str:
+        return "operator-approved-overage" if self.extra_usage_enabled else "attested-off"
+
+    def expiry_iso_date(self) -> str:
+        return datetime.fromtimestamp(self.expires_at_unix, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    def needs_renewal_reminder(self, now_unix: int) -> bool:
+        remaining = self.expires_at_unix - now_unix
+        return not self.extra_usage_enabled and 0 < remaining < BILLING_ATTESTATION_WARNING_WINDOW_SECONDS
+
+
+def format_billing_refusal_message(label: str, code: str) -> str:
+    """Return a redacted user-facing refusal sentence for a billing attestation check failure."""
+    cmd = f"`oc-sandbox claude attest-billing {label}`"
+    messages = {
+        "billing_attestation_missing": f"Claude billing attestation is missing for '{label}'; run {cmd}.",
+        "billing_attestation_expired": f"Claude billing attestation expired for '{label}'; renew with {cmd}.",
+        "billing_extra_usage_unapproved": (
+            f"Claude paid Extra Usage is not approved for '{label}'; disable Extra Usage or run {cmd}."
+        ),
+        "billing_attestation_future_skew": (
+            f"Claude billing attestation timestamp is in the future for '{label}'; check system clock and run {cmd}."
+        ),
+    }
+    return messages.get(code, f"Claude billing attestation is invalid ({code}) for '{label}'; run {cmd}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +304,335 @@ def _read_bounded_file(path: Path, *, max_bytes: int, uid: int) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def _open_trusted_profile_dir_fd(profile_dir: Path, *, sandbox_root: Path, uid: int) -> int:
+    _verify_trusted_ancestor_walk(profile_dir, sandbox_root=sandbox_root, uid=uid)
+    try:
+        dfd = os.open(profile_dir, _OPEN_DIR)
+    except OSError:
+        raise ClaudeProfileError("untrusted_profile_dir", "Claude profile directory is missing or untrusted.") from None
+    try:
+        info = os.fstat(dfd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (stat.S_IMODE(info.st_mode) & 0o077):
+            raise ClaudeProfileError("untrusted_profile_dir", "Claude profile directory failed ownership/mode checks.")
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _read_bounded_at_dir_fd(dfd: int, filename: str, *, max_bytes: int, uid: int) -> bytes:
+    try:
+        fd = os.open(filename, _OPEN_RO, dir_fd=dfd)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise ClaudeProfileError("untrusted_file", f"Refusing untrusted file '{filename}'.") from None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or (stat.S_IMODE(info.st_mode) & 0o077)
+            or info.st_size > max_bytes
+        ):
+            raise ClaudeProfileError("untrusted_file", f"Refusing untrusted file '{filename}'.")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ClaudeProfileError("file_too_large", f"File '{filename}' exceeds size cap.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_json_at_dir_fd(dfd: int, filename: str, payload: Mapping[str, object]) -> None:
+    raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dfd,
+    )
+    try:
+        try:
+            view = memoryview(raw)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dfd)
+        raise
+    os.fsync(dfd)
+
+
+def _billing_refusal(code: str) -> T2cRefusal:
+    return T2cRefusal(code, direction="host", message_type="billing", refusal_class="upstream")
+
+
+def _check_billing_window(
+    *,
+    extra_enabled: bool,
+    allow_overage: bool,
+    attested_at: int,
+    expires_at: int,
+    now_unix: int,
+) -> None:
+    if not extra_enabled and allow_overage:
+        raise _billing_refusal("billing_attestation_invalid")
+    if extra_enabled and not allow_overage:
+        raise _billing_refusal("billing_extra_usage_unapproved")
+    if attested_at > now_unix + BILLING_ATTESTATION_FUTURE_SKEW_SECONDS:
+        raise _billing_refusal("billing_attestation_future_skew")
+    max_exp = attested_at + BILLING_ATTESTATION_MAX_TTL_DAYS * 86_400
+    if expires_at <= attested_at or expires_at > max_exp:
+        raise _billing_refusal("billing_attestation_invalid")
+    if now_unix >= expires_at:
+        raise _billing_refusal("billing_attestation_expired")
+
+
+def _validate_billing_attestation_obj(
+    obj: object, *, label: str, account_hold_key: str, now_unix: int,
+) -> BillingAttestation:
+    if not isinstance(obj, dict) or set(obj.keys()) != _BILLING_ATTESTATION_KEYS:
+        raise _billing_refusal("billing_attestation_invalid")
+    ver = obj["version"]
+    rec_label = obj["label"]
+    rec_key = obj["account_hold_key"]
+    extra_enabled = obj["extra_usage_enabled"]
+    allow_overage = obj["allow_extra_usage_overage"]
+    attested_at = obj["attested_at_unix"]
+    expires_at = obj["expires_at_unix"]
+    if (
+        type(ver) is not int or ver != BILLING_ATTESTATION_VERSION
+        or type(rec_label) is not str or rec_label != label or not is_valid_instance_label(rec_label)
+        or type(rec_key) is not str or _HEX64_RE.fullmatch(rec_key) is None
+        or not hmac.compare_digest(rec_key, account_hold_key)
+        or type(extra_enabled) is not bool
+        or type(allow_overage) is not bool
+        or type(attested_at) is not int
+        or type(expires_at) is not int
+    ):
+        raise _billing_refusal("billing_attestation_invalid")
+    _check_billing_window(
+        extra_enabled=extra_enabled,
+        allow_overage=allow_overage,
+        attested_at=attested_at,
+        expires_at=expires_at,
+        now_unix=now_unix,
+    )
+    return BillingAttestation(
+        version=ver,
+        label=rec_label,
+        account_hold_key=rec_key,
+        extra_usage_enabled=extra_enabled,
+        allow_extra_usage_overage=allow_overage,
+        attested_at_unix=attested_at,
+        expires_at_unix=expires_at,
+    )
+
+
+def verify_billing_attestation(
+    profile_dir: Path,
+    *,
+    label: str,
+    account_hold_key: str,
+    sandbox_root: Path,
+    now_unix: int | None = None,
+    uid: int | None = None,
+) -> BillingAttestation:
+    """Verify host-trusted, account-bound, non-expired billing-attestation.json via dir_fd O_NOFOLLOW."""
+    eff_uid = os.getuid() if uid is None else uid
+    now = int(time.time()) if now_unix is None else now_unix
+    if type(now) is not int:
+        raise _billing_refusal("billing_attestation_invalid")
+    try:
+        dfd = _open_trusted_profile_dir_fd(profile_dir, sandbox_root=sandbox_root, uid=eff_uid)
+    except ClaudeProfileError:
+        raise _billing_refusal("billing_attestation_untrusted") from None
+    try:
+        try:
+            raw = _read_bounded_at_dir_fd(
+                dfd, _BILLING_ATTESTATION_FILE, max_bytes=_MAX_BILLING_ATTESTATION_BYTES, uid=eff_uid,
+            )
+        except FileNotFoundError:
+            raise _billing_refusal("billing_attestation_missing") from None
+        except ClaudeProfileError:
+            raise _billing_refusal("billing_attestation_untrusted") from None
+    finally:
+        os.close(dfd)
+    try:
+        obj = _strict_parse_settings_json(raw.decode("utf-8", errors="strict"))
+    except ValueError:
+        raise _billing_refusal("billing_attestation_invalid") from None
+    return _validate_billing_attestation_obj(obj, label=label, account_hold_key=account_hold_key, now_unix=now)
+
+
+def _validate_billing_ttl_days(ttl_days: object) -> int:
+    if isinstance(ttl_days, bool) or not isinstance(ttl_days, int) or not 1 <= ttl_days <= BILLING_ATTESTATION_MAX_TTL_DAYS:
+        raise ClaudeProfileError(
+            "invalid_ttl_days",
+            f"Billing attestation --ttl-days must be an integer between 1 and {BILLING_ATTESTATION_MAX_TTL_DAYS}.",
+        )
+    return ttl_days
+
+
+def _resolve_billing_ttl_days(ttl_days: int | None, *, extra_usage_enabled: bool) -> int:
+    if ttl_days is not None:
+        return _validate_billing_ttl_days(ttl_days)
+    if extra_usage_enabled:
+        return BILLING_OVERAGE_DEFAULT_TTL_DAYS
+    return BILLING_ATTESTED_OFF_DEFAULT_TTL_DAYS
+
+
+def _validate_billing_attestation_for_write(attestation: BillingAttestation) -> None:
+    if (
+        not isinstance(attestation, BillingAttestation)
+        or type(attestation.version) is not int
+        or attestation.version != BILLING_ATTESTATION_VERSION
+        or not is_valid_instance_label(attestation.label)
+        or type(attestation.account_hold_key) is not str
+        or _HEX64_RE.fullmatch(attestation.account_hold_key) is None
+        or type(attestation.extra_usage_enabled) is not bool
+        or type(attestation.allow_extra_usage_overage) is not bool
+        or type(attestation.attested_at_unix) is not int
+        or type(attestation.expires_at_unix) is not int
+    ):
+        raise ClaudeProfileError("invalid_billing_record", "Invalid Claude billing attestation record.")
+    if attestation.extra_usage_enabled != attestation.allow_extra_usage_overage:
+        raise ClaudeProfileError(
+            "billing_extra_usage_unapproved",
+            "Paid Extra Usage requires explicit acceptance; nothing was written.",
+        )
+    max_exp = attestation.attested_at_unix + BILLING_ATTESTATION_MAX_TTL_DAYS * 86_400
+    if attestation.expires_at_unix <= attestation.attested_at_unix or attestation.expires_at_unix > max_exp:
+        raise ClaudeProfileError("invalid_billing_record", "Billing attestation TTL is out of allowed bounds.")
+
+
+def _make_billing_attestation(
+    *,
+    label: str,
+    account_hold_key: str,
+    extra_usage_enabled: bool,
+    allow_extra_usage_overage: bool,
+    ttl_days: int | None = None,
+    now_unix: int | None = None,
+) -> BillingAttestation:
+    if not is_valid_instance_label(label) or type(account_hold_key) is not str or _HEX64_RE.fullmatch(account_hold_key) is None:
+        raise ClaudeProfileError("invalid_billing_record", "Invalid Claude label or account key.")
+    eff_ttl = _resolve_billing_ttl_days(ttl_days, extra_usage_enabled=extra_usage_enabled)
+    attested_at = int(time.time()) if now_unix is None else now_unix
+    att = BillingAttestation(
+        version=BILLING_ATTESTATION_VERSION,
+        label=label,
+        account_hold_key=account_hold_key,
+        extra_usage_enabled=extra_usage_enabled,
+        allow_extra_usage_overage=allow_extra_usage_overage,
+        attested_at_unix=attested_at,
+        expires_at_unix=attested_at + eff_ttl * 86_400,
+    )
+    _validate_billing_attestation_for_write(att)
+    return att
+
+
+def _default_billing_tty_prompt_fn(prompt: str) -> str:
+    """Read one line from foreground controlling /dev/tty with TCIFLUSH."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        raise ClaudeProfileError("no_controlling_tty", "Claude billing attestation requires a foreground controlling terminal.") from None
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            raise ClaudeProfileError("not_foreground_tty", "Claude billing attestation requires a foreground terminal.")
+        return _read_tty_line(fd, prompt, max_bytes=64)
+    finally:
+        os.close(fd)
+
+
+def prompt_billing_attestation(
+    *,
+    label: str,
+    account_hold_key: str,
+    prompt_fn: Callable[[str], str] | None = None,
+    ttl_days: int | None = None,
+    now_unix: int | None = None,
+) -> BillingAttestation:
+    """Prompt the operator on /dev/tty (or injected prompt_fn) and return BillingAttestation without disk writes."""
+    if not is_valid_instance_label(label) or type(account_hold_key) is not str or _HEX64_RE.fullmatch(account_hold_key) is None:
+        raise ClaudeProfileError("invalid_billing_record", "Invalid Claude label or account key.")
+    if ttl_days is not None:
+        _validate_billing_ttl_days(ttl_days)
+    asker = _default_billing_tty_prompt_fn if prompt_fn is None else prompt_fn
+    intro = (
+        "oc-sandbox cannot query Anthropic's Extra Usage billing toggle directly.\n"
+        f"Is Extra Usage (paid billing beyond your subscription) turned OFF in your Anthropic account settings "
+        f"(claude.ai/settings/usage) for '{label}'? [y/N]: "
+    )
+    ans = asker(intro).strip().lower()
+    if ans in ("y", "yes"):
+        return _make_billing_attestation(
+            label=label,
+            account_hold_key=account_hold_key,
+            extra_usage_enabled=False,
+            allow_extra_usage_overage=False,
+            ttl_days=ttl_days,
+            now_unix=now_unix,
+        )
+    if ans in ("n", "no"):
+        warn = (
+            "WARNING: With Extra Usage enabled, usage beyond your subscription may incur pay-as-you-go charges.\n"
+            f"Type exactly '{BILLING_OVERAGE_ACCEPTANCE_PHRASE}' to accept paid overage for '{label}': "
+        )
+        if asker(warn).strip() == BILLING_OVERAGE_ACCEPTANCE_PHRASE:
+            return _make_billing_attestation(
+                label=label,
+                account_hold_key=account_hold_key,
+                extra_usage_enabled=True,
+                allow_extra_usage_overage=True,
+                ttl_days=ttl_days,
+                now_unix=now_unix,
+            )
+    raise ClaudeProfileError("billing_attestation_declined", "Billing attestation declined; nothing was written.")
+
+
+def write_billing_attestation(
+    label_dir: Path,
+    attestation: BillingAttestation,
+    *,
+    sandbox_root: Path,
+    uid: int | None = None,
+) -> Path:
+    """Atomically write 0600 billing-attestation.json under a trusted dir_fd outside sandbox_root."""
+    _validate_billing_attestation_for_write(attestation)
+    eff_uid = os.getuid() if uid is None else uid
+    payload: dict[str, object] = {
+        "version": attestation.version,
+        "label": attestation.label,
+        "account_hold_key": attestation.account_hold_key,
+        "extra_usage_enabled": attestation.extra_usage_enabled,
+        "allow_extra_usage_overage": attestation.allow_extra_usage_overage,
+        "attested_at_unix": attestation.attested_at_unix,
+        "expires_at_unix": attestation.expires_at_unix,
+    }
+    dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=sandbox_root, uid=eff_uid)
+    try:
+        _atomic_write_json_at_dir_fd(dfd, _BILLING_ATTESTATION_FILE, payload)
+    finally:
+        os.close(dfd)
+    return label_dir / _BILLING_ATTESTATION_FILE
 
 
 @contextmanager
@@ -662,6 +1051,18 @@ def _default_attended_prompt(prompt: str) -> bool:
         os.close(fd)
 
 
+def _read_tty_line(fd: int, prompt: str, *, max_bytes: int = 64) -> str:
+    termios.tcflush(fd, termios.TCIFLUSH)
+    os.write(fd, prompt.encode("ascii"))
+    buf = bytearray()
+    while len(buf) < max_bytes:
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"\n", b"\r"):
+            break
+        buf.extend(ch)
+    return bytes(buf).decode("ascii", errors="ignore").strip()
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _ConnectStorageContext:
     """Verified profile/state directories, hold store, and scope keys for one connect attempt."""
@@ -687,6 +1088,7 @@ class _ConnectStagingTarget:
     existing: LoadedProfileRecord | None
     history: dict[str, dict[str, str]]
     history_written_flag: list[bool]
+    billing_written_flag: list[bool]
 
 
 class ClaudeProfileManager:
@@ -800,8 +1202,33 @@ class ClaudeProfileManager:
             os.close(ldfd)
 
     @staticmethod
+    def _rollback_billing_at_dir_fd(
+        ldfd: int,
+        *,
+        had_existing: bool,
+        billing_written: bool,
+        prior_billing_obj: Mapping[str, object] | None,
+    ) -> None:
+        if not had_existing:
+            with suppress(FileNotFoundError):
+                os.unlink(_BILLING_ATTESTATION_FILE, dir_fd=ldfd)
+            return
+        if not billing_written:
+            return
+        if prior_billing_obj is not None:
+            try:
+                _atomic_write_json_at_dir_fd(ldfd, _BILLING_ATTESTATION_FILE, prior_billing_obj)
+                return
+            except OSError:
+                pass
+        with suppress(FileNotFoundError):
+            os.unlink(_BILLING_ATTESTATION_FILE, dir_fd=ldfd)
+
+    @staticmethod
     def _rollback_failed_enrollment(
         label_dir: Path, cfg_name: str, bin_name: str, *, had_existing: bool,
+        billing_written: bool = False,
+        prior_billing_obj: Mapping[str, object] | None = None,
     ) -> None:
         ldfd = os.open(label_dir, _OPEN_DIR)
         try:
@@ -809,6 +1236,12 @@ class ClaudeProfileManager:
             _unlink_tree_fd_relative(ldfd, bin_name)
             with suppress(FileNotFoundError):
                 os.unlink(_ENROLLING_FILE, dir_fd=ldfd)
+            ClaudeProfileManager._rollback_billing_at_dir_fd(
+                ldfd,
+                had_existing=had_existing,
+                billing_written=billing_written,
+                prior_billing_obj=prior_billing_obj,
+            )
             if not had_existing:
                 with suppress(FileNotFoundError):
                     os.unlink(_PROFILE_FILE, dir_fd=ldfd)
@@ -863,11 +1296,20 @@ class ClaudeProfileManager:
         had_existing: bool,
         history_written: bool,
         orig_history: Mapping[str, Mapping[str, str]],
+        billing_written: bool = False,
+        prior_billing_obj: Mapping[str, object] | None = None,
     ) -> None:
         if history_written:
             with suppress(OSError):
                 _save_history(state_dir, orig_history)
-        self._rollback_failed_enrollment(label_dir, cfg_name, bin_name, had_existing=had_existing)
+        self._rollback_failed_enrollment(
+            label_dir,
+            cfg_name,
+            bin_name,
+            had_existing=had_existing,
+            billing_written=billing_written,
+            prior_billing_obj=prior_billing_obj,
+        )
 
     def _stage_and_commit_connect(
         self,
@@ -875,6 +1317,8 @@ class ClaudeProfileManager:
         storage: _ConnectStorageContext,
         target: _ConnectStagingTarget,
         auth_runner: Callable[[Path, Path], AuthStatusResult],
+        billing_prompt_fn: Callable[[str], str] | None = None,
+        billing_ttl_days: int | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         cfg_dir = target.label_dir / target.cfg_name
         bin_dir = target.label_dir / target.bin_name
@@ -904,6 +1348,12 @@ class ClaudeProfileManager:
             label=target.label, auth_res=auth_res, scope_key=storage.scope_key,
             shared_key=storage.shared_key, existing=target.existing, prev_hist=prev_hist,
         )
+        attestation = prompt_billing_attestation(
+            label=target.label,
+            account_hold_key=account_key,
+            prompt_fn=billing_prompt_fn,
+            ttl_days=billing_ttl_days,
+        )
         all_records = _scan_profile_records(storage.profiles_dir, uid=storage.uid)
         self._carry_over_prior_keys(
             hold_store=storage.hold_store, rolling_dir=storage.rolling_dir,
@@ -913,6 +1363,13 @@ class ClaudeProfileManager:
         target.history[target.label] = {"account_hold_key": account_key, "identity_mode": identity_mode}
         _save_history(storage.state_dir, target.history)
         target.history_written_flag[0] = True
+        write_billing_attestation(
+            target.label_dir,
+            attestation,
+            sandbox_root=self._sandbox_root,
+            uid=storage.uid,
+        )
+        target.billing_written_flag[0] = True
         _atomic_write_json(target.label_dir, _PROFILE_FILE, {
             "state": _STATE_READY,
             "account_hold_key": account_key,
@@ -944,6 +1401,20 @@ class ClaudeProfileManager:
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
 
+    def _snapshot_existing_billing(self, label_dir: Path, *, uid: int) -> dict[str, object] | None:
+        try:
+            dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
+            try:
+                raw = _read_bounded_at_dir_fd(
+                    dfd, _BILLING_ATTESTATION_FILE, max_bytes=_MAX_BILLING_ATTESTATION_BYTES, uid=uid,
+                )
+            finally:
+                os.close(dfd)
+            parsed = _strict_parse_settings_json(raw.decode("utf-8", errors="strict"))
+        except (OSError, ClaudeProfileError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
     def connect(
         self,
         label: str,
@@ -952,11 +1423,15 @@ class ClaudeProfileManager:
         auth_runner: Callable[[Path, Path], AuthStatusResult],
         stream=None,
         allow_closed_live_route_for_testing: bool = False,
+        billing_prompt_fn: Callable[[str], str] | None = None,
+        billing_ttl_days: int | None = None,
     ) -> LoadedProfileRecord:
         """Enroll or re-verify a Claude label using a 3-state journal and immutable bin copy."""
         self._check_connect_preconditions(
             label, allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )
+        if billing_ttl_days is not None:
+            _validate_billing_ttl_days(billing_ttl_days)
         uid = os.getuid()
         state_dir = _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
@@ -970,6 +1445,7 @@ class ClaudeProfileManager:
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
             label_dir, existing = self._prepare_label_dir_for_connect(profiles_dir, label, uid=uid)
+            prior_billing = self._snapshot_existing_billing(label_dir, uid=uid) if existing is not None else None
             if existing is not None:
                 self._sweep_orphan_entries(
                     label_dir,
@@ -980,6 +1456,7 @@ class ClaudeProfileManager:
             bin_name = f"bin-{secrets.token_hex(8)}"
             (label_dir / cfg_name).mkdir(mode=0o700)
             history_written = [False]
+            billing_written = [False]
             try:
                 self._stage_and_commit_connect(
                     storage=_ConnectStorageContext(
@@ -990,8 +1467,11 @@ class ClaudeProfileManager:
                     target=_ConnectStagingTarget(
                         label=label, label_dir=label_dir, cfg_name=cfg_name, bin_name=bin_name,
                         existing=existing, history=history, history_written_flag=history_written,
+                        billing_written_flag=billing_written,
                     ),
                     auth_runner=auth_runner,
+                    billing_prompt_fn=billing_prompt_fn,
+                    billing_ttl_days=billing_ttl_days,
                 )
             except OSError as exc:
                 if self._is_profile_committed(label_dir, label, cfg_name, uid=uid):
@@ -1000,6 +1480,7 @@ class ClaudeProfileManager:
                     self._rollback_uncommitted(
                         label_dir=label_dir, state_dir=state_dir, cfg_name=cfg_name, bin_name=bin_name,
                         had_existing=existing is not None, history_written=history_written[0], orig_history=orig_history,
+                        billing_written=billing_written[0], prior_billing_obj=prior_billing,
                     )
                     raise
             except BaseException:
@@ -1007,6 +1488,7 @@ class ClaudeProfileManager:
                     self._rollback_uncommitted(
                         label_dir=label_dir, state_dir=state_dir, cfg_name=cfg_name, bin_name=bin_name,
                         had_existing=existing is not None, history_written=history_written[0], orig_history=orig_history,
+                        billing_written=billing_written[0], prior_billing_obj=prior_billing,
                     )
                 raise
             self._sweep_post_commit(label_dir, label, cfg_name, bin_name, out)
@@ -1014,6 +1496,52 @@ class ClaudeProfileManager:
         committed = _parse_profile_record(label, label_dir, uid=uid)
         out.write(f"Claude profile '{label}' connected (identity={committed.identity_mode}, models={','.join(committed.models)}).\n")
         return committed
+
+    def attest_billing(
+        self,
+        label: str,
+        *,
+        ttl_days: int | None = None,
+        prompt_fn: Callable[[str], str] | None = None,
+        stream=None,
+        allow_closed_live_route_for_testing: bool = False,
+        now_unix: int | None = None,
+    ) -> BillingAttestation:
+        """Record or renew the host-trusted Extra Usage billing attestation for a ready Claude label."""
+        allow = self._allow_closed_live_route_for_testing or allow_closed_live_route_for_testing is True
+        if not is_live_route_open(allow_closed_live_route_for_testing=allow):
+            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+        if not is_valid_instance_label(label):
+            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+        if ttl_days is not None:
+            _validate_billing_ttl_days(ttl_days)
+        uid = os.getuid()
+        _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
+        profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
+        out = sys.stdout if stream is None else stream
+        with _registration_lock(profiles_dir, uid=uid):
+            label_dir = profiles_dir / label
+            dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
+            os.close(dfd)
+            rec = _parse_profile_record(label, label_dir, uid=uid)
+            if rec.state != _STATE_READY:
+                raise ClaudeProfileError(
+                    "profile_not_ready",
+                    f"Claude profile '{label}' is not ready ({rec.state}: {rec.damaged_reason or 'incomplete'}).",
+                )
+            att = prompt_billing_attestation(
+                label=label,
+                account_hold_key=rec.account_hold_key,
+                prompt_fn=prompt_fn,
+                ttl_days=ttl_days,
+                now_unix=now_unix,
+            )
+            write_billing_attestation(label_dir, att, sandbox_root=self._sandbox_root, uid=uid)
+        out.write(
+            f"Claude billing attestation recorded for '{label}' "
+            f"(mode={att.mode}, expires={att.expiry_iso_date()}).\n"
+        )
+        return att
 
     @staticmethod
     def _format_hold_suffix(hold_store: OrdinaryHoldStore | None, account_key: str) -> tuple[str, bool]:

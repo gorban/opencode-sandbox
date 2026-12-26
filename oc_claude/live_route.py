@@ -31,8 +31,10 @@ class ClaudeLiveRouteClosedError(RuntimeError):
 
 
 def is_live_route_open(*, allow_closed_live_route_for_testing: bool = False) -> bool:
-    """Return True only when LIVE_ROUTE_OPEN is True or an offline test explicitly opts in."""
-    return bool(LIVE_ROUTE_OPEN) or (allow_closed_live_route_for_testing is True)
+    """Return True only when LIVE_ROUTE_OPEN is True with zero remaining open gaps, or in offline tests."""
+    if allow_closed_live_route_for_testing is True:
+        return True
+    return LIVE_ROUTE_OPEN is True and not REQUIRED_CLOSED_GAPS_BEFORE_OPEN
 
 
 def require_live_route_open(*, allow_closed_live_route_for_testing: bool = False) -> None:

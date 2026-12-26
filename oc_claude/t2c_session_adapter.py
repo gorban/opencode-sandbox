@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 import json
 import os
@@ -60,7 +60,14 @@ from .t2c_egress import (
 )
 from .t2c_egress_bridge import start_bridged_unit_process
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
-from .t2c_profiles import ClaudeProfileError, ClaudeProfileManager, _STATE_READY
+from .t2c_profiles import (
+    BillingAttestation,
+    ClaudeProfileError,
+    ClaudeProfileManager,
+    _STATE_READY,
+    format_billing_refusal_message,
+    verify_billing_attestation,
+)
 from .t2c_launch import (
     DEFAULT_RESERVED_OUTPUT_TOKENS,
     PINNED_SDK_VERSION,
@@ -166,6 +173,7 @@ class ClaudeProfileSnapshot:
     models: tuple[str, ...]
     config_dir: Path
     generation: str = "gen1"
+    billing_attestation: BillingAttestation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +527,10 @@ class ClaudeBrokerOptions:
     host_home: Path | None = None
     handshake_timeout_s: float = HANDSHAKE_TIMEOUT_S
     close_join_timeout_s: float = 15.0
+    profile_dir: Path | None = None
+    sandbox_root: Path | None = None
+    wall_clock: Callable[[], float] | None = None
+    monotonic_clock: Callable[[], float] | None = None
 
 
 class ClaudeT2cBroker:
@@ -571,6 +583,10 @@ class ClaudeT2cBroker:
         self._host_home = Path(opts.host_home) if opts.host_home is not None else _account_home()
         self._handshake_timeout_s = opts.handshake_timeout_s
         self._close_join_timeout_s = opts.close_join_timeout_s
+        self._profile_dir = Path(opts.profile_dir) if opts.profile_dir is not None else self._snapshot.config_dir.parent
+        self._sandbox_root = Path(opts.sandbox_root) if opts.sandbox_root is not None else (self._host_home / "opencode-sandbox")
+        self._wall_clock = opts.wall_clock if opts.wall_clock is not None else time.time
+        self._monotonic_clock = opts.monotonic_clock if opts.monotonic_clock is not None else time.monotonic
 
         self._launch_id = secrets.token_hex(16)
         self._strikes = JobStrikeTracker()
@@ -727,6 +743,30 @@ class ClaudeT2cBroker:
             with suppress(OSError):
                 conn.close()
 
+    def _check_billing_attestation(self, *, deadline_monotonic: float | None = None) -> tuple[BillingAttestation, float]:
+        now_mono = self._monotonic_clock()
+        if deadline_monotonic is not None and now_mono >= deadline_monotonic:
+            raise T2cRefusal(
+                "billing_attestation_expired",
+                direction="host",
+                message_type="billing",
+                refusal_class="upstream",
+            )
+        now_wall = int(self._wall_clock())
+        att = verify_billing_attestation(
+            self._profile_dir,
+            label=self._snapshot.label,
+            account_hold_key=self._snapshot.account_hold_key,
+            sandbox_root=self._sandbox_root,
+            now_unix=now_wall,
+        )
+        eff_deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else now_mono + max(0.0, float(att.expires_at_unix - now_wall))
+        )
+        return att, eff_deadline
+
     def _pre_spawn_refusal(self) -> tuple[str, str] | None:
         if self._strikes.route_retired:
             return (
@@ -741,6 +781,10 @@ class ClaudeT2cBroker:
         insp = self._hold_store.inspect_account(self._snapshot.account_hold_key)
         if insp.held:
             return (insp.reason, format_hold_message(self._snapshot.label, insp.reason))
+        try:
+            self._check_billing_attestation()
+        except T2cRefusal as ref:
+            return (ref.code, format_billing_refusal_message(self._snapshot.label, ref.code))
         return None
 
     def _latch_credential_leak_hold(self, model: str) -> None:
@@ -845,6 +889,67 @@ class ClaudeT2cBroker:
             host_home=str(self._host_home),
         )
 
+    def _build_turn_callbacks(
+        self,
+        *,
+        accountant: ClaudeCallAccountant | None,
+        billing_deadline_mono: float,
+        holder_ref: list[ClaudeT2cHolder],
+        initial_real: str,
+        max_output_tokens: int | None,
+    ) -> tuple[Callable[[str], None], Callable[[str], None], Callable[[Mapping[str, object], bool], None] | None, Callable[[T2cRefusal], None]]:
+        def _active_model() -> str:
+            return holder_ref[0].active_real_model if holder_ref else initial_real
+
+        def _claim_turn(_kind: str) -> None:
+            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+            if accountant is None:
+                return
+            model = _active_model()
+            c_win, m_out = claude_model_limits(model)
+            with self._acct_lock:
+                accountant.reset_dispatch_count()
+                accountant.claim_next_call(
+                    model=model,
+                    context_window=c_win,
+                    requested_max_output=max_output_tokens,
+                    model_max_output=m_out,
+                    is_mid_dispatch=False,
+                )
+
+        def _recheck_mid(_kind: str) -> None:
+            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+            if accountant is None:
+                return
+            model = _active_model()
+            c_win, m_out = claude_model_limits(model)
+            step_usage = holder_ref[0].consume_step_usage() if holder_ref else None
+            with self._acct_lock:
+                accountant.settle_mid_step(usage_pair=step_usage)
+                accountant.claim_next_call(
+                    model=model,
+                    context_window=c_win,
+                    requested_max_output=max_output_tokens,
+                    model_max_output=m_out,
+                    is_mid_dispatch=True,
+                )
+
+        def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
+            assert accountant is not None
+            last_step = holder_ref[0].consume_step_usage() if holder_ref else None
+            with self._acct_lock:
+                accountant.settle_turn_result(
+                    usage_pair=extract_claude_usage_pair(frame),
+                    last_step_usage=last_step,
+                    upstream_completed=completed,
+                )
+
+        def _on_cred_leak(_ref: T2cRefusal) -> None:
+            with self._acct_lock:
+                self._latch_credential_leak_hold(_active_model())
+
+        return _claim_turn, _recheck_mid, (_settle_turn if accountant is not None else None), _on_cred_leak
+
     def _run_holder_session(
         self, conn: socket.socket, entrypoint: Path, launch, initial_opaque: str, initial_real: str,
     ) -> None:
@@ -867,53 +972,15 @@ class ClaudeT2cBroker:
         )
         assert_holder_env_no_proxy_or_override(holder_env)
         accountant = self._make_accountant()
+        _, billing_deadline_mono = self._check_billing_attestation()
         holder_ref: list[ClaudeT2cHolder] = []
-
-        def _active_model() -> str:
-            return holder_ref[0].active_real_model if holder_ref else initial_real
-
-        def _claim_turn(_kind: str) -> None:
-            assert accountant is not None
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
-            with self._acct_lock:
-                accountant.reset_dispatch_count()
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=launch.max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=False,
-                )
-
-        def _recheck_mid(_kind: str) -> None:
-            assert accountant is not None
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
-            step_usage = holder_ref[0].consume_step_usage() if holder_ref else None
-            with self._acct_lock:
-                accountant.settle_mid_step(usage_pair=step_usage)
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=launch.max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=True,
-                )
-
-        def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
-            assert accountant is not None
-            last_step = holder_ref[0].consume_step_usage() if holder_ref else None
-            with self._acct_lock:
-                accountant.settle_turn_result(
-                    usage_pair=extract_claude_usage_pair(frame),
-                    last_step_usage=last_step,
-                    upstream_completed=completed,
-                )
-
-        def _on_cred_leak(_ref: T2cRefusal) -> None:
-            with self._acct_lock:
-                self._latch_credential_leak_hold(_active_model())
+        claim_cb, recheck_cb, settle_cb, cred_leak_cb = self._build_turn_callbacks(
+            accountant=accountant,
+            billing_deadline_mono=billing_deadline_mono,
+            holder_ref=holder_ref,
+            initial_real=initial_real,
+            max_output_tokens=launch.max_output_tokens,
+        )
 
         cfg = HolderConfig(
             holder_session_id=holder_sid,
@@ -946,10 +1013,10 @@ class ClaudeT2cBroker:
         holder = ClaudeT2cHolder(
             cfg,
             strike_tracker=self._strikes,
-            on_turn_claim=_claim_turn if accountant is not None else None,
-            on_mid_dispatch_recheck=_recheck_mid if accountant is not None else None,
-            on_turn_settle=_settle_turn if accountant is not None else None,
-            on_credential_leak=_on_cred_leak,
+            on_turn_claim=claim_cb,
+            on_mid_dispatch_recheck=recheck_cb,
+            on_turn_settle=settle_cb,
+            on_credential_leak=cred_leak_cb,
             on_verdict_pending=_on_pending,
             on_turn_state=spawned.on_turn_state,
             consume_egress_refusal=spawned.consume_egress_refusal,
@@ -1199,6 +1266,38 @@ class ClaudeT2cSessionAdapter:
                 )
         return None
 
+    def _inspect_billing_attestation(
+        self, instance: ProviderInstanceSpec, snap: ClaudeProfileSnapshot,
+    ) -> tuple[BillingAttestation | None, InstancePreflight | None]:
+        _home, _cfg, sbox, state = self._resolved_roots()
+        profile_dir = state / "profiles" / instance.label
+        try:
+            att = verify_billing_attestation(
+                profile_dir,
+                label=instance.label,
+                account_hold_key=snap.account_hold_key,
+                sandbox_root=sbox,
+            )
+        except T2cRefusal as ref:
+            return None, InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=format_billing_refusal_message(instance.label, ref.code),
+            )
+        return att, None
+
+    @staticmethod
+    def _format_ready_route_policy(instance: ProviderInstanceSpec, att: BillingAttestation) -> str:
+        cap_5h = instance.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
+        cap_7d = instance.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
+        now_wall = int(time.time())
+        billing_note = f"extra_usage={att.mode}, expires={att.expiry_iso_date()}"
+        if att.needs_renewal_reminder(now_wall):
+            billing_note += "; renew soon (<3d left)"
+        elif att.extra_usage_enabled:
+            billing_note += "; PAID OVERAGE ENABLED"
+        return f"subscription T2c (tools={instance.tools}; 5h={cap_5h:,}, 7d={cap_7d:,}; {billing_note}; text-only)"
+
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
         if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
             return InstancePreflight(
@@ -1245,14 +1344,16 @@ class ClaudeT2cSessionAdapter:
         held = self._inspect_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
-        cap_5h = instance.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
-        cap_7d = instance.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
+        att, billing_refused = self._inspect_billing_attestation(instance, snap)
+        if billing_refused is not None:
+            return billing_refused
+        assert att is not None
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,
             models=snap.models,
-            route_policy=f"subscription T2c (tools={instance.tools}; 5h={cap_5h:,}, 7d={cap_7d:,}; text-only)",
-            handle=snap,
+            route_policy=self._format_ready_route_policy(instance, att),
+            handle=replace(snap, billing_attestation=att),
         )
 
     def provider_config_entry(
@@ -1353,6 +1454,8 @@ class ClaudeT2cSessionAdapter:
                 lease_active=job.lease.active,
                 work_root=slot_root,
                 host_home=_home,
+                profile_dir=state / "profiles" / snap.label,
+                sandbox_root=_sbox,
             ),
         )
         broker.start()

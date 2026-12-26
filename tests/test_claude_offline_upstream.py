@@ -1726,6 +1726,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertEqual(json.loads(env_i_probe.stdout), expected_bus_env)
 
             # Closed live route -> unqualified, zero probes!
+            from oc_claude import t2c_profiles as _t2c_prof
+            (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            _t2c_prof.write_billing_attestation(
+                state_root / "profiles" / "work",
+                _t2c_prof.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox_root,
+            )
             probed = [False]
             def _load():
                 probed[0] = True
@@ -3281,6 +3291,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=root / "claude-cfg",
             )
             (root / "claude-cfg").mkdir(mode=0o700)
+            from oc_claude import t2c_profiles as _t2c_prof_coord
+            (state_dir / "profiles" / "personal").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_dir / "profiles").chmod(0o700)
+            _t2c_prof_coord.write_billing_attestation(
+                state_dir / "profiles" / "personal",
+                _t2c_prof_coord.prompt_billing_attestation(
+                    label="personal", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
 
             def _runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
                 proc = subprocess.Popen(
@@ -3509,6 +3529,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
                 observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=cfg_d,
             )
+            from oc_claude import t2c_profiles as _t2c_prof_r5
+            _t2c_prof_r5.write_billing_attestation(
+                base,
+                _t2c_prof_r5.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
             rev_calls: list[int] = []
             brk = t2c_session_adapter.ClaudeT2cBroker(
                 snapshot=snap, socket_path=base / "r5.sock", relay_proof=b"p" * 32,
@@ -3641,6 +3669,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
                 allow_closed_live_route_for_testing=True,
+            )
+            from oc_claude import t2c_profiles as _t2c_prof_leak
+            (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            _t2c_prof_leak.write_billing_attestation(
+                state_root / "profiles" / "work",
+                _t2c_prof_leak.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox_root,
             )
             adapter.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=1)
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")

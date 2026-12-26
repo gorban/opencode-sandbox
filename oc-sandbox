@@ -289,19 +289,26 @@ fi
 if [[ ${1:-} == claude ]]; then
   case $#:${2:-} in
     2:status) ;;
-    3:disconnect|3:recover-hold)
+    3:disconnect|3:recover-hold|3:attest-billing)
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      ;;
+    5:attest-billing)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ ${4:-} == --ttl-days && ${5:-} =~ ^([1-9]|[12][0-9]|30)$ ]] ||
+        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
       ;;
     5:connect)
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
       [[ ${4:-} == --install-root && -n ${5:-} && ${5:-} == /* && "/${5}/" != *"/../"* && "/${5}/" != *"/./"* ]] ||
-        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}"
+        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
       ;;
-    *) die "usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}" ;;
+    *) die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}" ;;
   esac
   claude_pkg=$SCRIPT_DIR/oc_claude
   [[ -d $claude_pkg && ! -L $claude_pkg ]] || die "refusing an unsafe Claude package path"

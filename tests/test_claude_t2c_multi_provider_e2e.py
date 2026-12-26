@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_preflight, t2c_protocol, t2c_relay, t2c_session_adapter, t2c_shim
+from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_preflight, t2c_profiles, t2c_protocol, t2c_relay, t2c_session_adapter, t2c_shim
 from oc_providers.catalog import build_multi_provider_opencode_config, expected_provider_display_name, plan_interactive_launch
 from oc_providers.config import LaunchDefaults, ProviderConfig
 from oc_providers.contracts import (
@@ -382,6 +382,17 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             scope_key = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root).load_or_create_scope_key()
             ak_personal = derive_keyed_account_key("claude", scope_key, b"acct-personal")
             ak_work = derive_keyed_account_key("claude", scope_key, b"acct-work")
+            for lbl, ak_val in (("personal", ak_personal), ("work", ak_work)):
+                pdir = state_root / "profiles" / lbl
+                pdir.mkdir(parents=True, mode=0o700)
+                (state_root / "profiles").chmod(0o700)
+                t2c_profiles.write_billing_attestation(
+                    pdir,
+                    t2c_profiles.prompt_billing_attestation(
+                        label=lbl, account_hold_key=ak_val, prompt_fn=lambda _p: "y", ttl_days=30,
+                    ),
+                    sandbox_root=sbox_root,
+                )
 
             signed_in = {
                 "personal": t2c_session_adapter.ClaudeProfileSnapshot(
@@ -426,6 +437,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 [i.spec.scoped_id for i in plan.admitted],
                 ["openai--main", "google--main", "claude--personal", "claude--work"],
             )
+            self.assertTrue(any("extra_usage=attested-off" in line for line in term.lines))
+            self.assertTrue(any("side-calls" in line and "Extra Usage toggle directly" in line for line in term.lines))
 
             # Start real loopback t2c_relay + ClaudeT2cBroker for BOTH Claude instances
             budget_coord = LaunchBudgetCoordinator()
@@ -903,6 +916,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="oc-pkg1-real-") as td:
             base = Path(td)
+            base.chmod(0o700)
             sbox = base / "opencode-sandbox"
             (sbox / "proj" / "sub").mkdir(parents=True, mode=0o700)
             cfg_root = base / "cfg"
@@ -922,6 +936,17 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             holds_root.mkdir(mode=0o700)
             skey = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox).load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"pkg1-real")
+            pdir = state_root / "profiles" / "work"
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            pdir.chmod(0o700)
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
             snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=inst_dir,
                 binary_pin=pin, observed_claude_version="2.1.257",
@@ -1282,6 +1307,17 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             holds_root.mkdir(mode=0o700)
             skey = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox).load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"pkg1-adm")
+            pdir = state_root / "profiles" / "work"
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            pdir.chmod(0o700)
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
             snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=inst_dir,
                 binary_pin=pin, observed_claude_version="2.1.257",

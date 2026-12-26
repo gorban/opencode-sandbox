@@ -23,7 +23,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_namespace, t2c_pin, t2c_profiles, t2c_session_adapter
+from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_namespace, t2c_pin, t2c_profiles, t2c_protocol, t2c_session_adapter
+from oc_claude.t2c_launch import T2cRefusal
 from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
 from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, derive_keyed_account_key
@@ -67,7 +68,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
     def test_connect_copy_custody_shared_vs_canonical_and_gate2_check2_transitions(self):
         """3-state journal, bounded immutable bin copy, providers.toml untouched, different-account refusal,
         and Gate 2 Check #2 bidirectional shared_unverified <-> canonical_uuid hold & 5h/7d preservation."""
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-t2c-") as td,
+            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+        ):
             base = Path(td)
             base.chmod(0o700)
             home = base / "home"
@@ -209,7 +213,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
     def test_status_recover_hold_toctou_damaged_disconnect_and_adapter_fault_isolation(self):
         """Closed-route status/recover-hold/disconnect, TOCTOU digest check, refresh.lock & live-slot refusals,
         damaged profile disconnect, and per-label NEEDS_VERIFY fault isolation in ClaudeT2cSessionAdapter."""
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-t2c-") as td,
+            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+        ):
             base = Path(td)
             base.chmod(0o700)
             home = base / "home"
@@ -535,6 +542,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
                 observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=cfg_d,
             )
+            t2c_profiles.write_billing_attestation(
+                base,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
             revoked = [0]
             brk = t2c_session_adapter.ClaudeT2cBroker(
                 snapshot=snap, socket_path=base / "p3.sock", relay_proof=b"p" * 32,
@@ -547,6 +561,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
                         proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
                     ),
+                    sandbox_root=sbox,
                 ),
             )
             launch_obj = t2c_launch.validate_launch_inputs(
@@ -583,7 +598,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         from oc_claude.t2c_launch import T2cRefusal
         from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore
 
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-t2c-") as td,
+            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+        ):
             base = Path(td)
             base.chmod(0o700)
             home = base / "home"
@@ -938,7 +956,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         """Regression tests for reconnect staging, traversal/lock checks, history, carry-over, and fault isolation."""
         from oc_providers.ordinary_holds import OrdinaryHoldError
 
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-t2c-") as td,
+            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+        ):
             base = Path(td)
             base.chmod(0o700)
             home = base / "home"
@@ -1509,6 +1530,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 install_root=inst,
                 auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
                 stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
             )
             prod_adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
@@ -1804,6 +1826,868 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIn(unavail, res_st.stdout)
                 self.assertNotIn("Stage 0", res_st.stdout)
                 self.assertFalse(podman_log.exists())
+
+    def _run_mock_tty_billing_prompt(self, chunks: list[bytes], *, account_key: str) -> t2c_profiles.BillingAttestation:
+        idx = [0]
+
+        def _fake_read(_fd: int, _n: int) -> bytes:
+            if idx[0] >= len(chunks):
+                return b""
+            out = chunks[idx[0]]
+            idx[0] += 1
+            return out
+
+        with (
+            patch.object(t2c_profiles.os, "open", return_value=77),
+            patch.object(t2c_profiles.os, "close"),
+            patch.object(t2c_profiles.os, "tcgetpgrp", return_value=100),
+            patch.object(t2c_profiles.os, "getpgrp", return_value=100),
+            patch.object(t2c_profiles.termios, "tcflush"),
+            patch.object(t2c_profiles.os, "write", return_value=1),
+            patch.object(t2c_profiles.os, "read", side_effect=_fake_read),
+        ):
+            return t2c_profiles.prompt_billing_attestation(label="work", account_hold_key=account_key)
+
+    def test_p14_billing_attestation_custody_cli_prompt_and_connect_rollback(self) -> None:
+        """Point 14: attest-billing CLI (closed/open), TTY prompt, strict validation, dir_fd custody, and connect rollback."""
+        from oc_claude import live_route
+
+        unavail = live_route.CLAUDE_UNAVAILABLE_MESSAGE
+        with tempfile.TemporaryDirectory(prefix="oc-p14-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            inst = _make_fake_install(base)
+            uid = os.getuid()
+            fake_ak = "a" * 64
+
+            # 0. LIVE_ROUTE_OPEN <-> REQUIRED_CLOSED_GAPS_BEFORE_OPEN tie: open ONLY when gap list is empty!
+            self.assertFalse(live_route.LIVE_ROUTE_OPEN)
+            self.assertTrue(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN) > 0)
+            with patch.object(live_route, "LIVE_ROUTE_OPEN", True):
+                self.assertFalse(live_route.is_live_route_open())
+                with patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()):
+                    self.assertTrue(live_route.is_live_route_open())
+
+            # 1. Real stubbed `./oc-sandbox claude attest-billing` while LIVE_ROUTE_OPEN = False -> refused offline
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir(mode=0o700)
+            podman_log = base / "podman.log"
+            (stub_bin / "podman").write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
+            (stub_bin / "podman").chmod(0o700)
+            env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+            for cli_args in (
+                ("claude", "attest-billing", "work"),
+                ("claude", "attest-billing", "work", "--ttl-days", "15"),
+            ):
+                r_cl = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(r_cl.returncode, 1)
+                self.assertIn(unavail, r_cl.stderr)
+            for bad_args in (
+                ("claude", "attest-billing", "Bad_Label"),
+                ("claude", "attest-billing", "work", "--ttl-days", "0"),
+                ("claude", "attest-billing", "work", "--ttl-days", "31"),
+                ("claude", "attest-billing", "work", "--ttl-days", "abc"),
+            ):
+                r_bad = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *bad_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertNotEqual(r_bad.returncode, 0)
+            self.assertFalse(podman_log.exists())
+            self.assertFalse(state.exists())
+
+            # 2. Real `prompt_billing_attestation` TTY paths (zero disk writes!)
+            att_tty_off = self._run_mock_tty_billing_prompt([b"y", b"\n"], account_key=fake_ak)
+            self.assertFalse(att_tty_off.extra_usage_enabled)
+            self.assertEqual(att_tty_off.expires_at_unix - att_tty_off.attested_at_unix, 30 * 86_400)
+            phrase = [bytes([b]) for b in t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE.encode("ascii")]
+            att_tty_on = self._run_mock_tty_billing_prompt([b"n", b"\n", *phrase, b"\n"], account_key=fake_ak)
+            self.assertTrue(att_tty_on.extra_usage_enabled and att_tty_on.allow_extra_usage_overage)
+            self.assertEqual(att_tty_on.expires_at_unix - att_tty_on.attested_at_unix, 7 * 86_400)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_wrong:
+                self._run_mock_tty_billing_prompt([b"n", b"\n", b"N", b"O", b"\n"], account_key=fake_ak)
+            self.assertEqual(e_wrong.exception.code, "billing_attestation_declined")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_empty:
+                self._run_mock_tty_billing_prompt([b"\n"], account_key=fake_ak)
+            self.assertEqual(e_empty.exception.code, "billing_attestation_declined")
+            with patch.object(t2c_profiles.os, "open", side_effect=OSError("no tty")):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_nt:
+                    t2c_profiles.prompt_billing_attestation(label="work", account_hold_key=fake_ak)
+                self.assertEqual(e_nt.exception.code, "no_controlling_tty")
+            with (
+                patch.object(t2c_profiles.os, "open", return_value=77),
+                patch.object(t2c_profiles.os, "close"),
+                patch.object(t2c_profiles.os, "tcgetpgrp", return_value=101),
+                patch.object(t2c_profiles.os, "getpgrp", return_value=100),
+            ):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_fg:
+                    t2c_profiles.prompt_billing_attestation(label="work", account_hold_key=fake_ak)
+                self.assertEqual(e_fg.exception.code, "not_foreground_tty")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bad_p:
+                t2c_profiles.prompt_billing_attestation(label="Bad!", account_hold_key=fake_ak, prompt_fn=lambda _p: "y")
+            self.assertEqual(e_bad_p.exception.code, "invalid_billing_record")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bad_mk:
+                t2c_profiles._make_billing_attestation(
+                    label="Bad!", account_hold_key=fake_ak, extra_usage_enabled=False, allow_extra_usage_overage=False,
+                )
+            self.assertEqual(e_bad_mk.exception.code, "invalid_billing_record")
+
+            # 3. Closed-route manager & cli_entry refuse attest-billing; bad cli args return usage (2)
+            closed_mgr = t2c_profiles.ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_clm:
+                closed_mgr.attest_billing("work", prompt_fn=lambda _p: "y")
+            self.assertEqual(e_clm.exception.code, "claude_live_route_closed")
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                err_b = io.StringIO()
+                self.assertEqual(cli_entry.run(["local", "attest-billing", "work"], stderr=err_b, manager_factory=lambda: closed_mgr), 1)
+                self.assertIn(unavail, err_b.getvalue())
+                self.assertEqual(cli_entry.run(["local", "attest-billing", "work", "--ttl-days", "nope"], stderr=io.StringIO(), manager_factory=lambda: closed_mgr), 2)
+
+            # 4. Open test manager: declining billing rolls back cleanly BEFORE history/profile commit; P3-7 rollback cleans up failure
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            auth_ok = lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bad_ttl:
+                mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: "y", billing_ttl_days=31)
+            self.assertEqual(e_bad_ttl.exception.code, "invalid_ttl_days")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_decl:
+                mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: "")
+            self.assertEqual(e_decl.exception.code, "billing_attestation_declined")
+            self.assertFalse((mgr.profiles_root / "work").exists())
+
+            real_awj = t2c_profiles._atomic_write_json
+            def _fail_profile_ready(directory, filename, payload):
+                if filename == t2c_profiles._PROFILE_FILE and payload.get("state") == t2c_profiles._STATE_READY:
+                    raise OSError(28, "No space left on device")
+                return real_awj(directory, filename, payload)
+
+            with patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_profile_ready):
+                with self.assertRaises(OSError):
+                    mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: "y")
+            # P3-7: first-time connect failure removed billing-attestation.json AND label_dir completely!
+            self.assertFalse((mgr.profiles_root / "work").exists())
+
+            rec = mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: "y", stream=io.StringIO())
+            att_path = mgr.profiles_root / "work" / t2c_profiles._BILLING_ATTESTATION_FILE
+            self.assertEqual(att_path.lstat().st_mode & 0o777, 0o600)
+            now_u = int(time.time())
+            verified = t2c_profiles.verify_billing_attestation(
+                mgr.profiles_root / "work", label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=now_u,
+            )
+            self.assertEqual(verified.mode, "attested-off")
+            self.assertEqual(verified.expires_at_unix - verified.attested_at_unix, 30 * 86_400)
+
+            # P3-7 reconnect rollback: failing profile.json write after new billing write restores prior attestation!
+            prior_bytes = att_path.read_bytes()
+            over_answers = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+            with patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_profile_ready):
+                with self.assertRaises(OSError):
+                    mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: next(over_answers), billing_ttl_days=7)
+            self.assertEqual(att_path.read_bytes(), prior_bytes)
+
+            # 5. attest_billing via cli_entry & direct API: 30d default off, 7d default overage, custom ttl, error paths
+            cli_over = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+            with (
+                patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", side_effect=lambda _p: next(cli_over)),
+            ):
+                out_ab = io.StringIO()
+                self.assertEqual(
+                    cli_entry.run(
+                        ["local", "attest-billing", "work"],
+                        stdout=out_ab, stderr=io.StringIO(), manager_factory=lambda: mgr,
+                        allow_closed_live_route_for_testing=True,
+                    ),
+                    0,
+                )
+                self.assertIn("operator-approved-overage", out_ab.getvalue())
+            att_over = t2c_profiles.verify_billing_attestation(
+                mgr.profiles_root / "work", label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox,
+            )
+            self.assertEqual(att_over.expires_at_unix - att_over.attested_at_unix, 7 * 86_400)
+            att_custom = mgr.attest_billing("work", ttl_days=14, prompt_fn=lambda _p: "y", stream=io.StringIO(), now_unix=now_u)
+            self.assertEqual(att_custom.expires_at_unix - att_custom.attested_at_unix, 14 * 86_400)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_il:
+                mgr.attest_billing("Bad!Label", prompt_fn=lambda _p: "y")
+            self.assertEqual(e_il.exception.code, "invalid_label")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_it:
+                mgr.attest_billing("work", ttl_days=True, prompt_fn=lambda _p: "y")  # type: ignore[arg-type]
+            self.assertEqual(e_it.exception.code, "invalid_ttl_days")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ua:
+                t2c_profiles.write_billing_attestation(
+                    mgr.profiles_root / "work",
+                    t2c_profiles.BillingAttestation(1, "work", rec.account_hold_key, True, False, now_u, now_u + 86_400),
+                    sandbox_root=sbox,
+                )
+            self.assertEqual(e_ua.exception.code, "billing_extra_usage_unapproved")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_invw:
+                t2c_profiles.write_billing_attestation(
+                    mgr.profiles_root / "work",
+                    t2c_profiles.BillingAttestation(1, "Bad!", rec.account_hold_key, False, False, now_u, now_u + 86_400),
+                    sandbox_root=sbox,
+                )
+            self.assertEqual(e_invw.exception.code, "invalid_billing_record")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_badexp:
+                t2c_profiles.write_billing_attestation(
+                    mgr.profiles_root / "work",
+                    t2c_profiles.BillingAttestation(1, "work", rec.account_hold_key, False, False, now_u, now_u + 31 * 86_400),
+                    sandbox_root=sbox,
+                )
+            self.assertEqual(e_badexp.exception.code, "invalid_billing_record")
+
+            # Missing / damaged / symlinked / loose-mode profile dir fail closed in attest_billing & verify_billing_attestation
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                mgr.attest_billing("absent", prompt_fn=lambda _p: "y")
+            dmg_dir = mgr.profiles_root / "dmg"
+            dmg_dir.mkdir(mode=0o700)
+            (dmg_dir / "profile.json").write_text("{corrupt", encoding="ascii")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_nr:
+                mgr.attest_billing("dmg", prompt_fn=lambda _p: "y")
+            self.assertEqual(e_nr.exception.code, "profile_not_ready")
+
+            # 6. Exhaustive verify_billing_attestation fail-closed branches + atomic write failure cleanup
+            pdir = mgr.profiles_root / "work"
+            with self.assertRaises(T2cRefusal) as r_badnow:
+                t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=True)  # type: ignore[arg-type]
+            self.assertEqual(r_badnow.exception.code, "billing_attestation_invalid")
+            with self.assertRaises(T2cRefusal) as r_sbox:
+                t2c_profiles.verify_billing_attestation(sbox / "work", label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+            self.assertEqual(r_sbox.exception.code, "billing_attestation_untrusted")
+            pdir.chmod(0o755)
+            with self.assertRaises(T2cRefusal) as r_pmode:
+                t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+            self.assertEqual(r_pmode.exception.code, "billing_attestation_untrusted")
+            pdir.chmod(0o700)
+
+            att_path.chmod(0o644)
+            with self.assertRaises(T2cRefusal) as r_fmode:
+                t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+            self.assertEqual(r_fmode.exception.code, "billing_attestation_untrusted")
+            att_path.chmod(0o600)
+
+            with patch.object(t2c_profiles.os, "read", return_value=b"x" * (t2c_profiles._MAX_BILLING_ATTESTATION_BYTES + 1)):
+                with self.assertRaises(T2cRefusal) as r_grow:
+                    t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+                self.assertEqual(r_grow.exception.code, "billing_attestation_untrusted")
+
+            # Atomic write failure removes temp file cleanly
+            with patch.object(t2c_profiles.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    t2c_profiles.write_billing_attestation(
+                        pdir,
+                        t2c_profiles.prompt_billing_attestation(
+                            label="work", account_hold_key=rec.account_hold_key, prompt_fn=lambda _p: "y", ttl_days=10,
+                        ),
+                        sandbox_root=sbox,
+                    )
+            self.assertEqual([n for n in os.listdir(pdir) if n.endswith(".tmp")], [])
+
+            att_path.unlink()
+            with self.assertRaises(T2cRefusal) as r_miss:
+                t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+            self.assertEqual(r_miss.exception.code, "billing_attestation_missing")
+
+            os.symlink("/etc/passwd", att_path)
+            with self.assertRaises(T2cRefusal) as r_sym:
+                t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox)
+            self.assertEqual(r_sym.exception.code, "billing_attestation_untrusted")
+            att_path.unlink()
+
+            base_obj = {
+                "version": 1, "label": "work", "account_hold_key": rec.account_hold_key,
+                "extra_usage_enabled": False, "allow_extra_usage_overage": False,
+                "attested_at_unix": now_u, "expires_at_unix": now_u + 86_400,
+            }
+            for raw_txt, exp_code in (
+                ("{broken", "billing_attestation_invalid"),
+                ('{"version":1,"version":1}', "billing_attestation_invalid"),
+                ("[]", "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "extra_key": 1}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "version": 2}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "account_hold_key": "0" * 64}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "extra_usage_enabled": False, "allow_extra_usage_overage": True}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "extra_usage_enabled": True, "allow_extra_usage_overage": False}), "billing_extra_usage_unapproved"),
+                (json.dumps({**base_obj, "attested_at_unix": now_u + 301, "expires_at_unix": now_u + 86_400}), "billing_attestation_future_skew"),
+                (json.dumps({**base_obj, "expires_at_unix": now_u}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "expires_at_unix": now_u + 31 * 86_400}), "billing_attestation_invalid"),
+                (json.dumps({**base_obj, "attested_at_unix": now_u - 100, "expires_at_unix": now_u - 1}), "billing_attestation_expired"),
+            ):
+                att_path.write_text(raw_txt, encoding="utf-8")
+                att_path.chmod(0o600)
+                with self.assertRaises(T2cRefusal, msg=raw_txt) as r_bad:
+                    t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=now_u)
+                self.assertEqual(r_bad.exception.code, exp_code)
+
+            # Negative .credentials.json zero-open check across Package 3 attestation checks
+            import builtins
+            cred_file = rec.config_dir / ".credentials.json"
+            cred_file.write_text('{"claudeAiOauth":{"accessToken":"secret"}}', encoding="utf-8")
+            cred_file.chmod(0o000)
+            real_os_open = os.open
+            real_open = builtins.open
+            def _no_cred_os_open(path, *a, **kw):
+                if isinstance(path, (str, bytes, os.PathLike)) and ".credentials.json" in os.fsdecode(path):
+                    raise AssertionError("must never open .credentials.json")
+                return real_os_open(path, *a, **kw)
+            def _no_cred_open(file, *a, **kw):
+                if isinstance(file, (str, bytes, os.PathLike)) and ".credentials.json" in os.fsdecode(file):
+                    raise AssertionError("must never open .credentials.json")
+                return real_open(file, *a, **kw)
+            try:
+                with patch.object(os, "open", side_effect=_no_cred_os_open), patch.object(builtins, "open", side_effect=_no_cred_open):
+                    mgr.attest_billing("work", ttl_days=10, prompt_fn=lambda _p: "y", stream=io.StringIO(), now_unix=now_u)
+                    t2c_profiles.verify_billing_attestation(pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=now_u, uid=uid)
+            finally:
+                cred_file.chmod(0o600)
+
+            # Valid --ttl-days via cli_entry.run + _read_tty_line max_bytes bound + failed reconnect without prior attestation
+            out_ttl = io.StringIO()
+            with (
+                patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+            ):
+                self.assertEqual(
+                    cli_entry.run(
+                        ["local", "attest-billing", "work", "--ttl-days", "7"],
+                        stdout=out_ttl, stderr=io.StringIO(), manager_factory=lambda: mgr,
+                        allow_closed_live_route_for_testing=True,
+                    ),
+                    0,
+                )
+            self.assertIn("attested-off", out_ttl.getvalue())
+
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, b"abcdef")
+                with patch.object(t2c_profiles.termios, "tcflush"), patch.object(os, "write"):
+                    self.assertEqual(t2c_profiles._read_tty_line(r_fd, "p:", max_bytes=2), "ab")
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+
+            # P3-1: CLI rejects 64-bit wrap, huge int (>4300 digits), 0, leading-zero, and >30 cleanly (rc=2)
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                for bad_ttl in ("18446744073709551617", "9" * 5000, "0", "07", "31"):
+                    self.assertEqual(
+                        cli_entry.run(
+                            ["local", "attest-billing", "work", "--ttl-days", bad_ttl],
+                            stdout=io.StringIO(), stderr=io.StringIO(), manager_factory=lambda: mgr,
+                            allow_closed_live_route_for_testing=True,
+                        ),
+                        2,
+                        bad_ttl,
+                    )
+
+            # P2-1(a): Failed/declined reconnect MUST NOT launder rejected 0o644 or duplicate-key attestation!
+            att_path.chmod(0o644)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as err_644:
+                mgr.connect(
+                    "work", install_root=inst, auth_runner=auth_ok,
+                    billing_prompt_fn=lambda _p: "n", stream=io.StringIO(),
+                )
+            self.assertEqual(err_644.exception.code, "billing_attestation_declined")
+            self.assertEqual(att_path.stat().st_mode & 0o777, 0o644)
+            with self.assertRaises(T2cRefusal) as r_644:
+                t2c_profiles.verify_billing_attestation(
+                    pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=now_u,
+                )
+            self.assertEqual(r_644.exception.code, "billing_attestation_untrusted")
+
+            dup_raw = (
+                '{"version":1,"version":1,"label":"work","account_hold_key":"'
+                + rec.account_hold_key
+                + '","extra_usage_enabled":false,"allow_extra_usage_overage":false,'
+                f'"attested_at_unix":{now_u},"expires_at_unix":{now_u + 86_400}}}'
+            )
+            att_path.write_text(dup_raw, encoding="utf-8")
+            att_path.chmod(0o600)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as err_dup:
+                mgr.connect(
+                    "work", install_root=inst, auth_runner=auth_ok,
+                    billing_prompt_fn=lambda _p: "n", stream=io.StringIO(),
+                )
+            self.assertEqual(err_dup.exception.code, "billing_attestation_declined")
+            self.assertEqual(att_path.read_text(encoding="utf-8"), dup_raw)
+            with self.assertRaises(T2cRefusal) as r_dup:
+                t2c_profiles.verify_billing_attestation(
+                    pdir, label="work", account_hold_key=rec.account_hold_key, sandbox_root=sbox, now_unix=now_u,
+                )
+            self.assertEqual(r_dup.exception.code, "billing_attestation_invalid")
+
+            # P2-1(b): Failed reconnect commit AFTER write_billing_attestation MUST unlink uncommitted overage
+            # when no valid prior attestation existed (absent, non-dict JSON, or restore OSError).
+            real_atomic = t2c_profiles._atomic_write_json
+            def _fail_ready_profile(d, fname, payload):
+                if fname == t2c_profiles._PROFILE_FILE and payload.get("state") == t2c_profiles._STATE_READY:
+                    raise OSError("disk full on profile commit")
+                return real_atomic(d, fname, payload)
+
+            for setup_fn in (
+                lambda: att_path.unlink() if att_path.exists() else None,
+                lambda: (att_path.write_text("[]", encoding="utf-8"), att_path.chmod(0o600)),
+            ):
+                setup_fn()
+                ov_ans = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+                with patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_ready_profile):
+                    with self.assertRaises(OSError):
+                        mgr.connect(
+                            "work", install_root=inst, auth_runner=auth_ok,
+                            billing_prompt_fn=lambda _p: next(ov_ans), billing_ttl_days=7,
+                        )
+                self.assertFalse(att_path.exists())
+
+            # Restore failure on valid prior attestation also unlinks fail-closed rather than leaving overage live
+            mgr.attest_billing("work", ttl_days=10, prompt_fn=lambda _p: "y", stream=io.StringIO(), now_unix=now_u)
+            real_dir_atomic = t2c_profiles._atomic_write_json_at_dir_fd
+            call_n = [0]
+            def _fail_second_dir_atomic(dfd, fname, payload):
+                call_n[0] += 1
+                if call_n[0] >= 2:
+                    raise OSError("disk full on rollback restore")
+                return real_dir_atomic(dfd, fname, payload)
+
+            ov_ans2 = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+            with (
+                patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_ready_profile),
+                patch.object(t2c_profiles, "_atomic_write_json_at_dir_fd", side_effect=_fail_second_dir_atomic),
+            ):
+                with self.assertRaises(OSError):
+                    mgr.connect(
+                        "work", install_root=inst, auth_runner=auth_ok,
+                        billing_prompt_fn=lambda _p: next(ov_ans2), billing_ttl_days=7,
+                    )
+            self.assertFalse(att_path.exists())
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as err_no_prior:
+                mgr.connect(
+                    "work", install_root=inst, auth_runner=auth_ok,
+                    billing_prompt_fn=lambda _p: "n", stream=io.StringIO(),
+                )
+            self.assertEqual(err_no_prior.exception.code, "billing_attestation_declined")
+            self.assertFalse(att_path.exists())
+
+    def _run_tool_turn_broker_scenario(
+        self,
+        *,
+        base: Path,
+        sbox: Path,
+        pdir: Path,
+        snap: t2c_session_adapter.ClaudeProfileSnapshot,
+        hold_store: OrdinaryHoldStore,
+        wall_now: list[float],
+        mono_now: list[float],
+        request_budget,
+        on_tool_call: callable,
+    ) -> tuple[list[dict], list[dict]]:
+        from tests.test_claude_t2c_multi_provider_e2e import _fake_runner_factory
+
+        tok = "tok-p14"
+        oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+        sock_path = base / f"brk-{secrets.token_hex(4)}.sock"
+        proof = secrets.token_bytes(32)
+        brk = t2c_session_adapter.ClaudeT2cBroker(
+            snapshot=snap,
+            socket_path=sock_path,
+            relay_proof=proof,
+            worker_token=tok,
+            allowed_opaque_models={oid: "claude-sonnet-4-6"},
+            projected_models=({"value": oid, "displayName": "Sonnet", "description": "Sonnet"},),
+            hold_store=hold_store,
+            rolling_ledger=t2c_accounting.DurableRollingLedger(base / f"led-{secrets.token_hex(4)}"),
+            request_budget=request_budget,
+            tools_enabled=True,
+            options=t2c_session_adapter.ClaudeBrokerOptions(
+                derived_cwd="/sandbox/app",
+                runner_factory=_fake_runner_factory,
+                work_root=base,
+                host_home=base,
+                profile_dir=pdir,
+                sandbox_root=sbox,
+                wall_clock=lambda: wall_now[0],
+                monotonic_clock=lambda: mono_now[0],
+            ),
+        )
+        brk.start()
+        received: list[dict] = []
+        sent_to_child: list[dict] = []
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(5.0)
+                c.connect(str(sock_path))
+                open_payload = json.dumps({
+                    "worker_token": tok,
+                    "argv": ["shim", f"--model={oid}", "--allowedTools=mcp__opencode__*", "--tools="],
+                    "cwd": "/sandbox/app",
+                    "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                }).encode("utf-8")
+                c.sendall(t2c_session_adapter.PROOF_PREFIX + proof + struct.pack("!I", len(open_payload)) + open_payload)
+
+                def _send_frame(obj: dict) -> None:
+                    raw = t2c_protocol.encode_t2c_line(obj)
+                    c.sendall(struct.pack("!I", len(raw)) + raw)
+                    sent_to_child.append(obj)
+
+                def _recv_frame() -> dict | None:
+                    hdr = bytearray()
+                    while len(hdr) < 4:
+                        chunk = c.recv(4 - len(hdr))
+                        if not chunk:
+                            return None
+                        hdr.extend(chunk)
+                    length = struct.unpack("!I", hdr)[0]
+                    body = bytearray()
+                    while len(body) < length:
+                        chunk = c.recv(length - len(body))
+                        if not chunk:
+                            return None
+                        body.extend(chunk)
+                    return json.loads(body.decode("utf-8"))
+
+                _send_frame({
+                    "type": "control_request", "request_id": "init1",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "sdkMcpServers": ["opencode"],
+                        "sdkMcpServerManifests": {
+                            "opencode": {
+                                "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                                "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                            }
+                        },
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                })
+                while True:
+                    frame = _recv_frame()
+                    if frame is None:
+                        break
+                    received.append(frame)
+                    ftype = frame.get("type")
+                    if ftype == "control_request" and frame["request"]["subtype"] == "mcp_message":
+                        meth = frame["request"]["message"]["method"]
+                        rid = frame["request_id"]
+                        if meth == "tools/list":
+                            _send_frame({
+                                "type": "control_response",
+                                "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {
+                                    "jsonrpc": "2.0", "id": 1,
+                                    "result": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                }}},
+                            })
+                        elif meth == "tools/call":
+                            on_tool_call()
+                            _send_frame({
+                                "type": "control_response",
+                                "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {
+                                    "jsonrpc": "2.0", "id": 2,
+                                    "result": {"content": [{"type": "text", "text": "post-expiry-must-not-reach-claude"}], "isError": False},
+                                }}},
+                            })
+                    elif ftype == "system" and frame.get("subtype") == "init":
+                        _send_frame({
+                            "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
+                            "parent_tool_use_id": None, "client_composed": True,
+                            "message": {"role": "user", "content": [{"type": "text", "text": "use tool"}]},
+                        })
+                    elif ftype in ("result", "holder_error"):
+                        break
+        finally:
+            brk.close()
+        return received, sent_to_child
+
+    def test_p14_preflight_prespawn_and_mid_dispatch_wall_and_monotonic_expiry(self) -> None:
+        """Point 14 + P3-7: preflight/pre-spawn refusal, wall-clock & backward-jump monotonic expiry, and budget=None."""
+        from tests.test_claude_t2c_multi_provider_e2e import _make_fake_claude_install
+
+        with tempfile.TemporaryDirectory(prefix="oc-p14-live-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            pdir = state / "profiles" / "work"
+            cfg_acct = pdir / "cfg-0123456789abcdef"
+            for d in (home, cfg, sbox, state, state / "holds", state / "profiles", pdir, cfg_acct):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+            install_root, pin = _make_fake_claude_install(base)
+            hold_store = OrdinaryHoldStore(state / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
+            scope_key = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", scope_key, b"p14-acct")
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=install_root,
+                binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                mounted_homes=(sbox,),
+                profile_loader=lambda: {"work": snap},
+                allow_closed_live_route_for_testing=True,
+            )
+            spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
+
+            # 1. Preflight: missing -> NEEDS_VERIFY; <3d -> renew soon; paid overage -> PAID OVERAGE ENABLED
+            pf_miss = ad.preflight_instance(spec)
+            self.assertEqual(pf_miss.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("attest-billing work", pf_miss.route_policy)
+
+            now_u = int(time.time())
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=2, now_unix=now_u,
+                ),
+                sandbox_root=sbox,
+            )
+            pf_soon = ad.preflight_instance(spec)
+            self.assertEqual(pf_soon.readiness, ReadinessState.READY)
+            self.assertIn("renew soon (<3d left)", pf_soon.route_policy)
+            self.assertIsNotNone(pf_soon.handle.billing_attestation)
+
+            ov_iter = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: next(ov_iter), ttl_days=7, now_unix=now_u,
+                ),
+                sandbox_root=sbox,
+            )
+            pf_over = ad.preflight_instance(spec)
+            self.assertEqual(pf_over.readiness, ReadinessState.READY)
+            self.assertIn("PAID OVERAGE ENABLED", pf_over.route_policy)
+
+            # 2. Pre-spawn gate refuses with 0 spawns when attestation is expired
+            spawns = [0]
+            brk_exp = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "exp.sock", relay_proof=b"p" * 32,
+                worker_token="tok-e", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=hold_store,
+                rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-e"),
+                request_budget=None, tools_enabled=True,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=lambda **_kw: spawns.__setitem__(0, spawns[0] + 1),
+                    profile_dir=pdir, sandbox_root=sbox,
+                    wall_clock=lambda: float(now_u + 8 * 86_400),
+                ),
+            )
+            s1, s2 = socket.socketpair()
+            s2.settimeout(5.0)
+            brk_exp._handle_authenticated_stream(s1, {"worker_token": "tok-e", "argv": [], "cwd": "/sandbox", "env": {}})
+            s1.close()
+            raw_exp = s2.recv(4096)
+            s2.close()
+            self.assertIn(b"billing_attestation_expired", raw_exp)
+            self.assertEqual(spawns[0], 0)
+
+            # 3. Real-entry mid-dispatch tests:
+            #    (a) wall-clock expiry mid-tool-step (with budget)
+            #    (b) backward wall-clock jump + monotonic expiry (with request_budget=None -> P3-7!)
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=1, now_unix=now_u,
+                ),
+                sandbox_root=sbox,
+            )
+            wall_a = [float(now_u + 86_390)]  # 10s left
+            mono_a = [1000.0]
+            frames_a, _ = self._run_tool_turn_broker_scenario(
+                base=base, sbox=sbox, pdir=pdir, snap=snap, hold_store=hold_store,
+                wall_now=wall_a, mono_now=mono_a,
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                on_tool_call=lambda: wall_a.__setitem__(0, float(now_u + 86_405)),
+            )
+            self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "billing_attestation_expired" for f in frames_a), frames_a)
+            self.assertFalse(any(f.get("type") == "result" for f in frames_a), frames_a)
+            self.assertTrue(hold_store.inspect_account(ak).held)
+            holds_b_dir = base / "holds_b"
+            holds_b_dir.mkdir(mode=0o700)
+            hold_store_b = OrdinaryHoldStore(holds_b_dir, "claude", require_scope_key=True, sandbox_root=sbox)
+            hold_store_b.load_or_create_scope_key()
+
+            wall_b = [float(now_u + 86_390)]  # 10s left -> deadline_monotonic = 2010.0
+            mono_b = [2000.0]
+            def _jump_wall_back_advance_mono() -> None:
+                wall_b[0] = float(now_u + 100)  # step wall clock backward!
+                mono_b[0] = 2015.0  # monotonic clock passed 2010.0!
+
+            frames_b, _ = self._run_tool_turn_broker_scenario(
+                base=base, sbox=sbox, pdir=pdir, snap=snap, hold_store=hold_store_b,
+                wall_now=wall_b, mono_now=mono_b,
+                request_budget=None,  # P3-7: mid-dispatch billing check MUST still run when accountant is None!
+                on_tool_call=_jump_wall_back_advance_mono,
+            )
+            self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "billing_attestation_expired" for f in frames_b), frames_b)
+            self.assertFalse(any(f.get("type") == "result" for f in frames_b), frames_b)
+
+            # (c) valid tool turn with request_budget=None passes mid-dispatch billing check and completes
+            wall_c = [float(now_u + 100)]
+            mono_c = [3000.0]
+            frames_c, _ = self._run_tool_turn_broker_scenario(
+                base=base, sbox=sbox, pdir=pdir, snap=snap, hold_store=hold_store_b,
+                wall_now=wall_c, mono_now=mono_c,
+                request_budget=None,
+                on_tool_call=lambda: None,
+            )
+            self.assertTrue(any(f.get("type") == "result" and not f.get("is_error") for f in frames_c), frames_c)
+
+    def test_p14_real_entry_run_admission_session_refusal_and_disclosure(self) -> None:
+        """Real-entry local launch through `oc_openai.session_admission.run_admission_session()`."""
+        import select
+        import threading
+        from contextlib import nullcontext
+        from oc_claude import t2c_preflight
+        from oc_openai import session_admission as admission
+        from oc_openai import session_broker as broker
+        from oc_openai.cli import StreamTerminal
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+        from tests.test_claude_t2c_multi_provider_e2e import _make_fake_claude_install
+
+        with tempfile.TemporaryDirectory(prefix="oc-p14-adm-") as tmp:
+            base = Path(tmp)
+            base.chmod(0o700)
+            home = base / "home"
+            sbox = home / "opencode-sandbox"
+            cfg = home / ".config" / "oc-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            pdir = state / "profiles" / "work"
+            cfg_acct = pdir / "cfg-0123456789abcdef"
+            for d in (home, sbox / "construct", cfg, state, state / "holds", state / "profiles", pdir, cfg_acct):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            install_root, pin = _make_fake_claude_install(base)
+            hold_store = OrdinaryHoldStore(state / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
+            scope_key = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", scope_key, b"p14-adm-acct")
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=install_root,
+                binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+            now_u = int(time.time())
+            spec = ProviderInstanceSpec("claude", "work", True, "subscription")
+            prov_cfg = ProviderConfig((spec,), {}, LaunchDefaults())
+            intent = {
+                "instance": "default", "cwd": "construct", "provider_filter": "claude/work",
+                "cli_ui_mode": "mini", "workspace_mode": "automatic", "caller_cwd": "/tmp/work",
+                "lifecycle_dir": str(state), "sandbox": str(sbox),
+                "worktree_repo": "", "worktree_branch": "",
+            }
+
+            def _run_once(*, confirm_val: bool = False) -> tuple[int, str, str, list[bytes]]:
+                req_fd, send_fd = os.pipe()
+                recv_fd, reply_fd = os.pipe()
+                channel = admission.AdmissionChannel(req_fd, reply_fd, os.getppid())
+                out = io.StringIO()
+                err = io.StringIO()
+                term = StreamTerminal(io.StringIO("y\n" if confirm_val else "n\n"), out, err)
+                admitted_frames: list[bytes] = []
+                adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                    home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                    mounted_homes=(sbox,),
+                    profile_loader=lambda: {"work": snap},
+                    allow_closed_live_route_for_testing=True,
+                )
+
+                def _owner() -> None:
+                    if select.select([recv_fd], [], [], 1.0)[0]:
+                        admitted_frames.append(os.read(recv_fd, 64))
+                        os.close(send_fd)
+
+                os.write(send_fd, json.dumps(intent).encode("ascii") + b"\n")
+                t = threading.Thread(target=_owner, daemon=True)
+                t.start()
+                try:
+                    with (
+                        patch.object(admission.AdmissionTerminal, "confirm", return_value=confirm_val),
+                        patch.object(broker, "_qualify_session", return_value=0),
+                        patch.object(admission, "load_managed_provider_config_with_digest", return_value=(prov_cfg, "d" * 64)),
+                        patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({"claude": adapter}, state)),
+                        patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
+                        patch.object(admission, "_report_prepared_workspace"),
+                        patch.object(t2c_preflight, "verify_workstation_claude_preflight"),
+                        patch.object(broker, "_run_admitted_session") as run_sess,
+                    ):
+                        rc = admission.run_admission_session(channel, term)
+                    run_sess.assert_not_called()
+                finally:
+                    channel.finish()
+                    t.join(timeout=2.0)
+                    for fd in (req_fd, send_fd, reply_fd, recv_fd):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                return rc, out.getvalue(), err.getvalue(), admitted_frames
+
+            # 0. Combined Package 1 + Package 3: competing credentials AND missing billing attestation -> refused!
+            comp_dir = sbox / "construct" / ".claude"
+            comp_dir.mkdir(mode=0o700)
+            (comp_dir / "settings.json").write_text('{"apiKeyHelper":"/bin/true"}', encoding="utf-8")
+            rc_both, _out_both, err_both, adm_both = _run_once(confirm_val=True)
+            self.assertEqual(rc_both, 1)
+            self.assertEqual(adm_both, [])
+            self.assertTrue(bool(err_both.strip()))
+            (comp_dir / "settings.json").unlink()
+            comp_dir.rmdir()
+
+            # 1. With competing credentials gone, missing attestation STILL refuses before admission!
+            rc_miss, _out_miss, err_miss, adm_miss = _run_once(confirm_val=True)
+            self.assertEqual(rc_miss, 1)
+            self.assertEqual(adm_miss, [])
+            self.assertIn("attest-billing work", err_miss)
+
+            # 2. Expired attestation -> refused before admission!
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=1, now_unix=now_u - 2 * 86_400,
+                ),
+                sandbox_root=sbox,
+            )
+            rc_exp, _out_exp, err_exp, adm_exp = _run_once()
+            self.assertEqual(rc_exp, 1)
+            self.assertEqual(adm_exp, [])
+            self.assertIn("expired", err_exp.lower())
+            self.assertIn("attest-billing work", err_exp)
+
+            # 3. Valid attested-off (< 3 days left) -> Point 14 + Point 17 disclosures emitted!
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=2, now_unix=now_u,
+                ),
+                sandbox_root=sbox,
+            )
+            rc_ok, out_ok, _err_ok, adm_ok = _run_once(confirm_val=False)
+            self.assertEqual(rc_ok, 1)  # cancelled at confirm prompt after disclosure
+            self.assertEqual(adm_ok, [])
+            self.assertIn("extra_usage=attested-off", out_ok)
+            self.assertIn("expires in fewer than 3 days", out_ok)
+            self.assertIn("additional Claude side-calls (title, summary, or compaction)", out_ok)
+            self.assertIn("cannot read Anthropic's Extra Usage toggle directly", out_ok)
+
+            # 4. Paid overage attestation -> prominent WARNING + Point 17 disclosure + reaches ADMITTED!
+            answers = iter(["n", t2c_profiles.BILLING_OVERAGE_ACCEPTANCE_PHRASE])
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: next(answers), now_unix=now_u,
+                ),
+                sandbox_root=sbox,
+            )
+            rc_over, out_over, _err_over, adm_over = _run_once(confirm_val=True)
+            self.assertEqual(adm_over, [b"ADMITTED\n"])
+            self.assertIn("extra_usage=operator-approved-overage", out_over)
+            self.assertIn("WARNING: Paid Extra Usage overage is enabled", out_over)
+            self.assertIn("additional Claude side-calls (title, summary, or compaction)", out_over)
 
 
 if __name__ == "__main__":
