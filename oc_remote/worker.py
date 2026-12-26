@@ -1489,6 +1489,9 @@ class RemoteSessionSupervisor:
             _ENV_OPT, f"ENV={_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
             *extra_env,
             self.agent_image_id,
+            # As on the workstation: the background service cannot write into the read-only
+            # XDG_CONFIG_HOME, so OpenCode runs its own private server.
+            "--standalone",
         ).strip()
         _validate_hex(cid, _HEX64_RE, "agent_container_id")
         self.agent_created_id = cid

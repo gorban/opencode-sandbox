@@ -582,6 +582,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             "OPENCODE_DISABLE_CLAUDE_CODE=true",
         ):
             self.assertIn(required_tok, agent_create_call)
+        self.assertEqual(tuple(agent_create_call[-2:]), (_IMG_AGENT, "--standalone"))
 
         # Active workspace metadata discoverable for workspace transfer / list-instances
         meta = lookup_active_workspace(self.work_root, "work1")
