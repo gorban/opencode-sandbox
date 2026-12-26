@@ -258,10 +258,12 @@ def _format_refusal_user_message(refusal: T2cRefusal, *, route_retired: bool) ->
 
 def _is_absent_subscription_type(frame: Mapping[str, object]) -> bool:
     """Return True iff an `initialize` response explicitly omits `subscriptionType` (absent or None)."""
-    resp = frame.get(_KEY_RESPONSE)
-    body = resp.get(_KEY_RESPONSE) if type(resp) is dict else None
-    account = body.get("account") if type(body) is dict else None
-    return type(account) is dict and account.get("subscriptionType") is None
+    node: object = frame
+    for key in (_KEY_RESPONSE, _KEY_RESPONSE, "account"):
+        if not isinstance(node, Mapping):
+            return False
+        node = node.get(key)
+    return isinstance(node, Mapping) and node.get("subscriptionType") is None
 
 
 def _is_error_result_frame(clean: Mapping[str, object]) -> bool:

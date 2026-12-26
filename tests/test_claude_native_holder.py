@@ -4833,6 +4833,19 @@ for line in sys.stdin:
             with self.assertRaises(ValueError):
                 t2c_protocol.encode_control_error_response(bad_rid, "msg")  # type: ignore[arg-type]
 
+        # Only a complete start answer without a subscription type counts as signed out
+        for frame, absent in (
+            ({"response": {"response": {"account": {}}}}, True),
+            ({"response": {"response": {"account": {"subscriptionType": None}}}}, True),
+            ({"response": {"response": {"account": {"subscriptionType": "max"}}}}, False),
+            ({"response": {"response": {"account": None}}}, False),
+            ({"response": {"response": []}}, False),
+            ({"response": "x"}, False),
+            ({}, False),
+        ):
+            with self.subTest(frame=frame):
+                self.assertIs(t2c_holder._is_absent_subscription_type(frame), absent)
+
         # Pre-init refusal in holder emits control_response(subtype="error") before error frame
         h_pre = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
         h_pre._init_req_id = "init-pre-99"

@@ -5780,18 +5780,26 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
                 self.assertFalse(any(fr.get("type") == "result" for fr in extra_frames))
 
-                # 3b. Follow-up turn on the same held profile refuses with a single result frame carrying ambiguous_send_hold
+                # 3b. Follow-up turn on the same held profile refuses at initialize with ambiguous_send_hold
                 held_frames = _run_shim_turn(
                     routes_path=routes_path,
                     opaque_model=opaque_sonnet,
                     prompt="AFTER_EXTRA_HOLD",
                     cwd="/sandbox/app",
                 )
-                self.assertEqual(len(held_frames), 1, held_frames)
-                self.assertEqual(held_frames[0].get("type"), "result", held_frames)
-                self.assertTrue(held_frames[0].get("is_error"), held_frames)
-                self.assertEqual(held_frames[0].get("errors"), ["ambiguous_send_hold"], held_frames)
-                self.assertIn("ambiguous_send_hold", str(held_frames[0].get("result", "")), held_frames)
+                held_init = [
+                    fr for fr in held_frames
+                    if fr.get("type") == "control_response"
+                    and isinstance(fr.get("response"), dict)
+                    and fr["response"].get("request_id") == "init1"
+                ]
+                self.assertEqual(len(held_init), 1, held_frames)
+                self.assertEqual(held_init[0]["response"].get("subtype"), "error", held_frames)
+                self.assertIn("ambiguous_send_hold", str(held_init[0]["response"].get("error", "")), held_frames)
+                held_res = [fr for fr in held_frames if fr.get("type") == "result"]
+                self.assertEqual(len(held_res), 1, held_frames)
+                self.assertTrue(held_res[0].get("is_error"), held_frames)
+                self.assertIn("ambiguous_send_hold", str(held_res[0].get("result", "")), held_frames)
                 self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in held_frames))
 
             def _run_missing_tool_turn(routes_path: Path, opaque_sonnet: str) -> None:
@@ -6369,7 +6377,12 @@ for raw in sys.stdin:
                                 fr = json.loads(raw)
                                 seen.append(fr)
                                 ft = fr.get("type")
-                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                if (
+                                    ft == "control_response"
+                                    and isinstance(fr.get("response"), dict)
+                                    and fr["response"].get("request_id") == "init1"
+                                    and fr["response"].get("subtype") == "success"
+                                ):
                                     os.write(in_w, t2c_protocol.encode_t2c_line({
                                         "type": "user", "uuid": "22222222-2222-4222-8222-222222222231",
                                         "parent_tool_use_id": None, "client_composed": True,
@@ -6631,7 +6644,12 @@ for raw in sys.stdin:
                                 fr = json.loads(raw)
                                 seen.append(fr)
                                 ft = fr.get("type")
-                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                if (
+                                    ft == "control_response"
+                                    and isinstance(fr.get("response"), dict)
+                                    and fr["response"].get("request_id") == "init1"
+                                    and fr["response"].get("subtype") == "success"
+                                ):
                                     os.write(in_w, t2c_protocol.encode_t2c_line({
                                         "type": "user", "uuid": "22222222-2222-4222-8222-222222222241",
                                         "parent_tool_use_id": None, "client_composed": True,
