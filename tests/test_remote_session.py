@@ -92,15 +92,16 @@ class _FakeLease:
 class _FakeTerminal:
     """Offline LaunchTerminal stub capturing picker options and confirming launches."""
 
-    def __init__(self, *, choice: int = 0, confirm_ok: bool = True) -> None:
+    def __init__(self, *, choice: int | None = 0, confirm_ok: bool = True, is_attended: bool = True) -> None:
         self.choice = choice
         self.confirm_ok = confirm_ok
+        self.is_attended = is_attended
         self.messages: list[str] = []
         self.errors: list[str] = []
         self.choices_seen: list[tuple[str, tuple[str, ...]]] = []
 
     def attended(self) -> bool:
-        return True
+        return self.is_attended
 
     def write(self, text: str) -> None:
         self.messages.append(text)
@@ -2370,9 +2371,32 @@ class RemoteSessionTests(unittest.TestCase):
         unit_paths = sess_mod._claude_unit_paths_for_plan(mixed_plan, script_dir=self.root)
         self.assertIn(snaps_held["work"].install_root, unit_paths)
         self.assertIn(snaps_held["work"].config_dir, unit_paths)
-        # _RemoteDisclosureTerminal proxies unknown attributes
-        proxy_t = sess_mod._RemoteDisclosureTerminal(_FakeTerminal(), has_claude=lambda: False)
-        self.assertEqual(proxy_t.choose("p", ["a"]), 0)
+        # _RemoteDisclosureTerminal explicitly implements LaunchTerminal methods and emits disclosure once before confirm
+        from oc_providers.catalog import LaunchTerminal as _LT
+        self.assertIn(_LT, sess_mod._RemoteDisclosureTerminal.__mro__)
+        att_base = _FakeTerminal(choice=1, confirm_ok=True, is_attended=True)
+        proxy_t = sess_mod._RemoteDisclosureTerminal(att_base, has_claude=lambda: True)
+        self.assertIs(proxy_t.attended(), True)
+        proxy_t.error("boom")
+        self.assertEqual(att_base.errors, ["boom"])
+        self.assertEqual(proxy_t.choose("p", ["a", "b"]), 1)
+        self.assertEqual(att_base.choices_seen, [("p", ("a", "b"))])
+        proxy_t.write("Provider Claude [claude--work]: auth=ok")
+        self.assertTrue(proxy_t.confirm("Start interactive session?"))
+        self.assertTrue(proxy_t.confirm("Start interactive session?"))
+        self.assertEqual(att_base.messages.count(sess_mod._REMOTE_CLAUDE_DISCLOSURE), 1)
+        self.assertLess(
+            att_base.messages.index(sess_mod._REMOTE_CLAUDE_DISCLOSURE),
+            att_base.messages.index("Start interactive session?"),
+        )
+        unatt_base = _FakeTerminal(choice=None, confirm_ok=False, is_attended=False)
+        proxy_unatt = sess_mod._RemoteDisclosureTerminal(unatt_base, has_claude=lambda: False)
+        self.assertIs(proxy_unatt.attended(), False)
+        self.assertIsNone(proxy_unatt.choose("p", ["a"]))
+        self.assertEqual(unatt_base.choices_seen, [("p", ("a",))])
+        self.assertFalse(proxy_unatt.confirm("Start interactive session?"))
+        self.assertEqual(unatt_base.messages.count(sess_mod._REMOTE_CLAUDE_DISCLOSURE), 0)
+        self.assertFalse(hasattr(proxy_t, "unexpected_attr"))
 
         # Declined Claude exposure hold must NOT emit remote Claude custody disclosure when only OpenAI is admitted
         from oc_providers.config import LaunchDefaults as _LD, ProviderConfig as _PC
@@ -3249,9 +3273,11 @@ class RemoteSessionTests(unittest.TestCase):
                 plain_frames = tool_outcome[0]["plain_frames"]
                 assert isinstance(mcp_frames, list) and isinstance(plain_frames, list)
                 self.assertFalse(any(f.get("type") == "control_request" for f in mcp_frames))
-                self.assertTrue(
-                    any(f.get("type") == "holder_error" for f in mcp_frames)
-                    or not any(f.get("type") == "result" for f in mcp_frames),
+                self.assertFalse(any(f.get("type") == "result" for f in mcp_frames), msg=f"mcp_frames={mcp_frames}")
+                err_frames = [f for f in mcp_frames if f.get("type") == "holder_error"]
+                self.assertEqual(
+                    [f.get("code") for f in err_frames],
+                    ["mcp_disallowed_under_tools_off"],
                     msg=f"mcp_frames={mcp_frames}",
                 )
                 self.assertFalse(any(f.get("type") == "control_request" for f in plain_frames))

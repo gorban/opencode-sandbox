@@ -38,6 +38,7 @@ from oc_openai.managed.relay import grant_record
 from oc_openai.session_relay import readiness_mac
 from oc_providers.catalog import (
     LaunchRefusedError,
+    LaunchTerminal,
     build_multi_provider_opencode_config,
     claude_opaque_model_id,
     plan_interactive_launch,
@@ -1430,19 +1431,25 @@ def _bundle_claude_shim_sha256(bundle: RemoteBundle) -> str:
         ) from exc
 
 
-class _RemoteDisclosureTerminal:
+class _RemoteDisclosureTerminal(LaunchTerminal):
     """Proxy LaunchTerminal emitting the remote-admin disclosure right before launch confirmation."""
 
-    def __init__(self, base, *, has_claude: Callable[[], bool]) -> None:
+    def __init__(self, base: LaunchTerminal, *, has_claude: Callable[[], bool]) -> None:
         self._base = base
         self._has_claude = has_claude
         self._admitted_claude = False
         self._disclosed = False
 
-    def write(self, message: str) -> None:
-        if _ADMITTED_CLAUDE_LINE_RE.match(message):
+    def attended(self) -> bool:
+        return bool(self._base.attended())
+
+    def write(self, text: str) -> None:
+        if _ADMITTED_CLAUDE_LINE_RE.match(text):
             self._admitted_claude = True
-        self._base.write(message)
+        self._base.write(text)
+
+    def error(self, text: str) -> None:
+        self._base.error(text)
 
     def confirm(self, prompt: str) -> bool:
         if (
@@ -1455,8 +1462,8 @@ class _RemoteDisclosureTerminal:
             self._base.write(_REMOTE_CLAUDE_DISCLOSURE)
         return bool(self._base.confirm(prompt))
 
-    def __getattr__(self, name: str):
-        return getattr(self._base, name)
+    def choose(self, prompt: str, options: Sequence[str]) -> int | None:
+        return self._base.choose(prompt, options)
 
 
 def _configure_remote_claude_context(
