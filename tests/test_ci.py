@@ -1676,6 +1676,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
              '-p', 'test_interactive_sandbox_e2e_offline.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_vm_harness.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_held_musl_records.py'),
