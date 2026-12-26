@@ -32,6 +32,7 @@ from .historical_catalog import _UNAVAILABLE, _identity, _lineage, read_receipt
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
+from .session_protocol import OpenAIModelMetadata, parse_openai_model_metadata
 
 RESOURCE = "https://api.openai.com/v1"
 ISSUER = "https://auth.openai.com"
@@ -46,6 +47,7 @@ REQUEST_SECONDS = 30
 REFRESH_SECONDS = 35
 RETIRE_SECONDS = 35
 POLL_SECONDS = 0.15
+TRANSIENT_LOCK_RETRY_SECONDS = 5.0
 CLIENT = re.compile(r"oaiapp_[A-Za-z0-9_-]{1,140}\Z")
 TERMINAL_REFRESH = {
     "invalid_grant", "invalid_refresh_token", "token_expired",
@@ -431,6 +433,21 @@ class Connection:
             if not _active(record, binding):
                 raise ConnectionError("connection_retired")
 
+    def _require_active_retry(self, binding, cancellation):
+        """Re-check active binding, retrying ONLY transient connection_storage_busy within a short bound."""
+        retry_deadline = time.monotonic() + TRANSIENT_LOCK_RETRY_SECONDS
+        while True:
+            try:
+                self.require_active(binding)
+                return
+            except ConnectionError as error:
+                if error.code != "connection_storage_busy":
+                    raise
+                cancellation.check()
+                if time.monotonic() >= retry_deadline:
+                    raise
+                time.sleep(0.025)
+
     def _require_dispatchable(self, record, binding, access):
         if not _active(record, binding):
             raise ConnectionError("connection_retired")
@@ -669,6 +686,22 @@ class Connection:
             if on_release_result is not None:
                 on_release_result(outcome)
 
+    def _monitor_poll_once(self, check, cancellation, busy_since: float | None) -> tuple[bool, float | None]:
+        """Run one monitor poll; return (keep_running, next_busy_since)."""
+        try:
+            cancellation.check()
+            with self._store.locked() as directory:
+                check(self._store.read(directory))
+            return True, None
+        except ConnectionError as error:
+            if error.code == "connection_storage_busy":
+                now = time.monotonic()
+                started = now if busy_since is None else busy_since
+                if now - started < TRANSIENT_LOCK_RETRY_SECONDS:
+                    return True, started
+            cancellation.cancel(expired=error.code == "openai_operation_timed_out")
+            return False, busy_since
+
     @contextlib.contextmanager
     def _operation(self, generation, check, *, timeout=REQUEST_SECONDS,
                    deadline=None, cancelled=None):
@@ -682,13 +715,10 @@ class Connection:
             self._running.setdefault(generation, set()).add(cancellation)
 
         def monitor():
+            busy_since: float | None = None
             while not finished.wait(POLL_SECONDS):
-                try:
-                    cancellation.check()
-                    with self._store.locked() as directory:
-                        check(self._store.read(directory))
-                except ConnectionError as error:
-                    cancellation.cancel(expired=error.code == "openai_operation_timed_out")
+                keep_running, busy_since = self._monitor_poll_once(check, cancellation, busy_since)
+                if not keep_running:
                     break
 
         watcher = threading.Thread(target=monitor, daemon=True)
@@ -1097,24 +1127,37 @@ class Connection:
                 return cached[2]
         return None
 
-    def _models(self, binding, access, cancellation, *, catalog_capture=None):
+    def _models_with_metadata(
+        self, binding, access, cancellation, *, catalog_capture=None
+    ) -> tuple[tuple[str, ...], dict[str, OpenAIModelMetadata]]:
         status, value = self._transport.json(
             API_HOST, MODELS, bearer=access, cancellation=cancellation,
             dispatch=self._dispatch(
                 lambda record: self._require_dispatchable(record, binding, access), cancellation,
                 catalog_capture=catalog_capture))
-        self.require_active(binding)
+        self._require_active_retry(binding, cancellation)
         if status != 200:
             raise ConnectionError(response_error(status, value))
         models = value.get("models")
         if not isinstance(models, list):
             raise ConnectionError("invalid_openai_models")
-        return tuple(
-            model["slug"] for model in models
-            if isinstance(model, dict)
-            and model.get("visibility") == "list"
-            and _value(model.get("slug"), max_length=128)
-        )
+        slugs: list[str] = []
+        metadata: dict[str, OpenAIModelMetadata] = {}
+        for model in models:
+            if (
+                isinstance(model, dict)
+                and model.get("visibility") == "list"
+                and _value(model.get("slug"), max_length=128)
+            ):
+                slug = model["slug"]
+                slugs.append(slug)
+                if slug not in metadata:
+                    metadata[slug] = parse_openai_model_metadata(slug, model)
+        return tuple(slugs), metadata
+
+    def _models(self, binding, access, cancellation, *, catalog_capture=None):
+        slugs, _ = self._models_with_metadata(binding, access, cancellation, catalog_capture=catalog_capture)
+        return slugs
 
     def _interactive_models(self, binding, access, cancellation, *, expected_model: str | None = None):
         """Short-TTL (60s) positive model cache scoped strictly to _interactive_attempt()."""
@@ -1123,7 +1166,7 @@ class Connection:
             return self._models(binding, access, cancellation)
         cached = self._read_cached_models(cache_key)
         if cached is not None and (expected_model is None or expected_model in cached):
-            self.require_active(binding)
+            self._require_active_retry(binding, cancellation)
             return cached
         result = self._models(binding, access, cancellation)
         if expected_model is None or expected_model in result:
@@ -1165,15 +1208,25 @@ class Connection:
             subject = record.get("subject")
             return subject if _value(subject, max_length=256) else None
 
-    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
+    def models_with_metadata(
+        self, binding, *, deadline=None, cancelled=None, catalog_capture=None
+    ) -> tuple[tuple[str, ...], dict[str, OpenAIModelMetadata]]:
         access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
         with self._operation(
             binding.generation, self._current(binding), deadline=deadline, cancelled=cancelled
         ) as cancellation:
-            models = self._models(binding, access, cancellation, catalog_capture=catalog_capture)
+            models, metadata = self._models_with_metadata(
+                binding, access, cancellation, catalog_capture=catalog_capture
+            )
             if catalog_capture is not None:
                 catalog_capture.complete(models, self._clock, cancellation)
-            return models
+            return models, metadata
+
+    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
+        models, _ = self.models_with_metadata(
+            binding, deadline=deadline, cancelled=cancelled, catalog_capture=catalog_capture
+        )
+        return models
 
     def _historical_lineage(self, directory, record, profile):
         if (
@@ -1233,7 +1286,7 @@ class Connection:
                 def guarded():
                     for event in events:
                         cancellation.check()
-                        self.require_active(binding)
+                        self._require_active_retry(binding, cancellation)
                         yield event
                 yield guarded()
 
@@ -1278,7 +1331,7 @@ class Connection:
                 def guarded():
                     for event in events:
                         cancellation.check()
-                        self.require_active(binding)
+                        self._require_active_retry(binding, cancellation)
                         yield event
                 yield guarded()
 

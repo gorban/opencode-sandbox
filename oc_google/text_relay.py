@@ -10,6 +10,7 @@ import re
 import stat
 
 from oc_openai import session_broker as relay_mod
+from oc_openai.session_relay import RELAY_MEMORY_LIMIT
 from oc_openai.shell_cleanup_owner import _open_owned_dir_pin
 from oc_providers.contracts import MAX_PROVIDER_SLOTS, RELAY_PORT_MAX, RELAY_PORT_MIN, is_valid_instance_label
 
@@ -564,7 +565,8 @@ def _validate_builder_args(args, normalized, job, slot_index, port, provider_lab
             or set(categories) == agent_categories):
         raise GoogleRelayConstructionError("relay MCS projection changed")
     suffix = [
-        "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
+        "--read-only", "--pids-limit=64",
+        f"--memory={RELAY_MEMORY_LIMIT}", f"--memory-swap={RELAY_MEMORY_LIMIT}",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.grant}:/grant:ro,Z,nosuid,nodev,noexec",

@@ -979,6 +979,9 @@ class SessionBrokerTests(unittest.TestCase):
                     def models(self, _binding):
                         return ("gpt-6.2-sol",)
 
+                    def models_with_metadata(self, _binding, **_kwargs):
+                        return ("gpt-6.2-sol",), {}
+
                     def require_active(self, _binding):
                         return None
 
@@ -1428,6 +1431,9 @@ class SessionBrokerTests(unittest.TestCase):
                 class _Conn:
                     def models(self, _binding):
                         return ("gpt-6.2-sol",)
+
+                    def models_with_metadata(self, _binding, **_kwargs):
+                        return ("gpt-6.2-sol",), {}
 
                     def account_subject(self, _binding):
                         return "fake-sub-work"
@@ -4316,6 +4322,7 @@ class LaunchLimitsProtocolAndConnectionTests(unittest.TestCase):
             sse_response_headers(budget_claim=_BadClaimWarn())
 
     def test_models_cache_scoped_to_interactive_attempt_and_bypassed_by_canary(self):
+        import pwd
         from oc_openai.connection import Binding, Connection
         from oc_openai.responses import API_HOST, MODELS
 
@@ -6424,6 +6431,784 @@ class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
         self.assertFalse(data["full_has_rogue"])
         self.assertTrue(data["mini_has_all3"])
         self.assertFalse(data["mini_has_rogue"])
+
+    def test_pinned_opencode_accepts_generated_effort_config_dedups_picker_and_sends_max(self):
+        bin_env = os.environ.get("OC_TEST_PINNED_OPENCODE_DIR", "")
+        if not bin_env:
+            self.skipTest("Set OC_TEST_PINNED_OPENCODE_DIR to run the pinned OpenCode v2.3.0 effort check")
+        bin_dir = Path(bin_env).resolve()
+        if not (bin_dir / "opencode").is_file() or not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("Pinned OpenCode binary or /usr/bin/bwrap is unavailable")
+
+        root = Path(tempfile.mkdtemp(prefix="oc-pin-effort-")).resolve()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        cfg = generate_opencode_config(worker_token="tok-effort-test", models=("gpt-6-luna", "gpt-5.4-mini"))
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        inner = root / "inner_effort.py"
+        inner.write_text(
+            r"""
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, termios, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+records = []
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode())
+        records.append({"model": body.get("model"), "reasoning": body.get("reasoning")})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        events = [
+            {"type": "response.created", "response": {"id": "resp_e", "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 0, "item": {"id": "m1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}},
+            {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "ok"},
+            {"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": "ok"},
+            {"type": "response.completed", "response": {"id": "resp_e", "status": "completed", "output": [{"id": "m1", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "ok"}]}], "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6}}},
+        ]
+        for ev in events:
+            self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+        self.wfile.flush()
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+cfg = json.loads(Path("/run/cfg.json").read_text())
+cfg["providers"]["local"]["settings"]["baseURL"] = f"http://127.0.0.1:{port}/v1"
+cfg["model"] = "local/gpt-6-luna"
+cfg_p = Path("/tmp/opencode.json")
+cfg_p.write_text(json.dumps(cfg))
+work = Path("/tmp/work"); work.mkdir(parents=True, exist_ok=True)
+home = Path("/tmp/home"); home.mkdir(parents=True, exist_ok=True)
+env = {
+    "PATH": "/bin:/usr/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color", "HOME": str(home),
+    "OPENCODE_CONFIG": str(cfg_p), "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
+    "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_FREE_MODELS": "true",
+    "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+}
+try:
+    models = subprocess.run(["/bin/opencode", "models", "--standalone"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+    subprocess.run(["/bin/opencode", "run", "--standalone", "--model", "local/gpt-6-luna#max", "--format", "json", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=25)
+    subprocess.run(["/bin/opencode", "run", "--standalone", "--model", "local/gpt-5.4-mini#max", "--format", "json", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=25)
+
+    def cycle_efforts(model_id, steps):
+        cfg2 = dict(cfg, model=model_id)
+        cfg_p.write_text(json.dumps(cfg2))
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        p = subprocess.Popen(["/bin/opencode", "--standalone"], stdin=sfd, stdout=sfd, stderr=sfd, env=env, cwd=str(work), start_new_session=True)
+        os.close(sfd); os.set_blocking(mfd, False)
+        seen = []
+        def drain(sec):
+            buf = bytearray(); end = time.monotonic() + sec
+            while time.monotonic() < end:
+                if select.select([mfd], [], [], 0.05)[0]:
+                    try: d = os.read(mfd, 65536)
+                    except OSError: break
+                    if not d: break
+                    buf.extend(d)
+            return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07", " ", buf.decode("utf-8", "replace"))
+        try:
+            drain(2.2)
+            for _ in range(steps):
+                os.write(mfd, b"\x14")
+                chunk = drain(0.45)
+                found = re.findall(r"\b(none|minimal|low|medium|high|xhigh|max)\b", chunk)
+                if found:
+                    seen.append(found[-1])
+        finally:
+            try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError: pass
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL); p.wait(timeout=2)
+            os.close(mfd)
+        return seen
+
+    luna_cycle = cycle_efforts("local/gpt-6-luna", 7)
+    mini_cycle = cycle_efforts("local/gpt-5.4-mini", 6)
+    print(json.dumps({
+        "models_rc": models.returncode,
+        "models": models.stdout.strip().splitlines(),
+        "records": records,
+        "luna_cycle": luna_cycle,
+        "mini_cycle": mini_cycle,
+    }))
+finally:
+    srv.shutdown()
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+                "--new-session", "--die-with-parent", "--clearenv",
+                "--setenv", "PATH", "/bin:/usr/bin", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64",
+                "--ro-bind", str(bin_dir), "/lib",
+                "--ro-bind", str(bin_dir / "opencode"), "/bin/opencode",
+                "--ro-bind", str(inner), "/run/inner_effort.py",
+                "--ro-bind", str(cfg_file), "/run/cfg.json",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--", sys.executable, "-IBS", "/run/inner_effort.py",
+            ],
+            capture_output=True, text=True, timeout=90, check=True,
+        )
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["models_rc"], 0)
+        self.assertEqual(data["models"], ["local/gpt-5.4-mini", "local/gpt-6-luna"])
+        self.assertTrue(
+            any(r["model"] == "gpt-6-luna" and (r["reasoning"] or {}).get("effort") == "max" for r in data["records"])
+        )
+        self.assertFalse(
+            any(r["model"] == "gpt-5.4-mini" and (r["reasoning"] or {}).get("effort") == "max" for r in data["records"])
+        )
+        self.assertIn("max", data["luna_cycle"])
+        self.assertNotIn("max", data["mini_cycle"])
+        # Verify no adjacent duplicates from declaring both capabilities.reasoning and variants.
+        for seq in (data["luna_cycle"], data["mini_cycle"]):
+            for a, b in zip(seq, seq[1:]):
+                self.assertNotEqual(a, b, f"duplicate effort step in cycle: {seq}")
+
+
+class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
+    """Regressions for M1 (LOCK_EX busy retry + non-starvation), M2 (delivered booking), M3 (plan effort refusal), M4 (600s/630s)."""
+
+    def _raw_post(self, token: str, payload: dict) -> bytes:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return (
+            "POST /v1/responses HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+
+    def _make_live_broker(self, root: Path, conn, *, hold_on_ambiguity: bool = True,
+                          authorization=None, is_selected=None, lease_ttl_s: float = 1200.0):
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        sock_path = root / "broker.sock"
+        usage_dir = root / "usage"
+        usage_dir.mkdir(mode=0o700, exist_ok=True)
+        hold_dir = root / "holds"
+        hold_dir.mkdir(mode=0o700, exist_ok=True)
+        proof = b"p" * relay_mod.PROOF_SIZE
+        token = "t" * 43
+        status = Mock(return_value="active")
+        lease = SimpleNamespace(
+            status=status,
+            active=lambda: status() == "active",
+            fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + int(lease_ttl_s * 10**9),
+        )
+        budget = _l1_test_budget()
+        hold_kwargs = _l2_test_hold(hold_dir)
+        hold_kwargs["hold_on_ambiguity"] = hold_on_ambiguity
+        broker = SessionBroker(
+            socket_path=sock_path,
+            relay_proof=proof,
+            worker_token=token,
+            lease=lease,
+            connection=conn,
+            binding=SimpleNamespace(generation=1),
+            models=("gpt-6-luna",),
+            profile_label="personal",
+            usage_dir=usage_dir,
+            policy=SessionPolicy(
+                authorization=authorization,
+                is_selected=is_selected,
+                request_budget=budget,
+                **hold_kwargs,
+            ),
+        )
+        broker.start()
+        self.addCleanup(broker.close)
+        return broker, sock_path, usage_dir, hold_dir, proof, token, lease, status, budget
+
+    def test_reasoning_effort_plan_refusal_returns_400_redacted_with_zero_hold_and_zero_strike(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        calls = []
+
+        class _EffortRefusalConn:
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, **_kwargs):
+                calls.append(body.get("reasoning"))
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+                if (body.get("reasoning") or {}).get("effort") == "max":
+                    raise ConnectionError("chatgpt_reasoning_effort_unsupported")
+                if (body.get("reasoning") or {}).get("effort") == "xhigh":
+                    raise ConnectionError("chatgpt_request_unsupported")
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_ok", "status": "in_progress"}}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ok", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                            "usage": {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
+                        },
+                    }
+
+                yield events()
+
+        broker, sock_path, _usage_dir, hold_dir, proof, token, lease, _status, budget = self._make_live_broker(
+            root, _EffortRefusalConn(), hold_on_ambiguity=True,
+        )
+        # 1) Effort 'max' refused cleanly -> HTTP 400 with allowlisted effort+model, zero hold, zero strike.
+        raw_max = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "think hard"}],
+            "reasoning": {"effort": "max"},
+        })
+        resp_max = _send_via_relay(sock_path, lease, proof, raw_max).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_max.startswith("HTTP/1.1 400 Bad Request\r\n"))
+        payload = json.loads(resp_max.split("\r\n\r\n", 1)[1])
+        self.assertEqual(payload["error"]["code"], "reasoning_effort_unsupported")
+        self.assertIn("'max'", payload["error"]["message"])
+        self.assertIn("'gpt-6-luna'", payload["error"]["message"])
+        self.assertEqual(budget._uncertain_charges, 0)
+        self.assertEqual(budget._consecutive_missing_usage, 0)
+        self.assertEqual(budget._usage_used, 0)
+        self.assertIsNone(budget._held_reason)
+
+        # 2) Immediately following turn at 'high' succeeds (proves no hold and no backoff).
+        raw_high = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high"},
+        })
+        resp_high = _send_via_relay(sock_path, lease, proof, raw_high).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_high.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertIn("response.completed", resp_high)
+
+        # 3) Contrast: unrelated 400 (chatgpt_request_unsupported) still latches ambiguous_send_hold.
+        raw_other = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "other"}],
+            "reasoning": {"effort": "xhigh"},
+        })
+        resp_other = _send_via_relay(sock_path, lease, proof, raw_other).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_other.startswith("HTTP/1.1 400 Bad Request\r\n"))
+        self.assertEqual(budget._uncertain_charges, 1)
+        self.assertEqual(len(calls), 3)
+
+    def test_high_effort_turn_timeout_600s_clamped_by_lease_and_relay_630s(self):
+        from oc_openai import session_relay
+
+        self.assertEqual(session_relay.STREAM_TIMEOUT, 630)
+        self.assertEqual(session_broker.HIGH_EFFORT_TURN_TIMEOUT_SECONDS, 600)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        seen_deadlines: list[float] = []
+
+        class _DeadlineConn:
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, deadline=None, write_fence=None, **_kwargs):
+                seen_deadlines.append(deadline - time.monotonic())
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_d", "status": "in_progress"}}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_d", "status": "completed", "output": [],
+                            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                        },
+                    }
+
+                yield events()
+
+        broker, sock_path, _usage_dir, _hold_dir, proof, token, lease, _status, _budget = self._make_live_broker(
+            root, _DeadlineConn(), hold_on_ambiguity=False, lease_ttl_s=1200.0,
+        )
+        for effort in ("medium", "max"):
+            raw = self._raw_post(token, {
+                "model": "gpt-6-luna", "stream": True, "store": False,
+                "input": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": effort},
+            })
+            resp = _send_via_relay(sock_path, lease, proof, raw)
+            _wait_broker_idle(broker)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertGreater(seen_deadlines[0], 280.0)
+        self.assertLess(seen_deadlines[0], 310.0)
+        self.assertGreater(seen_deadlines[1], 580.0)
+        self.assertLess(seen_deadlines[1], 610.0)
+
+        # Short lease clamps the 600 s deadline strictly to lease.deadline_ns.
+        lease.deadline_ns = time.monotonic_ns() + int(45.0 * 10**9)
+        raw_clamped = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "max"},
+        })
+        resp_clamped = _send_via_relay(sock_path, lease, proof, raw_clamped)
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_clamped.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertLess(seen_deadlines[2], 50.0)
+
+    def test_transient_storage_busy_retries_while_fail_closed_errors_abort_immediately(self):
+        from oc_openai.profiles import ProfileError
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        busy_counts = {"conn": 0, "prof": 0}
+
+        @contextlib.contextmanager
+        def flaky_auth():
+            if busy_counts["prof"] < 2:
+                busy_counts["prof"] += 1
+                raise ProfileError("profile_storage_busy")
+            yield
+
+        class _FlakyConn:
+            def __init__(self):
+                self.retire_now = False
+
+            def require_active(self, _binding):
+                if self.retire_now:
+                    raise ConnectionError("connection_retired")
+                if busy_counts["conn"] == 0:
+                    busy_counts["conn"] += 1
+                    raise ConnectionError("connection_storage_busy")
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                if self.retire_now:
+                    raise ConnectionError("connection_retired")
+                if busy_counts["conn"] < 3:
+                    busy_counts["conn"] += 1
+                    raise ConnectionError("connection_storage_busy")
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, write_fence=None, **_kwargs):
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_b", "status": "in_progress"}}
+                    yield {
+                        "type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi",
+                    }
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_b", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+                            "usage": {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57},
+                        },
+                    }
+
+                yield events()
+
+        conn = _FlakyConn()
+        broker, sock_path, usage_dir, _hold_dir, proof, token, lease, _status, _budget = self._make_live_broker(
+            root, conn, hold_on_ambiguity=False, authorization=flaky_auth,
+        )
+        raw = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertIn("response.completed", resp)
+        entries = [json.loads(line) for line in (usage_dir / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries[-1]["outcome"], "completed")
+        self.assertEqual((entries[-1]["input_tokens"], entries[-1]["output_tokens"]), (50, 7))
+
+        # Fail-closed profile_storage_unavailable MUST abort immediately as session_revoked (never retried).
+        @contextlib.contextmanager
+        def unavailable_auth():
+            raise ProfileError("profile_storage_unavailable")
+            yield
+
+        broker._authorization = unavailable_auth
+        s_a, s_b = socket.socketpair()
+        self.addCleanup(s_a.close)
+        self.addCleanup(s_b.close)
+        with self.assertRaises(StreamAborted) as err:
+            broker._send_fenced(s_a, b"hello")
+        self.assertEqual(err.exception.code, "session_revoked")
+        s_b.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            s_b.recv(16)
+
+    def test_delivered_completed_books_usage_on_trailing_close_and_post_delivery_revoke(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+
+        class _StaticConn:
+            def __init__(self, *, midstream_revoke=False, post_completed_revoke=False):
+                self.midstream_revoke = midstream_revoke
+                self.post_completed_revoke = post_completed_revoke
+                self.retired = False
+                self.calls = 0
+
+            def require_active(self, _binding):
+                if self.retired:
+                    raise ConnectionError("connection_retired")
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                if self.retired:
+                    raise ConnectionError("connection_retired")
+                self.calls += 1
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, write_fence=None, **_kwargs):
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_u", "status": "in_progress"}}
+                    if self.midstream_revoke:
+                        self.retired = True
+                    yield {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hello"}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_u", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}],
+                            "usage": {"input_tokens": 5461, "output_tokens": 5, "total_tokens": 5466},
+                        },
+                    }
+
+                yield events()
+
+        # 1) Revoke AFTER response.completed frame is delivered (on trailing b"0\r\n\r\n") -> completed + usage booked.
+        conn1 = _StaticConn()
+        broker1, sock1, usage1, _h1, proof1, tok1, lease1, _st1, _b1 = self._make_live_broker(
+            root / "c1", conn1, hold_on_ambiguity=False,
+        )
+        orig_send = broker1._send_fenced
+
+        def revoke_on_eof(peer, payload):
+            if payload == b"0\r\n\r\n":
+                conn1.retired = True
+            return orig_send(peer, payload)
+
+        broker1._send_fenced = revoke_on_eof
+        raw1 = self._raw_post(tok1, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp1 = _send_via_relay(sock1, lease1, proof1, raw1).decode("utf-8")
+        _wait_broker_idle(broker1)
+        self.assertIn("response.completed", resp1)
+        self.assertFalse(resp1.endswith("0\r\n\r\n"))  # zero post-revocation bytes emitted
+        entries1 = [json.loads(line) for line in (usage1 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries1[-1]["outcome"], "completed")
+        self.assertEqual((entries1[-1]["input_tokens"], entries1[-1]["output_tokens"]), (5461, 5))
+
+        # 2) Peer closes right after response.completed before b"0\r\n\r\n" -> completed + usage booked.
+        conn2 = _StaticConn()
+        broker2, sock2, usage2, _h2, proof2, tok2, lease2, _st2, _b2 = self._make_live_broker(
+            root / "c2", conn2, hold_on_ambiguity=False,
+        )
+        orig_send2 = broker2._send_fenced
+
+        def close_on_eof(peer, payload):
+            if payload == b"0\r\n\r\n":
+                raise BrokenPipeError("peer closed after response.completed")
+            return orig_send2(peer, payload)
+
+        broker2._send_fenced = close_on_eof
+        raw2 = self._raw_post(tok2, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        _send_via_relay(sock2, lease2, proof2, raw2)
+        _wait_broker_idle(broker2)
+        entries2 = [json.loads(line) for line in (usage2 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries2[-1]["outcome"], "completed")
+        self.assertEqual((entries2[-1]["input_tokens"], entries2[-1]["output_tokens"]), (5461, 5))
+
+        # 3) Real revocation BEFORE response.completed delivery still aborts as session_revoked with zero bytes after.
+        conn3 = _StaticConn(midstream_revoke=True)
+        broker3, sock3, usage3, _h3, proof3, tok3, lease3, _st3, _b3 = self._make_live_broker(
+            root / "c3", conn3, hold_on_ambiguity=False,
+        )
+        raw3 = self._raw_post(tok3, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp3 = _send_via_relay(sock3, lease3, proof3, raw3).decode("utf-8")
+        _wait_broker_idle(broker3)
+        self.assertNotIn("response.completed", resp3)
+        entries3 = [json.loads(line) for line in (usage3 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries3[-1]["outcome"], "session_revoked")
+
+    def test_multithread_and_multiprocess_readers_do_not_starve_disconnect_and_zero_bytes_after_retire(self):
+        import pwd
+        from oc_openai.connection import Binding
+        from oc_openai.connection_state import Store
+
+        home = Path(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
+        scratch.chmod(0o700)
+        state_dir = scratch / "conn"
+        store = Store(state_dir)
+        binding = Binding(generation="gen-1", profile="prof-1")
+        with store.locked(create=True) as d:
+            store.write(d, {
+                "version": 1, "generation": "gen-1", "profile": "prof-1", "host_id": "urn:uuid:1",
+                "client": "oaiapp_test", "subject": "sub-1",
+                "tokens": {"access": "tok", "refresh": "ref", "expiry": int(time.time()) + 3600},
+            })
+        conn = Connection(state_dir)
+        stop_readers = threading.Event()
+        retired_at = [0.0]
+        post_retire_bytes = [0]
+        reader_started = threading.Event()
+        reader_lock = threading.Lock()
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        broker = SessionBroker(
+            socket_path=scratch / "unused.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=binding,
+            models=("gpt-6-luna",), profile_label="personal",
+        )
+
+        # Spawn a real child process continuously acquiring LOCK_EX via Store.locked() (simulating multi-process contention).
+        child_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from oc_openai.connection_state import Store\n"
+            "s = Store(Path(sys.argv[1]))\n"
+            "end = time.monotonic() + 3.0\n"
+            "while time.monotonic() < end:\n"
+            "    try:\n"
+            "        with s.locked() as d:\n"
+            "            rec = s.read(d)\n"
+            "            if rec.get('worker_retiring'):\n"
+            "                break\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    time.sleep(0.002)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code, str(state_dir)],
+            cwd=str(SOURCE),
+        )
+        self.addCleanup(lambda: (child.terminate(), child.wait(timeout=5)) if child.poll() is None else None)
+
+        def reader_thread():
+            s_send, s_recv = socket.socketpair()
+            s_recv.setblocking(False)
+            try:
+                while not stop_readers.is_set():
+                    reader_started.set()
+                    try:
+                        broker._send_fenced(s_send, b"x")
+                    except StreamAborted:
+                        break
+                    except OSError:
+                        break
+                    try:
+                        data = s_recv.recv(64)
+                    except BlockingIOError:
+                        data = b""
+                    if data and retired_at[0] > 0.0:
+                        with reader_lock:
+                            # Only count bytes written strictly after disconnect committed.
+                            if time.monotonic() > retired_at[0] + 0.02:
+                                post_retire_bytes[0] += len(data)
+            finally:
+                s_send.close()
+                s_recv.close()
+
+        threads = [threading.Thread(target=reader_thread, daemon=True) for _ in range(4)]
+        for t in threads:
+            t.start()
+        self.assertTrue(reader_started.wait(2.0))
+        time.sleep(0.05)
+
+        # Writer (disconnect / retire) MUST succeed within a strict bound under multi-thread + multi-process load.
+        t0 = time.monotonic()
+        with store.locked() as d:
+            rec = store.read(d)
+            rec["worker_retiring"] = True
+            rec.pop("tokens", None)
+            store.write(d, rec)
+            retired_at[0] = time.monotonic()
+        elapsed = retired_at[0] - t0
+        self.assertLess(elapsed, 1.5, f"disconnect writer starved/delayed: {elapsed:.3f}s")
+
+        for t in threads:
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "reader thread did not abort after retirement")
+        stop_readers.set()
+        child.wait(timeout=5.0)
+        self.assertEqual(post_retire_bytes[0], 0)
+
+    def test_selected_fence_maps_profile_storage_busy_to_route_unavailable_and_cli_reason(self):
+        from oc_openai import canary as canary_mod
+        from oc_openai import cli as openai_cli
+        from oc_openai.cli import Reason, RouteUnavailable
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.profiles import Profile, ProfileError, RegistryView
+
+        self.assertEqual(openai_cli._PROFILE_REASONS.get("profile_storage_busy"), Reason.PROFILE_BUSY)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        backend = ProfileBackend(root, reviewed=True)
+        prof = Profile("personal", root / "registrations" / "p1", "host-1", "epoch-1", "client-1", False, True)
+
+        @contextlib.contextmanager
+        def _busy_cm(*_args, **_kwargs):
+            raise ProfileError("profile_storage_busy")
+            yield
+
+        # 1. selected_fence, active_connection, profile_connection, and _acquire_session_lease map
+        #    profile_storage_busy -> RouteUnavailable(Reason.PROFILE_BUSY) rather than CONNECTION_CHANGED or unhandled ProfileError.
+        with patch.object(backend.profiles, "selected_fence", _busy_cm):
+            with self.assertRaises(RouteUnavailable) as err:
+                with backend.selected_fence("personal", "epoch-1"):
+                    pass
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "selected", side_effect=ProfileError("profile_storage_busy")):
+            with self.assertRaises(RouteUnavailable) as err:
+                backend.active_connection()
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "snapshot", return_value=RegistryView((prof,), prof)), \
+                patch.object(backend.profiles, "profile_fence", _busy_cm):
+            with self.assertRaises(RouteUnavailable) as err:
+                backend.profile_connection("personal")
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "with_profile", side_effect=ProfileError("profile_storage_busy")):
+            with self.assertRaises(RouteUnavailable) as err:
+                with backend.profile_session_lease(
+                    "personal", "epoch-1", object(), object(), directory=prof.directory, client_id="client-1",
+                ):
+                    pass
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        # 2. CanaryBroker._dispatch_single_turn handles selected_fence() profile_storage_busy via RouteUnavailable
+        #    and records broker.diagnostic cleanly without escaping unhandled ProfileError.
+        c_client, c_server = socket.socketpair()
+        self.addCleanup(c_client.close)
+        self.addCleanup(c_server.close)
+        ledger = SimpleNamespace(
+            reserve=lambda *_a, **_k: None,
+            settle=lambda *_a, **_k: "ok_settled",
+        )
+        fake_conn = SimpleNamespace(
+            fenced_write=lambda _binding, fence, action: _run_with_cm(fence, action),
+        )
+
+        def _run_with_cm(fence_factory, action):
+            with fence_factory():
+                return action()
+
+        @contextlib.contextmanager
+        def _upstream_ok(_canonical, *, before_write, deadline, cancelled):
+            before_write()
+            yield iter([
+                {"type": "response.created", "response": {"id": "resp_c1", "model": "gpt-6.2-sol", "status": "in_progress"}},
+                {"type": "response.completed", "response": {
+                    "id": "resp_c1", "model": "gpt-6.2-sol", "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                    "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+                }},
+            ])
+
+        with patch.object(backend.profiles, "selected_fence", _busy_cm):
+            cfg = canary_mod.CanaryBrokerConfig(
+                proof=b"p" * canary_mod.PROOF_SIZE,
+                worker_token="t" * 43,
+                bound_model="gpt-6.2-sol",
+                ledger=ledger,
+                run_id="run-busy-1",
+                binding_hash="b" * 64,
+                history_digest="h" * 64,
+                upstream_stream=_upstream_ok,
+                fenced_client_write=lambda action: backend.canary_fenced_write("personal", "epoch-1", fake_conn, object(), action),
+                check_alive=lambda: None,
+            )
+            cbroker = canary_mod.CanaryBroker(root / "canary.sock", cfg)
+            cbroker._dispatch_single_turn(c_server, {"model": "gpt-6.2-sol"}, time.monotonic() + 5.0)
+        self.assertEqual(cbroker.diagnostic, "code=profile_busy")
+        self.assertEqual(cbroker.delivered_bytes, 0)
+
+        # 3. Shared SessionBroker._binding_or_profile_is_retired() handles short busy, >=5s busy, and immediate disconnect.
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        conn = SimpleNamespace(require_active=Mock(side_effect=ConnectionError("connection_storage_busy")))
+        broker = SessionBroker(
+            socket_path=root / "unused.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=object(),
+            models=("gpt-6-luna",), profile_label="personal",
+        )
+        self.assertFalse(broker._binding_or_profile_is_retired(now=100.0))
+        self.assertFalse(broker._binding_or_profile_is_retired(now=104.9))
+        self.assertTrue(broker._binding_or_profile_is_retired(now=105.0))
+        conn.require_active.side_effect = None
+        self.assertFalse(broker._binding_or_profile_is_retired(now=106.0))
+        conn.require_active.side_effect = ConnectionError("connection_retired")
+        self.assertTrue(broker._binding_or_profile_is_retired(now=106.1))
+
+    def test_openai_watcher_thread_unexpected_exception_fails_closed_and_revokes_connection(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        revoked_cb = threading.Event()
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        conn = SimpleNamespace(require_active=Mock(side_effect=RuntimeError("unexpected watcher boom")))
+        broker = SessionBroker(
+            socket_path=root / "watch-boom.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=object(),
+            models=("gpt-6-luna",), profile_label="personal",
+            policy=SessionPolicy(on_revoke=revoked_cb.set),
+        )
+        self.addCleanup(broker.close)
+        broker.start()
+        self.assertTrue(revoked_cb.wait(timeout=3.0), "watcher exception failed to invoke on_revoke")
+        self.assertTrue(broker._revoked.is_set(), "watcher exception failed to revoke SessionBroker")
 
 
 if __name__ == "__main__":

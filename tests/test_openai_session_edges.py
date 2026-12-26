@@ -151,6 +151,7 @@ class RequestSanitizerTests(unittest.TestCase):
         self.assertEqual(self.sanitized(include=[], reasoning={}, text={}, tool_choice='none',
                                         tools=[{'type': 'function', 'name': 'a', 'parameters': {}}]).get('include'), None)
         self.assertEqual(self.sanitized(text={'format': {'type': 'text'}})['text'], {'format': {'type': 'text'}})
+        self.assertEqual(self.sanitized(reasoning={'effort': 'max'})['reasoning'], {'effort': 'max'})
         self.assertEqual(self.sanitized(text={'format': {'type': 'json_schema', 'name': 's', 'schema': {}}})['text'],
                          {'format': {'type': 'json_schema', 'name': 's', 'schema': {}}})
         parsed = _parse(_raw(_body(tools=[{'type': 'function', 'name': 'a', 'parameters': {}}], tool_choice='required')))
@@ -167,7 +168,7 @@ class RequestSanitizerTests(unittest.TestCase):
             {'tools': [{**tool, 'parameters': []}]}, {'tools': [{**tool, 'description': 1}]},
             {'tools': [{**tool, 'strict': 'yes'}]}, {'tool_choice': 'sometimes'},
             {'tool_choice': {'type': 'function', 'name': 'a'}}, {'tool_choice': 'required'},
-            {'reasoning': {'effort': 'max'}}, {'reasoning': {'summary': 'long'}}, {'reasoning': {'other': 1}},
+            {'reasoning': {'effort': 'ultra'}}, {'reasoning': {'summary': 'long'}}, {'reasoning': {'other': 1}},
             {'text': {'verbosity': 'loud'}}, {'text': {'other': 1}}, {'text': {'format': {'type': 'xml'}}},
             {'text': {'format': {'type': 'text', 'extra': 1}}}, {'text': {'format': {'type': 'json_schema'}}},
             {'text': {'format': {'type': 'json_schema', 'name': 'bad name', 'schema': {}}}},
@@ -2169,6 +2170,147 @@ class SessionRunTests(unittest.TestCase):
             self.assertEqual(sb._qualify_session(_Term()), 1)
         with patch.object(sb, '_validate_spec', side_effect=lambda spec: spec):
             self.assertEqual(sb.run_interactive_session(_spec(), _Term(attended=False)), 2)
+
+
+class BrokerLockRetryAndStreamEndBehaviorTests(_BrokerCase):
+    def test_broker_busy_retry_fence_truncation_and_error_handling_edges(self):
+        import contextlib
+        from oc_openai.profiles import ProfileError
+        from oc_openai.session_broker import StreamAborted
+        from oc_openai.cli import Reason, RouteUnavailable
+
+        broker = self.broker(usage=False)
+
+        # 1. _check_selected_with_retry recovers from transient profile_storage_busy,
+        #    and aborts cleanly on non-busy ProfileError or turn revocation.
+        calls = {"n": 0}
+
+        def flaky_selected():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProfileError("profile_storage_busy")
+            return True
+
+        broker._is_selected = flaky_selected
+        broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+        self.assertEqual(calls["n"], 2)
+
+        broker._is_selected = lambda: (_ for _ in ()).throw(ProfileError("profile_storage_unavailable"))
+        with self.assertRaises(StreamAborted):
+            broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+        broker._is_selected = lambda: (_ for _ in ()).throw(ProfileError("profile_storage_busy"))
+        with patch.object(sb, "_TRANSIENT_LOCK_RETRY_SECONDS", 0.01):
+            with self.assertRaises(StreamAborted):
+                broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+        broker._revoked.set()
+        with self.assertRaises(StreamAborted):
+            broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+        broker._revoked.clear()
+        broker._is_selected = None
+
+        # 2. _verify_fenced_state_locked translates RouteUnavailable to StreamAborted("session_revoked"),
+        #    and _wait_transient_busy handles both turn revocation and busy deadline expiry.
+        @contextlib.contextmanager
+        def retired_fence():
+            raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+            yield
+
+        s_peer, s_client = socket.socketpair()
+        self.addCleanup(s_peer.close)
+        self.addCleanup(s_client.close)
+        broker._authorization = retired_fence
+        with self.assertRaises(StreamAborted):
+            broker._send_fenced(s_peer, b"data: hi\n\n")
+        broker._authorization = None
+
+        broker._revoked.set()
+        with self.assertRaises(StreamAborted):
+            broker._wait_transient_busy(time.monotonic() + 1.0)
+        broker._revoked.clear()
+
+        with self.assertRaises(TimeoutError):
+            broker._wait_transient_busy(time.monotonic() - 0.1)
+
+        # 3. _pump_upstream_events: trailing OSError on final chunked terminator counts as a failure
+        #    when response.completed was NOT delivered, whereas it is absorbed after completed delivery
+        #    on an interactive non-proof turn.
+        class _IncompleteProjector:
+            completed_seen = False
+            def finalize(self):
+                return []
+
+        def _fail_on_terminator(_peer, payload):
+            if payload == b"0\r\n\r\n":
+                raise OSError("broken pipe")
+
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            with self.assertRaises(OSError):
+                broker._pump_upstream_events(
+                    s_peer, [], _IncompleteProjector(), {"headers_sent": False, "delivered_completed": False}, None,
+                )
+
+        class _CompletedProjector:
+            completed_seen = True
+            def finalize(self):
+                return [b'event: response.completed\ndata: {"type":"response.completed"}\n\n']
+
+        st_done = {"headers_sent": False, "delivered_completed": False}
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            broker._pump_upstream_events(s_peer, [], _CompletedProjector(), st_done, None)
+        self.assertTrue(st_done["delivered_completed"])
+
+        # Proof-gated turns never absorb a trailing terminator error even after response.completed.
+        broker._proof_gate = object()
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            with self.assertRaises(OSError):
+                broker._pump_upstream_events(
+                    s_peer, [], _CompletedProjector(), {"headers_sent": False, "delivered_completed": False}, None,
+                )
+        broker._proof_gate = None
+
+        # 4. _record_turn_error_flags skips backoff on profile_storage_busy and leaves non-busy untouched.
+        att_busy = {"skip_backoff": False, "clean_prestream_refusal": False}
+        broker._record_turn_error_flags(
+            ProfileError("profile_storage_busy"), att_busy, {"headers_sent": False}, "high",
+        )
+        self.assertTrue(att_busy["skip_backoff"])
+
+        att_other = {"skip_backoff": False, "clean_prestream_refusal": False}
+        broker._record_turn_error_flags(
+            ProfileError("profile_storage_unavailable"), att_other, {"headers_sent": False}, "high",
+        )
+        self.assertFalse(att_other["skip_backoff"])
+
+        # 5. _reply_peer_error falls back to generic closed-text error when effort/model are absent.
+        p_srv, p_cli = socket.socketpair()
+        self.addCleanup(p_srv.close)
+        self.addCleanup(p_cli.close)
+        broker._reply_peer_error(
+            p_srv,
+            "chatgpt_reasoning_effort_unsupported",
+            state={"requested_effort": None, "model": MODEL},
+        )
+        p_srv.shutdown(socket.SHUT_WR)
+        raw_reply = p_cli.recv(4096).decode("utf-8")
+        self.assertIn("400 Bad Request", raw_reply)
+        self.assertNotIn("Reasoning effort 'None'", raw_reply)
+
+        # 6. _handle_route_or_connection_error replies HTTP 503 storage_busy on profile_storage_busy.
+        p2_srv, p2_cli = socket.socketpair()
+        self.addCleanup(p2_srv.close)
+        self.addCleanup(p2_cli.close)
+        st_busy = {"headers_sent": False, "outcome": ""}
+        handled = broker._handle_route_or_connection_error(
+            p2_srv, threading.Event(), st_busy, ProfileError("profile_storage_busy"),
+        )
+        p2_srv.shutdown(socket.SHUT_WR)
+        busy_reply = p2_cli.recv(4096).decode("utf-8")
+        self.assertTrue(handled)
+        self.assertEqual(st_busy["outcome"], "profile_storage_busy")
+        self.assertIn("503 Service Unavailable", busy_reply)
+        self.assertIn("storage_busy", busy_reply)
 
 
 if __name__ == '__main__':

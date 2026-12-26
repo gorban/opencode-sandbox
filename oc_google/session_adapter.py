@@ -480,7 +480,7 @@ def _parse_http_head_with_headers(
     if method != b"POST" or target != b"/v1/responses":
         raise RequestRefused(404, "not_found", "Unsupported route.")
     if len(body) > MAX_INTERACTIVE_BODY:
-        raise RequestRefused(400, "message_too_large", "Request body exceeds 4 MiB limit.")
+        raise RequestRefused(400, "message_too_large", "Request body exceeds 8 MiB limit.")
     return "responses", body, _extract_session_headers(headers)
 
 
@@ -2120,7 +2120,7 @@ class GoogleTextSessionBroker(SessionBroker):
             cancel.set()
         return True
 
-    def _watch_revocation(self) -> None:
+    def _watch_revocation_loop(self) -> None:
         next_reg_check = 0.0
         while not self._stopped.is_set():
             with self._lock:
@@ -2128,7 +2128,7 @@ class GoogleTextSessionBroker(SessionBroker):
                     return
             now = self._clock()
             if now >= next_reg_check:
-                if self._binding_or_profile_is_retired() or self._lease.status() == "terminal":
+                if self._binding_or_profile_is_retired(now=now) or self._lease.status() == "terminal":
                     self._trigger_revocation()
                     return
                 self._reap_if_idle_background()

@@ -6461,6 +6461,149 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         self.assertFalse(hold_store.inspect_account(acct_p).held)
         self.assertFalse(hold_store.inspect_account(acct_w).held)
 
+    def test_google_watcher_shared_busy_budget_immediate_disconnect_esc_and_exception_fail_closed(self):
+        import contextlib
+        import socket
+        from oc_google import session_adapter as sa
+        from oc_openai.connection import ConnectionError as OpenAIConnectionError
+        from oc_openai.session_broker import SessionPolicy
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tmp.chmod(0o700)
+        hold_state = tmp / "hold-state"
+        hold_state.mkdir(mode=0o700)
+        store = OrdinaryHoldStore(hold_state, "google", sandbox_root=tmp / "sb")
+        snap = sa.GoogleProfileSnapshot("personal", "g1", "a" * 64, ("gemini-2.5-pro",), tmp, "c" * 64)
+
+        def _make_broker(name: str, *, require_active, clock_fn=time.monotonic, on_revoke=None):
+            lease = SimpleNamespace(
+                status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+                deadline_ns=time.monotonic_ns() + 60 * 10**9,
+            )
+            conn = SimpleNamespace(require_active=require_active)
+            broker = sa.GoogleTextSessionBroker(
+                snapshot=snap,
+                runner_factory=lambda _s: None,
+                clock=clock_fn,
+                socket_path=tmp / f"{name}.sock",
+                relay_proof=b"p" * 32,
+                worker_token="tok-gw-test",
+                lease=lease,
+                connection=conn,
+                binding=object(),
+                models=("gemini-2.5-pro",),
+                profile_label="personal",
+                expected_port=8401,
+                policy=SessionPolicy(
+                    ordinary_hold_store=None,
+                    account_key="c" * 64,
+                    hold_on_ambiguity=False,
+                    on_revoke=on_revoke,
+                ),
+            )
+            self.addCleanup(broker.close)
+            return broker
+
+        # 1. Short transient busy (< 5s) followed by recovery does NOT revoke GoogleTextSessionBroker.
+        now = [100.0]
+        state = {"mode": "busy"}
+
+        def _check_short(_binding):
+            if state["mode"] == "busy":
+                raise OpenAIConnectionError("connection_storage_busy")
+            if state["mode"] == "retired":
+                raise OpenAIConnectionError("connection_retired")
+
+        b_short = _make_broker("g-short", require_active=_check_short, clock_fn=lambda: now[0])
+        ticks = [0]
+
+        def _step_short(_t):
+            ticks[0] += 1
+            if ticks[0] == 1:
+                now[0] = 104.0  # still < 5s busy
+            elif ticks[0] == 2:
+                state["mode"] = "active"
+                now[0] = 106.0  # recovered to active, resets busy timer
+            elif ticks[0] == 3:
+                state["mode"] = "busy"
+                now[0] = 108.0  # fresh busy window (< 5s)
+            else:
+                b_short._stopped.set()
+
+        with patch.object(b_short._stopped, "wait", side_effect=_step_short):
+            b_short._watch_revocation()
+        self.assertFalse(b_short._revoked.is_set())
+
+        # 2. Continuous busy >= 5s DOES revoke GoogleTextSessionBroker via shared busy tracker.
+        now2 = [200.0]
+        b_long = _make_broker(
+            "g-long",
+            require_active=lambda _b: (_ for _ in ()).throw(OpenAIConnectionError("connection_storage_busy")),
+            clock_fn=lambda: now2[0],
+        )
+        ticks2 = [0]
+
+        def _step_long(_t):
+            ticks2[0] += 1
+            now2[0] = 200.0 + ticks2[0] * 2.6  # 202.6 -> not yet, 205.2 -> >= 5s -> revoke
+            if ticks2[0] > 4:
+                b_long._stopped.set()
+
+        with patch.object(b_long._stopped, "wait", side_effect=_step_long):
+            b_long._watch_revocation()
+        self.assertTrue(b_long._revoked.is_set())
+
+        # 3. Disconnect during an active turn ends it at once (cancels active turn event + revokes).
+        disc_revoked = threading.Event()
+        disc_state = {"disconnected": False}
+        b_disc = _make_broker(
+            "g-disc",
+            require_active=lambda _b: (_ for _ in ()).throw(OpenAIConnectionError("connection_retired"))
+            if disc_state["disconnected"] else None,
+            on_revoke=disc_revoked.set,
+        )
+        active_cancel = threading.Event()
+        with b_disc._lock:
+            b_disc._cancels[active_cancel] = False
+        b_disc.start()
+        time.sleep(0.05)
+        self.assertFalse(b_disc._revoked.is_set())
+        disc_state["disconnected"] = True
+        self.assertTrue(disc_revoked.wait(timeout=2.0), "Google disconnect did not revoke promptly")
+        self.assertTrue(b_disc._revoked.is_set())
+        self.assertTrue(active_cancel.is_set(), "Google disconnect did not cancel active turn")
+
+        # 4. Esc / peer disconnect during an active turn cancels the turn promptly without revoking slot.
+        b_esc = _make_broker("g-esc", require_active=lambda _b: None)
+        s_client, s_broker = socket.socketpair()
+        self.addCleanup(s_client.close)
+        self.addCleanup(s_broker.close)
+        esc_cancel = threading.Event()
+        with b_esc._queue_lock:
+            b_esc._active_turn_peer = (s_broker, esc_cancel)
+        b_esc.start()
+        time.sleep(0.05)
+        self.assertFalse(esc_cancel.is_set())
+        s_client.close()
+        self.assertTrue(esc_cancel.wait(timeout=2.0), "Google Esc/peer close did not cancel active turn")
+        self.assertFalse(b_esc._revoked.is_set())
+
+        # 5. Unexpected exception inside GoogleTextSessionBroker watcher thread fails closed and revokes connection.
+        boom_revoked = threading.Event()
+        b_boom = _make_broker(
+            "g-boom",
+            require_active=lambda _b: (_ for _ in ()).throw(RuntimeError("unexpected google watcher boom")),
+            on_revoke=boom_revoked.set,
+        )
+        boom_cancel = threading.Event()
+        with b_boom._lock:
+            b_boom._cancels[boom_cancel] = False
+        b_boom.start()
+        self.assertTrue(boom_revoked.wait(timeout=2.0), "Google watcher exception failed to invoke on_revoke")
+        self.assertTrue(b_boom._revoked.is_set(), "Google watcher exception failed to revoke broker")
+        self.assertTrue(boom_cancel.is_set(), "Google watcher exception failed to cancel active turn")
+
 
 if __name__ == "__main__":
     unittest.main()

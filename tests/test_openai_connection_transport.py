@@ -1141,6 +1141,204 @@ class StreamBranchTests(unittest.TestCase):
             response.begin()
         self.assertIsNone(response.fp)
 
+    def test_structured_reasoning_effort_refusal_classification(self):
+        from oc_openai.responses import response_error
+
+        for status in (400, 403):
+            for code in (
+                "subscription_sharing_unsupported_capability",
+                "unsupported_value",
+                "invalid_value",
+            ):
+                with self.subTest(status=status, code=code):
+                    self.assertEqual(
+                        response_error(
+                            status,
+                            {"error": {"code": code, "param": "reasoning.effort", "message": "raw secret"}},
+                            requested_effort="max",
+                        ),
+                        "chatgpt_reasoning_effort_unsupported",
+                    )
+        # Missing param, wrong param, message-only text, or request without reasoning.effort keep existing behavior.
+        self.assertEqual(
+            response_error(
+                400,
+                {"error": {"code": "subscription_sharing_unsupported_capability", "message": "reasoning.effort max"}},
+                requested_effort="max",
+            ),
+            "chatgpt_request_unsupported",
+        )
+        self.assertEqual(
+            response_error(
+                400,
+                {"error": {"code": "unsupported_value", "param": "model", "message": "reasoning.effort"}},
+                requested_effort="max",
+            ),
+            "provider_response_failed",
+        )
+        self.assertEqual(
+            response_error(
+                403,
+                {"error": {"code": "unsupported_value", "param": "reasoning.effort"}},
+                requested_effort=None,
+            ),
+            "chatgpt_access_refused",
+        )
+
+    def test_interactive_silent_read_survives_slice_pause_and_cancels_under_one_second(self):
+        from oc_openai import responses
+        from oc_openai.responses import INTERACTIVE_STREAM_LIMITS, IO_TIMEOUT, StreamLimits
+
+        self.assertEqual(IO_TIMEOUT, 10)
+        self.assertEqual(INTERACTIVE_STREAM_LIMITS.io_timeout, 180)
+
+        # 1) Silent pause exceeding the 0.25 s read slice completes cleanly under interactive limits.
+        local, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+
+        def delayed_server():
+            peer.recv(4096)
+            time.sleep(0.45)
+            peer.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            time.sleep(0.45)
+            chunk = b'data: {"type":"response.created"}\n\n'
+            peer.sendall(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n0\r\n\r\n")
+            peer.close()
+
+        t = threading.Thread(target=delayed_server, daemon=True)
+        t.start()
+        with patch.object(responses, "_connect", lambda host, c: (c.attach(local), local)[1]):
+            with OpenAITransport().responses(
+                BODY, "token", Cancellation(time.monotonic() + 10), lambda w: w(),
+                limits=INTERACTIVE_STREAM_LIMITS,
+            ) as events:
+                items = list(events)
+        t.join(2)
+        self.assertEqual(items, [{"type": "response.created"}])
+
+        # 2) Stopped event and explicit cancel both unblock a 180 s silent read in < 1.0 s.
+        for mode, expected_code in (("stopped", "openai_operation_cancelled"), ("cancel", "connection_retired")):
+            with self.subTest(mode=mode):
+                s_local, s_peer = socket.socketpair()
+                self.addCleanup(s_peer.close)
+                stopped = threading.Event()
+                cancellation = Cancellation(time.monotonic() + 180, stopped=stopped)
+
+                def trigger():
+                    s_peer.recv(4096)
+                    time.sleep(0.15)
+                    if mode == "stopped":
+                        stopped.set()
+                    else:
+                        cancellation.cancel()
+
+                t_trig = threading.Thread(target=trigger, daemon=True)
+                t_trig.start()
+                started = time.monotonic()
+                with patch.object(responses, "_connect", lambda host, c: (c.attach(s_local), s_local)[1]):
+                    with self.assertRaises(ConnectionError) as caught:
+                        with OpenAITransport().responses(
+                            BODY, "token", cancellation, lambda w: w(),
+                            limits=INTERACTIVE_STREAM_LIMITS,
+                        ) as events:
+                            list(events)
+                elapsed = time.monotonic() - started
+                t_trig.join(2)
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assertLess(elapsed, 1.0)
+
+        # 3) Turn deadline clamp aborts a 180 s silent read immediately at the turn deadline.
+        d_local, d_peer = socket.socketpair()
+        self.addCleanup(d_peer.close)
+        t_drain = threading.Thread(target=lambda: d_peer.recv(4096), daemon=True)
+        t_drain.start()
+        started = time.monotonic()
+        with patch.object(responses, "_connect", lambda host, c: (c.attach(d_local), d_local)[1]):
+            with self.assertRaises(ConnectionError) as caught:
+                with OpenAITransport().responses(
+                    BODY, "token", Cancellation(time.monotonic() + 0.35), lambda w: w(),
+                    limits=StreamLimits(1024 * 1024, 1024 * 1024, 65536, 64, 180),
+                ) as events:
+                    list(events)
+        elapsed = time.monotonic() - started
+        t_drain.join(2)
+        self.assertEqual(caught.exception.code, "openai_operation_timed_out")
+        self.assertLess(elapsed, 1.0)
+
+    def test_expired_cancel_wakes_reader_without_retiring_and_cancellable_reader_edge_behaviors(self):
+        from types import SimpleNamespace
+        from oc_openai.responses import (
+            INTERACTIVE_STREAM_LIMITS,
+            Cancellation,
+            _CancellableRawReader,
+            _StreamEvidence,
+            _inspect_prefix,
+            _verify_tls_close,
+        )
+
+        # 1. Expiry cancellation (expired=True) shuts down the attached socket without setting
+        #    cancellation.event, so a blocked reader reports timeout rather than connection_retired.
+        s_local, s_peer = socket.socketpair()
+        self.addCleanup(s_local.close)
+        self.addCleanup(s_peer.close)
+        c_exp = Cancellation(time.monotonic() + 10.0)
+        c_exp.attach(s_local)
+        c_exp.cancel(expired=True)
+        self.assertFalse(c_exp.event.is_set())
+        s_peer.settimeout(1.0)
+        self.assertEqual(s_peer.recv(1), b"")
+
+        # 2. _CancellableRawReader.readinto immediately raises TimeoutError when already cancelled
+        #    before starting the next chunk read.
+        stop_ev = threading.Event()
+        stop_ev.set()
+        c_stopped = Cancellation(time.monotonic() + 10.0, stop_ev)
+        r_local, r_peer = socket.socketpair()
+        self.addCleanup(r_local.close)
+        self.addCleanup(r_peer.close)
+        raw_r = _CancellableRawReader(r_local, c_stopped, 10.0)
+        with self.assertRaises(TimeoutError):
+            raw_r.readinto(bytearray(16))
+
+        # 3. _inspect_prefix stops cleanly and returns None when the deadline passes while prefix bytes arrive.
+        c_mid = Cancellation(time.monotonic() + 0.02)
+
+        class _ExpiringPrefixResponse:
+            length = None
+            def read1(self, n):
+                del n
+                time.sleep(0.04)
+                return b"event: "
+            def isclosed(self):
+                return False
+
+        ev_prefix = _StreamEvidence()
+        self.assertIsNone(_inspect_prefix(_ExpiringPrefixResponse(), c_mid, ev_prefix))
+        self.assertEqual(ev_prefix.prefix_shape, "inconclusive")
+        self.assertEqual(ev_prefix.prefix_bytes, len(b"event: "))
+
+        # 4. _verify_tls_close clamps _CancellableRawReader.idle_timeout from 180 s down to close_timeout (5 s).
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False
+        plain, other = socket.socketpair()
+        self.addCleanup(other.close)
+        tls = ctx.wrap_socket(plain, do_handshake_on_connect=False)
+        self.addCleanup(tls.close)
+        c_ok = Cancellation(time.monotonic() + 30.0)
+        raw_tls = _CancellableRawReader(tls, c_ok, INTERACTIVE_STREAM_LIMITS.io_timeout)
+        self.assertEqual(raw_tls.idle_timeout, 180.0)
+        ev_tls = _StreamEvidence()
+        _verify_tls_close(
+            SimpleNamespace(_oc_sock=tls, _oc_fp=SimpleNamespace(read=lambda _n: b""), _oc_raw_reader=raw_tls),
+            INTERACTIVE_STREAM_LIMITS,
+            ev_tls,
+        )
+        self.assertEqual(ev_tls.tls_close, "clean")
+        self.assertEqual(raw_tls.idle_timeout, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -613,16 +613,16 @@ class AdmissionTests(unittest.TestCase):
         provider = ProviderInstanceSpec("openai", "personal", True, "subscription")
         hold = ExposureHoldSummary("openai", 1, 0, "d" * 64)
         observed_hold = None
-        connection = Mock(spec=("models",))
+        connection = Mock(spec=("models_with_metadata",))
         backend = SimpleNamespace(profile_connection=lambda _label: (object(), connection, object()))
         adapter = OpenAISessionAdapter(backend)
 
         def discover(*_args, **_kwargs):
             nonlocal observed_hold
             observed_hold = hold
-            return ("choice",)
+            return ("choice",), {}
 
-        connection.models.side_effect = discover
+        connection.models_with_metadata.side_effect = discover
         with patch.object(adapter, "_inspect_shared_exposure", side_effect=lambda _backend: observed_hold):
             route = adapter.preflight_for_admission(
                 provider, deadline=time.monotonic() + 1, cancelled=threading.Event(),

@@ -44,6 +44,13 @@ from .session_broker import (
 )
 
 _ERR_PROFILE_INTEGRITY = "OpenAI profile registry failed integrity checks."
+_ERR_STORE_INTEGRITY = "OpenAI credential store failed integrity checks."
+_STORE_INTEGRITY_CODES = frozenset({
+    "untrusted_connection_path",
+    "untrusted_connection_file",
+    "invalid_connection_state",
+    "connection_storage_unavailable",
+})
 
 _INTEGRITY_REASONS = frozenset({
     Reason.EXPOSURE_UNAVAILABLE,
@@ -254,9 +261,7 @@ class OpenAISessionAdapter:
                 require_existing=bound,
             )
         except ConnectionError as exc:
-            raise ProviderIntegrityError(
-                exc.code, "OpenAI credential store failed integrity checks."
-            ) from None
+            raise ProviderIntegrityError(exc.code, _ERR_STORE_INTEGRITY) from None
 
     def discover_instances(self) -> tuple[ProviderInstanceSpec, ...]:
         backend = self._get_backend()
@@ -311,20 +316,19 @@ class OpenAISessionAdapter:
             digest=hold.digest,
         )
 
-    def _preflight_models(self, conn, binding, *, deadline=None, cancelled=None) -> tuple[str, ...]:
+    def _preflight_models(
+        self, conn, binding, *, deadline=None, cancelled=None
+    ) -> tuple[tuple[str, ...], dict[str, object] | None, str | None]:
         try:
-            models = (
-                conn.models(binding, deadline=deadline, cancelled=cancelled)
-                if deadline is not None else conn.models(binding)
+            models, metadata = (
+                conn.models_with_metadata(binding, deadline=deadline, cancelled=cancelled)
+                if deadline is not None else conn.models_with_metadata(binding)
             )
         except ConnectionError as exc:
-            if exc.code in {
-                "untrusted_connection_path", "untrusted_connection_file", "invalid_connection_state",
-                "connection_storage_unavailable",
-            }:
-                raise ProviderIntegrityError(exc.code, "OpenAI credential store failed integrity checks.") from None
-            return ()
-        return tuple(models) if models else ()
+            if exc.code in _STORE_INTEGRITY_CODES:
+                raise ProviderIntegrityError(exc.code, _ERR_STORE_INTEGRITY) from None
+            return (), None, exc.code
+        return (tuple(models), metadata, None) if models else ((), None, None)
 
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
         return self.preflight_for_admission(instance)
@@ -404,7 +408,9 @@ class OpenAISessionAdapter:
             return held_before
 
         exposure_hold = self._inspect_shared_exposure(backend)
-        models = self._preflight_models(conn, binding, deadline=deadline, cancelled=cancelled)
+        models, model_metadata, _error_code = self._preflight_models(
+            conn, binding, deadline=deadline, cancelled=cancelled
+        )
         if not models:
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
         if deadline is not None:
@@ -420,6 +426,7 @@ class OpenAISessionAdapter:
             exposure_hold=exposure_hold,
             route_policy="subscription (no verified spending ceiling)",
             handle=_OpenAISlotTarget(profile=profile, conn=conn, binding=binding),
+            model_metadata=model_metadata,
         )
 
     def provider_config_entry(
@@ -435,6 +442,7 @@ class OpenAISessionAdapter:
             port=port,
             worker_token=worker_token,
             models=preflight.models,
+            model_metadata=preflight.model_metadata,
         )
 
     def _select_slot_proof_gate(self, scoped_id: str, job: _SessionJob, *, discovery_only: bool):

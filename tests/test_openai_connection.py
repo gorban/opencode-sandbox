@@ -1106,6 +1106,69 @@ class ConnectionTests(unittest.TestCase):
         with patch("oc_openai.connection.WorkerLease.parse", side_effect=lambda value: value):
             self.assertIsNone(connection.physical_host_for_retirement())
 
+    def test_models_with_metadata_preserves_id_only_capture_and_require_active_retries_busy(self):
+        from oc_openai.responses import Cancellation
+
+        binding = self.auth()
+        models_payload = {
+            "models": [
+                {
+                    "slug": "gpt-6-luna",
+                    "visibility": "list",
+                    "context_window": 1_050_000,
+                    "input_modalities": ["text", "image"],
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "max"}, {"effort": "bogus"}],
+                },
+                {"slug": "hidden-model", "visibility": "hide"},
+            ]
+        }
+        captured = []
+
+        class _Capture:
+            def begin_dispatch(self):
+                return None
+
+            def wrote(self, _count):
+                return None
+
+            def complete(self, models, _clock, _cancellation):
+                captured.append(models)
+
+        orig_json = self.transport.json
+
+        def custom_json(host, path, **kwargs):
+            if path == "/v1/models":
+                kwargs["dispatch"](lambda: 1)
+                return 200, models_payload
+            return orig_json(host, path, **kwargs)
+
+        with patch.object(self.transport, "json", side_effect=custom_json):
+            slugs, metadata = self.connection.models_with_metadata(binding, catalog_capture=_Capture())
+        self.assertEqual(slugs, ("gpt-6-luna",))
+        self.assertEqual(captured, [("gpt-6-luna",)])
+        self.assertEqual(metadata["gpt-6-luna"].context, 1_050_000)
+        self.assertEqual(metadata["gpt-6-luna"].reasoning_efforts, ("low", "max"))
+
+        # _require_active_retry retries transient connection_storage_busy and immediately fails closed on retirement.
+        calls = {"n": 0}
+        orig_req = self.connection.require_active
+
+        def flaky_req(b):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise ConnectionError("connection_storage_busy")
+            return orig_req(b)
+
+        with patch.object(self.connection, "require_active", side_effect=flaky_req):
+            self.connection._require_active_retry(binding, Cancellation(time.monotonic() + 5))
+        self.assertEqual(calls["n"], 3)
+
+        with patch.object(
+            self.connection, "require_active", side_effect=ConnectionError("connection_retired")
+        ):
+            with self.assertRaisesRegex(ConnectionError, "connection_retired"):
+                self.connection._require_active_retry(binding, Cancellation(time.monotonic() + 5))
+
 
 class _Jwt:
     """A stand-in PyJWT module: it answers from the test's header and claims, and verifies nothing."""
@@ -1410,6 +1473,130 @@ class ConnectionRecordTests(unittest.TestCase):
             binding, {**BODY, "instructions": "x"}, authorization=contextlib.nullcontext,
             before_write=lambda: None).__enter__())
         self.assertEqual(self.transport.calls, [])
+
+    def test_transient_and_sustained_storage_lock_contention_across_connection_profiles_and_backend(self):
+        import fcntl
+        import tempfile
+        from pathlib import Path
+        from oc_openai import connection as conn_mod
+        from oc_openai.cli import Reason, RouteUnavailable
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.profiles import ProfileError, Profiles
+        from oc_openai.responses import Cancellation
+
+        with tempfile.TemporaryDirectory(dir=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()) as td:
+            root = Path(td).resolve()
+            conn_state = root / "conn"
+            conn = Connection(conn_state, transport=self.transport, verifier=FixtureVerifier(),
+                              browser=self.browser, clock=lambda: self.now)
+            with conn._store.locked(create=True) as directory:
+                conn._store.write(directory, {"profile": "p", "generation": "g", "client": CLIENT,
+                                              "tokens": {"access": "a", "refresh": "r", "expiry": self.now + 3600}})
+            binding = Binding("g", "p", CLIENT)
+
+            # 1. _require_active_retry recovers from brief lock busy, aborts immediately if revoked
+            #    during the wait, and raises connection_storage_busy when storage stays locked past deadline.
+            attempts = {"n": 0}
+            real_require = conn.require_active
+
+            def flaky_require(b):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise ConnectionError("connection_storage_busy")
+                return real_require(b)
+
+            with unittest.mock.patch.object(conn, "require_active", side_effect=flaky_require):
+                conn._require_active_retry(binding, cancellation=Cancellation(time.monotonic() + 30.0))
+            self.assertEqual(attempts["n"], 2)
+
+            revoked_cancel = Cancellation(time.monotonic() + 30.0)
+            revoked_cancel.cancel(expired=False)
+            with unittest.mock.patch.object(
+                conn, "require_active", side_effect=ConnectionError("connection_storage_busy")
+            ):
+                self.assert_code(
+                    "connection_retired",
+                    lambda: conn._require_active_retry(binding, cancellation=revoked_cancel),
+                )
+
+            with unittest.mock.patch.object(
+                conn, "require_active", side_effect=ConnectionError("connection_storage_busy")
+            ), unittest.mock.patch.object(conn_mod, "TRANSIENT_LOCK_RETRY_SECONDS", 0.01):
+                self.assert_code(
+                    "connection_storage_busy",
+                    lambda: conn._require_active_retry(binding, cancellation=Cancellation(time.monotonic() + 30.0)),
+                )
+
+            # 2. _monitor_poll_once tolerates transient storage lock busy for < TRANSIENT_LOCK_RETRY_SECONDS
+            #    and cancels the active operation once continuous busy reaches TRANSIENT_LOCK_RETRY_SECONDS.
+            cancel_obj = Cancellation(time.monotonic() + 30.0)
+            with unittest.mock.patch.object(
+                conn._store, "locked", side_effect=ConnectionError("connection_storage_busy")
+            ):
+                keep_going, started = conn._monitor_poll_once(lambda _rec: None, cancel_obj, None)
+                self.assertTrue(keep_going)
+                self.assertIsNotNone(started)
+                self.assertFalse(cancel_obj.event.is_set())
+
+                # Once continuous busy reaches the 5 s threshold, the watcher aborts the operation.
+                expired_start = started - conn_mod.TRANSIENT_LOCK_RETRY_SECONDS - 0.1
+                keep_going2, _ = conn._monitor_poll_once(lambda _rec: None, cancel_obj, expired_start)
+                self.assertFalse(keep_going2)
+                self.assertTrue(cancel_obj.event.is_set())
+
+            # When contention clears before the 5 s threshold, busy_since resets cleanly.
+            cancel_recover = Cancellation(time.monotonic() + 30.0)
+            keep_ok, cleared = conn._monitor_poll_once(lambda _rec: None, cancel_recover, time.monotonic())
+            self.assertTrue(keep_ok)
+            self.assertIsNone(cleared)
+
+            # 3. Profiles translates live LOCK_EX contention on profiles/.lock to profile_storage_busy,
+            #    and ProfileBackend distinguishes transient profile_storage_busy from terminal storage errors.
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            pstore = Profiles(state_dir)
+            # Initialize store directory and lock file by reading once while unlocked.
+            self.assertIsNone(pstore.selected())
+            lock_file = pstore._store.path / "state.lock"
+            lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            lock_fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Direct Profiles raises profile_storage_busy under live exclusive lock contention.
+                with self.assertRaises(ProfileError) as pe:
+                    pstore.selected()
+                self.assertEqual(pe.exception.code, "profile_storage_busy")
+
+                backend = ProfileBackend(state_dir, reviewed=True)
+                # profile_connection maps profile_storage_busy -> RouteUnavailable(PROFILE_BUSY).
+                with self.assertRaises(RouteUnavailable) as ru:
+                    backend.profile_connection("work")
+                self.assertEqual(ru.exception.reason, Reason.PROFILE_BUSY)
+                # profile_valid and profile_fence propagate profile_storage_busy (not retired).
+                with self.assertRaises(ProfileError) as pe_act:
+                    backend.profile_valid("work", "ep1", directory=state_dir / "d", client_id=CLIENT)
+                self.assertEqual(pe_act.exception.code, "profile_storage_busy")
+                with self.assertRaises(ProfileError) as pe_fence:
+                    with backend.profile_fence("work", "ep1", directory=state_dir / "d", client_id=CLIENT):
+                        pass
+                self.assertEqual(pe_fence.exception.code, "profile_storage_busy")
+            finally:
+                os.close(lock_fd)
+
+            # Non-busy ProfileError (e.g. profile_storage_unavailable) propagates from active_connection and profile_connection.
+            backend = ProfileBackend(state_dir, reviewed=True)
+            with unittest.mock.patch.object(
+                backend.profiles, "selected", side_effect=ProfileError("profile_storage_unavailable")
+            ):
+                with self.assertRaises(ProfileError) as pe_unavail:
+                    backend.active_connection()
+                self.assertEqual(pe_unavail.exception.code, "profile_storage_unavailable")
+            with unittest.mock.patch.object(
+                backend.profiles, "snapshot", side_effect=ProfileError("profile_storage_unavailable")
+            ):
+                with self.assertRaises(ProfileError) as pe_snap:
+                    backend.profile_connection("work")
+                self.assertEqual(pe_snap.exception.code, "profile_storage_unavailable")
 
 
 if __name__ == "__main__":

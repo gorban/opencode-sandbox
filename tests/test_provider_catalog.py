@@ -723,6 +723,132 @@ class ProviderCatalogTests(unittest.TestCase):
                         proof_hardened=True, expected_model="google--personal/gemini-pro",
                     )
 
+    def test_validate_opencode_config_accepts_openai_variants_and_rejects_tampered_fields(self):
+        import copy
+        from oc_openai.session_broker import build_openai_provider_entry
+
+        oa_p = _spec("openai", "personal")
+        cfg = ProviderConfig(instances=(oa_p,), provider_defaults={}, launch=LaunchDefaults())
+
+        class _RealEntryAdapter(_FakeAdapter):
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                entry = build_openai_provider_entry(
+                    label=display_label or preflight.spec.label,
+                    port=port,
+                    worker_token=worker_token,
+                    models=preflight.models,
+                    model_metadata=preflight.model_metadata,
+                )
+                rows = model_row_names(preflight, display_label or preflight.spec.label)
+                for slug, mdef in entry["models"].items():
+                    mdef["name"] = rows[slug]
+                return entry
+
+        from oc_openai.session_protocol import parse_openai_model_metadata
+
+        luna_meta = parse_openai_model_metadata("gpt-6-luna", {"context_window": 1_050_000})
+        adapters = {
+            "openai": _RealEntryAdapter(
+                "openai",
+                preflights={
+                    "personal": InstancePreflight(
+                        oa_p, ReadinessState.READY, ("gpt-6-luna",),
+                        route_policy="sub", model_metadata={"gpt-6-luna": luna_meta},
+                    )
+                },
+            ),
+        }
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="",
+            cli_ui_mode="mini", config=cfg, adapters=adapters, terminal=_FakeTerminal(confirms=[True]),
+        )
+        slot_ports = {"openai--personal": 8401}
+        slot_tokens = {"openai--personal": "tok-oa"}
+        base_cfg = build_multi_provider_opencode_config(
+            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+        )
+        mdef = base_cfg["providers"]["openai--personal"]["models"]["gpt-6-luna"]
+        self.assertEqual(mdef["limit"], {"context": 1_050_000, "input": 922_000, "output": 128_000})
+        self.assertIn({"id": "max", "settings": {"reasoningEffort": "max"}}, mdef["variants"])
+        validate_opencode_config(base_cfg, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+
+        bad_mutations = (
+            ("variants_dict", lambda m: m.__setitem__("variants", {"max": {}})),
+            ("variants_unknown", lambda m: m.__setitem__("variants", [{"id": "ultra", "settings": {"reasoningEffort": "ultra"}}])),
+            ("variants_mismatch", lambda m: m.__setitem__("variants", [{"id": "max", "settings": {"reasoningEffort": "low"}}])),
+            ("variants_dup", lambda m: m.__setitem__("variants", [
+                {"id": "max", "settings": {"reasoningEffort": "max"}},
+                {"id": "max", "settings": {"reasoningEffort": "max"}},
+            ])),
+            ("reasoning_nonbool", lambda m: m["capabilities"].__setitem__("reasoning", {"supported": 1, "effort": ["max"]})),
+            ("reasoning_bad_effort", lambda m: m["capabilities"].__setitem__("reasoning", {"supported": True, "effort": ["ultra"]})),
+            ("limit_input_exceeds_ctx", lambda m: m["limit"].__setitem__("input", 2_000_000)),
+            ("limit_input_bool", lambda m: m["limit"].__setitem__("input", True)),
+        )
+        for label, mutate in bad_mutations:
+            with self.subTest(case=label):
+                mutated = copy.deepcopy(base_cfg)
+                mutate(mutated["providers"]["openai--personal"]["models"]["gpt-6-luna"])
+                with self.assertRaises(ProviderIntegrityError):
+                    validate_opencode_config(mutated, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+
+    def test_validate_opencode_config_rejects_malformed_reasoning_and_variant_entries(self):
+        import copy
+        from oc_providers.catalog import (
+            build_multi_provider_opencode_config,
+            plan_interactive_launch,
+            validate_opencode_config,
+        )
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+
+        oa_p = ProviderInstanceSpec(
+            kind="openai", label="personal", enabled=True, auth_mode="subscription",
+            tools="on", rolling_5h_tokens=200_000_000, rolling_7d_tokens=1_500_000_000,
+        )
+        config = ProviderConfig(
+            instances=(oa_p,),
+            provider_defaults={"openai": "personal"},
+            launch=LaunchDefaults(default_provider=("openai", "personal"), default_model="gpt-6-luna"),
+        )
+        oa_adapter = _FakeAdapter(
+            "openai",
+            preflights={"personal": InstancePreflight(oa_p, ReadinessState.READY, ("gpt-6-luna",))},
+        )
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+            config=config, adapters={"openai": oa_adapter}, terminal=_FakeTerminal(confirms=[True]),
+        )
+        cfg = build_multi_provider_opencode_config(
+            plan=plan,
+            adapters={"openai": oa_adapter},
+            slot_ports={"openai--personal": 8401},
+            slot_tokens={"openai--personal": "tok-o"},
+        )
+        model_def = cfg["providers"]["openai--personal"]["models"]["gpt-6-luna"]
+
+        bad_reasoning = copy.deepcopy(cfg)
+        bad_reasoning["providers"]["openai--personal"]["models"]["gpt-6-luna"]["capabilities"] = {
+            **model_def["capabilities"],
+            "reasoning": {"supported": True},  # missing 'effort'
+        }
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(
+                bad_reasoning, plan=plan,
+                slot_ports={"openai--personal": 8401}, slot_tokens={"openai--personal": "tok-o"},
+                expected_model="openai--personal/gpt-6-luna",
+            )
+
+        bad_variant = copy.deepcopy(cfg)
+        bad_variant["providers"]["openai--personal"]["models"]["gpt-6-luna"]["variants"] = [
+            {"id": "high"},  # missing 'settings'
+        ]
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(
+                bad_variant, plan=plan,
+                slot_ports={"openai--personal": 8401}, slot_tokens={"openai--personal": "tok-o"},
+                expected_model="openai--personal/gpt-6-luna",
+            )
+
 
 class OrdinaryDiscoveryTests(unittest.TestCase):
     seal = ConfigSeal(2, "a" * 64, "b" * 64)
