@@ -3055,7 +3055,8 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     pass
                 def close(self):
                     pass
-                def snapshot_egress_activity(self):
+                def snapshot_egress_activity(self, *, mark_baseline: bool = False):
+                    del mark_baseline
                     return t2c_egress_bridge.EgressActivitySnapshot(
                         conns_started_seq=1, c2u_bytes=10, u2c_bytes=20,
                         active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
@@ -3152,6 +3153,419 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 cli_ctl2._on_snapshot_egress = lambda _rev: valid_snap.to_dict()
                 cli_ctl2._reply_egress_snapshot("late-req", revoke=False)
                 srv2.close()
+
+    def test_option_c_server_idle_close_and_hardening_conditions(self) -> None:
+        """Option C: stop forwarding after server EOF and allow exact 24-byte TLS 1.3 close_notify only under all 9 invariants."""
+        import contextlib
+        from oc_claude import t2c_egress_bridge as eb
+
+        def _tls_rec(rec_type: int, payload: bytes) -> bytes:
+            return bytes((rec_type, 3, 3)) + struct.pack("!H", len(payload)) + payload
+
+        tls_app_ok = _tls_rec(23, b"A" * 40)
+        tls_close_notify = eb._TLS13_CLOSE_NOTIFY_HDR + b"\x99" * 19
+        self.assertEqual(len(tls_close_notify), 24)
+
+        # 0. Strict from_dict validation on Option C snapshot fields
+        opt_c_snap = eb.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=10, u2c_bytes=44,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, c2u_discarded_bytes=24, baseline_seq=2,
+            server_close_notify_exempt_u2c=24, workers_drained=True,
+        )
+        self.assertEqual(eb.EgressActivitySnapshot.from_dict(opt_c_snap.to_dict()), opt_c_snap)
+        for bad_k in ("c2u_discarded_bytes", "baseline_seq", "server_close_notify_exempt_u2c"):
+            self.assertIsNone(eb.EgressActivitySnapshot.from_dict({k: v for k, v in opt_c_snap.to_dict().items() if k != bad_k}))
+            self.assertIsNone(eb.EgressActivitySnapshot.from_dict({**opt_c_snap.to_dict(), bad_k: -1}))
+            self.assertIsNone(eb.EgressActivitySnapshot.from_dict({**opt_c_snap.to_dict(), bad_k: True}))
+
+        # 1. _TlsRecordBoundaryTracker: valid boundaries, split headers, and malformed framing rejection
+        tr = eb._TlsRecordBoundaryTracker()
+        tr.feed(tls_app_ok[:3])
+        self.assertFalse(tr.on_boundary)
+        tr.feed(tls_app_ok[3:20])
+        self.assertFalse(tr.on_boundary)
+        tr.feed(tls_app_ok[20:])
+        self.assertTrue(tr.on_boundary)
+        self.assertEqual(tr.last_end_offset, len(tls_app_ok))
+        tr.feed(tls_close_notify)
+        self.assertTrue(tr.on_boundary)
+        self.assertEqual(tr.last_hdr, eb._TLS13_CLOSE_NOTIFY_HDR)
+        self.assertEqual(tr.last_end_offset, len(tls_app_ok) + 24)
+
+        for bad_hdr in (
+            b"\x99\x03\x03\x00\x05hello",  # invalid record type
+            b"\x17\x04\x03\x00\x05hello",  # invalid major version
+            b"\x17\x03\x04\x00\x05hello",  # invalid minor version
+            b"\x17\x03\x03\x00\x00",       # zero length
+            b"\x17\x03\x03\x41\x01x",      # length > 16640
+        ):
+            tr_bad = eb._TlsRecordBoundaryTracker()
+            tr_bad.feed(bad_hdr)
+            self.assertFalse(tr_bad.framing_ok, bad_hdr)
+            self.assertFalse(tr_bad.on_boundary, bad_hdr)
+
+        # 2. _build_splice_poll_lists stops polling client read and upstream write once u_open is False
+        s_c, s_u = socket.socketpair()
+        try:
+            st_eof = eb._SpliceState(to_upstream=bytearray(b"abc"), to_client=bytearray(b"z"), c_open=True, u_open=False)
+            rlist, wlist = eb.ClaudeEgressBridge._build_splice_poll_lists(s_c, s_u, st_eof)
+            self.assertEqual(rlist, [])
+            self.assertEqual(wlist, [s_c])
+            self.assertTrue(eb.ClaudeEgressBridge._splice_active(st_eof))
+            st_eof.to_client.clear()
+            self.assertFalse(eb.ClaudeEgressBridge._splice_active(st_eof))
+        finally:
+            s_c.close()
+            s_u.close()
+
+        # 3. Simultaneous server EOF + client write in the same _step_splice_io step:
+        #    upstream is read first -> u_open=False -> client bytes discarded, zero bytes sent to upstream!
+        c_end, c_peer = socket.socketpair()
+        u_end, u_peer = socket.socketpair()
+        try:
+            c_end.setblocking(False)
+            u_end.setblocking(False)
+            u_peer.shutdown(socket.SHUT_WR)  # server EOF ready on u_end
+            c_peer.sendall(b"POST /v1/messages HTTP/1.1\r\n\r\n")  # client write ready on c_end
+            st_race = eb._SpliceState(to_upstream=bytearray(), to_client=bytearray(), awaiting_reply=False)
+            moved, n_c, n_u, n_disc, u_chunks = eb.ClaudeEgressBridge._step_splice_io(
+                c_end, u_end, st_race, [c_end, u_end], [u_end],
+            )
+            self.assertEqual(n_u, 0)
+            self.assertEqual(u_chunks, [])
+            self.assertEqual(n_c, 0)
+            self.assertGreater(n_disc, 0)
+            self.assertEqual(moved, 0)
+            self.assertFalse(st_race.u_open)
+            self.assertTrue(st_race.u_eof_clean)
+            self.assertEqual(bytes(st_race.to_upstream), b"")
+            u_peer.settimeout(0.2)
+            self.assertEqual(u_peer.recv(4096), b"")
+        finally:
+            for s in (c_end, c_peer, u_end, u_peer):
+                s.close()
+
+        # 3b. Bounded high-water drain loop stop + post_baseline_u2c overflow idempotency
+        hw_u_end, hw_u_peer = socket.socketpair()
+        try:
+            hw_u_end.setblocking(False)
+            hw_u_peer.sendall(b"ABCD")
+            st_hw = eb._SpliceState(
+                to_upstream=bytearray(),
+                to_client=bytearray(b"x" * (eb._SPLICE_BUF_HIGH_WATER - 4)),
+                baseline_seq=1,
+            )
+            n_hw, ch_hw = eb.ClaudeEgressBridge._read_upstream_and_probe_eof(hw_u_end, st_hw, [hw_u_end])
+            self.assertEqual(n_hw, 4)
+            self.assertEqual(ch_hw, [b"ABCD"])
+            self.assertTrue(st_hw.u_open)
+            st_hw.record_post_baseline_u2c(b"1" * 25)
+            self.assertTrue(st_hw.post_baseline_u2c_overflow)
+            st_hw.record_post_baseline_u2c(b"more")
+            self.assertEqual(bytes(st_hw.post_baseline_u2c), b"")
+        finally:
+            hw_u_end.close()
+            hw_u_peer.close()
+
+        # Helper to run live bridge splice scenarios against a controlled upstream TCP peer
+        ch_bytes = _wrap_tls_records(_make_client_hello_handshake("api.anthropic.com"))
+
+        class _AllowHostView:
+            def capture_snapshot(self):
+                return object()
+            def close(self):
+                pass
+
+        def _make_bridge():
+            up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            up_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            up_srv.bind(("127.0.0.1", 0))
+            up_srv.listen(4)
+            up_port = up_srv.getsockname()[1]
+
+            lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lst.bind(("127.0.0.1", 0))
+            lst.listen(4)
+            lst_port = lst.getsockname()[1]
+
+            br = eb.ClaudeEgressBridge(
+                host_view=_AllowHostView(),  # type: ignore[arg-type]
+                dns_resolver=lambda _h, _p: ["127.0.0.1"],  # type: ignore[arg-type]
+                filter_dns_fn=lambda ips, *_a, **_k: (ips, None),
+                authorize_fn=lambda h, ip, _p: (h, ip),
+                dial_fn=lambda _ip, _p, _t: socket.create_connection(("127.0.0.1", up_port), timeout=2.0),
+            )
+            br.start_listeners([("api.anthropic.com", lst)])
+            return br, up_srv, lst_port
+
+        def _wait_idle_baseline(br: eb.ClaudeEgressBridge) -> eb.EgressActivitySnapshot:
+            dl = time.monotonic() + 2.0
+            snap = br.snapshot_egress_activity()
+            while not snap.is_idle() and time.monotonic() < dl:
+                time.sleep(0.01)
+                snap = br.snapshot_egress_activity()
+            return br.snapshot_egress_activity(mark_baseline=True)
+
+        # 4. Positive: Server FIN-only close (3/3) AND Server 24-byte TLS close_notify + immediate FIN (3/3) -> SETTLE!
+        for mode in ("fin_only", "close_notify_fin"):
+            for trial in range(3):
+                with self.subTest(option_c_positive=mode, trial=trial):
+                    br, up_srv, lst_port = _make_bridge()
+                    cli = up_peer = None
+                    try:
+                        cli = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+                        cli.settimeout(2.0)
+                        cli.sendall(ch_bytes)
+                        up_peer, _ = up_srv.accept()
+                        up_peer.settimeout(2.0)
+                        self.assertEqual(up_peer.recv(4096), ch_bytes)
+                        up_peer.sendall(tls_app_ok)
+                        self.assertEqual(cli.recv(4096), tls_app_ok)
+                        entry = _wait_idle_baseline(br)
+                        self.assertTrue(entry.is_idle())
+                        self.assertEqual(entry.baseline_seq, 1)
+
+                        if mode == "close_notify_fin":
+                            up_peer.sendall(tls_close_notify)
+                        up_peer.shutdown(socket.SHUT_WR)
+                        got_after = b""
+                        while True:
+                            chunk = cli.recv(4096)
+                            if not chunk:
+                                break
+                            got_after += chunk
+                        self.assertEqual(got_after, tls_close_notify if mode == "close_notify_fin" else b"")
+                        # Hostile client writing full request after server EOF: zero bytes may reach server!
+                        with contextlib.suppress(OSError):
+                            cli.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+                        self.assertEqual(up_peer.recv(4096), b"")
+
+                        final = br.revoke_and_snapshot()
+                        self.assertEqual(final.c2u_bytes, entry.c2u_bytes)
+                        self.assertEqual(final.baseline_seq, entry.baseline_seq)
+                        self.assertTrue(entry.matches_unchanged_idle(final), (entry, final))
+                        expected_exempt = 24 if mode == "close_notify_fin" else 0
+                        self.assertEqual(final.u2c_bytes - entry.u2c_bytes, expected_exempt)
+                        self.assertEqual(final.server_close_notify_exempt_u2c, expected_exempt)
+                    finally:
+                        for s in (cli, up_peer, up_srv):
+                            if s is not None:
+                                s.close()
+                        br.close()
+
+        # 5. Negative: Server sends 24-byte close_notify, FIN delayed 200 ms -> client 24 bytes reach upstream -> MUST HOLD!
+        br, up_srv, lst_port = _make_bridge()
+        cli = up_peer = None
+        try:
+            cli = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            cli.settimeout(2.0)
+            cli.sendall(ch_bytes)
+            up_peer, _ = up_srv.accept()
+            up_peer.settimeout(2.0)
+            self.assertEqual(up_peer.recv(4096), ch_bytes)
+            up_peer.sendall(tls_app_ok)
+            self.assertEqual(cli.recv(4096), tls_app_ok)
+            entry = _wait_idle_baseline(br)
+            up_peer.sendall(tls_close_notify)
+            self.assertEqual(cli.recv(4096), tls_close_notify)
+            cli.sendall(tls_close_notify)
+            self.assertEqual(up_peer.recv(4096), tls_close_notify)
+            time.sleep(0.2)
+            up_peer.shutdown(socket.SHUT_WR)
+            final = br.revoke_and_snapshot()
+            self.assertEqual(final.c2u_bytes - entry.c2u_bytes, 24)
+            self.assertFalse(entry.matches_unchanged_idle(final))
+        finally:
+            for s in (cli, up_peer, up_srv):
+                if s is not None:
+                    s.close()
+            br.close()
+
+        # 6. Normal reconnect: after server idle close, client opens conn 2 cleanly and gets full response!
+        br, up_srv, lst_port = _make_bridge()
+        cli1 = up1 = cli2 = up2 = None
+        try:
+            cli1 = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            cli1.settimeout(2.0)
+            cli1.sendall(ch_bytes)
+            up1, _ = up_srv.accept()
+            up1.settimeout(2.0)
+            self.assertEqual(up1.recv(4096), ch_bytes)
+            up1.sendall(tls_app_ok)
+            self.assertEqual(cli1.recv(4096), tls_app_ok)
+            up1.sendall(tls_close_notify)
+            up1.shutdown(socket.SHUT_WR)
+            self.assertEqual(cli1.recv(4096), tls_close_notify)
+            self.assertEqual(cli1.recv(4096), b"")
+            cli2 = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            cli2.settimeout(2.0)
+            cli2.sendall(ch_bytes)
+            up2, _ = up_srv.accept()
+            up2.settimeout(2.0)
+            self.assertEqual(up2.recv(4096), ch_bytes)
+            up2.sendall(tls_app_ok)
+            self.assertEqual(cli2.recv(4096), tls_app_ok)
+            self.assertEqual(br.snapshot_egress_activity().conns_started_seq, 2)
+        finally:
+            for s in (cli1, up1, cli2, up2, up_srv):
+                if s is not None:
+                    s.close()
+            br.close()
+
+        # 7. Hardening negative controls (ALL MUST HOLD):
+        # (a) Pre-snapshot awaiting_reply crossing server close_notify + FIN
+        br, up_srv, lst_port = _make_bridge()
+        cli = up_peer = None
+        try:
+            cli = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            cli.settimeout(2.0)
+            cli.sendall(ch_bytes)
+            up_peer, _ = up_srv.accept()
+            up_peer.settimeout(2.0)
+            self.assertEqual(up_peer.recv(4096), ch_bytes)
+            up_peer.sendall(tls_app_ok)
+            self.assertEqual(cli.recv(4096), tls_app_ok)
+            _wait_idle_baseline(br)
+            req2 = _tls_rec(23, b"POST /v1/messages")
+            cli.sendall(req2)
+            self.assertEqual(up_peer.recv(4096), req2)
+            entry_busy = br.snapshot_egress_activity(mark_baseline=True)
+            self.assertEqual(entry_busy.awaiting_reply_conns, 1)
+            up_peer.sendall(tls_close_notify)
+            up_peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(cli.recv(4096), tls_close_notify)
+            final = br.revoke_and_snapshot()
+            self.assertEqual(final.server_close_notify_exempt_u2c, 0)
+            self.assertFalse(entry_busy.matches_unchanged_idle(final))
+        finally:
+            for s in (cli, up_peer, up_srv):
+                if s is not None:
+                    s.close()
+            br.close()
+
+        # (b) Split larger TLS record across entry_snap whose final 24 bytes begin with 17 03 03 00 13 + FIN
+        br, up_srv, lst_port = _make_bridge()
+        cli = up_peer = None
+        try:
+            cli = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            cli.settimeout(2.0)
+            cli.sendall(ch_bytes)
+            up_peer, _ = up_srv.accept()
+            up_peer.settimeout(2.0)
+            self.assertEqual(up_peer.recv(4096), ch_bytes)
+            big_rec = _tls_rec(23, b"P" * 40 + tls_close_notify)
+            up_peer.sendall(big_rec[:-24])
+            self.assertEqual(cli.recv(4096), big_rec[:-24])
+            entry_mid = _wait_idle_baseline(br)
+            up_peer.sendall(big_rec[-24:])
+            up_peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(cli.recv(4096), big_rec[-24:])
+            final = br.revoke_and_snapshot()
+            self.assertEqual(final.server_close_notify_exempt_u2c, 0)
+            self.assertFalse(entry_mid.matches_unchanged_idle(final))
+        finally:
+            for s in (cli, up_peer, up_srv):
+                if s is not None:
+                    s.close()
+            br.close()
+
+        # (c) Bridge-initiated close (revoke) after 24-byte close_notify with NO server EOF
+        # (d) Wrong 5-byte header (24 bytes) + FIN
+        # (e) 25 bytes / two 24-byte records + FIN
+        for neg_label, send_bytes, send_fin in (
+            ("no_server_eof_revoke", tls_close_notify, False),
+            ("wrong_header_24b_fin", _tls_rec(22, b"X" * 19), True),
+            ("25_bytes_overflow_fin", tls_close_notify + b"Z", True),
+            ("two_24b_records_fin", tls_close_notify + tls_close_notify, True),
+        ):
+            with self.subTest(option_c_neg=neg_label):
+                br, up_srv, lst_port = _make_bridge()
+                cli = up_peer = None
+                try:
+                    cli = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+                    cli.settimeout(2.0)
+                    cli.sendall(ch_bytes)
+                    up_peer, _ = up_srv.accept()
+                    up_peer.settimeout(2.0)
+                    self.assertEqual(up_peer.recv(4096), ch_bytes)
+                    up_peer.sendall(tls_app_ok)
+                    self.assertEqual(cli.recv(4096), tls_app_ok)
+                    entry = _wait_idle_baseline(br)
+                    up_peer.sendall(send_bytes)
+                    if send_fin:
+                        up_peer.shutdown(socket.SHUT_WR)
+                    got = b""
+                    while len(got) < len(send_bytes):
+                        ch = cli.recv(4096)
+                        if not ch:
+                            break
+                        got += ch
+                    if send_fin:
+                        self.assertEqual(cli.recv(4096), b"")
+                    final = br.revoke_and_snapshot()
+                    self.assertEqual(final.server_close_notify_exempt_u2c, 0)
+                    self.assertFalse(entry.matches_unchanged_idle(final))
+                finally:
+                    for s in (cli, up_peer, up_srv):
+                        if s is not None:
+                            s.close()
+                    br.close()
+
+        # (f) 24-byte close_notify + FIN on closing splice PLUS 1 byte on ANOTHER open splice -> MUST HOLD!
+        br, up_srv, lst_port = _make_bridge()
+        c1 = u1 = c2 = u2 = None
+        try:
+            c1 = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            c1.settimeout(2.0)
+            c1.sendall(ch_bytes)
+            u1, _ = up_srv.accept()
+            u1.settimeout(2.0)
+            self.assertEqual(u1.recv(4096), ch_bytes)
+            u1.sendall(tls_app_ok)
+            self.assertEqual(c1.recv(4096), tls_app_ok)
+
+            c2 = socket.create_connection(("127.0.0.1", lst_port), timeout=2.0)
+            c2.settimeout(2.0)
+            c2.sendall(ch_bytes)
+            u2, _ = up_srv.accept()
+            u2.settimeout(2.0)
+            self.assertEqual(u2.recv(4096), ch_bytes)
+            u2.sendall(tls_app_ok)
+            self.assertEqual(c2.recv(4096), tls_app_ok)
+
+            entry = _wait_idle_baseline(br)
+            # Conn 1 closes cleanly with 24-byte close_notify + FIN (exempt = 24)
+            u1.sendall(tls_close_notify)
+            u1.shutdown(socket.SHUT_WR)
+            self.assertEqual(c1.recv(4096), tls_close_notify)
+            self.assertEqual(c1.recv(4096), b"")
+            # Conn 2 receives 1 extra byte while open -> total d_u2c = 25 != exempt 24 -> MUST HOLD!
+            u2.sendall(b"!")
+            self.assertEqual(c2.recv(16), b"!")
+            final = br.revoke_and_snapshot()
+            self.assertEqual(final.server_close_notify_exempt_u2c, 24)
+            self.assertEqual(final.u2c_bytes - entry.u2c_bytes, 25)
+            self.assertFalse(entry.matches_unchanged_idle(final))
+        finally:
+            for s in (c1, u1, c2, u2, up_srv):
+                if s is not None:
+                    s.close()
+            br.close()
+
+        # (g) baseline_seq mismatch -> MUST HOLD!
+        b_s1 = eb.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=100, u2c_bytes=200,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, baseline_seq=1, server_close_notify_exempt_u2c=0, workers_drained=False,
+        )
+        b_s2 = eb.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=100, u2c_bytes=224,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, baseline_seq=2, server_close_notify_exempt_u2c=24, workers_drained=True,
+        )
+        self.assertFalse(b_s1.matches_unchanged_idle(b_s2))
 
 
 if __name__ == "__main__":
