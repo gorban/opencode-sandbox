@@ -5777,7 +5777,7 @@ class _SyntheticPodAdapter:
             yield handle
 
     @contextmanager
-    def open_discovery_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke):
+    def open_discovery_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke, request_budget=None):
         cfg = {"slot_index": slot_index, "slot_root": slot_root, "port": port, "worker_token": worker_token}
         with self._open_phase(preflight, cfg, discovery_only=True) as handle:
             yield handle
@@ -6089,7 +6089,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
             encoding="utf-8",
         )
         toml_path.chmod(0o600)
-        _, cfg_digest = load_provider_config_with_digest(config_dir=cfg_dir)
+        config, cfg_digest = load_provider_config_with_digest(config_dir=cfg_dir)
         self.assertIsNotNone(cfg_digest)
         podman(
             "run", "--rm", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -6106,6 +6106,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
             "canary_content": canary_content, "sentinel_dir": sentinel_dir,
             "sentinel_path": sentinel_path, "sentinel_marker": sentinel_marker,
             "cfg_dir": cfg_dir, "lock_dir": lock_dir, "cfg_digest": cfg_digest,
+            "launch": config.launch,
         }
 
     def test_managed_supervisor_synthetic_mini_proof_real_podman(self):
@@ -6155,6 +6156,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
                 admitted=(oa_adapter.preflight_instance(oa_p), oa_adapter.preflight_instance(oa_w), gg_adapter.preflight_instance(gg_p)),
                 excluded=(), initial_provider_id="google--personal", initial_model=SYNTHETIC_MODEL,
                 ui_mode="mini", ui_source="--mini", acknowledged_digests={},
+                launch=ws["launch"],
             )
             approval = ProofApproval(
                 run_id=secrets.token_hex(16), instance_label="personal", scoped_provider_id="google--personal",
