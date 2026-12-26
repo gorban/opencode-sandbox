@@ -1634,11 +1634,11 @@ class TestClaudeT2cHolder(unittest.TestCase):
         self.assertIn("retired", t2c_holder._format_refusal_user_message(t2c_launch.T2cRefusal("x"), route_retired=True))
 
     def test_m1d_e0_normal_same_foreign_and_shell_esc_foreign(self):
-        # 1. M1d e0_normal_same: Esc -> result(interrupted) stays alive -> next user + late reply dropped -> normal result -> e0 exits!
+        # 1. Long-lived mode (exit_after_normal_result=False): Esc -> result(interrupted) stays alive -> next user + late reply dropped.
         now = [100.0]
         claims, rechecks, settles = [], [], []
         h = t2c_holder.ClaudeT2cHolder(
-            _c2_holder_config(exit_after_normal_result=True),
+            _c2_holder_config(exit_after_normal_result=False),
             clock=lambda: now[0],
             on_turn_claim=claims.append,
             on_mid_dispatch_recheck=rechecks.append,
@@ -1682,8 +1682,8 @@ class TestClaudeT2cHolder(unittest.TestCase):
             write_child=child_out.append, write_sandbox=sbox_out.append,
         ))
         self.assertEqual(len(child_out), before_late)
-        # Normal result now triggers (e0) clean exit!
-        self.assertFalse(h.process_child_line(
+        # Normal result keeps long-lived holder alive; with exit_after_normal_result=True it exits cleanly
+        self.assertTrue(h.process_child_line(
             t2c_protocol.encode_t2c_line({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}),
             write_child=child_out.append, write_sandbox=sbox_out.append,
         ))
@@ -1692,7 +1692,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
 
         # 2. M1d e0_normal_foreign & pt4 (shell Esc -> foreign account): ZERO user frames reach old account!
         for mode in ("after_interrupt", "after_parked_shell"):
-            h2 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=True), clock=lambda: now[0])
+            h2 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=False), clock=lambda: now[0])
             c2, s2 = [], []
             _c2_handshake_primary(h2, c2, s2)
             h2.process_sandbox_line(_c2_user_line("t1"), write_child=c2.append, write_sandbox=s2.append)
@@ -1896,8 +1896,11 @@ class TestClaudeT2cHolder(unittest.TestCase):
             )
         self.assertEqual(ctx_bp.exception.code, "can_use_tool_refused")
 
-        # Side-call probe init + pre-init error result + post-interrupt wait timeout
-        h_probe = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), clock=lambda: now[0])
+        # Side-call probe init + pre-init error result + post-interrupt wait timeout (long-lived mode)
+        h_probe = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=False, exit_after_normal_result=False),
+            clock=lambda: now[0],
+        )
         # Security P1-2: pre-initialize sandbox frames (user, set_model) & pre-init child frames refused!
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx_pi1:
             h_probe.process_sandbox_line(_c2_user_line("too early"), write_child=c.append, write_sandbox=s.append)
@@ -2175,7 +2178,7 @@ for line in sys.stdin:
         self.assertEqual(out3.exit_reason, "child_exited")
         self.assertEqual(settled3, [False])
 
-        # 4. Deterministic fake-clock + fake-select post-interrupt wait timeout (zero real sleep, zero hold!)
+        # 4. Deterministic fake-clock + fake-select post-interrupt wait timeout (long-lived mode; zero hold!)
         now = [10.0]
         s_in_r, s_in_w = os.pipe()
         s_out_r, s_out_w = os.pipe()
@@ -2186,7 +2189,7 @@ for line in sys.stdin:
         settled4 = []
         tripped = [False]
         h4 = t2c_holder.ClaudeT2cHolder(
-            _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
+            _c2_holder_config(tools_enabled=False, exit_after_normal_result=False),
             clock=lambda: now[0],
             on_turn_settle=lambda res, ok: settled4.append(ok),
         )
@@ -5037,3 +5040,539 @@ for line in sys.stdin:
         int_frame = json.loads(int_out[-1].decode("utf-8"))
         self.assertEqual(int_frame["result"], "")
         self.assertNotIn("errors", int_frame)
+
+    def test_after_interrupt_exit_tool_wait_settlement_and_adversarial_holds(self) -> None:
+        """Settled interrupt exits immediately; tool-wait EOF settles only when all host-proven conditions hold.
+
+        measured where:
+        - Measured with OpenCode 2.3.0 (@176289122, @178117659 R(), @178128000-@178129600 ClaudeSessions):
+          Esc mid-answer sends control_request(interrupt); Esc on permission prompt sends zero frames and arms
+          a 300 s idle wait; closing OpenCode via /exit, Ctrl+C, or closed terminal sends SIGTERM first (~37-42 ms
+          ahead of control_request(interrupt)), so the sandbox shim exits with sandbox_closed EOF.
+        - Immediate 0 ms exit after interrupt result verified empirically against pinned OpenCode 2.3.0
+          across all 3 frame orders (control_response+result, result+control_response, result alone):
+          follow-up spawns a fresh process, replays history via <conversation-checkpoint>, and shows 0 errors.
+        """
+        from oc_claude import t2c_accounting, t2c_egress_bridge
+
+        # 1. Settled interrupted answer with exit_after_normal_result=True exits immediately (0 ms, no 300s wait)
+        now = [100.0]
+        settles_int: list[tuple[object, bool]] = []
+        h_int = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=True, exit_after_normal_result=True),
+            clock=lambda: now[0],
+            on_turn_settle=lambda res, ok: settles_int.append((res.get("stop_reason"), ok)),
+        )
+        ci, si = [], []
+        _c2_handshake_primary(h_int, ci, si)
+        self.assertTrue(h_int.process_sandbox_line(_c2_user_line("mid-answer esc"), write_child=ci.append, write_sandbox=si.append))
+        self.assertTrue(h_int.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "int-r1", "request": {"subtype": "interrupt"}}),
+            write_child=ci.append, write_sandbox=si.append,
+        ))
+        self.assertTrue(h_int.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "int-r1", "response": {}}}),
+            write_child=ci.append, write_sandbox=si.append,
+        ))
+        keep_after_int = h_int.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "success", "is_error": False,
+                "stop_reason": "interrupted", "session_id": _C2_HOLDER_SID,
+                "result": "", "usage": {"input_tokens": 10, "output_tokens": 5},
+            }),
+            write_child=ci.append, write_sandbox=si.append,
+        )
+        self.assertFalse(keep_after_int, "settled interrupt under exit_after_normal_result=True must exit immediately")
+        self.assertEqual(h_int._outcome.exit_reason, "e0_normal_result_exit")
+        self.assertEqual(settles_int, [("interrupted", True)])
+        self.assertIsNone(h_int._post_interrupt_deadline)
+
+        # 2. Host-proven tool-wait EOF settlement helper following OpenCode 2.3.0 wire order
+        idle_entry = t2c_egress_bridge.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=500, u2c_bytes=1200,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, workers_drained=False,
+        )
+        idle_final = t2c_egress_bridge.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=500, u2c_bytes=1200,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, workers_drained=True,
+        )
+
+        def _run_tool_wait_scenario(
+            *,
+            child_frames: list[dict[str, object]],
+            extra_sandbox_frames: list[dict[str, object]] = (),
+            query_cb=None,
+            exit_mode: str = "sandbox_closed",
+            advance_clock_after_tool: float = 0.0,
+            queued_to_child: bytes = b"",
+        ) -> list[tuple[dict[str, object], bool]]:
+            clk = [200.0]
+            settled: list[tuple[dict[str, object], bool]] = []
+            h = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=True, exit_after_normal_result=True),
+                clock=lambda: clk[0],
+                on_turn_settle=lambda res, ok: settled.append((dict(res), ok)),
+                query_egress_snapshot=query_cb,
+            )
+            c_buf, s_buf = [], []
+            _c2_handshake_primary(h, c_buf, s_buf)
+            h.process_sandbox_line(_c2_user_line("read .env"), write_child=c_buf.append, write_sandbox=s_buf.append)
+            for fr in child_frames:
+                h.process_child_line(t2c_protocol.encode_t2c_line(fr), write_child=c_buf.append, write_sandbox=s_buf.append)
+            for sfr in extra_sandbox_frames:
+                h.process_sandbox_line(t2c_protocol.encode_t2c_line(sfr), write_child=c_buf.append, write_sandbox=s_buf.append)
+            if advance_clock_after_tool:
+                clk[0] += advance_clock_after_tool
+            io_st = t2c_holder._LoopIO(0, 1, 2, 3, 4, started_at=200.0, last_tick_at=clk[0])
+            io_st.to_child.extend(queued_to_child)
+            h._outcome.exit_reason = exit_mode
+            usage = h._verify_and_freeze_tool_wait_settlement(io_st)
+            if usage is not None:
+                h._settle_open_claim_known(usage)
+            else:
+                h._settle_open_claim_unknown()
+            return settled
+
+        streaming_tool_frames: list[dict[str, object]] = [
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "message_start", "message": {
+                    "id": "msg_tw_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                    "content": [], "usage": {"input_tokens": 120, "output_tokens": 1},
+                },
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""},
+            }},
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_tw_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "text", "text": "Checking file."}],
+                "usage": {"input_tokens": 120, "output_tokens": 4},
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "content_block_start", "index": 1,
+                "content_block": {"type": "tool_use", "id": "tu_1", "name": "mcp__opencode__read", "input": {}},
+            }},
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_tw_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "tool_use", "id": "tu_1", "name": "mcp__opencode__read", "input": {"file": ".env"}}],
+                "usage": {"input_tokens": 120, "output_tokens": 10},
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 42},
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {"type": "message_stop"}},
+            {"type": "control_request", "request_id": "tc_perm_1", "request": {
+                "subtype": "mcp_message", "server_name": "opencode",
+                "message": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read", "arguments": {}}},
+            }},
+        ]
+
+        # Positive A: streaming multi-block assistant + message_delta final usage + message_stop + tools/call + idle bridge -> settled!
+        res_ok = _run_tool_wait_scenario(
+            child_frames=streaming_tool_frames,
+            query_cb=lambda rev: idle_final if rev else idle_entry,
+        )
+        self.assertEqual(res_ok, [({"usage": {"input_tokens": 120, "output_tokens": 42}}, True)])
+
+        # Positive B: assistant frame arriving AFTER message_stop -> settled!
+        reordered = [streaming_tool_frames[0], streaming_tool_frames[3], streaming_tool_frames[5], streaming_tool_frames[6], streaming_tool_frames[4], streaming_tool_frames[7]]
+        res_after = _run_tool_wait_scenario(
+            child_frames=reordered,
+            query_cb=lambda rev: idle_final if rev else idle_entry,
+        )
+        self.assertEqual(res_after, [({"usage": {"input_tokens": 120, "output_tokens": 42}}, True)])
+
+        # Positive C: non-streaming complete assistant with explicit stop_reason="tool_use" + tools/call + idle bridge -> settled!
+        nonstream_frames: list[dict[str, object]] = [
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_ns_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "tu_ns", "name": "mcp__opencode__read", "input": {}}],
+                "usage": {"input_tokens": 88, "output_tokens": 19},
+            }},
+            streaming_tool_frames[7],
+        ]
+        res_ns = _run_tool_wait_scenario(
+            child_frames=nonstream_frames,
+            query_cb=lambda rev: idle_final if rev else idle_entry,
+        )
+        self.assertEqual(res_ns, [({"usage": {"input_tokens": 88, "output_tokens": 19}}, True)])
+
+        # Also cover duplicate-id non-streaming assistant where block 0 is text and block 1 is tool_use with stop_reason="tool_use"
+        nonstream_dup_frames: list[dict[str, object]] = [
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_ns_dup", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "text", "text": "One moment."}],
+                "usage": {"input_tokens": 88, "output_tokens": 5},
+            }},
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_ns_dup", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "tu_dup", "name": "mcp__opencode__read", "input": {}}],
+                "usage": {"input_tokens": 88, "output_tokens": 21},
+            }},
+            streaming_tool_frames[7],
+        ]
+        self.assertEqual(
+            _run_tool_wait_scenario(child_frames=nonstream_dup_frames, query_cb=lambda rev: idle_final if rev else idle_entry),
+            [({"usage": {"input_tokens": 88, "output_tokens": 21}}, True)],
+        )
+
+        # Positive D: run_subprocess_session end-to-end with real child process & sandbox EOF during tool wait!
+        tool_wait_script = (
+            "import json, sys, time\n"
+            f"for fr in {json.dumps(streaming_tool_frames)!r}:\n"
+            "    pass\n"
+            f"frames = json.loads({json.dumps(streaming_tool_frames)!r})\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('type') == 'user':\n"
+            "        for fr in frames:\n"
+            "            sys.stdout.write(json.dumps(fr) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        time.sleep(30)\n"
+        )
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc_tw = subprocess.Popen(
+            [sys.executable, "-u", "-c", tool_wait_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        tw_settles: list[tuple[dict[str, object], bool]] = []
+        revoke_seen: list[bool] = []
+
+        def _tw_snap(rev: bool):
+            revoke_seen.append(rev)
+            return idle_final if rev else idle_entry
+
+        def _close_sbox_on_tool() -> None:
+            buf = b""
+            while b'"tools/call"' not in buf:
+                chunk = os.read(s_out_r, 65_536)
+                if not chunk:
+                    break
+                buf += chunk
+            os.close(s_in_w)
+
+        import threading as _th
+        closer = _th.Thread(target=_close_sbox_on_tool, daemon=True)
+        closer.start()
+        try:
+            os.write(s_in_w, _c2_user_line("read .env"))
+            h_tw = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=True, exit_after_normal_result=True),
+                on_turn_settle=lambda res, ok: tw_settles.append((dict(res), ok)),
+                query_egress_snapshot=_tw_snap,
+            )
+            h_tw._init_done = True
+            h_tw._correlator.mark_init_predicate_passed(tools=frozenset({"read"}), manifest_tools=None)
+            out_tw = h_tw.run_subprocess_session(proc_tw, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w)
+            os.close(s_out_w)
+            closer.join(timeout=3.0)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(out_tw.exit_reason, "sandbox_closed")
+        self.assertEqual(revoke_seen, [False, True])
+        self.assertEqual(tw_settles, [({"usage": {"input_tokens": 120, "output_tokens": 42}}, True)])
+
+        # 3. ADVERSARIAL NEGATIVE MATRIX: every single breach MUST stay ambiguous (upstream_completed=False)!
+        from dataclasses import replace as _dc_replace
+
+        # (a)-(f) Egress bridge anomalies
+        for label, cb in (
+            ("keepalive_c2u_byte", lambda rev: _dc_replace(idle_final, c2u_bytes=501) if rev else idle_entry),
+            ("new_conn_started", lambda rev: _dc_replace(idle_final, conns_started_seq=2) if rev else idle_entry),
+            ("bg_u2c_streaming", lambda rev: _dc_replace(idle_final, u2c_bytes=1201) if rev else idle_entry),
+            ("entry_awaiting_reply", lambda rev: idle_final if rev else _dc_replace(idle_entry, awaiting_reply_conns=1)),
+            ("entry_active_handshake", lambda rev: idle_final if rev else _dc_replace(idle_entry, active_handshakes=1)),
+            ("entry_pending_bytes", lambda rev: idle_final if rev else _dc_replace(idle_entry, pending_to_upstream=1)),
+            ("entry_pending_to_client", lambda rev: idle_final if rev else _dc_replace(idle_entry, pending_to_client=1)),
+            ("workers_not_drained", lambda rev: _dc_replace(idle_final, workers_drained=False) if rev else idle_entry),
+            ("no_bridge_callback", None),
+            ("bridge_returns_none_on_revoke", lambda rev: None if rev else idle_entry),
+            ("bridge_raises_oserror", lambda _rev: (_ for _ in ()).throw(OSError("ctl gone"))),
+        ):
+            with self.subTest(bridge_case=label):
+                self.assertEqual(
+                    _run_tool_wait_scenario(child_frames=streaming_tool_frames, query_cb=cb),
+                    [({}, False)],
+                )
+
+        # (g) Tool result already handed to Claude (even with a 2nd parallel tools/call still open!)
+        two_tools = [*streaming_tool_frames, {
+            "type": "control_request", "request_id": "tc_perm_2", "request": {
+                "subtype": "mcp_message", "server_name": "opencode",
+                "message": {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "read", "arguments": {}}},
+            },
+        }]
+        tool_reply = {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "tc_perm_1", "response": {
+                "mcp_response": {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}},
+            },
+        }}
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=two_tools,
+                extra_sandbox_frames=[tool_reply],
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+            ),
+            [({}, False)],
+        )
+
+        # (h) priority="next" user frame written to Claude during tool wait -> HOLD
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=streaming_tool_frames,
+                extra_sandbox_frames=[json.loads(_c2_user_line("extra", priority="next").decode("utf-8"))],
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+            ),
+            [({}, False)],
+        )
+
+        # (i) control_cancel_request or interrupt sent during tool wait -> HOLD
+        for extra_ctrl in (
+            {"type": "control_cancel_request", "request_id": "tc_perm_1"},
+            {"type": "control_request", "request_id": "int-tw", "request": {"subtype": "interrupt"}},
+        ):
+            self.assertEqual(
+                _run_tool_wait_scenario(
+                    child_frames=streaming_tool_frames,
+                    extra_sandbox_frames=[extra_ctrl],
+                    query_cb=lambda rev: idle_final if rev else idle_entry,
+                ),
+                [({}, False)],
+            )
+
+        # (j) Incomplete assistant message: missing message_stop, wrong stop_reason, non-streaming missing stop_reason, or new msg_id
+        for bad_label, bad_frames in (
+            ("missing_message_stop", [f for f in streaming_tool_frames if f.get("event", {}).get("type") != "message_stop"]),
+            ("wrong_stop_reason", [
+                ({**f, "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 42}}}
+                 if f.get("event", {}).get("type") == "message_delta" else f)
+                for f in streaming_tool_frames
+            ]),
+            ("nonstream_without_tool_stop", [
+                {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                    "id": "msg_partial", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                    "content": [{"type": "tool_use", "id": "tu_p", "name": "mcp__opencode__read", "input": {}}],
+                    "usage": {"input_tokens": 88, "output_tokens": 1},
+                }},
+                streaming_tool_frames[7],
+            ]),
+            ("second_assistant_new_msg_id", [
+                *streaming_tool_frames,
+                {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                    "id": "msg_tw_2", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                    "content": [{"type": "text", "text": "next step"}],
+                    "usage": {"input_tokens": 130, "output_tokens": 2},
+                }},
+            ]),
+        ):
+            with self.subTest(bad_assistant=bad_label):
+                self.assertEqual(
+                    _run_tool_wait_scenario(child_frames=bad_frames, query_cb=lambda rev: idle_final if rev else idle_entry),
+                    [({}, False)],
+                )
+
+        # (k) No open tools/call, expired tools/call, non-sandbox_closed exit, or queued to_child bytes -> HOLD
+        self.assertEqual(
+            _run_tool_wait_scenario(child_frames=streaming_tool_frames[:-1], query_cb=lambda rev: idle_final if rev else idle_entry),
+            [({}, False)],
+        )
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=streaming_tool_frames,
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+                advance_clock_after_tool=10_000.0,
+            ),
+            [({}, False)],
+        )
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=streaming_tool_frames,
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+                exit_mode="child_exited",
+            ),
+            [({}, False)],
+        )
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=streaming_tool_frames,
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+                queued_to_child=b"pending\n",
+            ),
+            [({}, False)],
+        )
+
+        # (l) Subagent frames (parent_tool_use_id != None) must NOT overwrite _last_step_usage, must NOT clear
+        #     handed_tool_result, and MUST disqualify tool-wait EOF settlement for the turn!
+        sub_msg_start = {
+            "type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": "tu_sub",
+            "event": {"type": "message_start", "message": {
+                "id": "msg_sub_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [], "usage": {"input_tokens": 5, "output_tokens": 1},
+            }},
+        }
+        sub_assistant = {
+            "type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": "tu_sub",
+            "message": {
+                "id": "msg_sub_1", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "text", "text": "subagent"}],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            },
+        }
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=[streaming_tool_frames[0], sub_msg_start, sub_assistant, *streaming_tool_frames[1:]],
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+            ),
+            [({}, False)],
+        )
+        # Verify non-top-level message_start never overwrites top-level _last_step_usage or clears handed_tool_result
+        h_sub = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True, exit_after_normal_result=True))
+        cs, ss = [], []
+        _c2_handshake_primary(h_sub, cs, ss)
+        h_sub.process_sandbox_line(_c2_user_line("sub check"), write_child=cs.append, write_sandbox=ss.append)
+        h_sub.process_child_line(t2c_protocol.encode_t2c_line(streaming_tool_frames[0]), write_child=cs.append, write_sandbox=ss.append)
+        h_sub._tool_result_handed_to_child = True
+        h_sub.process_child_line(t2c_protocol.encode_t2c_line(sub_msg_start), write_child=cs.append, write_sandbox=ss.append)
+        h_sub.process_child_line(t2c_protocol.encode_t2c_line(sub_assistant), write_child=cs.append, write_sandbox=ss.append)
+        self.assertEqual(h_sub._last_step_usage, (120, 1))
+        self.assertTrue(h_sub._tool_result_handed_to_child)
+        self.assertTrue(h_sub._turn_disqualified_tool_wait_eof)
+
+        # (m) Non-mcp__opencode__* tool_use block (stream_event or mixed assistant) MUST disqualify tool-wait EOF!
+        mixed_assistant_frame = {
+            "type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_mix", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "stop_reason": "tool_use",
+                "content": [
+                    {"type": "tool_use", "id": "tu_m1", "name": "mcp__opencode__read", "input": {}},
+                    {"type": "tool_use", "id": "tu_m2", "name": "Agent", "input": {}},
+                ],
+                "usage": {"input_tokens": 90, "output_tokens": 20},
+            },
+        }
+        non_mcp_stream_frame = {
+            "type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None,
+            "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_nm", "name": "Agent", "input": {}}},
+        }
+        self.assertEqual(t2c_holder._classify_frame_tool_uses(mixed_assistant_frame), (True, True))
+        self.assertFalse(t2c_holder._frame_starts_opencode_tool_use(mixed_assistant_frame))
+        self.assertEqual(t2c_holder._classify_frame_tool_uses(non_mcp_stream_frame), (False, True))
+        h_mix = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=True, exit_after_normal_result=True),
+            query_egress_snapshot=lambda rev: idle_final if rev else idle_entry,
+        )
+        cm, sm = [], []
+        _c2_handshake_primary(h_mix, cm, sm)
+        h_mix.process_sandbox_line(_c2_user_line("mix"), write_child=cm.append, write_sandbox=sm.append)
+        h_mix._observe_post_init_step_frame(mixed_assistant_frame)
+        self.assertTrue(h_mix._turn_disqualified_tool_wait_eof)
+        self.assertFalse(h_mix._step_assistant_complete)
+
+        # (n) Error assistant frame after step completion MUST invalidate the completed step snapshot -> HOLD!
+        err_assistant = {
+            "type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None,
+            "error": "rate_limit",
+            "message": {
+                "id": "msg_tw_err", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "text", "text": "err"}],
+                "usage": {"input_tokens": 120, "output_tokens": 42},
+            },
+        }
+        self.assertEqual(
+            _run_tool_wait_scenario(
+                child_frames=[*streaming_tool_frames, err_assistant],
+                query_cb=lambda rev: idle_final if rev else idle_entry,
+            ),
+            [({}, False)],
+        )
+
+        # (o) Multi-step turns: Step 2 (both streaming and non-streaming) MUST settle cleanly with Step 2 usage!
+        step2_entry = _dc_replace(idle_entry, c2u_bytes=900, u2c_bytes=2100)
+        step2_final = _dc_replace(idle_final, c2u_bytes=900, u2c_bytes=2100)
+        step2_stream_frames: list[dict[str, object]] = [
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "message_start", "message": {
+                    "id": "msg_tw_step2", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                    "content": [], "usage": {"input_tokens": 240, "output_tokens": 1},
+                },
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "tu_s2", "name": "mcp__opencode__read", "input": {}},
+            }},
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_tw_step2", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "content": [{"type": "tool_use", "id": "tu_s2", "name": "mcp__opencode__read", "input": {"file": "b.txt"}}],
+                "usage": {"input_tokens": 240, "output_tokens": 12},
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {
+                "type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 55},
+            }},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "event": {"type": "message_stop"}},
+            {"type": "control_request", "request_id": "tc_perm_s2", "request": {
+                "subtype": "mcp_message", "server_name": "opencode",
+                "message": {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "read", "arguments": {}}},
+            }},
+        ]
+        step2_nonstream_frames: list[dict[str, object]] = [
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None, "message": {
+                "id": "msg_ns_step2", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "tu_ns2", "name": "mcp__opencode__read", "input": {}}],
+                "usage": {"input_tokens": 260, "output_tokens": 33},
+            }},
+            {"type": "control_request", "request_id": "tc_perm_s2", "request": {
+                "subtype": "mcp_message", "server_name": "opencode",
+                "message": {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "read", "arguments": {}}},
+            }},
+        ]
+        for step2_label, step1_fr, step2_fr, expected_usage in (
+            ("streaming_step2", streaming_tool_frames, step2_stream_frames, {"input_tokens": 240, "output_tokens": 55}),
+            ("nonstreaming_step2", nonstream_frames, step2_nonstream_frames, {"input_tokens": 260, "output_tokens": 33}),
+        ):
+            with self.subTest(multi_step=step2_label):
+                snaps_ms = iter([idle_entry, step2_entry, step2_final])
+                settles_ms: list[tuple[dict[str, object], bool]] = []
+                h_ms = t2c_holder.ClaudeT2cHolder(
+                    _c2_holder_config(tools_enabled=True, exit_after_normal_result=True),
+                    clock=lambda: 200.0,
+                    on_turn_settle=lambda res, ok: settles_ms.append((dict(res), ok)),
+                    query_egress_snapshot=lambda _rev: next(snaps_ms),
+                )
+                c_ms, s_ms = [], []
+                _c2_handshake_primary(h_ms, c_ms, s_ms)
+                h_ms.process_sandbox_line(_c2_user_line("two step"), write_child=c_ms.append, write_sandbox=s_ms.append)
+                for fr in step1_fr:
+                    h_ms.process_child_line(t2c_protocol.encode_t2c_line(fr), write_child=c_ms.append, write_sandbox=s_ms.append)
+                h_ms.process_sandbox_line(t2c_protocol.encode_t2c_line(tool_reply), write_child=c_ms.append, write_sandbox=s_ms.append)
+                for fr in step2_fr:
+                    h_ms.process_child_line(t2c_protocol.encode_t2c_line(fr), write_child=c_ms.append, write_sandbox=s_ms.append)
+                io_ms = t2c_holder._LoopIO(0, 1, 2, 3, 4, started_at=200.0, last_tick_at=200.0)
+                h_ms._outcome.exit_reason = "sandbox_closed"
+                u_ms = h_ms._verify_and_freeze_tool_wait_settlement(io_ms)
+                self.assertIsNotNone(u_ms)
+                assert u_ms is not None
+                h_ms._settle_open_claim_known(u_ms)
+                self.assertEqual(settles_ms, [({"usage": expected_usage}, True)])
+
+        # 4. Busy refusal message wording matches exact user-facing guidance
+        expected_busy = (
+            "Claude is busy with another answer; only one can run at a time, including subagents. "
+            "If you stopped at a permission question, send a message in that conversation or wait up to 5 minutes."
+        )
+        self.assertEqual(t2c_accounting.format_spawn_busy_message("claude_profile_busy"), expected_busy)
+        self.assertEqual(t2c_accounting.format_spawn_busy_message("spawn_queue_timeout"), expected_busy)
+
+        # Cover _settle_open_claim_known when on_turn_settle is None
+        h_nocb = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+        h_nocb._turn_claim_open = True
+        h_nocb._settle_open_claim_known((10, 5))
+        self.assertFalse(h_nocb._turn_claim_open)
+        self.assertEqual(h_nocb._outcome.turns_settled, 1)

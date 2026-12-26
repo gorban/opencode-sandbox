@@ -1988,7 +1988,19 @@ class TestClaudeT2cAccounting(unittest.TestCase):
 
         self.assertIn("recover-hold work", acct.format_hold_message("work", "ambiguous_send_hold"))
         self.assertIn("queue is full", acct.format_spawn_busy_message("spawn_queue_full"))
-        self.assertIn("30s", acct.format_spawn_busy_message("spawn_queue_timeout"))
+        self.assertEqual(
+            acct.format_spawn_busy_message("spawn_queue_timeout"),
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+        )
+        self.assertEqual(
+            acct.format_spawn_busy_message("claude_profile_busy"),
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+        )
+        self.assertEqual(
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+            "Claude is busy with another answer; only one can run at a time, including subagents. "
+            "If you stopped at a permission question, send a message in that conversation or wait up to 5 minutes.",
+        )
         self.assertIn("rate limit", acct.format_spawn_busy_message("spawn_hourly_cap_reached"))
         self.assertIn("remain saved", acct.MID_TOOL_ROUND_LIMIT_MESSAGE)
 
@@ -2149,9 +2161,18 @@ class TestClaudeT2cAccounting(unittest.TestCase):
         self.assertEqual(acct.resolve_claude_max_live_spawns(SimpleNamespace(max_concurrent=4)), 1)
 
         self.assertIn("1 live, 2 waiting", acct.format_spawn_busy_message("spawn_queue_full", max_live=1, max_waiters=2))
-        self.assertIn("(5s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=5.0))
-        self.assertIn("(1.5s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=1.5))
-        self.assertIn("(30s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=float("nan")))
+        self.assertEqual(
+            acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=5.0),
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+        )
+        self.assertEqual(
+            acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=1.5),
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+        )
+        self.assertEqual(
+            acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=float("nan")),
+            acct.CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE,
+        )
         self.assertIn("closing or revoked", acct.format_spawn_busy_message("spawn_aborted"))
         self.assertIn("rate limit", acct.format_spawn_busy_message("spawn_hourly_cap_reached"))
 

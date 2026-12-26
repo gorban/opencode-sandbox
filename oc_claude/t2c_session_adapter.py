@@ -62,7 +62,7 @@ from .t2c_egress import (
     validate_egress_target,
 )
 from .t2c_connect import probe_confined_auth_status_signed_out
-from .t2c_egress_bridge import start_bridged_unit_process
+from .t2c_egress_bridge import EgressActivitySnapshot, start_bridged_unit_process
 from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
 from .t2c_profiles import (
@@ -232,6 +232,7 @@ class SpawnedClaudeProcess:
     namespace_plan: object = None
     on_turn_state: Callable[[bool], None] | None = None
     consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None
+    query_egress_snapshot: Callable[[bool], EgressActivitySnapshot | None] | None = None
     close_control: Callable[[], None] | None = None
 
 
@@ -629,6 +630,7 @@ def _default_namespace_runner(
         namespace_plan=plan,
         on_turn_state=control_srv.notify_turn_state,
         consume_egress_refusal=control_srv.consume_egress_refusal,
+        query_egress_snapshot=control_srv.query_egress_snapshot,
         close_control=control_srv.close,
     )
 
@@ -1597,6 +1599,7 @@ class ClaudeT2cBroker:
                     on_verdict_pending=_on_pending,
                     on_turn_state=spawned.on_turn_state,
                     consume_egress_refusal=spawned.consume_egress_refusal,
+                    query_egress_snapshot=spawned.query_egress_snapshot,
                     # Intentionally empty in production: the supervisor never opens .credentials.json;
                     # TokenShapeTripwire runs on documented Anthropic prefixes and generic token shapes,
                     # while token_canaries is reserved for synthetic offline test values.

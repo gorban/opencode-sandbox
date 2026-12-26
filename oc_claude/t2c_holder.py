@@ -9,6 +9,7 @@ import time
 
 from .t2c_accounting import extract_claude_usage_pair
 from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
+from .t2c_egress_bridge import EgressActivitySnapshot
 from .t2c_egress import (
     ACCOUNT_EMAIL_BLOCKED_CODE,
     ACCOUNT_EMAIL_BLOCKED_MESSAGE,
@@ -274,23 +275,43 @@ def _is_error_result_frame(clean: Mapping[str, object]) -> bool:
     return isinstance(sub, str) and sub != "success" and clean.get("stop_reason") != "interrupted"
 
 
-def _frame_starts_opencode_tool_use(clean: Mapping[str, object]) -> bool:
+def _is_opencode_tool_name(name: object) -> bool:
+    return isinstance(name, str) and name.startswith("mcp__opencode__")
+
+
+def _classify_assistant_tool_uses(content: object) -> tuple[bool, bool]:
+    if not isinstance(content, list):
+        return False, False
+    has_mcp = False
+    has_non_mcp = False
+    for block in content:
+        if isinstance(block, dict) and block.get(_KEY_TYPE) == "tool_use":
+            if _is_opencode_tool_name(block.get("name")):
+                has_mcp = True
+            else:
+                has_non_mcp = True
+    return has_mcp, has_non_mcp
+
+
+def _classify_frame_tool_uses(clean: Mapping[str, object]) -> tuple[bool, bool]:
+    """Return (has_opencode_tool_use, has_non_opencode_tool_use) for a validated frame."""
     ftype = clean.get(_KEY_TYPE)
     if ftype == "stream_event":
         ev = clean.get("event")
-        if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "content_block_start":
-            cb = ev.get("content_block")
-            return isinstance(cb, dict) and cb.get(_KEY_TYPE) == "tool_use" and isinstance(cb.get("name"), str) and cb["name"].startswith("mcp__opencode__")
-        return False
+        cb = ev.get("content_block") if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "content_block_start" else None
+        if isinstance(cb, dict) and cb.get(_KEY_TYPE) == "tool_use":
+            is_mcp = _is_opencode_tool_name(cb.get("name"))
+            return is_mcp, not is_mcp
+        return False, False
     if ftype == "assistant":
         msg = clean.get("message")
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            return any(
-                isinstance(b, dict) and b.get(_KEY_TYPE) == "tool_use" and isinstance(b.get("name"), str) and b["name"].startswith("mcp__opencode__")
-                for b in content
-            )
-    return False
+        return _classify_assistant_tool_uses(msg.get("content") if isinstance(msg, dict) else None)
+    return False, False
+
+
+def _frame_starts_opencode_tool_use(clean: Mapping[str, object]) -> bool:
+    has_mcp, has_non_mcp = _classify_frame_tool_uses(clean)
+    return has_mcp and not has_non_mcp
 
 
 def _local_can_use_tool_deny(request_id: str) -> bytes:
@@ -361,6 +382,7 @@ class ClaudeT2cHolder:
         on_verdict_pending: Callable[[], None] | None = None,
         on_turn_state: Callable[[bool], None] | None = None,
         consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None,
+        query_egress_snapshot: Callable[[bool], EgressActivitySnapshot | None] | None = None,
         token_canaries: Sequence[str] = (),
     ) -> None:
         self._cfg = config
@@ -384,6 +406,7 @@ class ClaudeT2cHolder:
         self._on_verdict_pending = on_verdict_pending
         self._on_turn_state = on_turn_state
         self._consume_egress_refusal = consume_egress_refusal
+        self._query_egress_snapshot = query_egress_snapshot
 
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
@@ -403,6 +426,16 @@ class ClaudeT2cHolder:
         self._last_step_usage: tuple[int, int] | None = None
         self._current_step_msg_id: str | None = None
         self._seen_assistant_msg_ids: set[str] = set()
+        self._step_stream_started = False
+        self._step_delta_tool_use_final = False
+        self._step_message_stopped = False
+        self._step_assistant_tool_seen = False
+        self._step_nonstream_tool_stop = False
+        self._step_assistant_complete = False
+        self._step_final_usage: tuple[int, int] | None = None
+        self._tool_result_handed_to_child = False
+        self._turn_disqualified_tool_wait_eof = False
+        self._tool_wait_egress_snapshot: EgressActivitySnapshot | None = None
         self._verdict_pending_token: str | None = None
         self._verdict_pending_block_index: int | None = None
         self._verdict_pending_field: str = ""
@@ -424,6 +457,50 @@ class ClaudeT2cHolder:
         self._last_step_usage = None
         self._current_step_msg_id = None
         return usage
+
+    def _reset_tool_wait_state(self, *, handed_tool_result: bool = False) -> None:
+        self._step_stream_started = False
+        self._step_delta_tool_use_final = False
+        self._step_message_stopped = False
+        self._step_assistant_tool_seen = False
+        self._step_nonstream_tool_stop = False
+        self._step_assistant_complete = False
+        self._step_final_usage = None
+        self._tool_result_handed_to_child = handed_tool_result
+        self._tool_wait_egress_snapshot = None
+
+    def _disqualify_tool_wait_eof(self) -> None:
+        self._turn_disqualified_tool_wait_eof = True
+        self._reset_tool_wait_state(handed_tool_result=True)
+
+    def _capture_egress_snapshot(self, *, revoke: bool) -> EgressActivitySnapshot | None:
+        if self._query_egress_snapshot is None:
+            return None
+        try:
+            return self._query_egress_snapshot(revoke)
+        except Exception:
+            return None
+
+    def _maybe_complete_tool_wait_step(self) -> None:
+        if (
+            not self._turn_claim_open
+            or self._turn_disqualified_tool_wait_eof
+            or self._interrupt_in_flight
+            or self._tool_result_handed_to_child
+            or self._step_assistant_complete
+            or self._last_step_usage is None
+            or not self._step_assistant_tool_seen
+        ):
+            return
+        if self._step_stream_started:
+            if not (self._step_delta_tool_use_final and self._step_message_stopped):
+                return
+        elif not self._step_nonstream_tool_stop:
+            return
+        self._step_assistant_complete = True
+        self._step_final_usage = self._last_step_usage
+        snap = self._capture_egress_snapshot(revoke=False)
+        self._tool_wait_egress_snapshot = snap if (snap is not None and snap.is_idle()) else None
 
     def process_sandbox_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
         """Process one NDJSON line from sandbox. Returns False when the session must exit cleanly."""
@@ -449,6 +526,7 @@ class ClaudeT2cHolder:
             if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
                 raise T2cRefusal("invalid_cancel_request", direction=_DIR_S2H, message_type=_TYPE_CTRL_CANCEL)
             self._correlator.cancel_request(req_id, now=now)
+            self._reset_tool_wait_state(handed_tool_result=True)
             write_child(encode_t2c_line(frame))
             return True
         raise T2cRefusal("disallowed_sandbox_frame", direction=_DIR_S2H, message_type=str(ftype))
@@ -488,6 +566,7 @@ class ClaudeT2cHolder:
                 self._interrupt_in_flight = True
             self._tool_step_window = False
             self._tool_step_next_count = 0
+            self._reset_tool_wait_state(handed_tool_result=True)
             self._correlator.cancel_all_in_flight(now=now)
         self._correlator.register_sandbox_request(req_id, sub)
         write_child(encode_t2c_line(canonical))
@@ -501,6 +580,7 @@ class ClaudeT2cHolder:
             if self._tool_step_next_count >= MAX_PRIORITY_NEXT_PER_TOOL_STEP:
                 raise T2cRefusal("too_many_priority_next_frames", direction=_DIR_S2H, message_type=_TYPE_USER)
             self._tool_step_next_count += 1
+            self._reset_tool_wait_state(handed_tool_result=True)
             self._token_tripwire.record_sandbox_tree(clean)
             self._email_filter.observe_sandbox_user_frame(clean)
             write_child(encode_t2c_line(clean))
@@ -536,6 +616,8 @@ class ClaudeT2cHolder:
         self._last_step_usage = None
         self._current_step_msg_id = None
         self._seen_assistant_msg_ids.clear()
+        self._turn_disqualified_tool_wait_eof = False
+        self._reset_tool_wait_state(handed_tool_result=False)
         if self._on_turn_claim is not None:
             self._on_turn_claim("user")
         self._set_turn_claim_open(True)
@@ -568,6 +650,7 @@ class ClaudeT2cHolder:
                 )
             self._discovered_tools = correlated.discovered_tools
         if correlated.triggers_upstream:
+            self._reset_tool_wait_state(handed_tool_result=True)
             if self._on_mid_dispatch_recheck is not None:
                 self._on_mid_dispatch_recheck("mid_dispatch_reply")
             self._set_turn_claim_open(True)
@@ -830,11 +913,15 @@ class ClaudeT2cHolder:
         if ftype == "stream_event":
             ev = frame.get("event")
             if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "message_start":
-                self._budget.reset_model_call()
-                self._tool_step_window = False
-                self._tool_step_next_count = 0
-                self._last_step_usage = None
-                self._current_step_msg_id = None
+                if frame.get("parent_tool_use_id") is None:
+                    self._budget.reset_model_call()
+                    self._tool_step_window = False
+                    self._tool_step_next_count = 0
+                    self._last_step_usage = None
+                    self._current_step_msg_id = None
+                    self._reset_tool_wait_state(handed_tool_result=False)
+                else:
+                    self._disqualify_tool_wait_eof()
         self._budget.record_to_sandbox(len(raw_line))
         if ftype == _TYPE_CTRL_RESP:
             return self._handle_child_ctrl_resp(frame, write_sandbox=write_sandbox)
@@ -1056,15 +1143,33 @@ class ClaudeT2cHolder:
         if type(out_tok) is int and out_tok >= 0:
             prev_in = self._last_step_usage[0] if self._last_step_usage is not None else 0
             self._last_step_usage = (prev_in, out_tok)
+            delta = ev.get("delta")
+            if isinstance(delta, dict) and delta.get("stop_reason") == "tool_use":
+                self._step_delta_tool_use_final = True
 
     def _record_stream_event_usage(self, ev: Mapping[str, object]) -> None:
         ev_type = ev.get(_KEY_TYPE)
         if ev_type == "message_start":
+            self._step_stream_started = True
             self._record_message_start_usage(ev)
         elif ev_type == "message_delta":
             self._record_message_delta_usage(ev)
+        elif ev_type == "message_stop":
+            self._step_message_stopped = True
+            self._maybe_complete_tool_wait_step()
+
+    def _record_assistant_tool_use_signal(self, clean: Mapping[str, object], msg: object) -> None:
+        if not _frame_starts_opencode_tool_use(clean):
+            return
+        self._step_assistant_tool_seen = True
+        if not self._step_stream_started and isinstance(msg, dict) and msg.get("stop_reason") == "tool_use":
+            self._step_nonstream_tool_stop = True
+        self._maybe_complete_tool_wait_step()
 
     def _record_assistant_usage(self, clean: Mapping[str, object]) -> None:
+        if "error" in clean:
+            self._reset_tool_wait_state(handed_tool_result=True)
+            return
         pair = extract_claude_usage_pair(clean)
         if pair is None:
             return
@@ -1073,7 +1178,10 @@ class ClaudeT2cHolder:
         if type(msg_id) is str and msg_id in self._seen_assistant_msg_ids:
             if self._last_step_usage is not None:
                 self._last_step_usage = (self._last_step_usage[0], max(self._last_step_usage[1], pair[1]))
+            self._record_assistant_tool_use_signal(clean, msg)
             return
+        if type(msg_id) is str and msg_id != self._current_step_msg_id:
+            self._reset_tool_wait_state(handed_tool_result=False)
         if type(msg_id) is str:
             self._seen_assistant_msg_ids.add(msg_id)
         if self._last_step_usage is not None and msg_id == self._current_step_msg_id:
@@ -1081,6 +1189,7 @@ class ClaudeT2cHolder:
         else:
             self._last_step_usage = pair
             self._current_step_msg_id = msg_id if type(msg_id) is str else None
+        self._record_assistant_tool_use_signal(clean, msg)
 
     def _filter_and_write_stream_or_result(
         self, clean: dict[str, object], *, write_sandbox: Callable[[bytes], None],
@@ -1127,17 +1236,26 @@ class ClaudeT2cHolder:
                 self._outcome.signed_out_trigger = None
         if not init_ready:
             return self._handle_pre_init_output(clean, now=now, write_sandbox=write_sandbox)
-        if self._turn_claim_open and _frame_starts_opencode_tool_use(clean):
-            self._tool_step_window = True
-        if clean[_KEY_TYPE] == "stream_event" and isinstance(clean.get("event"), dict):
-            self._record_stream_event_usage(clean["event"])
-        elif clean[_KEY_TYPE] == "assistant":
-            self._record_assistant_usage(clean)
+        self._observe_post_init_step_frame(clean)
         if not self._filter_and_write_stream_or_result(clean, write_sandbox=write_sandbox):
             return True
         if clean[_KEY_TYPE] != _TYPE_RESULT:
             return True
         return self._settle_result_frame(clean, now=now)
+
+    def _observe_post_init_step_frame(self, clean: Mapping[str, object]) -> None:
+        has_mcp_tool, has_non_mcp_tool = _classify_frame_tool_uses(clean)
+        if self._turn_claim_open and has_non_mcp_tool:
+            self._disqualify_tool_wait_eof()
+        if clean.get("parent_tool_use_id") is not None:
+            self._disqualify_tool_wait_eof()
+            return
+        if self._turn_claim_open and has_mcp_tool and not has_non_mcp_tool:
+            self._tool_step_window = True
+        if clean[_KEY_TYPE] == "stream_event" and isinstance(clean.get("event"), dict):
+            self._record_stream_event_usage(clean["event"])
+        elif clean[_KEY_TYPE] == "assistant":
+            self._record_assistant_usage(clean)
 
     def _handle_pre_init_output(
         self, clean: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
@@ -1150,6 +1268,8 @@ class ClaudeT2cHolder:
             self._interrupt_in_flight = False
             self._tool_step_window = False
             self._tool_step_next_count = 0
+            self._turn_disqualified_tool_wait_eof = False
+            self._reset_tool_wait_state(handed_tool_result=False)
             self._correlator.cancel_all_in_flight(now=now)
             usage = clean.get("usage")
             has_usage = isinstance(usage, dict) and "input_tokens" in usage and "output_tokens" in usage
@@ -1168,16 +1288,17 @@ class ClaudeT2cHolder:
         self._set_turn_claim_open(False)
         self._tool_step_window = False
         self._tool_step_next_count = 0
+        self._turn_disqualified_tool_wait_eof = False
+        self._reset_tool_wait_state(handed_tool_result=False)
         self._correlator.cancel_all_in_flight(now=now)
         self._outcome.turns_settled += 1
         if self._on_turn_settle is not None:
             self._on_turn_settle(clean, True)
-        if is_interrupt_result:
-            self._post_interrupt_deadline = now + self._cfg.post_interrupt_wait_s
-            return True
         if self._cfg.exit_after_normal_result:
             self._outcome.exit_reason = "e0_normal_result_exit"
             return False
+        if is_interrupt_result:
+            self._post_interrupt_deadline = now + self._cfg.post_interrupt_wait_s
         return True
 
     def check_post_interrupt_timeout(self) -> bool:
@@ -1186,6 +1307,38 @@ class ClaudeT2cHolder:
             self._outcome.exit_reason = "post_interrupt_wait_timeout"
             return True
         return False
+
+    def _verify_and_freeze_tool_wait_settlement(self, io: _LoopIO) -> tuple[int, int] | None:
+        """Prove step completion, open MCP tool call, zero post-step handoffs, zero subagent/non-MCP ambiguity,
+        and unchanged idle egress counters (zero new connections and zero bytes in either direction) before settling."""
+        entry_snap = self._tool_wait_egress_snapshot
+        if (
+            not self._turn_claim_open
+            or self._outcome.exit_reason != "sandbox_closed"
+            or self._verdict_pending_token is not None
+            or self._turn_disqualified_tool_wait_eof
+            or self._interrupt_in_flight
+            or bool(io.to_child)
+            or not self._step_assistant_complete
+            or self._step_final_usage is None
+            or self._tool_result_handed_to_child
+            or entry_snap is None
+            or not self._correlator.has_active_tools_call(now=self._clock())
+        ):
+            return None
+        final_snap = self._capture_egress_snapshot(revoke=True)
+        if final_snap is None or not entry_snap.matches_unchanged_idle(final_snap):
+            return None
+        return self._step_final_usage
+
+    def _settle_open_claim_known(self, usage_pair: tuple[int, int]) -> None:
+        self._set_turn_claim_open(False)
+        self._outcome.turns_settled += 1
+        if self._on_turn_settle is not None:
+            self._on_turn_settle(
+                {"usage": {"input_tokens": usage_pair[0], "output_tokens": usage_pair[1]}},
+                True,
+            )
 
     def _settle_open_claim_unknown(self) -> None:
         if self._turn_claim_open:
@@ -1336,11 +1489,13 @@ class ClaudeT2cHolder:
             finally:
                 _wait_child_bounded(proc, timeout_s=self._cfg.child_wait_timeout_s)
 
+        tool_wait_usage: tuple[int, int] | None = None
         try:
             self._run_io_loop(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
             if self._verdict_pending_token is not None:
                 self._clear_verdict_pending()
                 raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_eof", refusal_class="upstream")
+            tool_wait_usage = self._verify_and_freeze_tool_wait_settlement(io)
         except T2cRefusal as ref:
             self.handle_refusal(ref, kill_child=_stop_child, write_sandbox=lambda b: io.enqueue_sandbox(b, self._clock()))
         finally:
@@ -1353,7 +1508,10 @@ class ClaudeT2cHolder:
                     for stream in (proc.stdin, proc.stdout, proc.stderr):
                         stream.close()
                 finally:
-                    self._settle_open_claim_unknown()
+                    if tool_wait_usage is not None:
+                        self._settle_open_claim_known(tool_wait_usage)
+                    else:
+                        self._settle_open_claim_unknown()
         self._outcome.stderr_bytes_captured = self._stderr.total_bytes
         return self._outcome
 

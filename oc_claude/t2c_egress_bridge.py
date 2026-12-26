@@ -6,7 +6,7 @@ import array
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
@@ -111,8 +111,19 @@ _TYPE_TURN_BEGIN = "turn_begin"
 _TYPE_TURN_END = "turn_end"
 _TYPE_REVOKE = "revoke"
 _TYPE_EGRESS_REFUSED = "egress_refused"
+_TYPE_SNAPSHOT_EGRESS = "snapshot_egress"
+_TYPE_REVOKE_AND_SNAPSHOT = "revoke_and_snapshot"
+_TYPE_EGRESS_SNAPSHOT = "egress_snapshot"
 _KEY_TYPE = "type"
 _KEY_NONCE = "nonce"
+_KEY_REQ_ID = "req_id"
+_SNAPSHOT_TIMEOUT_S = 2.5
+_REVOKE_JOIN_TIMEOUT_S = 1.5
+_TLS13_CLOSE_NOTIFY_HDR = b"\x17\x03\x03\x00\x13"
+_TLS13_CLOSE_NOTIFY_LEN = 24
+_TLS_VALID_RECORD_TYPES = frozenset({20, 21, 22, 23})
+_TLS_VALID_MINOR_VERSIONS = frozenset({1, 2, 3})
+_TLS_MAX_RECORD_PAYLOAD = 16_640
 
 
 class EgressBridgeError(RuntimeError):
@@ -255,17 +266,177 @@ def _drain_nonblocking_send(sock: socket.socket, buf: bytearray) -> tuple[bool, 
     return True, sent
 
 
-def _drain_nonblocking_recv(sock: socket.socket, out_buf: bytearray) -> tuple[bool, int]:
+def _drain_nonblocking_recv_eof(sock: socket.socket, out_buf: bytearray) -> tuple[bool, int, bool]:
+    """Read once non-blocking. Returns (still_open, bytes_read, clean_eof)."""
     try:
         chunk = sock.recv(65_536)
     except BlockingIOError:
-        return True, 0
+        return True, 0, False
     except OSError:
-        return False, 0
+        return False, 0, False
     if not chunk:
-        return False, 0
+        return False, 0, True
     out_buf.extend(chunk)
-    return True, len(chunk)
+    return True, len(chunk), False
+
+
+def _drain_nonblocking_recv(sock: socket.socket, out_buf: bytearray) -> tuple[bool, int]:
+    still_open, n_read, _eof = _drain_nonblocking_recv_eof(sock, out_buf)
+    return still_open, n_read
+
+
+@dataclass(slots=True)
+class _TlsRecordBoundaryTracker:
+    """Track exact TLS record boundaries on upstream->client bytes from byte 0."""
+
+    framing_ok: bool = True
+    total_bytes: int = 0
+    hdr_buf: bytearray = field(default_factory=bytearray)
+    record_rem: int = 0
+    cur_hdr: bytes = b""
+    last_hdr: bytes = b""
+    last_end_offset: int = 0
+
+    def _consume_header(self, data: bytes, pos: int) -> int:
+        take = min(5 - len(self.hdr_buf), len(data) - pos)
+        self.hdr_buf.extend(data[pos : pos + take])
+        self.total_bytes += take
+        if len(self.hdr_buf) == 5:
+            rec_len = struct.unpack_from("!H", self.hdr_buf, 3)[0]
+            if (
+                self.hdr_buf[0] not in _TLS_VALID_RECORD_TYPES
+                or self.hdr_buf[1] != 3
+                or self.hdr_buf[2] not in _TLS_VALID_MINOR_VERSIONS
+                or rec_len == 0
+                or rec_len > _TLS_MAX_RECORD_PAYLOAD
+            ):
+                self.framing_ok = False
+                return len(data)
+            self.cur_hdr = bytes(self.hdr_buf)
+            self.hdr_buf.clear()
+            self.record_rem = rec_len
+        return pos + take
+
+    def feed(self, data: bytes) -> None:
+        pos = 0
+        n = len(data)
+        while self.framing_ok and pos < n:
+            if self.record_rem > 0:
+                take = min(self.record_rem, n - pos)
+                self.record_rem -= take
+                pos += take
+                self.total_bytes += take
+                if self.record_rem == 0:
+                    self.last_hdr = self.cur_hdr
+                    self.last_end_offset = self.total_bytes
+            else:
+                pos = self._consume_header(data, pos)
+
+    @property
+    def on_boundary(self) -> bool:
+        return self.framing_ok and self.record_rem == 0 and not self.hdr_buf
+
+
+@dataclass(frozen=True, slots=True)
+class EgressActivitySnapshot:
+    """Host-proven snapshot of egress bridge counters and pending buffers.
+
+    Comparing two snapshots proves that no new connections/handshakes started and
+    zero client bytes reached any provider socket between step completion and
+    post-revoke worker drain (optionally allowing a single server-initiated
+    24-byte TLS 1.3 close_notify record right before genuine server EOF on an
+    already-idle boundary-aligned connection); it does not inspect encrypted TLS
+    payloads for pre-existing multiplexed HTTP/2 streams on an already-open socket.
+    """
+
+    conns_started_seq: int
+    c2u_bytes: int
+    u2c_bytes: int
+    active_handshakes: int
+    pending_to_upstream: int
+    awaiting_reply_conns: int
+    pending_to_client: int = 0
+    c2u_discarded_bytes: int = 0
+    baseline_seq: int = 0
+    server_close_notify_exempt_u2c: int = 0
+    workers_drained: bool = False
+
+    def is_idle(self) -> bool:
+        return (
+            self.active_handshakes == 0
+            and self.pending_to_upstream == 0
+            and self.pending_to_client == 0
+            and self.awaiting_reply_conns == 0
+        )
+
+    def matches_unchanged_idle(self, after: EgressActivitySnapshot) -> bool:
+        return (
+            self.is_idle()
+            and self.server_close_notify_exempt_u2c == 0
+            and after.workers_drained
+            and after.is_idle()
+            and after.conns_started_seq == self.conns_started_seq
+            and after.c2u_bytes == self.c2u_bytes
+            and after.baseline_seq == self.baseline_seq
+            and after.u2c_bytes >= self.u2c_bytes
+            and (after.u2c_bytes - self.u2c_bytes) == after.server_close_notify_exempt_u2c
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "conns_started_seq": self.conns_started_seq,
+            "c2u_bytes": self.c2u_bytes,
+            "u2c_bytes": self.u2c_bytes,
+            "active_handshakes": self.active_handshakes,
+            "pending_to_upstream": self.pending_to_upstream,
+            "pending_to_client": self.pending_to_client,
+            "awaiting_reply_conns": self.awaiting_reply_conns,
+            "c2u_discarded_bytes": self.c2u_discarded_bytes,
+            "baseline_seq": self.baseline_seq,
+            "server_close_notify_exempt_u2c": self.server_close_notify_exempt_u2c,
+            "workers_drained": self.workers_drained,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> EgressActivitySnapshot | None:
+        if not isinstance(raw, dict):
+            return None
+        int_keys = (
+            "conns_started_seq",
+            "c2u_bytes",
+            "u2c_bytes",
+            "active_handshakes",
+            "pending_to_upstream",
+            "pending_to_client",
+            "awaiting_reply_conns",
+            "c2u_discarded_bytes",
+            "baseline_seq",
+            "server_close_notify_exempt_u2c",
+        )
+        if set(raw) != {*int_keys, "workers_drained"}:
+            return None
+        vals: dict[str, int] = {}
+        for key in int_keys:
+            val = raw[key]
+            if type(val) is not int or val < 0:
+                return None
+            vals[key] = val
+        drained = raw["workers_drained"]
+        if type(drained) is not bool:
+            return None
+        return cls(
+            conns_started_seq=vals["conns_started_seq"],
+            c2u_bytes=vals["c2u_bytes"],
+            u2c_bytes=vals["u2c_bytes"],
+            active_handshakes=vals["active_handshakes"],
+            pending_to_upstream=vals["pending_to_upstream"],
+            pending_to_client=vals["pending_to_client"],
+            awaiting_reply_conns=vals["awaiting_reply_conns"],
+            c2u_discarded_bytes=vals["c2u_discarded_bytes"],
+            baseline_seq=vals["baseline_seq"],
+            server_close_notify_exempt_u2c=vals["server_close_notify_exempt_u2c"],
+            workers_drained=drained,
+        )
 
 
 @dataclass(slots=True)
@@ -279,6 +450,26 @@ class _SpliceState:
     total_bytes: int = 0
     started_at: float = 0.0
     last_activity_at: float = 0.0
+    awaiting_reply: bool = True
+    pending_c2u: int = 0
+    pending_u2c: int = 0
+    u_eof_clean: bool = False
+    u2c_tracker: _TlsRecordBoundaryTracker = field(default_factory=_TlsRecordBoundaryTracker)
+    baseline_seq: int = 0
+    baseline_eligible: bool = False
+    post_baseline_c2u: int = 0
+    post_baseline_u2c: bytearray = field(default_factory=bytearray)
+    post_baseline_u2c_overflow: bool = False
+    close_notify_credited: bool = False
+
+    def record_post_baseline_u2c(self, chunk: bytes) -> None:
+        if self.baseline_seq == 0 or self.post_baseline_u2c_overflow:
+            return
+        if len(self.post_baseline_u2c) + len(chunk) > _TLS13_CLOSE_NOTIFY_LEN:
+            self.post_baseline_u2c_overflow = True
+            self.post_baseline_u2c.clear()
+        else:
+            self.post_baseline_u2c.extend(chunk)
 
 
 def _maybe_half_close(sock: socket.socket, *, peer_open: bool, out_buf: bytearray, already_shut: bool) -> bool:
@@ -333,6 +524,74 @@ class ClaudeEgressBridge:
         self._conn_threads_lock = threading.Lock()
         self._conn_threads: set[threading.Thread] = set()
         self._listeners: list[socket.socket] = []
+        self._activity_lock = threading.Lock()
+        self._conns_started_seq = 0
+        self._c2u_bytes = 0
+        self._c2u_discarded_bytes = 0
+        self._u2c_bytes = 0
+        self._baseline_seq = 0
+        self._server_close_notify_exempt_u2c = 0
+        self._active_handshakes = 0
+        self._next_splice_id = 0
+        self._active_splices: dict[int, _SpliceState] = {}
+
+    def _stamp_baseline_locked(self) -> None:
+        self._baseline_seq += 1
+        self._server_close_notify_exempt_u2c = 0
+        for state in self._active_splices.values():
+            state.baseline_seq = self._baseline_seq
+            state.baseline_eligible = (
+                not state.awaiting_reply
+                and state.pending_c2u == 0
+                and state.pending_u2c == 0
+                and state.u2c_tracker.on_boundary
+            )
+            state.post_baseline_c2u = 0
+            state.post_baseline_u2c.clear()
+            state.post_baseline_u2c_overflow = False
+            state.close_notify_credited = False
+
+    def snapshot_egress_activity(
+        self, *, workers_drained: bool = False, mark_baseline: bool = False,
+    ) -> EgressActivitySnapshot:
+        with self._activity_lock:
+            if mark_baseline:
+                self._stamp_baseline_locked()
+            pending_c2u = sum(s.pending_c2u for s in self._active_splices.values())
+            pending_u2c = sum(s.pending_u2c for s in self._active_splices.values())
+            awaiting = sum(1 for s in self._active_splices.values() if s.awaiting_reply or s.pending_c2u > 0)
+            return EgressActivitySnapshot(
+                conns_started_seq=self._conns_started_seq,
+                c2u_bytes=self._c2u_bytes,
+                u2c_bytes=self._u2c_bytes,
+                active_handshakes=self._active_handshakes,
+                pending_to_upstream=pending_c2u,
+                pending_to_client=pending_u2c,
+                awaiting_reply_conns=awaiting,
+                c2u_discarded_bytes=self._c2u_discarded_bytes,
+                baseline_seq=self._baseline_seq,
+                server_close_notify_exempt_u2c=self._server_close_notify_exempt_u2c,
+                workers_drained=workers_drained,
+            )
+
+    def revoke_and_snapshot(self, *, join_timeout_s: float = _REVOKE_JOIN_TIMEOUT_S) -> EgressActivitySnapshot:
+        """Revoke all active sockets, join accept & splice workers bounded, and return a frozen snapshot."""
+        self.revoke_all()
+        deadline = time.monotonic() + join_timeout_s
+        for thread in self._accept_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._conn_threads_lock:
+            workers = list(self._conn_threads)
+        for worker in workers:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._conn_threads_lock:
+            remaining = list(self._conn_threads)
+        drained = (
+            all(not t.is_alive() for t in self._accept_threads)
+            and all(not t.is_alive() for t in workers)
+            and not remaining
+        )
+        return self.snapshot_egress_activity(workers_drained=drained)
 
     def begin_turn(self) -> None:
         with self._turn_lock:
@@ -397,6 +656,9 @@ class ClaudeEgressBridge:
                 with suppress(OSError):
                     client.close()
                 continue
+            with self._activity_lock:
+                self._conns_started_seq += 1
+                self._active_handshakes += 1
             worker = threading.Thread(
                 target=self._handle_connection_guarded,
                 args=(client, expected_host),
@@ -409,7 +671,7 @@ class ClaudeEgressBridge:
 
     def _handle_connection_guarded(self, client: socket.socket, expected_host: str) -> None:
         try:
-            self.handle_connection(client, expected_host)
+            self.handle_connection(client, expected_host, _handshake_accounted=True)
         finally:
             self._slots.release()
             with self._conn_threads_lock:
@@ -453,23 +715,36 @@ class ClaudeEgressBridge:
         expected_host: str,
         pinned_ip: IPAddress,
         raw_records: bytes,
+        handshake_released: list[bool],
     ) -> None:
         self._registry.register(upstream, pinned_ip=pinned_ip, hostname=expected_host, port=ANTHROPIC_ALLOWED_PORT)
         try:
             if self._stop.is_set():
                 return
+            with self._activity_lock:
+                self._c2u_bytes += len(raw_records)
             try:
                 upstream.settimeout(self._connect_timeout_s)
                 upstream.sendall(raw_records)
             except OSError:
                 self._record_refusal(expected_host, "upstream_send_failed")
                 return
-            self._splice_bidirectional(client, upstream, initial_bytes=len(raw_records), expected_host=expected_host)
+            self._splice_bidirectional(
+                client, upstream, initial_bytes=len(raw_records), expected_host=expected_host,
+                handshake_released=handshake_released,
+            )
         finally:
             self._registry.unregister_and_close(upstream)
 
-    def handle_connection(self, client: socket.socket, expected_host: str) -> None:
+    def handle_connection(
+        self, client: socket.socket, expected_host: str, *, _handshake_accounted: bool = False,
+    ) -> None:
         """Validate ClientHello SNI, filter host DNS/FIB, fail over verified IPs, and splice with idle-only limits."""
+        if not _handshake_accounted:
+            with self._activity_lock:
+                self._conns_started_seq += 1
+                self._active_handshakes += 1
+        handshake_released = [False]
         self._registry.register(client, pinned_ip=None, hostname=expected_host, port=ANTHROPIC_ALLOWED_PORT)
         try:
             if self._stop.is_set():
@@ -495,9 +770,14 @@ class ClaudeEgressBridge:
                     self._record_refusal(expected_host, conn_err or "upstream_connect_failed")
                 return
             self._forward_and_splice(
-                client, upstream, expected_host=expected_host, pinned_ip=pinned_ip, raw_records=raw_records,
+                client, upstream, expected_host=expected_host, pinned_ip=pinned_ip,
+                raw_records=raw_records, handshake_released=handshake_released,
             )
         finally:
+            if not handshake_released[0]:
+                handshake_released[0] = True
+                with self._activity_lock:
+                    self._active_handshakes -= 1
             self._registry.unregister_and_close(client)
 
     def _should_idle_close(self, state: _SpliceState, now: float, *, expected_host: str = "") -> bool:
@@ -516,34 +796,78 @@ class ClaudeEgressBridge:
 
     @staticmethod
     def _splice_active(state: _SpliceState) -> bool:
-        return state.c_open or state.u_open or bool(state.to_upstream) or bool(state.to_client)
+        return state.u_open or bool(state.to_client)
 
     @staticmethod
     def _build_splice_poll_lists(
         client: socket.socket, upstream: socket.socket, state: _SpliceState,
     ) -> tuple[list[socket.socket], list[socket.socket]]:
         rlist: list[socket.socket] = []
-        if state.c_open and len(state.to_upstream) < _SPLICE_BUF_HIGH_WATER:
+        if state.u_open and state.c_open and len(state.to_upstream) < _SPLICE_BUF_HIGH_WATER:
             rlist.append(client)
         if state.u_open and len(state.to_client) < _SPLICE_BUF_HIGH_WATER:
             rlist.append(upstream)
         wlist: list[socket.socket] = []
-        if state.to_upstream:
+        if state.u_open and state.to_upstream:
             wlist.append(upstream)
         if state.to_client:
             wlist.append(client)
         return rlist, wlist
 
-    def _splice_bidirectional(
-        self, client: socket.socket, upstream: socket.socket, *, initial_bytes: int, expected_host: str = "",
+    def _record_splice_activity(
+        self, state: _SpliceState, *, n_c: int, n_u: int, n_c_discarded: int = 0, u_chunks: Sequence[bytes] = (),
     ) -> None:
-        client.setblocking(False)
-        upstream.setblocking(False)
-        now0 = self._clock()
-        state = _SpliceState(
-            to_upstream=bytearray(), to_client=bytearray(),
-            total_bytes=initial_bytes, started_at=now0, last_activity_at=now0,
-        )
+        pending_c2u = len(state.to_upstream)
+        pending_u2c = len(state.to_client)
+        with self._activity_lock:
+            self._c2u_bytes += n_c
+            self._c2u_discarded_bytes += n_c_discarded
+            self._u2c_bytes += n_u
+            if n_c > 0:
+                state.post_baseline_c2u += n_c
+            for chunk in u_chunks:
+                state.u2c_tracker.feed(chunk)
+                state.record_post_baseline_u2c(chunk)
+            state.pending_c2u = pending_c2u
+            state.pending_u2c = pending_u2c
+            if n_c > 0 or pending_c2u > 0:
+                state.awaiting_reply = True
+            elif n_u > 0:
+                state.awaiting_reply = False
+
+    def _register_active_splice(self, state: _SpliceState, handshake_released: list[bool] | None) -> int:
+        with self._activity_lock:
+            self._next_splice_id += 1
+            splice_id = self._next_splice_id
+            self._active_splices[splice_id] = state
+            if handshake_released is not None and not handshake_released[0]:
+                handshake_released[0] = True
+                self._active_handshakes -= 1
+        return splice_id
+
+    def _apply_splice_step(
+        self,
+        client: socket.socket,
+        upstream: socket.socket,
+        state: _SpliceState,
+        r_ready: Sequence[socket.socket],
+        w_ready: Sequence[socket.socket],
+        *,
+        now: float,
+        expected_host: str,
+    ) -> bool:
+        moved, n_c, n_u, n_c_discarded, u_chunks = self._step_splice_io(client, upstream, state, r_ready, w_ready)
+        self._record_splice_activity(state, n_c=n_c, n_u=n_u, n_c_discarded=n_c_discarded, u_chunks=u_chunks)
+        if moved > 0:
+            state.total_bytes += moved
+            state.last_activity_at = now
+            if self._should_idle_close(state, now, expected_host=expected_host):
+                return False
+        return True
+
+    def _run_splice_loop(
+        self, client: socket.socket, upstream: socket.socket, state: _SpliceState, *, expected_host: str,
+    ) -> None:
         while not self._stop.is_set() and self._splice_active(state):
             state.u_wr_shut = _maybe_half_close(upstream, peer_open=state.c_open, out_buf=state.to_upstream, already_shut=state.u_wr_shut)
             state.c_wr_shut = _maybe_half_close(client, peer_open=state.u_open, out_buf=state.to_client, already_shut=state.c_wr_shut)
@@ -557,12 +881,55 @@ class ClaudeEgressBridge:
                 break
             if not r_ready and not w_ready:
                 continue
-            moved = self._step_splice_io(client, upstream, state, r_ready, w_ready)
-            if moved > 0:
-                state.total_bytes += moved
-                state.last_activity_at = now
-                if self._should_idle_close(state, now, expected_host=expected_host):
-                    break
+            if not self._apply_splice_step(client, upstream, state, r_ready, w_ready, now=now, expected_host=expected_host):
+                break
+
+    def _is_clean_server_close_notify_locked(self, state: _SpliceState) -> bool:
+        tr = state.u2c_tracker
+        return (
+            not self._stop.is_set()
+            and not state.close_notify_credited
+            and state.u_eof_clean
+            and self._baseline_seq > 0
+            and state.baseline_seq == self._baseline_seq
+            and state.baseline_eligible
+            and state.post_baseline_c2u == 0
+            and state.pending_c2u == 0
+            and not state.awaiting_reply
+            and not state.post_baseline_u2c_overflow
+            and len(state.post_baseline_u2c) == _TLS13_CLOSE_NOTIFY_LEN
+            and bytes(state.post_baseline_u2c[:5]) == _TLS13_CLOSE_NOTIFY_HDR
+            and tr.on_boundary
+            and tr.last_hdr == _TLS13_CLOSE_NOTIFY_HDR
+            and tr.last_end_offset == tr.total_bytes
+        )
+
+    def _splice_bidirectional(
+        self,
+        client: socket.socket,
+        upstream: socket.socket,
+        *,
+        initial_bytes: int,
+        expected_host: str = "",
+        handshake_released: list[bool] | None = None,
+    ) -> None:
+        client.setblocking(False)
+        upstream.setblocking(False)
+        now0 = self._clock()
+        state = _SpliceState(
+            to_upstream=bytearray(), to_client=bytearray(),
+            total_bytes=initial_bytes, started_at=now0, last_activity_at=now0,
+            awaiting_reply=True,
+        )
+        splice_id = self._register_active_splice(state, handshake_released)
+        try:
+            self._run_splice_loop(client, upstream, state, expected_host=expected_host)
+        finally:
+            with self._activity_lock:
+                self._active_splices.pop(splice_id, None)
+                if self._is_clean_server_close_notify_locked(state):
+                    state.close_notify_credited = True
+                    self._server_close_notify_exempt_u2c += _TLS13_CLOSE_NOTIFY_LEN
 
     @staticmethod
     def _flush_splice_write(
@@ -577,12 +944,40 @@ class ClaudeEgressBridge:
         return sent
 
     @staticmethod
-    def _pull_splice_read(
-        sock: socket.socket, buf: bytearray, r_ready: Sequence[socket.socket], is_open: bool,
-    ) -> tuple[bool, int]:
-        if sock not in r_ready or not is_open:
-            return is_open, 0
-        return _drain_nonblocking_recv(sock, buf)
+    def _read_upstream_and_probe_eof(
+        upstream: socket.socket, state: _SpliceState, r_ready: Sequence[socket.socket],
+    ) -> tuple[int, list[bytes]]:
+        if upstream not in r_ready or not state.u_open:
+            return 0, []
+        total_u = 0
+        u_chunks: list[bytes] = []
+        u_eof = False
+        while len(state.to_client) < _SPLICE_BUF_HIGH_WATER:
+            prev_len = len(state.to_client)
+            state.u_open, n_read, u_eof = _drain_nonblocking_recv_eof(upstream, state.to_client)
+            if n_read > 0:
+                u_chunks.append(bytes(state.to_client[prev_len:]))
+                total_u += n_read
+            else:
+                break
+        if u_eof:
+            state.u_eof_clean = True
+            with suppress(OSError):
+                upstream.shutdown(socket.SHUT_WR)
+        return total_u, u_chunks
+
+    @staticmethod
+    def _read_client_or_discard(
+        client: socket.socket, state: _SpliceState, r_ready: Sequence[socket.socket],
+    ) -> tuple[int, int]:
+        if client not in r_ready or not state.c_open:
+            return 0, 0
+        if state.u_open:
+            state.c_open, n_c = _drain_nonblocking_recv(client, state.to_upstream)
+            return n_c, 0
+        discard_buf = bytearray()
+        state.c_open, n_disc = _drain_nonblocking_recv(client, discard_buf)
+        return 0, n_disc
 
     @classmethod
     def _step_splice_io(
@@ -592,12 +987,12 @@ class ClaudeEgressBridge:
         state: _SpliceState,
         r_ready: Sequence[socket.socket],
         w_ready: Sequence[socket.socket],
-    ) -> int:
-        moved = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state)
+    ) -> tuple[int, int, int, int, list[bytes]]:
+        n_u, u_chunks = cls._read_upstream_and_probe_eof(upstream, state, r_ready)
+        moved = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state) if state.u_open else 0
         moved += cls._flush_splice_write(client, state.to_client, w_ready, state)
-        state.c_open, n_c = cls._pull_splice_read(client, state.to_upstream, r_ready, state.c_open)
-        state.u_open, n_u = cls._pull_splice_read(upstream, state.to_client, r_ready, state.u_open)
-        return moved + n_c + n_u
+        n_c, n_c_discarded = cls._read_client_or_discard(client, state, r_ready)
+        return moved + n_c + n_u, n_c, n_u, n_c_discarded, u_chunks
 
 
 class BrokerControlServer:
@@ -616,6 +1011,7 @@ class BrokerControlServer:
         self._thread: threading.Thread | None = None
         self._refusals: list[tuple[str, str]] = []
         self._pending_cmds: list[dict[str, object]] = []
+        self._pending_snapshots: dict[str, tuple[threading.Event, list[EgressActivitySnapshot | None]]] = {}
 
     def start(self) -> None:
         if self.sock_path.is_symlink():
@@ -674,6 +1070,31 @@ class BrokerControlServer:
                 with self._send_lock:
                     if self._conn is conn:
                         self._conn = None
+                self._wake_pending_snapshots()
+
+    def _wake_pending_snapshots(self) -> None:
+        with self._lock:
+            waiters = list(self._pending_snapshots.values())
+            self._pending_snapshots.clear()
+        for ev, _box in waiters:
+            ev.set()
+
+    def _handle_control_event(self, frame: Mapping[str, object]) -> None:
+        ftype = frame.get(_KEY_TYPE)
+        if ftype == _TYPE_EGRESS_REFUSED:
+            host = str(frame.get("host", ""))
+            reason = str(frame.get("reason", "egress_refused"))
+            with self._lock:
+                self._refusals.append((host, reason))
+        elif ftype == _TYPE_EGRESS_SNAPSHOT:
+            req_id = frame.get(_KEY_REQ_ID)
+            snap = EgressActivitySnapshot.from_dict(frame.get("snapshot"))
+            if type(req_id) is str:
+                with self._lock:
+                    waiter = self._pending_snapshots.pop(req_id, None)
+                if waiter is not None:
+                    waiter[1].append(snap)
+                    waiter[0].set()
 
     def _read_events(self, conn: socket.socket, buf: bytearray) -> None:
         while not self._stop.is_set():
@@ -685,12 +1106,32 @@ class BrokerControlServer:
                 return
             if raw is None:
                 return
-            frame = _parse_json_line(raw)
-            if frame.get(_KEY_TYPE) == _TYPE_EGRESS_REFUSED:
-                host = str(frame.get("host", ""))
-                reason = str(frame.get("reason", "egress_refused"))
-                with self._lock:
-                    self._refusals.append((host, reason))
+            self._handle_control_event(_parse_json_line(raw))
+
+    def query_egress_snapshot(self, revoke: bool = False, *, timeout_s: float = _SNAPSHOT_TIMEOUT_S) -> EgressActivitySnapshot | None:
+        """Query the starter process for a host-proven egress activity snapshot (optionally revoking first)."""
+        if self._stop.is_set() or not self._connected.is_set():
+            return None
+        req_id = secrets.token_hex(12)
+        ev = threading.Event()
+        box: list[EgressActivitySnapshot | None] = []
+        with self._lock:
+            self._pending_snapshots[req_id] = (ev, box)
+        cmd_type = _TYPE_REVOKE_AND_SNAPSHOT if revoke else _TYPE_SNAPSHOT_EGRESS
+        sent = False
+        with self._send_lock:
+            if self._conn is not None:
+                with suppress(OSError):
+                    _send_json_line(self._conn, {_KEY_TYPE: cmd_type, _KEY_REQ_ID: req_id})
+                    sent = True
+        if not sent:
+            with self._lock:
+                self._pending_snapshots.pop(req_id, None)
+            return None
+        ev.wait(timeout=timeout_s)
+        with self._lock:
+            self._pending_snapshots.pop(req_id, None)
+        return box[0] if box else None
 
     def _send_command(self, cmd: dict[str, object]) -> None:
         with self._send_lock:
@@ -712,6 +1153,7 @@ class BrokerControlServer:
 
     def close(self) -> None:
         self._stop.set()
+        self._wake_pending_snapshots()
         conn = self._conn
         if conn is not None:
             with suppress(OSError):
@@ -735,12 +1177,16 @@ class StarterControlClient:
         *,
         on_turn_state: Callable[[bool], None],
         on_revoke: Callable[[], None],
+        on_snapshot_egress: Callable[[bool], Mapping[str, object]] | None = None,
+        on_after_revoke_snapshot: Callable[[], None] | None = None,
         expected_uid: int | None = None,
     ) -> None:
         self._sock_path = Path(sock_path)
         self._nonce = validate_nonce_hex(nonce)
         self._on_turn_state = on_turn_state
         self._on_revoke = on_revoke
+        self._on_snapshot_egress = on_snapshot_egress
+        self._on_after_revoke_snapshot = on_after_revoke_snapshot
         self._expected_uid = os.getuid() if expected_uid is None else expected_uid
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
@@ -768,6 +1214,33 @@ class StarterControlClient:
         self._thread = threading.Thread(target=self._read_loop, args=(sock, buf), name="oc-claude-ctl-cli", daemon=True)
         self._thread.start()
 
+    def _reply_egress_snapshot(self, req_id: object, *, revoke: bool) -> None:
+        if type(req_id) is not str or self._on_snapshot_egress is None:
+            return
+        snap = self._on_snapshot_egress(revoke)
+        with self._send_lock:
+            if self._sock is not None and not self._stop.is_set():
+                with suppress(OSError):
+                    _send_json_line(self._sock, {_KEY_TYPE: _TYPE_EGRESS_SNAPSHOT, _KEY_REQ_ID: req_id, "snapshot": dict(snap)})
+        if revoke and self._on_after_revoke_snapshot is not None:
+            self._on_after_revoke_snapshot()
+
+    def _dispatch_control_frame(self, frame: Mapping[str, object]) -> bool:
+        ftype = frame.get(_KEY_TYPE)
+        if ftype == _TYPE_TURN_BEGIN:
+            self._on_turn_state(True)
+        elif ftype == _TYPE_TURN_END:
+            self._on_turn_state(False)
+        elif ftype == _TYPE_SNAPSHOT_EGRESS:
+            self._reply_egress_snapshot(frame.get(_KEY_REQ_ID), revoke=False)
+        elif ftype == _TYPE_REVOKE_AND_SNAPSHOT:
+            self._reply_egress_snapshot(frame.get(_KEY_REQ_ID), revoke=True)
+            return False
+        elif ftype == _TYPE_REVOKE:
+            self._on_revoke()
+            return False
+        return True
+
     def _read_loop(self, sock: socket.socket, buf: bytearray) -> None:
         try:
             while not self._stop.is_set():
@@ -779,14 +1252,7 @@ class StarterControlClient:
                     if not self._stop.is_set():
                         self._on_revoke()
                     return
-                frame = _parse_json_line(raw)
-                ftype = frame.get(_KEY_TYPE)
-                if ftype == _TYPE_TURN_BEGIN:
-                    self._on_turn_state(True)
-                elif ftype == _TYPE_TURN_END:
-                    self._on_turn_state(False)
-                elif ftype == _TYPE_REVOKE:
-                    self._on_revoke()
+                if not self._dispatch_control_frame(_parse_json_line(raw)):
                     return
         except (OSError, ValueError):
             if not self._stop.is_set():
@@ -1247,11 +1713,22 @@ def run_starter_session(
             with suppress(OSError):
                 bwrap_proc.kill()
 
+        def _on_snapshot_egress(revoke: bool) -> dict[str, object]:
+            if revoke:
+                return bridge.revoke_and_snapshot().to_dict()
+            return bridge.snapshot_egress_activity(mark_baseline=True).to_dict()
+
+        def _on_after_revoke_snapshot() -> None:
+            with suppress(OSError):
+                bwrap_proc.kill()
+
         control = StarterControlClient(
             control_sock,
             control_nonce,
             on_turn_state=lambda active: bridge.begin_turn() if active else bridge.end_turn(),
             on_revoke=_on_revoke,
+            on_snapshot_egress=_on_snapshot_egress,
+            on_after_revoke_snapshot=_on_after_revoke_snapshot,
         )
         bridge = bridge_factory(on_egress_refusal=control.report_egress_refusal)
         control.connect()
