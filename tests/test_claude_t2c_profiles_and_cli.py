@@ -308,6 +308,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             # ClaudeT2cSessionAdapter default loader isolates damaged 'beta' -> NEEDS_VERIFY while 'alpha' stays READY!
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                mounted_homes=(sbox,),
                 allow_closed_live_route_for_testing=True,
             )
             self.assertEqual(
@@ -1397,9 +1398,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         self.assertIs(live_route.LIVE_ROUTE_OPEN, False)
         self.assertEqual(live_route.CLAUDE_UNAVAILABLE_MESSAGE, expected_msg)
         self.assertNotIn("claude connect", expected_msg.lower())
-        self.assertTrue(
+        self.assertFalse(
             any("registry.py" in item and "mounted_homes" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
         )
+        self.assertGreaterEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 3)
 
         # 1. Product code audit: live_route.py imports nothing beyond __future__ (no env/file/CLI reading);
         #    zero product code passes allow_closed_live_route_for_testing=True (or any literal override).

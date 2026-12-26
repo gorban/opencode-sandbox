@@ -1022,6 +1022,7 @@ class ClaudeT2cSessionAdapter:
         self._state_root = Path(state_root) if state_root is not None else None
         self._home_dir = Path(home_dir) if home_dir is not None else None
         self._mounted_homes = tuple(Path(p) for p in mounted_homes)
+        self._home_vol_scanner: Callable[[], tuple[str, ...]] | None = None
         self._profile_loader = profile_loader
         self._runner_factory = runner_factory
         self._scan_credentials = scan_credentials
@@ -1047,6 +1048,18 @@ class ClaudeT2cSessionAdapter:
             placement="remote",
             allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
         )
+
+    def configure_preflight_context(
+        self,
+        *,
+        derived_cwd: str,
+        mounted_homes: Sequence[Path],
+        home_vol_scanner: Callable[[], tuple[str, ...]] | None = None,
+    ) -> None:
+        """Bind host-derived cwd, mounted sandbox homes, and home_vol scanner before preflight."""
+        self._derived_cwd = derived_cwd
+        self._mounted_homes = tuple(Path(p) for p in mounted_homes)
+        self._home_vol_scanner = home_vol_scanner
 
     def configure_launch_context(
         self,
@@ -1149,6 +1162,12 @@ class ClaudeT2cSessionAdapter:
     def _scan_mounted_homes(self, instance: ProviderInstanceSpec) -> InstancePreflight | None:
         if not self._scan_credentials:
             return None
+        if not self._mounted_homes:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="competing Claude credentials check refused (empty_mounted_homes)",
+            )
         if self._derived_cwd == _SANDBOX_DIR:
             rel_cwd = ""
         elif self._derived_cwd.startswith(_SANDBOX_PREFIX):
@@ -1166,6 +1185,17 @@ class ClaudeT2cSessionAdapter:
                     spec=instance,
                     readiness=ReadinessState.NEEDS_VERIFY,
                     route_policy=f"competing Claude credentials detected ({hits[0]})",
+                )
+        if self._home_vol_scanner is not None:
+            try:
+                vol_hits = tuple(self._home_vol_scanner())
+            except Exception:
+                vol_hits = ("untrusted_cred_candidate:home_vol_scan_failed",)
+            if vol_hits:
+                return InstancePreflight(
+                    spec=instance,
+                    readiness=ReadinessState.NEEDS_VERIFY,
+                    route_policy=f"competing Claude credentials detected ({vol_hits[0]})",
                 )
         return None
 

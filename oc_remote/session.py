@@ -28,7 +28,14 @@ from typing import NoReturn
 from oc_claude import t2c_egress_bridge as _claude_egress_bridge_mod
 from oc_claude.t2c_launch import derive_host_workspace_path
 from oc_claude.t2c_namespace import systemd_user_bus_env
-from oc_claude.t2c_preflight import _has_user_symlink_component, scan_competing_credentials
+from oc_claude.t2c_preflight import (
+    WorkstationClaudePreflightError,
+    _mount_fstype_for,
+    _open_path_nofollow_stat,
+    claude_unit_paths_for_plan as _shared_claude_unit_paths_for_plan,
+    scan_competing_credentials,
+    verify_workstation_claude_preflight as _shared_verify_workstation_claude_preflight,
+)
 from oc_claude.t2c_session_adapter import (
     ClaudeProfileSnapshot,
     ClaudeT2cSessionAdapter,
@@ -1244,135 +1251,6 @@ def _derive_remote_cwd(raw_cwd: str) -> tuple[str, str]:
     return rel_cwd, derived
 
 
-def _is_real_dir_nofollow(path: Path) -> bool:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return False
-    os.close(fd)
-    return True
-
-
-def _read_mountinfo_fstypes(mountinfo_path: Path) -> tuple[tuple[str, str], ...]:
-    try:
-        raw = mountinfo_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Cannot read mount table ({sanitize_ascii(str(exc))})",
-            "verify host/container mount namespace visibility",
-        ) from exc
-    mounts: list[tuple[str, str]] = []
-    for line in raw.splitlines():
-        left, sep, right = line.partition(" - ")
-        if not sep:
-            continue
-        lparts = left.split(" ")
-        rparts = right.split(" ")
-        if len(lparts) >= 5 and rparts:
-            mp = lparts[4].replace("\\040", " ").replace("\\011", "\t")
-            mounts.append((mp, rparts[0]))
-    mounts.reverse()
-    mounts.sort(key=lambda item: len(item[0]), reverse=True)
-    return tuple(mounts)
-
-
-def _mount_fstype_for(resolved: Path, mounts: Sequence[tuple[str, str]]) -> str | None:
-    target = str(resolved)
-    for mp, fstype in mounts:
-        if mp == "/" or target == mp or target.startswith(mp.rstrip("/") + "/"):
-            return fstype
-    return None
-
-
-def _open_path_nofollow_stat(path: Path) -> os.stat_result | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        return os.fstat(fd)
-    finally:
-        os.close(fd)
-
-
-def _verify_host_shared_path(
-    path: Path,
-    *,
-    resolved_sandbox: Path,
-    in_container: bool,
-    run_host_root: Path,
-    mounts: Sequence[tuple[str, str]],
-) -> None:
-    if not path.is_absolute() or _has_user_symlink_component(path):
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Claude unit path '{sanitize_ascii(str(path))}' failed symlink custody verification",
-            "keep Claude state, scripts, and temporary roots on host-shared non-symlink directories",
-        )
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError as exc:
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Claude unit path '{sanitize_ascii(str(path))}' is unavailable",
-            "verify that Claude state and scripts exist on host-shared storage",
-        ) from exc
-    if resolved == resolved_sandbox or resolved_sandbox in resolved.parents:
-        raise RemoteSessionError(
-            "claude_path_inside_sandbox",
-            f"Claude unit path '{sanitize_ascii(str(resolved))}' resolves inside the agent sandbox",
-            "keep all Claude scripts, binaries, and state outside ~/opencode-sandbox",
-        )
-    local_st = _open_path_nofollow_stat(resolved)
-    if local_st is None:
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Claude unit path '{sanitize_ascii(str(resolved))}' could not be opened safely",
-            "verify directory permissions and ownership",
-        )
-    if not in_container:
-        return
-    if _mount_fstype_for(resolved, mounts) == "overlay":
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Claude unit path '{sanitize_ascii(str(resolved))}' resides on container-private overlay storage",
-            "keep Claude scripts, binaries, and state on a host-shared directory visible under /run/host",
-        )
-    host_twin = run_host_root / resolved.relative_to("/")
-    if _has_user_symlink_component(host_twin):
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Host twin for '{sanitize_ascii(str(resolved))}' contains an untrusted symlink",
-            "verify /run/host mount integrity",
-        )
-    host_st = _open_path_nofollow_stat(host_twin)
-    if host_st is None or (local_st.st_dev, local_st.st_ino) != (host_st.st_dev, host_st.st_ino):
-        raise RemoteSessionError(
-            "claude_path_not_host_shared",
-            f"Claude unit path '{sanitize_ascii(str(resolved))}' does not match host /run/host inode provenance",
-            "run from a host-shared directory visible at the same path on the host",
-        )
-
-
-def _check_host_exec_binary(bin_dir: Path, name: str) -> None:
-    target = bin_dir / name
-    try:
-        st = os.stat(target)
-    except OSError as exc:
-        raise RemoteSessionError(
-            "claude_host_binary_missing",
-            f"Host binary '{sanitize_ascii(str(target))}' is missing",
-            "install bubblewrap and python3 on the workstation host",
-        ) from exc
-    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o111) == 0:
-        raise RemoteSessionError(
-            "claude_host_binary_missing",
-            f"Host binary '{sanitize_ascii(str(target))}' is not executable",
-            "install executable bubblewrap and python3 on the workstation host",
-        )
-
-
 def verify_workstation_claude_preflight(
     paths_to_check: Sequence[Path],
     *,
@@ -1386,55 +1264,27 @@ def verify_workstation_claude_preflight(
 ) -> None:
     """Verify workstation systemd user bus, host bwrap/python3, and host-shared unit_argv paths."""
     try:
-        bus_env = bus_env_fn()
-        res = run_cmd(
-            [systemctl_bin, "--user", "show", "-p", "Version"],
-            env=bus_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=5.0,
-            check=False,
-        )
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        raise RemoteSessionError(
-            "claude_systemd_bus_unavailable",
-            f"Workstation systemd user bus check failed ({sanitize_ascii(str(exc))})",
-            "ensure the workstation systemd user session is running",
-        ) from exc
-    if res.returncode != 0 or b"Version=" not in res.stdout:
-        raise RemoteSessionError(
-            "claude_systemd_bus_unavailable",
-            "Workstation systemd user bus did not answer version probe",
-            "ensure the workstation systemd user session is running",
-        )
-    in_container = _is_real_dir_nofollow(run_host_root)
-    bin_dir = (run_host_root / "usr" / "bin") if in_container else host_bin_dir
-    _check_host_exec_binary(bin_dir, "bwrap")
-    _check_host_exec_binary(bin_dir, "python3")
-    mounts = _read_mountinfo_fstypes(mountinfo_path) if in_container else ()
-    resolved_sb = sandbox_root.resolve(strict=False)
-    for unit_path in paths_to_check:
-        _verify_host_shared_path(
-            unit_path,
-            resolved_sandbox=resolved_sb,
-            in_container=in_container,
+        _shared_verify_workstation_claude_preflight(
+            paths_to_check,
+            sandbox_root=sandbox_root,
+            bus_env_fn=bus_env_fn,
+            run_cmd=run_cmd,
             run_host_root=run_host_root,
-            mounts=mounts,
+            mountinfo_path=mountinfo_path,
+            host_bin_dir=host_bin_dir,
+            systemctl_bin=systemctl_bin,
+            open_path_stat_fn=_open_path_nofollow_stat,
         )
+    except WorkstationClaudePreflightError as exc:
+        raise RemoteSessionError(exc.code, exc.detail, exc.hint) from exc
 
 
 def _claude_unit_paths_for_plan(plan, *, script_dir: Path) -> list[Path]:
-    candidate_bridge = script_dir / "oc_claude" / "t2c_egress_bridge.py"
-    bridge_path = candidate_bridge if candidate_bridge.exists() else Path(_claude_egress_bridge_mod.__file__).resolve()
-    paths: list[Path] = [bridge_path, _SHORT_TMP_ROOT]
-    for item in plan.admitted:
-        if item.spec.kind != _CLAUDE_KIND:
-            continue
-        snap = item.handle
-        if isinstance(snap, ClaudeProfileSnapshot):
-            paths.append(snap.install_root)
-            paths.append(snap.config_dir)
-    return paths
+    return _shared_claude_unit_paths_for_plan(
+        plan,
+        script_dir=script_dir,
+        fallback_bridge=Path(_claude_egress_bridge_mod.__file__).resolve(),
+    )
 
 
 def _scan_outbound_push_for_claude(push_dir: Path, *, rel_cwd: str) -> None:

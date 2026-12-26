@@ -681,9 +681,7 @@ detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in 
   local rc=0
   /usr/bin/python3 -IB - "$HOME" <<'PYCODE' || rc=$?
 import os, pwd, stat, sys
-def inspect_base(base):
-    if not base or not base.startswith("/"):
-        return 2
+def inspect_config(base):
     cfg = os.path.join(base, ".config")
     try:
         st = os.lstat(cfg)
@@ -711,6 +709,41 @@ def inspect_base(base):
         except OSError:
             return 2
     return 0
+def inspect_claude_profiles(base):
+    cur = base
+    for part in (".local", "state", "oc-sandbox", "claude", "profiles"):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return 2
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return 1
+    try:
+        entries = os.listdir(cur)
+    except OSError:
+        return 2
+    for entry in entries:
+        if entry == ".registration.lock":
+            try:
+                est = os.lstat(os.path.join(cur, entry))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return 2
+            if stat.S_ISREG(est.st_mode):
+                continue
+        return 1
+    return 0
+def inspect_base(base):
+    if not base or not base.startswith("/"):
+        return 2
+    status = inspect_config(base)
+    if status != 0:
+        return status
+    return inspect_claude_profiles(base)
 try:
     account_home = pwd.getpwuid(os.geteuid()).pw_dir
 except KeyError:

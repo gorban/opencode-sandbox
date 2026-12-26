@@ -4815,6 +4815,89 @@ def _qualify_session(terminal: StreamTerminal) -> int:
     return 0
 
 
+def _existing_workspace_prefix(sandbox_dir: Path, cwd: str) -> str:
+    """Return the existing prefix of cwd under sandbox_dir, preserving any symlink or error component."""
+    existing_parts: list[str] = []
+    cur = sandbox_dir
+    for part in cwd.split("/"):
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            break
+        except OSError:
+            existing_parts.append(part)
+            break
+        existing_parts.append(part)
+        if not stat.S_ISDIR(st.st_mode):
+            break
+        cur = nxt
+    return "/".join(existing_parts)
+
+
+def _configure_claude_preflight_context_for_intent(active_adapters: dict, intent: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+
+    sandbox_dir = Path(intent["sandbox"])
+    cwd = intent["cwd"]
+    if intent.get("workspace_mode") == "automatic":
+        prefix = _existing_workspace_prefix(sandbox_dir, cwd)
+        derived_cwd = derive_host_workspace_path(prefix) if prefix else "/sandbox"
+    else:
+        derived_cwd = derive_host_workspace_path(cwd)
+    configure(derived_cwd=derived_cwd, mounted_homes=(sandbox_dir,))
+
+
+def _configure_claude_preflight_context(active_adapters: dict, spec: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+    from oc_claude.t2c_preflight import scan_podman_volume_competing_credentials
+
+    derived_cwd = derive_host_workspace_path(spec["cwd"])
+    sandbox_dir = Path(spec["sandbox"])
+    home_vol = spec["home_vol"]
+    relay_image = spec["relay_image"]
+    selinux_level = spec["level"]
+
+    def _scan_home_vol() -> tuple[str, ...]:
+        return scan_podman_volume_competing_credentials(
+            home_vol,
+            relay_image=relay_image,
+            run_podman=podman,
+            selinux_level=selinux_level,
+        )
+
+    configure(
+        derived_cwd=derived_cwd,
+        mounted_homes=(sandbox_dir,),
+        home_vol_scanner=_scan_home_vol,
+    )
+
+
+def _verify_local_claude_workstation_preflight(plan, spec: dict) -> None:
+    if not any(item.spec.kind == "claude" for item in plan.admitted):
+        return
+    from oc_claude.t2c_preflight import (
+        WorkstationClaudePreflightError,
+        claude_unit_paths_for_plan,
+        verify_workstation_claude_preflight,
+    )
+
+    script_dir = Path(__file__).resolve().parent.parent
+    paths = claude_unit_paths_for_plan(plan, script_dir=script_dir)
+    try:
+        verify_workstation_claude_preflight(paths, sandbox_root=Path(spec["sandbox"]))
+    except WorkstationClaudePreflightError as exc:
+        raise LaunchRefusedError(exc.code, f"{exc.detail}. Next step: {exc.hint}.") from None
+
+
 def run_interactive_session(
     spec: dict,
     terminal: StreamTerminal,
@@ -4833,6 +4916,7 @@ def run_interactive_session(
     try:
         config, live_config_digest = _load_session_config(config_dir, proof_options)
         active_adapters, resolved_lock_dir = _resolve_adapters_and_lock_dir(adapters, lock_dir, proof_options)
+        _configure_claude_preflight_context(active_adapters, spec)
         plan = _resolve_session_plan(
             spec,
             config,
@@ -4841,6 +4925,7 @@ def run_interactive_session(
             proof_options,
             live_config_digest=live_config_digest,
         )
+        _verify_local_claude_workstation_preflight(plan, spec)
     except Exception as error:
         return _report_session_error(terminal, error)
 

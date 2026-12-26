@@ -6,7 +6,9 @@ excluded until their respective enrollment, transport, and live gates clear sepa
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+import os
 from pathlib import Path
+import pwd
 
 from .contracts import (
     InstancePreflight,
@@ -120,14 +122,20 @@ def default_session_adapters(
     *,
     backend_factory: Callable[[], object],
     proof_gate=None,
+    sandbox_root: Path | None = None,
 ) -> dict[str, ProviderSessionAdapter]:
     """Build the production multi-provider adapter map without importing provider packages at module import."""
     from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
     from oc_google.session_adapter import GoogleSessionAdapter
     from oc_openai.session_adapter import OpenAISessionAdapter
 
+    resolved_sandbox = (
+        Path(sandbox_root)
+        if sandbox_root is not None
+        else Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True) / "opencode-sandbox"
+    )
     return {
         "openai": OpenAISessionAdapter(backend_factory(), proof_gate=proof_gate),
         "google": GoogleSessionAdapter(),
-        "claude": ClaudeT2cSessionAdapter(),
+        "claude": ClaudeT2cSessionAdapter(mounted_homes=(resolved_sandbox,)),
     }

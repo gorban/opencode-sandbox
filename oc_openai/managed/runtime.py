@@ -108,7 +108,9 @@ def account_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
-def host_command(program: str, *args: str, timeout: int = 12) -> subprocess.CompletedProcess:
+def host_command(
+    program: str, *args: str, timeout: int = 12, input_data: bytes | None = None,
+) -> subprocess.CompletedProcess:
     command = [f"/usr/bin/{program}", *args]
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
@@ -135,11 +137,17 @@ def host_command(program: str, *args: str, timeout: int = 12) -> subprocess.Comp
         "/usr/bin/timeout", "--kill-after=1s", f"{timeout}s", *command,
     ]
     environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/host{runtime_dir}/bus"
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "env": environment,
+        "timeout": wrapper_timeout,
+    }
+    if input_data is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = input_data
     try:
-        return subprocess.run(
-            command, stdin=subprocess.DEVNULL, capture_output=True, env=environment,
-            timeout=wrapper_timeout,
-        )
+        return subprocess.run(command, **run_kwargs)
     except (OSError, subprocess.TimeoutExpired):
         raise JobRuntimeError(f"Host {program} command failed or timed out") from None
 
@@ -151,9 +159,17 @@ def host_output(program: str, *args: str) -> bytes:
     return result.stdout
 
 
-def podman(*args: str, timeout: int = 12, check: bool = True) -> subprocess.CompletedProcess:
+def podman(
+    *args: str, timeout: int = 12, check: bool = True, input_data: bytes | None = None,
+) -> subprocess.CompletedProcess:
     try:
-        result = host_command("podman", "--remote=false", "--default-mounts-file=/dev/null", *args, timeout=timeout)
+        if input_data is None:
+            result = host_command("podman", "--remote=false", "--default-mounts-file=/dev/null", *args, timeout=timeout)
+        else:
+            result = host_command(
+                "podman", "--remote=false", "--default-mounts-file=/dev/null", *args,
+                timeout=timeout, input_data=input_data,
+            )
     except JobRuntimeError:
         raise JobRuntimeError(f"Podman {args[0]} failed or timed out") from None
     if check and result.returncode != 0:

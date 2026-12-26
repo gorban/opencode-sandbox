@@ -1747,12 +1747,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             # Offline test opt-in exercises qualified discovery & preflight
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=_load, runner_factory=stub_runner,
                 allow_closed_live_route_for_testing=True,
             )
             # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
             ad_no_bridge = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=_load,
                 allow_closed_live_route_for_testing=True,
             )
@@ -2045,8 +2047,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 binary_pin=fake_pin, observed_claude_version="2.1.257",
                 models=("claude-sonnet-4-6",), config_dir=cfg_acct,
             )
+            (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
                 allow_closed_live_route_for_testing=True,
             )
@@ -3287,6 +3291,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
 
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_dir, sandbox_root=sbox, state_root=state_dir,
+                mounted_homes=(sbox,),
                 profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
                 allow_closed_live_route_for_testing=True,
             )
@@ -3630,8 +3635,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     proc=proc, kill_fn=proc.kill, namespace_plan=None,
                 )
 
+            (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
                 allow_closed_live_route_for_testing=True,
             )

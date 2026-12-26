@@ -512,7 +512,7 @@ class AdmissionTests(unittest.TestCase):
                     patch.object(broker, "_qualify_session", return_value=qualification),
                     patch.object(admission, "load_managed_provider_config_with_digest", side_effect=configs),
                     patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                    patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                    patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                     patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
                     patch.object(admission, "_report_prepared_workspace"),
                     patch.object(broker, "_run_admitted_session") as guarded_effects,
@@ -582,7 +582,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(provider_config, "_read_trusted_toml_bytes", side_effect=(NAMED_SET, changed)),
                 patch.object(broker, "_qualify_session", return_value=0),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                 patch.object(broker, "_run_admitted_session") as effects,
             ):
                 self.assertEqual(admission.run_admission_session(channel, self.terminal), 1)
@@ -635,7 +635,7 @@ class AdmissionTests(unittest.TestCase):
     def test_two_ack_boundaries_preserve_the_plan_and_release_guard(self):
         with make_channel() as (channel, send, receive):
             placement = {"spec": valid_spec(self.sandbox), "pod_id": POD_ID, "lifecycle_pid": 1234}
-            plan = object()
+            plan = SimpleNamespace(admitted=())
             stages = []
             replies = []
             observed = threading.Event()
