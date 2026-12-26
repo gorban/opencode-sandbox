@@ -29,8 +29,9 @@ _GOOD_ATTACH_ARGV = [
 ]
 
 
-def _relay_inspect(seccomp: str, mcs: str) -> dict[str, object]:
+def _relay_inspect(seccomp: str, mcs: str, *, relay_script: str = "/source/session_relay.py") -> dict[str, object]:
     return {
+        "Config": {"Cmd": ["python3", "-B", relay_script, "inc", "1", "999", "8401", "--verify-ready"]},
         "HostConfig": {
             "SecurityOpt": ["no-new-privileges", f"seccomp={seccomp}", f"label=level:{mcs}"],
             "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
@@ -46,7 +47,20 @@ def _relay_inspect(seccomp: str, mcs: str) -> dict[str, object]:
     }
 
 
-def _agent_inspect(seccomp: str, mcs: str) -> dict[str, object]:
+def _agent_inspect(seccomp: str, mcs: str, *, include_claude: bool = False) -> dict[str, object]:
+    env = ["PATH=/usr/bin:/bin", "OPENCODE_PORT=8401"]
+    mounts: list[dict[str, object]] = [{"Source": "/var/home/tester/work/ws-1", "Destination": "/sandbox"}]
+    if include_claude:
+        env.extend([
+            "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+            "OPENCODE_DISABLE_CLAUDE_CODE=true",
+        ])
+        mounts.extend([
+            {"Source": "/run/user/1000/oc-rs/agent-claude/shim", "Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "nosuid", "nodev"]},
+            {"Source": "/run/user/1000/oc-rs/agent-claude/routes.json", "Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Source": "/run/user/1000/oc-rs/agent-claude/empty-config", "Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ])
     return {
         "ProcessLabel": f"system_u:system_r:container_t:{mcs}",
         "HostConfig": {
@@ -54,14 +68,15 @@ def _agent_inspect(seccomp: str, mcs: str) -> dict[str, object]:
             "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
             "CapDrop": ["ALL"],
         },
-        "Config": {"Env": ["PATH=/usr/bin:/bin", "OPENCODE_PORT=8401"]},
-        "Mounts": [{"Source": "/var/home/tester/work/ws-1", "Destination": "/sandbox"}],
+        "Config": {"Env": env},
+        "Mounts": mounts,
     }
 
 
 def _make_valid_hooks(
     *,
     include_transfer: bool = False,
+    include_claude: bool = False,
     missing_agent_inspect: bool = False,
     slot_count: int = 2,
     bad_phase_a: bool = False,
@@ -84,7 +99,11 @@ def _make_valid_hooks(
         events.append("start_local_brokers")
         out = []
         for idx in range(slot_count):
-            entry: dict[str, object] = {"index": idx, "port": 8401 + idx}
+            entry: dict[str, object] = {
+                "index": idx,
+                "port": 8401 + idx,
+                "relay_kind": "claude_t2c" if (include_claude and idx == slot_count - 1) else "http",
+            }
             if not (broker_missing_sock and idx == 0):
                 entry["socket_path"] = f"/tmp/b{idx}.sock"
             out.append(entry)
@@ -112,7 +131,17 @@ def _make_valid_hooks(
                 return {"pod": {"PortBindings": {"8401/tcp": [{"HostPort": "8401"}]}}, "relays": []}
             return {
                 "pod": {"PortBindings": {}},
-                "relays": [{"index": i, "inspect": _relay_inspect(seccomp, f"s0:c{30 + i},c{40 + i}")} for i in range(slot_count)],
+                "relays": [
+                    {
+                        "index": i,
+                        "inspect": _relay_inspect(
+                            seccomp,
+                            f"s0:c{30 + i},c{40 + i}",
+                            relay_script="/source/t2c_relay.py" if (include_claude and i == slot_count - 1) else "/source/session_relay.py",
+                        ),
+                    }
+                    for i in range(slot_count)
+                ],
             }
         if op == "start-relays-and-verify":
             if bad_phase_b:
@@ -131,7 +160,30 @@ def _make_valid_hooks(
         if op == "start-agent-and-activate-grants":
             if missing_agent_inspect:
                 return {"agent_container_id": "b" * 64}
-            return {"agent_container_id": "b" * 64, "agent_inspect": _agent_inspect(seccomp, "s0:c10,c20")}
+            resp: dict[str, object] = {
+                "agent_container_id": "b" * 64,
+                "agent_inspect": _agent_inspect(seccomp, "s0:c10,c20", include_claude=include_claude),
+            }
+            if include_claude:
+                file_lbl = "system_u:object_r:container_file_t:s0:c10,c20"
+                resp.update({
+                    "claude_empty_config_empty": True,
+                    "claude_shim_sha256": harness._local_claude_shim_sha256(),
+                    "claude_mount_labels": {
+                        "/run/oc-claude/shim": file_lbl,
+                        "/etc/oc-claude/routes.json": file_lbl,
+                        "/run/oc-claude/empty-config": file_lbl,
+                    },
+                    "claude_custody": {
+                        "uid": 1000,
+                        "modes": {
+                            "/run/oc-claude/shim": 0o500,
+                            "/etc/oc-claude/routes.json": 0o400,
+                            "/run/oc-claude/empty-config": 0o500,
+                        },
+                    },
+                })
+            return resp
         raise AssertionError(f"unexpected op {op}")
 
     def start_tunnel(_identity, forwards):
@@ -185,6 +237,18 @@ def _make_valid_hooks(
         events.append("pull_files")
         return {"rejected_dot_git": True}
 
+    def invoke_claude_tool_round_trip(_ctrl):
+        events.append("claude_tool_round_trip")
+        return {"ok": True, "fake_claude": True, "sandbox_executed": True, "live_credentials_used": False}
+
+    def verify_claude_tunnel_cut_hold(_brokers):
+        events.append("claude_tunnel_cut_hold")
+        return {"revoked": True, "fake_claude_stopped": True, "hold_reason": "ambiguous_send_hold"}
+
+    def verify_claude_competing_cred_refused(_identity, _inst):
+        events.append("claude_competing_cred_refused")
+        return {"refused": True, "error_code": "competing_claude_credentials"}
+
     hooks = harness.RemoteRuntimeHooks(
         preflight=preflight,
         start_local_brokers=start_local_brokers,
@@ -201,6 +265,9 @@ def _make_valid_hooks(
         close_control=close_control,
         pull_patch=pull_patch if include_transfer else None,
         pull_files=pull_files if include_transfer else None,
+        invoke_claude_tool_round_trip=invoke_claude_tool_round_trip if include_claude else None,
+        verify_claude_tunnel_cut_hold=verify_claude_tunnel_cut_hold if include_claude else None,
+        verify_claude_competing_cred_refused=verify_claude_competing_cred_refused if include_claude else None,
     )
     return hooks, events
 
@@ -637,6 +704,229 @@ class TestRemoteVmAcceptanceHarness(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 harness.run_remote_acceptance_sequence(cfg, ident, hooks_fc3)
             self.assertIn("close_control", ev_fc3)
+
+    def test_claude_t2c_acceptance_checks_custody_mcs_tool_roundtrip_and_negative_controls(self):
+        # Locked by default even with --with-claude CLI flag parsed
+        self.assertFalse(harness.QUEUE_EXECUTION_APPROVED)
+        parsed = harness.parse_args([
+            "--image-dir", "/tmp", "--image-name", "f.qcow2", "--image-sha256", "a" * 64,
+            "--out-root", "/tmp/out", "--with-claude",
+        ])
+        self.assertTrue(parsed.with_claude)
+
+        ident = harness.EphemeralSshIdentity(
+            ssh_auth_sock=Path("/tmp/a.sock"),
+            known_hosts_path=Path("/tmp/kh"),
+            agent_pid=100,
+            ssh_port=2222,
+            host_key_alias="[127.0.0.1]:2222",
+            public_key=_SAMPLE_PUBKEY,
+        )
+        cfg_cl = harness.AcceptanceConfig(
+            image_dir=Path("/tmp"), image_name="f45.qcow2", image_sha256="a" * 64,
+            out_root=Path("/tmp/out"), with_claude=True,
+        )
+        hooks_cl, ev_cl = _make_valid_hooks(include_claude=True, slot_count=3)
+
+        with patch.object(harness, "QUEUE_EXECUTION_APPROVED", True):
+            receipt = harness.run_remote_acceptance_sequence(cfg_cl, ident, hooks_cl)
+            self.assertTrue(receipt["passed"])
+            self.assertTrue(receipt["with_claude"])
+            for check_name in (
+                "claude_t2c_relay_ready",
+                "claude_t2c_agent_claude_custody",
+                "claude_t2c_tool_round_trip",
+                "claude_t2c_zero_remote_creds",
+                "claude_t2c_tunnel_cut_revoked_and_held",
+                "claude_t2c_competing_cred_refused",
+            ):
+                self.assertTrue(receipt["checks"][check_name], msg=check_name)
+            self.assertIn("claude_tool_round_trip", ev_cl)
+            self.assertIn("claude_tunnel_cut_hold", ev_cl)
+            self.assertIn("claude_competing_cred_refused", ev_cl)
+
+            # Missing Claude hooks fails closed before any preflight/brokers
+            hooks_no_cl, ev_no_cl = _make_valid_hooks(include_claude=False)
+            with self.assertRaises(harness.HarnessError):
+                harness.run_remote_acceptance_sequence(cfg_cl, ident, hooks_no_cl)
+            self.assertEqual(ev_no_cl, [])
+
+        # Unit coverage of every negative branch in Claude T2c helper checks
+        agent_pair = frozenset((10, 20))
+        relay_pairs = [frozenset((30, 40)), frozenset((31, 41))]
+        sec = "/run/user/1000/seccomp.json"
+        good_brokers = [{"relay_kind": "http"}, {"relay_kind": "claude_t2c"}]
+        good_pre = {
+            "relays": [
+                {"index": 0, "inspect": _relay_inspect(sec, "s0:c30,c40", relay_script="/source/session_relay.py")},
+                {"index": 1, "inspect": _relay_inspect(sec, "s0:c31,c41", relay_script="/source/t2c_relay.py")},
+            ]
+        }
+        good_post = {
+            "relays": [
+                {"index": 0, "ready_mac_verified": True, "process_label": "system_u:system_r:container_t:s0:c30,c40"},
+                {"index": 1, "ready_mac_verified": True, "process_label": "system_u:system_r:container_t:s0:c31,c41"},
+            ]
+        }
+        self.assertTrue(harness._claude_relay_ready_ok(good_brokers, good_pre, good_post, relay_pairs))
+        # No claude slot, malformed lists, non-mapping items, wrong Cmd script, bad MAC/label
+        self.assertFalse(harness._claude_relay_ready_ok([{"relay_kind": "http"}], good_pre, good_post, relay_pairs))
+        self.assertFalse(harness._claude_relay_ready_ok(good_brokers, {"relays": "bad"}, good_post, relay_pairs))
+        self.assertFalse(harness._claude_relay_ready_ok(good_brokers, {"relays": [good_pre["relays"][0], "bad"]}, good_post, relay_pairs))
+        bad_script_pre = {
+            "relays": [
+                good_pre["relays"][0],
+                {"index": 1, "inspect": _relay_inspect(sec, "s0:c31,c41", relay_script="/source/session_relay.py")},
+            ]
+        }
+        self.assertFalse(harness._claude_relay_ready_ok(good_brokers, bad_script_pre, good_post, relay_pairs))
+        bad_post_lbl = {
+            "relays": [
+                good_post["relays"][0],
+                {"index": 1, "ready_mac_verified": True, "process_label": "system_u:system_r:container_t:s0:c99,c100"},
+            ]
+        }
+        self.assertFalse(harness._claude_relay_ready_ok(good_brokers, good_pre, bad_post_lbl, relay_pairs))
+
+        # Container file MCS label helper
+        self.assertFalse(harness._label_matches_container_file_mcs(123, agent_pair))
+        self.assertFalse(harness._label_matches_container_file_mcs("system_u:system_r:container_t:s0:c10,c20", agent_pair))
+        self.assertTrue(harness._label_matches_container_file_mcs("system_u:object_r:container_file_t:s0:c20,c10", agent_pair))
+
+        # Agent mounts & custody negative branches
+        good_ag = _agent_inspect(sec, "s0:c10,c20", include_claude=True)
+        file_lbl = "system_u:object_r:container_file_t:s0:c10,c20"
+        expected_sha = "c" * 64
+        good_resp = {
+            "claude_empty_config_empty": True,
+            "claude_shim_sha256": expected_sha,
+            "claude_mount_labels": {
+                "/run/oc-claude/shim": file_lbl,
+                "/etc/oc-claude/routes.json": file_lbl,
+                "/run/oc-claude/empty-config": file_lbl,
+            },
+            "claude_custody": {
+                "uid": 1000,
+                "modes": {
+                    "/run/oc-claude/shim": 0o500,
+                    "/etc/oc-claude/routes.json": 0o400,
+                    "/run/oc-claude/empty-config": 0o500,
+                },
+            },
+        }
+        self.assertTrue(
+            harness._claude_agent_custody_ok(good_ag, good_resp, agent_pair, relay_pairs, expected_shim_sha256=expected_sha)
+        )
+        # MCS collision with relay
+        self.assertFalse(
+            harness._claude_agent_custody_ok(good_ag, good_resp, agent_pair, [agent_pair], expected_shim_sha256=expected_sha)
+        )
+        # Bad mounts shape, missing mount, duplicate mount destination (shadowed RW mount), RW mount, bad options
+        self.assertFalse(harness._claude_mounts_match("bad"))
+        self.assertFalse(harness._claude_mounts_match([]))
+        self.assertFalse(harness._claude_mounts_match([
+            {"Destination": "/run/oc-claude/shim", "RW": True, "Options": ["rw"]},
+            {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "nosuid", "nodev"]},
+            {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ]))
+        self.assertFalse(harness._claude_mounts_match([
+            {"Destination": "/run/oc-claude/shim", "RW": True, "Options": ["ro", "nosuid", "nodev"]},
+            {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ]))
+        self.assertFalse(harness._claude_mounts_match([
+            {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro"]},
+            {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ]))
+        self.assertFalse(harness._claude_mounts_match([
+            {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+            {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ]))
+        self.assertFalse(harness._claude_mounts_match([
+            {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "nosuid", "nodev"]},
+            {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "nosuid", "nodev"]},
+            {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "nosuid", "nodev", "noexec"]},
+        ]))
+        # Duplicate mount destination, RW relay mount, and bad propagation also rejected in non-Claude relay & agent checks
+        dup_relay = _relay_inspect(sec, "s0:c30,c40")
+        dup_relay["Mounts"].append(dict(dup_relay["Mounts"][0]))  # type: ignore[union-attr]
+        self.assertFalse(harness._relay_mounts_hardened(dup_relay))
+        self.assertFalse(harness._relay_mounts_hardened({"Mounts": [{"Destination": "/provider", "RW": True, "Propagation": "rprivate", "Options": ["ro", "nosuid", "nodev", "noexec"]}]}))
+        self.assertFalse(harness._relay_mounts_hardened({"Mounts": [{"Destination": "/provider", "RW": False, "Propagation": "rshared", "Options": ["ro", "nosuid", "nodev", "noexec"]}]}))
+        dup_ag = _agent_inspect(sec, "s0:c10,c20", include_claude=False)
+        dup_ag["Mounts"].append({"Source": "/var/home/tester/work/ws-2", "Destination": "/sandbox"})  # type: ignore[union-attr]
+        self.assertFalse(harness._agent_is_credential_free(dup_ag))
+        # Bad empty-config, bad/mismatched shim sha, bad uid (bool/root/negative), bad mode (0644), bad file MCS label
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_empty_config_empty": False}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_shim_sha256": "short"}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_shim_sha256": "d" * 64}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, good_resp, agent_pair, relay_pairs, expected_shim_sha256="not-hex"))
+        for bad_uid in (True, 0, -1):
+            self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_custody": {"uid": bad_uid, "modes": good_resp["claude_custody"]["modes"]}}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_custody": {"uid": 1000, "modes": {**good_resp["claude_custody"]["modes"], "/etc/oc-claude/routes.json": 0o644}}}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+        self.assertFalse(harness._claude_agent_custody_ok(good_ag, {**good_resp, "claude_mount_labels": {**good_resp["claude_mount_labels"], "/run/oc-claude/shim": "system_u:object_r:container_file_t:s0:c30,c40"}}, agent_pair, relay_pairs, expected_shim_sha256=expected_sha))
+
+        # Local shim digest helper works through a symlinked home ancestor, and refuses missing/non-regular/symlink leaves
+        with tempfile.TemporaryDirectory() as td:
+            real_home = Path(td) / "var_home"
+            real_home.mkdir(mode=0o700)
+            link_home = Path(td) / "home"
+            link_home.symlink_to(real_home)
+            shim_file = real_home / "t2c_shim.py"
+            shim_file.write_bytes(b"#!/usr/bin/env python3\n")
+            self.assertEqual(
+                harness._local_claude_shim_sha256(link_home / "t2c_shim.py"),
+                hashlib.sha256(b"#!/usr/bin/env python3\n").hexdigest(),
+            )
+            sym_leaf = real_home / "sym_shim.py"
+            sym_leaf.symlink_to(shim_file)
+            with self.assertRaises(harness.HarnessError):
+                harness._local_claude_shim_sha256(sym_leaf)
+            subdir = real_home / "dir_shim"
+            subdir.mkdir(mode=0o700)
+            with self.assertRaises(harness.HarnessError):
+                harness._local_claude_shim_sha256(subdir)
+            with self.assertRaises(harness.HarnessError):
+                harness._local_claude_shim_sha256(real_home / "missing.py")
+
+        # Zero remote creds helper: strict unique-key, exact-value, non-malformed checks for both Claude and non-Claude
+        self.assertTrue(harness._claude_zero_remote_creds_ok(good_ag))
+        self.assertFalse(harness._claude_zero_remote_creds_ok(_agent_inspect(sec, "s0:c10,c20", include_claude=False)))
+        for bad_entry in (
+            "ANTHROPIC_API_KEY=sk-ant-test",
+            "OPENCODE_CLAUDE_PATH=/sandbox/evil-shim",
+            "CLAUDE_CONFIG_DIR=/sandbox/.claude",
+            "OPENCODE_DISABLE_CLAUDE_CODE=false",
+            "OPENCODE_CONFIG=/tmp/evil.json",
+            "NOT_AN_ENV_PAIR",
+            123,
+        ):
+            bad_env_ag = _agent_inspect(sec, "s0:c10,c20", include_claude=True)
+            bad_env_ag["Config"]["Env"].append(bad_entry)  # type: ignore[index,union-attr]
+            self.assertFalse(harness._claude_zero_remote_creds_ok(bad_env_ag), msg=f"should reject {bad_entry!r}")
+        for bad_non_cl in (
+            "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+            "OPENCODE_DISABLE_CLAUDE_CODE=false",
+            "OPENCODE_CONFIG=/tmp/evil.json",
+            "PATH=/tmp/dup",
+            "NOT_AN_ENV_PAIR",
+        ):
+            bad_nc_ag = _agent_inspect(sec, "s0:c10,c20", include_claude=False)
+            bad_nc_ag["Config"]["Env"].append(bad_non_cl)  # type: ignore[index,union-attr]
+            self.assertFalse(harness._agent_is_credential_free(bad_nc_ag), msg=f"should reject {bad_non_cl!r}")
+        # Explicit expected_claude_shim_sha256 override on AcceptanceConfig is honored
+        with patch.object(harness, "QUEUE_EXECUTION_APPROVED", True):
+            cfg_bad_sha = harness.AcceptanceConfig(
+                image_dir=Path("/tmp"), image_name="f45.qcow2", image_sha256="a" * 64,
+                out_root=Path("/tmp/out"), with_claude=True, expected_claude_shim_sha256="d" * 64,
+            )
+            hooks_bad_sha, _ = _make_valid_hooks(include_claude=True, slot_count=3)
+            with self.assertRaises(harness.HarnessError):
+                harness.run_remote_acceptance_sequence(cfg_bad_sha, ident, hooks_bad_sha)
 
 
 if __name__ == "__main__":

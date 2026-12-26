@@ -13,6 +13,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -34,20 +35,32 @@ _INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z", re.ASCII)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _MCS_PAIR_RE = re.compile(r"^s0:c([0-9]{1,4}),c([0-9]{1,4})\Z", re.ASCII)
 _CONTAINER_LABEL_PREFIX = "system_u:system_r:container_t:"
+_CONTAINER_FILE_LABEL_PREFIX = "system_u:object_r:container_file_t:"
+_CLAUDE_SHIM_DEST = "/run/oc-claude/shim"
+_CLAUDE_ROUTES_DEST = "/etc/oc-claude/routes.json"
+_CLAUDE_EMPTY_CFG_DEST = "/run/oc-claude/empty-config"
+_CLAUDE_REQUIRED_ENV_VALUES: Mapping[str, str] = {
+    "OPENCODE_CLAUDE_PATH": _CLAUDE_SHIM_DEST,
+    "CLAUDE_CONFIG_DIR": _CLAUDE_EMPTY_CFG_DEST,
+    "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+}
+_AGENT_EXACT_ENV_VALUES: Mapping[str, str] = {
+    "OPENCODE_CONFIG": "/etc/opencode/opencode.json",
+    "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
+    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+    "OPENCODE_DISABLE_FREE_MODELS": "true",
+    "OPENCODE_DISABLE_AUTOUPDATE": "true",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+    "OPENCODE_CLAUDE_PATH": _CLAUDE_SHIM_DEST,
+}
+_CLAUDE_CUSTODY_MODES = {
+    _CLAUDE_SHIM_DEST: 0o500,
+    _CLAUDE_ROUTES_DEST: 0o400,
+    _CLAUDE_EMPTY_CFG_DEST: 0o500,
+}
 _AGENT_PID_RE = re.compile(r"SSH_AGENT_PID=([1-9][0-9]*);")
 _PUBKEY_PREFIXES = ("ssh-ed25519 ", "ecdsa-sha2-nistp256 ", "ecdsa-sha2-nistp384 ", "ssh-rsa ")
-_FORBIDDEN_ENV_KEYS = frozenset({
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "OPENAI_ACCESS_TOKEN",
-    "SSH_AUTH_SOCK",
-})
+_FORBIDDEN_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_", "CLAUDE_", "SSH_AUTH_SOCK")
 _FORBIDDEN_MOUNT_SUBSTRINGS = (
     "remote-ssh",
     "/.ssh",
@@ -86,6 +99,14 @@ _TRANSFER_CHECKS = frozenset({
     "pull_patch_hostile_git",
     "pull_patch_untracked_reported",
     "pull_files_rejected_git",
+})
+_CLAUDE_T2C_CHECKS = frozenset({
+    "claude_t2c_relay_ready",
+    "claude_t2c_agent_claude_custody",
+    "claude_t2c_tool_round_trip",
+    "claude_t2c_zero_remote_creds",
+    "claude_t2c_tunnel_cut_revoked_and_held",
+    "claude_t2c_competing_cred_refused",
 })
 _SAFE_SHORT_FLAGS = frozenset("tTnNqvpiFo")
 _SHORT_FLAGS_WITH_ARG = frozenset("piFo")
@@ -144,6 +165,8 @@ class AcceptanceConfig:
     ssh_user: str = "tester"
     ssh_port: int = 2222
     with_transfer: bool = False
+    with_claude: bool = False
+    expected_claude_shim_sha256: str | None = None
     mem_mb: int = 4096
     cpus: int = 4
     immutable_roots: tuple[Path, ...] = ()
@@ -168,6 +191,9 @@ class RemoteRuntimeHooks:
     close_control: Callable[[object], None]
     pull_patch: Callable[[EphemeralSshIdentity, str], Mapping[str, object]] | None = None
     pull_files: Callable[[EphemeralSshIdentity, str], Mapping[str, object]] | None = None
+    invoke_claude_tool_round_trip: Callable[[object], Mapping[str, object]] | None = None
+    verify_claude_tunnel_cut_hold: Callable[[Sequence[Mapping[str, object]]], Mapping[str, object]] | None = None
+    verify_claude_competing_cred_refused: Callable[[EphemeralSshIdentity, str], Mapping[str, object]] | None = None
 
 
 def require_execution_approved() -> None:
@@ -480,12 +506,26 @@ def _label_matches_container_mcs(label: object, expected_pair: frozenset[int]) -
     return parse_mcs_pair(label[len(_CONTAINER_LABEL_PREFIX):]) == expected_pair
 
 
-def _relay_mounts_hardened(inspect_obj: Mapping[str, object]) -> bool:
-    mounts = inspect_obj.get("Mounts")
+def _collect_unique_mounts(mounts: object) -> dict[str, Mapping[str, object]] | None:
     if not isinstance(mounts, Sequence) or isinstance(mounts, (str, bytes)):
-        return False
+        return None
+    by_dest: dict[str, Mapping[str, object]] = {}
     for mount in mounts:
-        if not isinstance(mount, Mapping) or mount.get("RW") is not False:
+        if not isinstance(mount, Mapping):
+            return None
+        dest = mount.get("Destination")
+        if not isinstance(dest, str) or not dest or dest in by_dest:
+            return None
+        by_dest[dest] = mount
+    return by_dest
+
+
+def _relay_mounts_hardened(inspect_obj: Mapping[str, object]) -> bool:
+    by_dest = _collect_unique_mounts(inspect_obj.get("Mounts"))
+    if by_dest is None:
+        return False
+    for mount in by_dest.values():
+        if mount.get("RW") is not False:
             return False
         opts = set(mount.get("Options", ())) if isinstance(mount.get("Options"), Sequence) else set()
         if mount.get("Propagation") != "rprivate" or not {"nosuid", "nodev", "noexec"}.issubset(opts):
@@ -536,20 +576,39 @@ def _has_hardening_options(
     )
 
 
-def _agent_is_credential_free(agent_inspect: Mapping[str, object]) -> bool:
-    cfg = agent_inspect.get("Config")
-    mounts = agent_inspect.get("Mounts")
-    if not isinstance(cfg, Mapping) or not isinstance(mounts, Sequence) or isinstance(mounts, (str, bytes)):
-        return False
-    env_list = cfg.get("Env", ())
+# Independent stdlib-only verifier (deliberately not imported from oc_remote.session
+# so VM acceptance does not share verification bugs with the code under test).
+def _agent_env_ok(env_list: object, *, expect_claude: bool) -> bool:
     if not isinstance(env_list, Sequence) or isinstance(env_list, (str, bytes)):
         return False
+    seen: dict[str, str] = {}
     for item in env_list:
-        if str(item).split("=", 1)[0] in _FORBIDDEN_ENV_KEYS:
+        if not isinstance(item, str):
             return False
-    for mount in mounts:
-        if not isinstance(mount, Mapping):
+        key, sep, val = item.partition("=")
+        if not sep or not key or key in seen:
             return False
+        seen[key] = val
+        if expect_claude and key == "CLAUDE_CONFIG_DIR" and val == _CLAUDE_EMPTY_CFG_DEST:
+            continue
+        if (not expect_claude and key == "OPENCODE_CLAUDE_PATH") or any(
+            key.startswith(pref) for pref in _FORBIDDEN_ENV_PREFIXES
+        ):
+            return False
+        expected_val = _AGENT_EXACT_ENV_VALUES.get(key)
+        if expected_val is not None and val != expected_val:
+            return False
+    return not expect_claude or all(seen.get(k) == v for k, v in _CLAUDE_REQUIRED_ENV_VALUES.items())
+
+
+def _agent_is_credential_free(agent_inspect: Mapping[str, object], *, expect_claude: bool = False) -> bool:
+    cfg = agent_inspect.get("Config")
+    by_dest = _collect_unique_mounts(agent_inspect.get("Mounts"))
+    if not isinstance(cfg, Mapping) or by_dest is None:
+        return False
+    if not _agent_env_ok(cfg.get("Env", ()), expect_claude=expect_claude):
+        return False
+    for mount in by_dest.values():
         text = f"{mount.get('Source', '')} {mount.get('Destination', '')}"
         if any(bad in text for bad in _FORBIDDEN_MOUNT_SUBSTRINGS):
             return False
@@ -662,6 +721,7 @@ def verify_security_invariants(
     post_relays: Mapping[str, object],
     agent_inspect: Mapping[str, object],
     slot_count: int,
+    with_claude: bool = False,
 ) -> dict[str, bool]:
     """Verify remote SELinux, normalized MCS, seccomp, RLIMIT_CORE, PortBindings, MAC, and credential invariants."""
     try:
@@ -716,21 +776,222 @@ def verify_security_invariants(
         "zero_port_bindings": zero_ports,
         "seccomp_and_core0": relays_hardened and agent_hardened,
         "relay_ready_mac": mac_ok,
-        "zero_remote_credentials": _agent_is_credential_free(agent_inspect),
+        "zero_remote_credentials": _agent_is_credential_free(agent_inspect, expect_claude=with_claude),
     }
 
 
-def verify_acceptance_receipt(receipt: Mapping[str, object], *, with_transfer: bool = False) -> None:
+def _label_matches_container_file_mcs(label: object, expected_pair: frozenset[int]) -> bool:
+    if not isinstance(label, str) or not label.startswith(_CONTAINER_FILE_LABEL_PREFIX):
+        return False
+    return parse_mcs_pair(label[len(_CONTAINER_FILE_LABEL_PREFIX):]) == expected_pair
+
+
+def _claude_relay_ready_ok(
+    brokers: Sequence[Mapping[str, object]],
+    pre_inspect: Mapping[str, object],
+    post_relays: Mapping[str, object],
+    relay_pairs: Sequence[frozenset[int]],
+) -> bool:
+    claude_indices = [idx for idx, b in enumerate(brokers) if b.get("relay_kind") == "claude_t2c"]
+    pre_list = pre_inspect.get("relays")
+    post_list = post_relays.get("relays")
+    if (
+        not claude_indices
+        or not isinstance(pre_list, Sequence)
+        or isinstance(pre_list, (str, bytes))
+        or not isinstance(post_list, Sequence)
+        or isinstance(post_list, (str, bytes))
+        or len(pre_list) != len(brokers)
+        or len(post_list) != len(brokers)
+    ):
+        return False
+    for idx in claude_indices:
+        pre_item = pre_list[idx]
+        post_item = post_list[idx]
+        if not isinstance(pre_item, Mapping) or not isinstance(post_item, Mapping):
+            return False
+        insp = pre_item.get("inspect")
+        cfg = insp.get("Config") if isinstance(insp, Mapping) else None
+        cmd = cfg.get("Cmd") if isinstance(cfg, Mapping) else None
+        if (
+            not isinstance(cmd, Sequence)
+            or isinstance(cmd, (str, bytes))
+            or list(cmd[:3]) != ["python3", "-B", "/source/t2c_relay.py"]
+            or post_item.get("ready_mac_verified") is not True
+            or not _label_matches_container_mcs(post_item.get("process_label"), relay_pairs[idx])
+        ):
+            return False
+    return True
+
+
+def _local_claude_shim_sha256(shim_path: Path | None = None) -> str:
+    """Hash local trusted oc_claude/t2c_shim.py once resolving ancestor symlinks while enforcing O_NOFOLLOW on leaf."""
+    target = (
+        Path(__file__).resolve().parents[2] / "oc_claude" / "t2c_shim.py"
+        if shim_path is None
+        else shim_path.parent.resolve() / shim_path.name
+    )
+    try:
+        fd = os.open(target, _OPEN_REG)
+    except OSError as exc:
+        raise HarnessError(f"cannot open local claude shim for digest verification: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError("local claude shim is not a regular file")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _claude_mounts_match(mounts: object) -> bool:
+    by_dest = _collect_unique_mounts(mounts)
+    if by_dest is None or not set(_CLAUDE_CUSTODY_MODES).issubset(by_dest):
+        return False
+    for dest in _CLAUDE_CUSTODY_MODES:
+        mount = by_dest[dest]
+        opts = mount.get("Options")
+        if mount.get("RW") is not False or not isinstance(opts, Sequence) or isinstance(opts, (str, bytes)):
+            return False
+        opt_set = set(opts)
+        if not {"nosuid", "nodev"}.issubset(opt_set):
+            return False
+        if (dest == _CLAUDE_SHIM_DEST) == ("noexec" in opt_set):
+            return False
+    return True
+
+
+def _claude_agent_custody_ok(
+    agent_inspect: Mapping[str, object],
+    agent_resp: Mapping[str, object],
+    agent_pair: frozenset[int],
+    relay_pairs: Sequence[frozenset[int]],
+    *,
+    expected_shim_sha256: str,
+) -> bool:
+    if agent_pair in relay_pairs or not _claude_mounts_match(agent_inspect.get("Mounts")):
+        return False
+    shim_sha = agent_resp.get("claude_shim_sha256")
+    labels = agent_resp.get("claude_mount_labels")
+    custody = agent_resp.get("claude_custody")
+    if (
+        agent_resp.get("claude_empty_config_empty") is not True
+        or not isinstance(expected_shim_sha256, str)
+        or not _HEX64_RE.fullmatch(expected_shim_sha256)
+        or not isinstance(shim_sha, str)
+        or not hmac.compare_digest(shim_sha, expected_shim_sha256)
+        or not isinstance(labels, Mapping)
+        or not isinstance(custody, Mapping)
+    ):
+        return False
+    expected_uid = custody.get("uid")
+    modes = custody.get("modes")
+    if (
+        type(expected_uid) is not int
+        or expected_uid <= 0
+        or not isinstance(modes, Mapping)
+        or set(labels) != set(_CLAUDE_CUSTODY_MODES)
+        or set(modes) != set(_CLAUDE_CUSTODY_MODES)
+    ):
+        return False
+    return all(
+        _label_matches_container_file_mcs(labels.get(dest), agent_pair)
+        and type(modes.get(dest)) is int
+        and modes.get(dest) == mode
+        for dest, mode in _CLAUDE_CUSTODY_MODES.items()
+    )
+
+
+def _claude_zero_remote_creds_ok(agent_inspect: Mapping[str, object]) -> bool:
+    return _agent_is_credential_free(agent_inspect, expect_claude=True)
+
+
+def verify_acceptance_receipt(
+    receipt: Mapping[str, object],
+    *,
+    with_transfer: bool = False,
+    with_claude: bool = False,
+) -> None:
     """Fail-closed verifier for a completed Tier 2 remote-SSH acceptance receipt."""
     if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("passed") is not True:
         raise HarnessError("acceptance receipt did not pass")
     checks = receipt.get("checks")
     if not isinstance(checks, Mapping):
         raise HarnessError("acceptance receipt missing checks map")
-    required = _REQUIRED_CHECKS | (_TRANSFER_CHECKS if with_transfer else frozenset())
+    required = (
+        _REQUIRED_CHECKS
+        | (_TRANSFER_CHECKS if with_transfer else frozenset())
+        | (_CLAUDE_T2C_CHECKS if with_claude else frozenset())
+    )
     missing_or_false = sorted(name for name in required if checks.get(name) is not True)
     if missing_or_false:
         raise HarnessError(f"acceptance checks failed: {', '.join(missing_or_false)}")
+
+
+def _require_claude_hooks(hooks: RemoteRuntimeHooks) -> None:
+    if (
+        hooks.invoke_claude_tool_round_trip is None
+        or hooks.verify_claude_tunnel_cut_hold is None
+        or hooks.verify_claude_competing_cred_refused is None
+    ):
+        raise HarnessError("with_claude requires Claude T2c acceptance hooks")
+
+
+def _run_claude_pre_cut_checks(
+    *,
+    hooks: RemoteRuntimeHooks,
+    brokers: Sequence[Mapping[str, object]],
+    control: object,
+    pre_inspect: Mapping[str, object],
+    post_relays: Mapping[str, object],
+    agent_resp: Mapping[str, object],
+    agent_inspect: Mapping[str, object],
+    agent_pair: frozenset[int],
+    relay_pairs: Sequence[frozenset[int]],
+    expected_shim_sha256: str,
+) -> dict[str, bool]:
+    assert hooks.invoke_claude_tool_round_trip is not None
+    rt = hooks.invoke_claude_tool_round_trip(control)
+    return {
+        "claude_t2c_relay_ready": _claude_relay_ready_ok(brokers, pre_inspect, post_relays, relay_pairs),
+        "claude_t2c_agent_claude_custody": _claude_agent_custody_ok(
+            agent_inspect, agent_resp, agent_pair, relay_pairs, expected_shim_sha256=expected_shim_sha256,
+        ),
+        "claude_t2c_tool_round_trip": (
+            rt.get("ok") is True
+            and rt.get("fake_claude") is True
+            and rt.get("sandbox_executed") is True
+            and rt.get("live_credentials_used") is False
+        ),
+        "claude_t2c_zero_remote_creds": _claude_zero_remote_creds_ok(agent_inspect),
+    }
+
+
+def _run_claude_post_cut_checks(
+    config: AcceptanceConfig,
+    identity: EphemeralSshIdentity,
+    hooks: RemoteRuntimeHooks,
+    brokers: Sequence[Mapping[str, object]],
+) -> dict[str, bool]:
+    assert hooks.verify_claude_tunnel_cut_hold is not None
+    assert hooks.verify_claude_competing_cred_refused is not None
+    hold = hooks.verify_claude_tunnel_cut_hold(brokers)
+    comp = hooks.verify_claude_competing_cred_refused(identity, config.instance)
+    return {
+        "claude_t2c_tunnel_cut_revoked_and_held": (
+            hold.get("revoked") is True
+            and hold.get("fake_claude_stopped") is True
+            and hold.get("hold_reason") == "ambiguous_send_hold"
+        ),
+        "claude_t2c_competing_cred_refused": (
+            comp.get("refused") is True
+            and comp.get("error_code") == "competing_claude_credentials"
+        ),
+    }
 
 
 def _run_transfer_checks(
@@ -810,6 +1071,14 @@ def run_remote_acceptance_sequence(
     require_execution_approved()
     if not _INSTANCE_RE.fullmatch(config.instance):
         raise HarnessError("invalid instance name")
+    expected_shim_sha = ""
+    if config.with_claude:
+        _require_claude_hooks(hooks)
+        expected_shim_sha = (
+            _local_claude_shim_sha256()
+            if config.expected_claude_shim_sha256 is None
+            else config.expected_claude_shim_sha256
+        )
 
     brokers: Sequence[Mapping[str, object]] = ()
     control: object | None = None
@@ -830,7 +1099,7 @@ def run_remote_acceptance_sequence(
 
         control = hooks.open_control(identity)
         prep = hooks.control_call(control, "prepare-session", {"instance": config.instance, "slot_count": slot_count})
-        _amcs, _apair, relay_mcs, relay_pairs, remote_socks, seccomp_path = _extract_prep_contract(prep, slot_count)
+        _amcs, agent_pair, relay_mcs, relay_pairs, remote_socks, seccomp_path = _extract_prep_contract(prep, slot_count)
         forwards = _build_socket_forwards(brokers, remote_socks)
         tunnel = hooks.start_tunnel(identity, forwards)
 
@@ -857,6 +1126,7 @@ def run_remote_acceptance_sequence(
             post_relays=post_relays,
             agent_inspect=agent_inspect,
             slot_count=slot_count,
+            with_claude=config.with_claude,
         )
         checks["non22_known_hosts"] = identity.host_key_alias == f"[127.0.0.1]:{identity.ssh_port}"
 
@@ -866,6 +1136,22 @@ def run_remote_acceptance_sequence(
         tool_res = hooks.invoke_tool_round_trip(control)
         checks["tool_round_trip"] = tool_res.get("sandbox_executed") is True and tool_res.get("ok") is True
 
+        if config.with_claude:
+            checks.update(
+                _run_claude_pre_cut_checks(
+                    hooks=hooks,
+                    brokers=brokers,
+                    control=control,
+                    pre_inspect=pre_inspect,
+                    post_relays=post_relays,
+                    agent_resp=agent_resp,
+                    agent_inspect=agent_inspect,
+                    agent_pair=agent_pair,
+                    relay_pairs=relay_pairs,
+                    expected_shim_sha256=expected_shim_sha,
+                )
+            )
+
         hooks.cut_tunnel(tunnel)
         tunnel = None
         revoked_ok = hooks.revoke_local_slots(brokers)
@@ -873,6 +1159,9 @@ def run_remote_acceptance_sequence(
         checks["tunnel_cut_revoked_local"] = revoked_ok is True
         post_cut = hooks.invoke_prompt(control, "after-cut")
         checks["tunnel_cut_stopped_remote"] = post_cut.get("ok") is False
+
+        if config.with_claude:
+            checks.update(_run_claude_post_cut_checks(config, identity, hooks, brokers))
 
         listed = hooks.list_instances(identity)
         checks["list_rediscovery"] = any(
@@ -905,10 +1194,11 @@ def run_remote_acceptance_sequence(
             "ssh_port": identity.ssh_port,
             "host_key_alias": identity.host_key_alias,
             "with_transfer": config.with_transfer,
+            "with_claude": config.with_claude,
             "passed": all(checks.values()),
             "checks": checks,
         }
-        verify_acceptance_receipt(receipt, with_transfer=config.with_transfer)
+        verify_acceptance_receipt(receipt, with_transfer=config.with_transfer, with_claude=config.with_claude)
         return receipt
     finally:
         cleanup_errors: list[BaseException] = []
@@ -939,6 +1229,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ssh-user", default="tester")
     parser.add_argument("--ssh-port", type=int, default=2222)
     parser.add_argument("--with-transfer", action="store_true")
+    parser.add_argument("--with-claude", action="store_true")
     return parser.parse_args(argv)
 
 
