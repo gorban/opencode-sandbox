@@ -168,7 +168,12 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             led_ops = t2c_accounting.DurableRollingLedger(mgr.rolling_root / ops_key)
             led_ops.record_tokens(50_000)
 
-            # Reconnect 'ops' in-place without canonical UUID (canonical_uuid -> shared_unverified)!
+            # Reconnect 'ops' in-place without canonical UUID MUST be refused (R7 canonical -> shared downgrade guard)!
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_down:
+                mgr.connect("ops", install_root=inst, auth_runner=_auth_shared, stream=io.StringIO())
+            self.assertEqual(e_down.exception.code, "different_account_reconnect_refused")
+            # After explicit disconnect, enrolling 'ops' as shared_unverified preserves BOTH hold AND 5h/7d usage!
+            self.assertEqual(mgr.disconnect("ops", stream=io.StringIO()), 0)
             rec_ops_shared = mgr.connect("ops", install_root=inst, auth_runner=_auth_shared, stream=io.StringIO())
             self.assertEqual(rec_ops_shared.identity_mode, t2c_profiles.IDENTITY_MODE_SHARED)
             self.assertEqual(rec_ops_shared.account_hold_key, shared_key)
@@ -943,9 +948,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 mod_tp = cli_entry.load_cli()
                 self.assertIs(mod_tp, t2c_profiles)
                 self.assertEqual(mock_lp.call_count, 3)
+            closed_runner = cli_entry._build_default_connect_runner(
+                label="w",
+                manager=SimpleNamespace(state_root=base, sandbox_root=base / "sb"),
+                allow_closed_live_route_for_testing=False,
+            )
             with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Claude is not available yet"):
-                cli_entry._default_closed_auth_runner(base, base)
-            ok_mgr = SimpleNamespace(connect=lambda *a, **kw: None)
+                closed_runner(base, base)
+            ok_mgr = SimpleNamespace(connect=lambda *a, **kw: None, state_root=base, sandbox_root=base / "sb")
             with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
                 self.assertEqual(
                     cli_entry.run(
@@ -956,6 +966,31 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     ),
                     0,
                 )
+                self.assertEqual(
+                    cli_entry.run(
+                        ["local", "connect", "w", "--install-root", "/tmp"],
+                        manager_factory=lambda: ok_mgr,
+                        allow_closed_live_route_for_testing=True,
+                    ),
+                    0,
+                )
+                kb_mgr = SimpleNamespace(
+                    connect=lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+                    state_root=base,
+                    sandbox_root=base / "sb",
+                )
+                kb_err = io.StringIO()
+                self.assertEqual(
+                    cli_entry.run(
+                        ["local", "connect", "w", "--install-root", "/tmp"],
+                        stderr=kb_err,
+                        manager_factory=lambda: kb_mgr,
+                        auth_runner=lambda b, c: None,
+                        allow_closed_live_route_for_testing=True,
+                    ),
+                    130,
+                )
+                self.assertIn("cancelled", kb_err.getvalue())
             with (
                 patch.object(cli_entry, "load_cli", side_effect=ValueError("bad")),
                 patch.object(sys, "argv", ["cli_entry.py", "local", "status"]),
@@ -1244,7 +1279,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 return real_awj(directory, filename, payload)
             with patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_ready_write):
                 with self.assertRaises(OSError):
-                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
             self.assertEqual(t2c_profiles._load_history(state_c3, uid=uid)["first"]["identity_mode"], t2c_profiles.IDENTITY_MODE_CANONICAL)
             # Reconnect with post-commit sweep OSError -> warning printed, newly committed folders remain intact
             warn_rc = io.StringIO()
@@ -2810,6 +2845,1723 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIn("1 GiB", err_tree.getvalue())
                 self.assertIn(str(one_gib), err_tree.getvalue())
 
+    def test_signin_r2_sanitizer_url_tty_custody_auth_status_and_invalid_grant(self) -> None:
+        """Unit tests for t2c_connect sanitizer (BiDi/CR/OSC/CSI), Decision 1 URL rules, TTY secret input, lstat-only custody, auth status, version floor, and helpers."""
+        import builtins
+        import errno
+        import pty
+        import signal
+        import stat
+        import termios
+        from oc_claude import t2c_connect, t2c_launch, t2c_namespace, t2c_pin
+
+        # 0. Static audit: ZERO Variant B HTTP callback symbols & ZERO shutil.rmtree in t2c_connect.py
+        connect_src = (REPO_ROOT / "oc_claude" / "t2c_connect.py").read_text(encoding="utf-8")
+        for forbidden in ("HTTPServer", "ThreadingHTTPServer", "BaseHTTPRequestHandler", "redirect_uri", "127.0.0.1", "shutil.rmtree"):
+            self.assertNotIn(forbidden, connect_src)
+
+        # 1. invalid_grant helper & bounded rolling tail buffer
+        self.assertTrue(t2c_connect.is_invalid_grant_output("Error: INVALID_GRANT token revoked"))
+        self.assertFalse(t2c_connect.is_invalid_grant_output("transient_network_error"))
+        t2c_connect.raise_if_invalid_grant("work", "ok")
+        with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ig:
+            t2c_connect.raise_if_invalid_grant("work", "oauth invalid_grant")
+        self.assertEqual(e_ig.exception.code, "invalid_grant_reauth_required")
+        self.assertIn("oc-sandbox claude connect work", str(e_ig.exception))
+        tail_buf = bytearray()
+        t2c_connect._append_bounded_tail(tail_buf, b"", cap=8)
+        self.assertEqual(tail_buf, b"")
+        t2c_connect._append_bounded_tail(tail_buf, b"abcd", cap=8)
+        t2c_connect._append_bounded_tail(tail_buf, b"efghij", cap=8)
+        self.assertEqual(bytes(tail_buf), b"cdefghij")
+        t2c_connect._append_bounded_tail(tail_buf, b"0123456789", cap=8)
+        self.assertEqual(bytes(tail_buf), b"23456789")
+
+        # 2. Stateful streaming terminal sanitizer: split OSC 52/8, DCS, APC, CSI, C0/C1, SGR, BiDi, bare CR, UTF-8
+        san = t2c_connect.TerminalOutputSanitizer()
+        self.assertEqual(san.feed(b""), b"")
+        p1 = san.feed(b"hello \x1b]52;c;SGVs")
+        p2 = san.feed(b"bG8=\x07 world \x1b]8;;https://evil.example\x1b\\ok\x1b[32mG\x1b[0m")
+        p3 = san.feed(b"\x1b[6n\x1b[c\x1bPfoo\x1bXbar\x1b\\a\x1b_baz\x1b\\b\x1b7\x00\x07\x7f\xc2\x85\t\r\n")
+        p4 = san.feed(b"\x1b]" + (b"x" * 4096) + b"Z")
+        p5 = san.feed(b"\x1b[" + (b"1" * 70) + b"m!\x1b]abc\x1bQdef\x07!\xc3")
+        p6 = san.feed(b"\xa9\x1b[3")
+        p7 = san.flush()
+        self.assertEqual(p1 + p2 + p3 + p4 + p5 + p6 + p7, "hello  world ok\x1b[32mG\x1b[0mab\t\nZ!!é".encode("utf-8"))
+        # BiDi override/isolate controls and bare CR spoof attempts are stripped completely
+        bidi_raw = "A\u202eB\u2066C\u200eD\u061cE\rhttps://evil.example\r\nOK".encode("utf-8")
+        self.assertEqual(t2c_connect.sanitize_terminal_output(bidi_raw), b"ABCDEhttps://evil.example\nOK")
+        san2 = t2c_connect.TerminalOutputSanitizer()
+        self.assertEqual(san2.feed(b"\xe2"), b"")
+        self.assertEqual(san2.flush(), "\ufffd".encode("utf-8"))
+
+        # 3. Decision 1 URL rules, wrapped line unwrapping, and P3 non-join on "Code:" / "Waiting..."
+        good_url = "https://claude.ai/oauth/authorize?code=1&client_id=abc&state=xyz"
+        self.assertEqual(t2c_connect.validate_single_auth_url(good_url), good_url)
+        self.assertEqual(
+            t2c_connect.validate_single_auth_url("https://claude.ai:443/oauth/authorize?foo=bar"),
+            "https://claude.ai:443/oauth/authorize?foo=bar",
+        )
+        wrapped = "Open:\n\x1b[32mhttps://claude.ai/oauth/auth\x1b[0m\norize?a=1&b=\n2\nCode:\nWaiting...\n"
+        unwrapped = t2c_connect.unwrap_wrapped_urls(wrapped)
+        self.assertEqual(unwrapped, "Open:\nhttps://claude.ai/oauth/authorize?a=1&b=2\nCode:\nWaiting...\n")
+        for bad_url in (
+            "",
+            "https://claude.ai/oauth/authorize?" + "a" * 2048,
+            "https://claude.ai/oauth/authorize?é=1",
+            "http://claude.ai/oauth/authorize?a=1",
+            "https://evil.example/oauth/authorize?a=1",
+            "https://claude.ai:8443/oauth/authorize?a=1",
+            "https://user@claude.ai/oauth/authorize?a=1",
+            "https://user:pw@claude.ai/oauth/authorize?a=1",
+            "https://claude.ai/other/path?a=1",
+        ):
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_u:
+                t2c_connect.validate_single_auth_url(bad_url)
+            self.assertEqual(e_u.exception.code, "disallowed_auth_url")
+        tracker = t2c_connect.AuthUrlTracker()
+        self.assertIsNone(tracker.inspect_text("no url here"))
+        self.assertEqual(tracker.inspect_text(f"Visit {good_url}"), good_url)
+        self.assertEqual(tracker.inspect_text(f"Repeat {good_url}"), good_url)
+        with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_multi:
+            tracker.inspect_text("https://claude.ai/oauth/authorize?other=2")
+        self.assertEqual(e_multi.exception.code, "multiple_auth_urls")
+
+        # 4. require_foreground_tty_fd, zero_bytearray, _trim_secret_bytearray_in_place, _write_all_fd & read_secret_code_from_tty
+        sb = bytearray(b"  secret-123  \r\n")
+        t2c_connect._trim_secret_bytearray_in_place(sb)
+        self.assertEqual(bytes(sb), b"secret-123")
+        t2c_connect._trim_secret_bytearray_in_place(sb)
+        self.assertEqual(bytes(sb), b"secret-123")
+        t2c_connect.zero_bytearray(sb)
+        self.assertEqual(bytes(sb), b"\x00" * 10)
+
+        with patch.object(t2c_connect.os, "open", side_effect=OSError(errno.ENXIO, "no tty")):
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_nt:
+                t2c_connect.require_foreground_tty_fd()
+            self.assertEqual(e_nt.exception.code, "no_controlling_tty")
+        m_fd, s_fd = pty.openpty()
+        try:
+            with (
+                patch.object(t2c_connect.os, "open", return_value=os.dup(s_fd)),
+                patch.object(t2c_connect.os, "tcgetpgrp", return_value=os.getpgrp() + 999),
+            ):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bg:
+                    t2c_connect.require_foreground_tty_fd()
+                self.assertEqual(e_bg.exception.code, "not_foreground_tty")
+            with (
+                patch.object(t2c_connect.os, "open", return_value=os.dup(s_fd)),
+                patch.object(t2c_connect.os, "tcgetpgrp", return_value=os.getpgrp()),
+            ):
+                got_fd = t2c_connect.require_foreground_tty_fd()
+                os.close(got_fd)
+
+            # _write_all_fd retries InterruptedError
+            real_write = os.write
+            write_calls = [0]
+            def _flaky_write(fd, data):
+                write_calls[0] += 1
+                if write_calls[0] == 1:
+                    raise InterruptedError()
+                return real_write(fd, data)
+            with patch.object(t2c_connect.os, "write", side_effect=_flaky_write):
+                t2c_connect._write_all_fd(s_fd, b"hi")
+            self.assertEqual(os.read(m_fd, 16), b"hi")
+
+            # read_secret_code_from_tty on real PTY: TCIFLUSH discards pre-typed input, hides ECHO, restores termios, trims in-place
+            import select as _select
+
+            def _drain_master() -> None:
+                while _select.select([m_fd], [], [], 0.0)[0]:
+                    if not os.read(m_fd, 4096):
+                        break
+
+            def _feed_tty(data: bytes, *, expect: bytes) -> tuple[threading.Thread, list[bool]]:
+                _drain_master()
+                matched = [False]
+
+                def _worker():
+                    seen = bytearray()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and expect not in seen:
+                        rlist, _, _ = _select.select([m_fd], [], [], 0.02)
+                        if rlist:
+                            chunk = os.read(m_fd, 4096)
+                            if not chunk:
+                                break
+                            seen.extend(chunk)
+                    if expect in seen:
+                        matched[0] = True
+                        os.write(m_fd, data)
+
+                t = threading.Thread(target=_worker, daemon=True)
+                t.start()
+                return t, matched
+
+            orig_attr = termios.tcgetattr(s_fd)
+            os.write(m_fd, b"stale-pretyped\n")
+            t1, m1 = _feed_tty(b"  my-paste-code#state1  \n", expect=b"Code-1: ")
+            secret_buf = t2c_connect.read_secret_code_from_tty(
+                s_fd,
+                b"Code-1: ",
+                deadline=time.monotonic() + 5.0,
+                consume_egress_refusal=lambda: None,
+                is_child_done=lambda: False,
+                on_abort=lambda: None,
+            )
+            t1.join(timeout=2.0)
+            self.assertTrue(m1[0])
+            self.assertEqual(bytes(secret_buf), b"my-paste-code#state1")
+            t2c_connect.zero_bytearray(secret_buf)
+            self.assertEqual(termios.tcgetattr(s_fd)[3] & termios.ECHO, orig_attr[3] & termios.ECHO)
+            _drain_master()
+
+            # Empty input cancels and calls on_abort
+            aborted_flag = [False]
+            t2, m2 = _feed_tty(b"   \n", expect=b"Code-2: ")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_empty:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-2: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: False,
+                    on_abort=lambda: aborted_flag.__setitem__(0, True),
+                )
+            t2.join(timeout=2.0)
+            self.assertTrue(m2[0])
+            self.assertEqual(e_empty.exception.code, "signin_cancelled")
+            self.assertTrue(aborted_flag[0])
+
+            # Control char rejected & size cap rejected
+            t3, m3 = _feed_tty(b"abc\x01\n", expect=b"Code-3: ")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ctl:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-3: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
+                )
+            t3.join(timeout=2.0)
+            self.assertTrue(m3[0])
+            self.assertEqual(e_ctl.exception.code, "invalid_secret_code")
+            t4, m4 = _feed_tty(b"abcdef\n", expect=b"Code-4: ")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_len:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-4: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
+                    max_bytes=4,
+                )
+            t4.join(timeout=2.0)
+            self.assertTrue(m4[0])
+            self.assertEqual(e_len.exception.code, "secret_code_too_long")
+
+            # Egress refusal, timeout, child exit, signal abort, and InterruptedError during select/read
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_eg:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-eg: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: ("evil.example", "refused"),
+                    is_child_done=lambda: False, on_abort=lambda: None,
+                )
+            self.assertEqual(e_eg.exception.code, "claude_egress_refused")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_to:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-to: ", deadline=time.monotonic() - 1.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
+                )
+            self.assertEqual(e_to.exception.code, "signin_timeout")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_done:
+                t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-done: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: True, on_abort=lambda: None,
+                )
+            self.assertEqual(e_done.exception.code, "signin_failed")
+
+            # Signal handler abort via SIGINT + select/read InterruptedError paths
+            def _send_sigint_on_first_select(timeout=None):
+                del timeout
+                os.kill(os.getpid(), signal.SIGINT)
+                raise InterruptedError()
+            with patch.object(t2c_connect.selectors.DefaultSelector, "select", side_effect=_send_sigint_on_first_select):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sig:
+                    t2c_connect.read_secret_code_from_tty(
+                        s_fd, b"Code-sig: ", deadline=time.monotonic() + 5.0,
+                        consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
+                    )
+                self.assertEqual(e_sig.exception.code, "signin_cancelled")
+
+            # Non-abort InterruptedError on os.read retries cleanly and reads remaining bytes
+            t5, m5 = _feed_tty(b"okcode\n", expect=b"Code-5: ")
+            real_os_read = os.read
+            read_intr = [0]
+            def _intr_once_read(fd, n):
+                if fd == s_fd and read_intr[0] == 0:
+                    read_intr[0] = 1
+                    raise InterruptedError()
+                return real_os_read(fd, n)
+            sel_none = [0]
+            real_select = t2c_connect.selectors.DefaultSelector.select
+            def _none_once_select(self_sel, timeout=None):
+                sel_none[0] += 1
+                if sel_none[0] == 1:
+                    return []
+                if sel_none[0] == 2:
+                    raise InterruptedError()
+                return real_select(self_sel, timeout=timeout)
+            with (
+                patch.object(t2c_connect.os, "read", side_effect=_intr_once_read),
+                patch.object(t2c_connect.selectors.DefaultSelector, "select", _none_once_select),
+            ):
+                got_code = t2c_connect.read_secret_code_from_tty(
+                    s_fd, b"Code-5: ", deadline=time.monotonic() + 5.0,
+                    consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
+                )
+                self.assertEqual(bytes(got_code), b"okcode")
+                t2c_connect.zero_bytearray(got_code)
+            t5.join(timeout=2.0)
+            self.assertTrue(m5[0])
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
+
+        # 5. verify_credentials_file_lstat: ZERO open()/os.open() on .credentials.json
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-conn-unit-") as td:
+            base = Path(td)
+            cfg = base / "cfg"
+            cfg.mkdir(mode=0o700)
+            cred = cfg / ".credentials.json"
+            cred.write_text('{"secret":"never-open"}\n', encoding="utf-8")
+            cred.chmod(0o600)
+            real_open = builtins.open
+            real_os_open = os.open
+            def _forbid_cred_open(path, *a, **kw):
+                if ".credentials.json" in str(path):
+                    raise AssertionError("forbidden open on .credentials.json")
+                return real_open(path, *a, **kw)
+            def _forbid_cred_os_open(path, *a, **kw):
+                if ".credentials.json" in str(path):
+                    raise AssertionError("forbidden os.open on .credentials.json")
+                return real_os_open(path, *a, **kw)
+            with (
+                patch.object(builtins, "open", side_effect=_forbid_cred_open),
+                patch.object(os, "open", side_effect=_forbid_cred_os_open),
+            ):
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            # Bad cases: wide cred, empty cred, hardlink cred, symlink cred, missing cred, wide cfg dir, missing cfg dir
+            cred.chmod(0o644)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cm:
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            self.assertEqual(e_cm.exception.code, "insecure_credentials_file")
+            cred.chmod(0o600)
+            cred.write_bytes(b"")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            cred.write_bytes(b"x")
+            hl = cfg / "hardlink"
+            os.link(cred, hl)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            hl.unlink()
+            cred.unlink()
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_miss:
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            self.assertEqual(e_miss.exception.code, "missing_credentials_file")
+            os.symlink("/etc/passwd", cred)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            cred.unlink()
+            cfg.chmod(0o755)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cd:
+                t2c_connect.verify_credentials_file_lstat(cfg)
+            self.assertEqual(e_cd.exception.code, "untrusted_cfg_dir")
+            cfg.chmod(0o700)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect.verify_credentials_file_lstat(base / "no-such-cfg")
+
+            # 6. parse_auth_status_json (exact 5 fields, zero PII stored/logged)
+            good_status = json.dumps({
+                "loggedIn": True,
+                "storedClaudeAiLogin": True,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "apiKeySource": "none",
+                "email": "private-never-stored@example.com",
+                "orgId": "org-ignored",
+            }).encode("utf-8")
+            parsed = t2c_connect.parse_auth_status_json(good_status, entrypoint_relpath="claude", claude_version="2.1.355")
+            self.assertEqual(parsed.claude_version, "2.1.355")
+            self.assertIsNone(parsed.canonical_account_id)
+            self.assertNotIn("private-never-stored", repr(parsed))
+            # apiKeySource=None also accepted
+            good_none_key = json.dumps({
+                "loggedIn": True, "storedClaudeAiLogin": True,
+                "authMethod": "claude.ai", "apiProvider": "firstParty", "apiKeySource": None,
+            }).encode("utf-8")
+            self.assertEqual(
+                t2c_connect.parse_auth_status_json(good_none_key, entrypoint_relpath="claude", claude_version="2.1.355").auth_method,
+                "oauth",
+            )
+            deep_json = ("[" * 20) + "0" + ("]" * 20)
+            for bad_raw, exp_code in (
+                (b"x" * (64 * 1024 + 1), "invalid_auth_status"),
+                (b"\xff\xfe", "invalid_auth_status"),
+                (b'{"loggedIn": true, "loggedIn": true}', "invalid_auth_status"),
+                (b'{"loggedIn": NaN}', "invalid_auth_status"),
+                (b"not-json", "invalid_auth_status"),
+                (b"[]", "invalid_auth_status"),
+                (f'{{"a":{deep_json}}}'.encode("ascii"), "invalid_auth_status"),
+                (b'{"loggedIn": false, "storedClaudeAiLogin": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}', "not_logged_in"),
+                (b'{"loggedIn": true, "storedClaudeAiLogin": false, "authMethod": "claude.ai", "apiProvider": "firstParty"}', "invalid_auth_method"),
+                (b'{"loggedIn": true, "storedClaudeAiLogin": true, "authMethod": "apiKey", "apiProvider": "firstParty"}', "invalid_auth_method"),
+                (b'{"loggedIn": true, "storedClaudeAiLogin": true, "authMethod": "claude.ai", "apiProvider": "bedrock"}', "invalid_auth_provider"),
+                (b'{"loggedIn": true, "storedClaudeAiLogin": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "apiKeySource": "env"}', "invalid_auth_method"),
+            ):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_as:
+                    t2c_connect.parse_auth_status_json(bad_raw, entrypoint_relpath="claude", claude_version="2.1.355")
+                self.assertEqual(e_as.exception.code, exp_code)
+
+            # 7. resolve_pinned_entrypoint_relpath, verify_claude_version_floor, verify_signin_claude_version (P1-1!)
+            bin_dir = base / "bin"
+            bin_dir.mkdir(mode=0o700)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_me:
+                t2c_connect.resolve_pinned_entrypoint_relpath(base / "no-bin")
+            self.assertEqual(e_me.exception.code, "missing_pinned_entrypoint")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir)
+            exe = bin_dir / "claude"
+            exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            exe.chmod(0o600)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_nx:
+                t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir)
+            self.assertEqual(e_nx.exception.code, "non_executable_pinned_entrypoint")
+            exe.chmod(0o700)
+            self.assertEqual(t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir), "claude")
+            self.assertEqual(t2c_connect.verify_claude_version_floor("2.1.355"), "2.1.355")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_vf:
+                t2c_connect.verify_claude_version_floor("not-a-ver")
+            self.assertEqual(e_vf.exception.code, "invalid_claude_version")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_fl:
+                t2c_connect.verify_claude_version_floor("2.1.247")
+            self.assertEqual(e_fl.exception.code, "claude_version_below_floor")
+            digest = t2c_pin.compute_tree_digest(bin_dir)
+            # Bad return shape (bare str like r1's broken stub!) fails closed cleanly instead of crashing with TypeError
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_shape:
+                t2c_connect.verify_signin_claude_version(
+                    bin_dir, tree_sha256=digest, entrypoint_relpath="claude",
+                    probe_version_fn=lambda _b, _p, **_kw: "2.1.355",  # type: ignore[arg-type,return-value]
+                )
+            self.assertEqual(e_shape.exception.code, "invalid_claude_version")
+            # Digest mismatch fails closed
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_dm:
+                t2c_connect.verify_signin_claude_version(
+                    bin_dir, tree_sha256=digest, entrypoint_relpath="claude",
+                    probe_version_fn=lambda _b, _p, **_kw: ("2.1.355", "0" * 64),
+                )
+            self.assertEqual(e_dm.exception.code, "binary_tree_digest_mismatch")
+            # T2cRefusal wrapped to ClaudeProfileError
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_pr:
+                t2c_connect.verify_signin_claude_version(
+                    bin_dir, tree_sha256=digest, entrypoint_relpath="claude",
+                    probe_version_fn=lambda _b, _p, **_kw: (_ for _ in ()).throw(
+                        t2c_launch.T2cRefusal("claude_version_probe_failed", direction="host", message_type="pin")
+                    ),
+                )
+            self.assertEqual(e_pr.exception.code, "claude_version_probe_failed")
+
+            # 8. _cleanup_oauth_refresh_lock delegates to t2c_namespace.cleanup_stale_oauth_refresh_lock
+            (cfg / ".oauth_refresh.lock").mkdir(mode=0o700)
+            (cfg / ".oauth_refresh.lock.owner").write_text('{"pid":2}\n', encoding="utf-8")
+            (cfg / ".oauth_refresh.lock.owner").chmod(0o600)
+            removed = t2c_connect._cleanup_oauth_refresh_lock(cfg, uid=os.getuid())
+            self.assertEqual(set(removed), {".oauth_refresh.lock", ".oauth_refresh.lock.owner"})
+            with patch.object(
+                t2c_connect,
+                "cleanup_stale_oauth_refresh_lock",
+                side_effect=t2c_launch.T2cRefusal("untrusted_oauth_refresh_lock", direction="host", message_type="namespace"),
+            ):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_lk:
+                    t2c_connect._cleanup_oauth_refresh_lock(cfg, uid=os.getuid())
+                self.assertEqual(e_lk.exception.code, "untrusted_oauth_refresh_lock")
+
+            # 9. Holder env builder, short runtime root errors, and fd-relative dir cleanup error paths
+            env_login = t2c_connect.build_signin_holder_env(for_login=True)
+            self.assertNotIn("DISABLE_LOGIN_COMMAND", env_login)
+            self.assertEqual(env_login["COLUMNS"], "2048")
+            env_status = t2c_connect.build_signin_holder_env(for_login=False)
+            self.assertEqual(env_status["DISABLE_LOGIN_COMMAND"], "1")
+
+            self.assertTrue(t2c_connect._remove_private_dir_tree(base / "nonexistent-parent" / "child"))
+            not_a_dir = base / "file.txt"
+            not_a_dir.write_text("x", encoding="utf-8")
+            self.assertFalse(t2c_connect._remove_private_dir_tree(not_a_dir / "child"))
+            with patch.object(t2c_connect, "_unlink_tree_fd_relative", side_effect=OSError(errno.EACCES, "denied")):
+                self.assertFalse(t2c_connect._remove_private_dir_tree(cfg))
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_rt1:
+                t2c_connect._create_short_connect_ns_root(base / "missing-base", sandbox_root=base / "sb", uid=os.getuid())
+            self.assertEqual(e_rt1.exception.code, "signin_runtime_root_unavailable")
+            with patch.object(t2c_connect.os, "mkdir", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_rt2:
+                    t2c_connect._create_short_connect_ns_root(base, sandbox_root=base / "sb", uid=os.getuid())
+                self.assertEqual(e_rt2.exception.code, "signin_runtime_root_unavailable")
+            with patch.object(
+                t2c_connect.os,
+                "fstat",
+                return_value=os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, os.getuid(), 0, 0, 0, 0, 0)),
+            ):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_rt3:
+                    t2c_connect._create_short_connect_ns_root(base, sandbox_root=base / "sb", uid=os.getuid())
+                self.assertEqual(e_rt3.exception.code, "signin_runtime_root_untrusted")
+            long_base = base / ("x" * 90)
+            long_base.mkdir(mode=0o700)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_rt4:
+                t2c_connect._create_short_connect_ns_root(long_base, sandbox_root=base / "sb", uid=os.getuid())
+            self.assertEqual(e_rt4.exception.code, "signin_socket_path_too_long")
+            self.assertEqual(list(long_base.iterdir()), [])
+            # Verify unused helper import exercised cleanly
+            self.assertIsNotNone(t2c_namespace.check_profile_run_open_marker)
+
+    def test_signin_r2_real_runtime_deps_and_standin_return_shape_parity(self) -> None:
+        """Exercise EVERY REAL function in SigninRuntimeDeps and verify stand-in return shapes match real return shapes."""
+        import pty
+        import subprocess
+        from oc_claude import t2c_connect, t2c_egress_bridge, t2c_namespace, t2c_pin, t2c_preflight
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-realdeps-") as td:
+            base = Path(td)
+            sb = base / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            bin_dir = base / "bin"
+            bin_dir.mkdir(mode=0o700)
+            exe = bin_dir / "claude"
+            exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            exe.chmod(0o500)
+            bin_dir.chmod(0o500)
+            cfg_dir = base / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            ns_root = t2c_connect._create_short_connect_ns_root(Path("/tmp"), sandbox_root=sb, uid=os.getuid())
+            try:
+                tree_sha = t2c_pin.compute_tree_digest(bin_dir)
+
+                # 1. REAL _default_passwd_home -> str starting with "/"
+                real_pw_home = t2c_connect._default_passwd_home()
+                self.assertIs(type(real_pw_home), str)
+                self.assertTrue(real_pw_home.startswith("/"))
+
+                # 2. REAL subprocess.Popen -> subprocess.Popen with poll/wait/returncode/stdin/stdout/stderr
+                real_proc = subprocess.Popen(
+                    [sys.executable, "-c", "pass"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    self.assertEqual(real_proc.wait(timeout=5.0), 0)
+                    self.assertIsInstance(real_proc, subprocess.Popen)
+                finally:
+                    t2c_connect._close_proc_pipes(real_proc)
+
+                # 3. REAL require_foreground_tty_fd -> int fd (verified against real PTY slave)
+                m_fd, s_fd = pty.openpty()
+                try:
+                    with (
+                        patch.object(t2c_connect.os, "open", return_value=os.dup(s_fd)),
+                        patch.object(t2c_connect.os, "tcgetpgrp", return_value=os.getpgrp()),
+                    ):
+                        real_tty_fd = t2c_connect.require_foreground_tty_fd()
+                    try:
+                        self.assertIs(type(real_tty_fd), int)
+                        self.assertGreaterEqual(real_tty_fd, 0)
+                        # 4. REAL read_secret_code_from_tty -> bytearray
+                        import select as _select
+
+                        real_pty_matched = [False]
+
+                        def _feed_real_pty():
+                            seen = bytearray()
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and b"Enter-real: " not in seen:
+                                rlist, _, _ = _select.select([m_fd], [], [], 0.02)
+                                if rlist:
+                                    chunk = os.read(m_fd, 4096)
+                                    if not chunk:
+                                        break
+                                    seen.extend(chunk)
+                            if b"Enter-real: " in seen:
+                                real_pty_matched[0] = True
+                                os.write(m_fd, b"real-pty-secret\n")
+                        feeder = threading.Thread(target=_feed_real_pty, daemon=True)
+                        feeder.start()
+                        real_secret = t2c_connect.read_secret_code_from_tty(
+                            real_tty_fd,
+                            b"Enter-real: ",
+                            deadline=time.monotonic() + 5.0,
+                            consume_egress_refusal=lambda: None,
+                            is_child_done=lambda: False,
+                            on_abort=lambda: None,
+                        )
+                        feeder.join(timeout=2.0)
+                        self.assertTrue(real_pty_matched[0])
+                        self.assertIs(type(real_secret), bytearray)
+                        self.assertEqual(bytes(real_secret), b"real-pty-secret")
+                        t2c_connect.zero_bytearray(real_secret)
+                    finally:
+                        os.close(real_tty_fd)
+                finally:
+                    os.close(m_fd)
+                    os.close(s_fd)
+
+                # 5. REAL verify_workstation_claude_preflight -> None (mocking only systemctl subprocess)
+                fake_systemd_ok = subprocess.CompletedProcess(["systemctl"], 0, b"Version=255\n", b"")
+                real_pre_ret = t2c_preflight.verify_workstation_claude_preflight(
+                    (Path(t2c_egress_bridge.__file__).resolve(), bin_dir, cfg_dir, ns_root),
+                    sandbox_root=sb,
+                    run_cmd=lambda *a, **kw: fake_systemd_ok,
+                    bus_env_fn=lambda: {"PATH": "/usr/bin:/bin"},
+                )
+                self.assertIsNone(real_pre_ret)
+
+                # 6. REAL probe_pinned_claude_version -> tuple[str, str] (P1-1 regression! Fails on r1!)
+                probe_pin = t2c_pin.ClaudeBinaryPin(
+                    sdk_version=t2c_connect.PINNED_SDK_VERSION,
+                    claude_version="0.0.0",
+                    tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                )
+                real_probe_out = t2c_pin.probe_pinned_claude_version(
+                    bin_dir,
+                    probe_pin,
+                    expected_uid=os.getuid(),
+                    run_cmd=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""),
+                )
+                self.assertIs(type(real_probe_out), tuple)
+                self.assertEqual(len(real_probe_out), 2)
+                self.assertEqual(real_probe_out, ("2.1.355", tree_sha))
+                # Passing the REAL probe_pinned_claude_version into verify_signin_claude_version succeeds!
+                verified_ver = t2c_connect.verify_signin_claude_version(
+                    bin_dir,
+                    tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    uid=os.getuid(),
+                    probe_version_fn=lambda b, p, **kw: t2c_pin.probe_pinned_claude_version(
+                        b, p, run_cmd=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""), **kw
+                    ),
+                )
+                self.assertEqual(verified_ver, "2.1.355")
+
+                # 7. REAL start_bridged_unit_process -> 4-tuple (Popen, T2cNamespacePlan, BrokerControlServer, Callable)
+                step_ns = ns_root / "login"
+                step_ns.mkdir(mode=0o700)
+                captured_unit_argv: list[tuple[str, ...]] = []
+                def _stub_popen(argv, **_kw):
+                    captured_unit_argv.append(tuple(argv))
+                    return subprocess.Popen(
+                        [sys.executable, "-c", "pass"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    )
+                with (
+                    patch.object(t2c_egress_bridge, "systemd_user_bus_env", return_value={"PATH": "/usr/bin:/bin"}),
+                    patch.object(t2c_egress_bridge, "make_unit_stopper", return_value=lambda: None),
+                ):
+                    real_started = t2c_egress_bridge.start_bridged_unit_process(
+                        ns_root=step_ns,
+                        pinned_tree_root=bin_dir,
+                        pinned_tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        claude_config_dir=cfg_dir,
+                        derived_workspace_path="/sandbox",
+                        holder_argv=("/run/oc-claude-bin/claude", "auth", "login"),
+                        holder_env=t2c_connect.build_signin_holder_env(for_login=True),
+                        passwd_home=real_pw_home,
+                        runtime_max_sec=300,
+                        popen_fn=_stub_popen,
+                        allow_closed_live_route_for_testing=True,
+                    )
+                try:
+                    self.assertIs(type(real_started), tuple)
+                    self.assertEqual(len(real_started), 4)
+                    r_proc, r_plan, r_ctrl, r_kill = real_started
+                    self.assertIsInstance(r_proc, subprocess.Popen)
+                    self.assertIsInstance(r_plan, t2c_namespace.T2cNamespacePlan)
+                    self.assertIsInstance(r_ctrl, t2c_egress_bridge.BrokerControlServer)
+                    self.assertTrue(callable(r_kill))
+                    # Verify pkg2c's native UMask=0077 is already present in unit_argv (no duplicate wrapper needed)
+                    self.assertIn("--property=UMask=0077", captured_unit_argv[0])
+                    # Verify real AF_UNIX control.sock exists and is bound under <= 107 bytes
+                    sock_path = step_ns / t2c_egress_bridge.CONTROL_SOCK_NAME
+                    self.assertTrue(sock_path.exists())
+                    self.assertLessEqual(len(os.fsencode(sock_path)), 107)
+                    r_proc.wait(timeout=5.0)
+                finally:
+                    r_kill()
+                    t2c_connect._close_proc_pipes(r_proc)
+
+                # 8. Stand-in return-shape parity check against EVERY field of SigninRuntimeDeps
+                defaults = t2c_connect.SigninRuntimeDeps()
+                self.assertEqual(
+                    set(t2c_connect.SigninRuntimeDeps.__slots__),
+                    {
+                        "open_tty_fn", "preflight_fn", "probe_version_fn",
+                        "start_bridged_fn", "popen_fn", "read_secret_fn",
+                        "passwd_home_fn", "runtime_tmp_root",
+                    },
+                )
+                self.assertIs(defaults.open_tty_fn, t2c_connect.require_foreground_tty_fd)
+                self.assertIs(defaults.preflight_fn, t2c_preflight.verify_workstation_claude_preflight)
+                self.assertIs(defaults.probe_version_fn, t2c_pin.probe_pinned_claude_version)
+                self.assertIs(defaults.start_bridged_fn, t2c_egress_bridge.start_bridged_unit_process)
+                self.assertIs(defaults.popen_fn, subprocess.Popen)
+                self.assertIs(defaults.read_secret_fn, t2c_connect.read_secret_code_from_tty)
+                self.assertIs(defaults.passwd_home_fn, t2c_connect._default_passwd_home)
+                # Compare stand-in tuple/type shapes with real outputs captured above
+                standin_probe = ("2.1.355", tree_sha)
+                self.assertEqual(type(standin_probe), type(real_probe_out))
+                self.assertEqual(len(standin_probe), len(real_probe_out))
+                self.assertEqual(tuple(type(x) for x in standin_probe), tuple(type(x) for x in real_probe_out))
+            finally:
+                bin_dir.chmod(0o700)
+                self.assertTrue(t2c_connect._remove_private_dir_tree(ns_root))
+
+    def test_signin_r2_short_runtime_root_32char_label_and_symlink_home_af_unix_bind(self) -> None:
+        """P1-2 & P2-4 regression: 32-char label + /var/home/<8>-length & symlinked /home->var/home binds real AF_UNIX control.sock and cleans 0500/0000 scratch."""
+        import pty
+        import subprocess
+        from oc_claude import t2c_connect, t2c_egress_bridge, t2c_pin
+
+        label_32 = "claude-max-label-0123456789abcde"
+        self.assertEqual(len(label_32), 32)
+        self.assertTrue(t2c_profiles.is_valid_instance_label(label_32))
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-afunix-") as td:
+            root = Path(td)
+            # Simulate realistic OSTree/Silverblue layout: <root>/var/home/abcdefgh with symlink <root>/home -> var/home
+            var_home_user = root / "var" / "home" / "abcdefgh"
+            var_home_user.mkdir(parents=True, mode=0o700)
+            symlink_home = root / "home"
+            os.symlink("var/home", symlink_home)
+            self.assertEqual((symlink_home / "abcdefgh").resolve(), var_home_user.resolve())
+            # Also verify realistic length comparison (>= len("/var/home/abcdefgh") == 18 bytes)
+            self.assertGreaterEqual(len(os.fsencode(var_home_user)), len(b"/var/home/abcdefgh"))
+
+            inst = _make_fake_install(var_home_user)
+            sb = var_home_user / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state_dir = var_home_user / ".local" / "state" / "oc-sandbox" / "claude"
+            # Verify r1's old layout under profiles/<32-char-label>/connect-<16hex>/status/control.sock WOULD have overflowed 107 bytes!
+            r1_old_sock = state_dir / "profiles" / label_32 / "connect-0123456789abcdef" / "status" / "control.sock"
+            self.assertGreater(len(os.fsencode(r1_old_sock)), 107)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=var_home_user,
+                sandbox_root=sb,
+                state_root=state_dir,
+                allow_closed_live_route_for_testing=True,
+            )
+            short_base = Path("/tmp") / f"oc-r2-{secrets.token_hex(4)}"
+            short_base.mkdir(mode=0o700)
+            seen_control_socks: list[Path] = []
+            seen_ns_roots: list[Path] = []
+
+            def _make_script_proc(script: str) -> subprocess.Popen[bytes]:
+                return subprocess.Popen(
+                    [sys.executable, "-c", script],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
+            def _real_start_with_stub_popen(**kw):
+                ns_root = kw["ns_root"]
+                seen_ns_roots.append(ns_root.parent)
+                seen_control_socks.append(ns_root / t2c_egress_bridge.CONTROL_SOCK_NAME)
+                sub_argv = tuple(kw["holder_argv"][1:])
+                cfg_dir = kw["claude_config_dir"]
+                def _popen_step(_argv, **_pk):
+                    if sub_argv == ("auth", "login"):
+                        # Simulate holder writing 0600 .credentials.json + read-only 0500 subdir inside writable scratch/tmp!
+                        script = (
+                            "import os, pathlib, sys\n"
+                            "sys.stdout.write('Open:\\nhttps://claude.ai/oauth/authorize?client_id=t&state=s\\n')\n"
+                            "sys.stdout.flush()\n"
+                            "code = sys.stdin.readline().strip()\n"
+                            "assert code == 'paste-ok#1'\n"
+                            f"cfg = pathlib.Path({str(cfg_dir)!r})\n"
+                            "(cfg / '.credentials.json').write_text('{\"tok\":1}\\n')\n"
+                            "os.chmod(cfg / '.credentials.json', 0o600)\n"
+                            f"scr_tmp = pathlib.Path({str(ns_root / 'scratch' / 'tmp')!r})\n"
+                            "d5 = scr_tmp / 'ro500'; d5.mkdir(mode=0o700); (d5 / 'f').write_text('x'); os.chmod(d5, 0o500)\n"
+                        )
+                    else:
+                        script = (
+                            "import json, sys\n"
+                            "sys.stdout.write(json.dumps({'loggedIn': True, 'storedClaudeAiLogin': True, "
+                            "'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'apiKeySource': 'none'}))\n"
+                            "sys.stdout.flush()\n"
+                        )
+                    return _make_script_proc(script)
+                with (
+                    patch.object(t2c_egress_bridge, "systemd_user_bus_env", return_value={"PATH": "/usr/bin:/bin"}),
+                    patch.object(t2c_egress_bridge, "make_unit_stopper", return_value=lambda: None),
+                ):
+                    return t2c_egress_bridge.start_bridged_unit_process(**{**kw, "popen_fn": _popen_step})
+
+            m_fd, s_fd = pty.openpty()
+            try:
+                deps = t2c_connect.SigninRuntimeDeps(
+                    open_tty_fn=lambda: os.dup(s_fd),
+                    preflight_fn=lambda paths, sandbox_root: None,
+                    probe_version_fn=lambda b, p, **kw: t2c_pin.probe_pinned_claude_version(
+                        b, p, run_cmd=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""), **kw
+                    ),
+                    start_bridged_fn=_real_start_with_stub_popen,
+                    read_secret_fn=lambda *a, **kw: bytearray(b"paste-ok#1"),
+                    passwd_home_fn=lambda: "/var/home/abcdefgh",
+                    runtime_tmp_root=short_base,
+                )
+                runner = t2c_connect.make_interactive_auth_runner(
+                    label=label_32,
+                    state_root=mgr.state_root,
+                    sandbox_root=mgr.sandbox_root,
+                    allow_closed_live_route_for_testing=True,
+                    deps=deps,
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                    patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+                ):
+                    rc = cli_entry.run(
+                        ["local", "connect", label_32, "--install-root", str(inst)],
+                        stdout=out,
+                        stderr=err,
+                        manager_factory=lambda: mgr,
+                        auth_runner=runner,
+                        allow_closed_live_route_for_testing=True,
+                    )
+                self.assertEqual(rc, 0, msg=err.getvalue())
+                self.assertEqual(len(seen_control_socks), 2)
+                for sock_p in seen_control_socks:
+                    self.assertTrue(str(sock_p).startswith(str(short_base) + "/oc-cc-"))
+                    self.assertLessEqual(len(os.fsencode(sock_p)), 107)
+                # Both connect runtime dirs (including 0500 & 0000 subdirs!) were removed completely
+                self.assertEqual(list(short_base.iterdir()), [])
+                for ns_p in seen_ns_roots:
+                    self.assertFalse(ns_p.exists())
+                # Verify /home -> /var/home normalization in ancestor walk works with symlinked home path
+                self.assertEqual(
+                    t2c_profiles._normalize_var_home(Path("/var/home/abcdefgh/.local/state")),
+                    Path("/home/abcdefgh/.local/state"),
+                )
+            finally:
+                os.close(m_fd)
+                os.close(s_fd)
+                t2c_connect._remove_private_dir_tree(short_base)
+
+    def test_signin_r2_real_entry_lifecycle_cancel_errors_unconfirmed_reap_and_orphan_disconnect(self) -> None:
+        """F1/F2/F3/P1-3 regressions via real cli_entry.run for BOTH first sign-in and reconnect across every abort/error/unconfirmed-reap path."""
+        import pty
+        import subprocess
+        from oc_claude import t2c_connect, t2c_egress_bridge, t2c_launch, t2c_namespace, t2c_pin
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        def _make_fake_plan(ns_root: Path, cfg_dir: Path) -> t2c_namespace.T2cNamespacePlan:
+            ws = ns_root / "empty"
+            ms = ns_root / "managed"
+            et = ns_root / "etc"
+            sc = ns_root / "scratch"
+            for d in (ws, ms, et, sc, sc / "tmp", sc / "runtime", sc / "home"):
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return t2c_namespace.T2cNamespacePlan(
+                unit=t2c_namespace.reserve_t2c_unit(),
+                description="test",
+                argv=("/usr/bin/systemd-run", "--property=UMask=0077", "--", "/usr/bin/bwrap"),
+                workspace_dir=ws,
+                managed_settings_dir=ms,
+                etc_dir=et,
+                scratch_dir=sc,
+                config_lock_path=cfg_dir / "refresh.lock",
+                post_execve_dumpable_note="test",
+            )
+
+        class _FakeCtrl:
+            def __init__(self, refusal=None):
+                self._refusal = refusal
+                self.closed = False
+
+            def consume_egress_refusal(self):
+                return self._refusal
+
+            def close(self):
+                self.closed = True
+
+        class _HungProc:
+            def __init__(self):
+                r1, w1 = os.pipe()
+                r2, w2 = os.pipe()
+                r3, w3 = os.pipe()
+                os.write(w2, b"https://claude.ai/oauth/authorize?client_id=t\n")
+                os.close(w2)
+                os.close(w3)
+                os.close(r1)
+                self.stdin = os.fdopen(w1, "wb", buffering=0)
+                self.stdout = os.fdopen(r2, "rb", buffering=0)
+                self.stderr = os.fdopen(r3, "rb", buffering=0)
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(["claude"], timeout or 1.0)
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-lifecycle-") as td:
+            base = Path(td)
+            sb = base / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            inst = _make_fake_install(base)
+            state_dir = base / "state"
+            short_base = Path("/tmp") / f"oc-lc-{secrets.token_hex(4)}"
+            short_base.mkdir(mode=0o700)
+            m_fd, s_fd = pty.openpty()
+            stop_drain = threading.Event()
+            def _drain_pty():
+                while not stop_drain.is_set():
+                    try:
+                        rlist, _, _ = __import__("select").select([m_fd], [], [], 0.02)
+                        if rlist:
+                            os.read(m_fd, 4096)
+                    except OSError:
+                        break
+            drainer = threading.Thread(target=_drain_pty, daemon=True)
+            drainer.start()
+            try:
+                mgr = t2c_profiles.ClaudeProfileManager(
+                    home_dir=base,
+                    sandbox_root=sb,
+                    state_root=state_dir,
+                    allow_closed_live_route_for_testing=True,
+                )
+
+                def _run_cli_connect(label: str, *, mode: str) -> tuple[int, str, str]:
+                    leaked_procs: list[subprocess.Popen[bytes]] = []
+                    def _start_bridged(**kw):
+                        ns_root = kw["ns_root"]
+                        cfg_dir = kw["claude_config_dir"]
+                        sub_argv = tuple(kw["holder_argv"][1:])
+                        plan = _make_fake_plan(ns_root, cfg_dir)
+                        if mode == "launch_fail_refusal":
+                            raise t2c_launch.T2cRefusal("unit_failed", direction="host", message_type="namespace")
+                        if mode == "launch_fail_bridge":
+                            raise t2c_egress_bridge.EgressBridgeError("bridge_failed")
+                        if mode == "launch_fail_oserror":
+                            raise OSError("/secret/host/path/never-leak")
+                        if mode == "unconfirmed_reap_hang" and sub_argv == ("auth", "login"):
+                            return _HungProc(), plan, _FakeCtrl(), (lambda: None)
+                        if mode == "unconfirmed_reap_kill_err" and sub_argv == ("auth", "login"):
+                            p = subprocess.Popen(
+                                [
+                                    sys.executable, "-c",
+                                    "import sys; sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); sys.stdin.readline()",
+                                ],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            )
+                            leaked_procs.append(p)
+                            def _bad_kill():
+                                raise t2c_launch.T2cRefusal("unit_stop_unconfirmed", direction="host", message_type="namespace")
+                            return p, plan, _FakeCtrl(), _bad_kill
+                        if sub_argv == ("auth", "login"):
+                            if mode == "wrong_code":
+                                script = (
+                                    "import sys; sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); "
+                                    "sys.stdout.flush(); sys.stdin.readline(); sys.stderr.write('bad code\\n'); sys.exit(1)"
+                                )
+                            elif mode in ("ctrlc_before_url", "timeout", "egress_refusal"):
+                                script = "import time; time.sleep(30)"
+                            else:
+                                script = (
+                                    "import os, pathlib, sys\n"
+                                    "sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush()\n"
+                                    "code = sys.stdin.readline().strip()\n"
+                                    f"cfg = pathlib.Path({str(cfg_dir)!r})\n"
+                                    "(cfg / '.credentials.json').write_text('{\"tok\":1}\\n')\n"
+                                    "os.chmod(cfg / '.credentials.json', 0o600)\n"
+                                )
+                        else:
+                            script = (
+                                "import json, sys\n"
+                                "sys.stdout.write(json.dumps({'loggedIn': True, 'storedClaudeAiLogin': True, "
+                                "'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'apiKeySource': 'none'}))\n"
+                                "sys.stdout.flush()\n"
+                            )
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", script],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        )
+                        refusal = ("evil.example", "blocked") if mode == "egress_refusal" else None
+                        def _kill_proc():
+                            if proc.poll() is None:
+                                proc.kill()
+                                proc.wait(timeout=3.0)
+                        return proc, plan, _FakeCtrl(refusal=refusal), _kill_proc
+
+                    def _read_secret(*_a, **kw):
+                        if mode == "ctrlc_at_prompt":
+                            kw["on_abort"]()
+                            raise t2c_profiles.ClaudeProfileError("signin_cancelled", "Claude sign-in was cancelled.")
+                        if mode == "empty_input":
+                            kw["on_abort"]()
+                            raise t2c_profiles.ClaudeProfileError("signin_cancelled", "Claude sign-in was cancelled.")
+                        return bytearray(b"good-code#1")
+
+                    deps = t2c_connect.SigninRuntimeDeps(
+                        open_tty_fn=lambda: os.dup(s_fd),
+                        preflight_fn=lambda paths, sandbox_root: None,
+                        probe_version_fn=lambda b, p, **kw: ("2.1.355", p.tree_sha256),
+                        start_bridged_fn=_start_bridged,
+                        read_secret_fn=_read_secret,
+                        passwd_home_fn=lambda: str(base),
+                        runtime_tmp_root=short_base,
+                    )
+                    runner = t2c_connect.make_interactive_auth_runner(
+                        label=label, state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                    out, err = io.StringIO(), io.StringIO()
+                    orig_select = t2c_connect.selectors.DefaultSelector.select
+                    def _ctrlc_select(self_sel, timeout=None):
+                        if mode == "ctrlc_before_url":
+                            raise KeyboardInterrupt()
+                        return orig_select(self_sel, timeout=timeout)
+                    timeout_patch = patch.object(t2c_connect, "LOGIN_TIMEOUT_S", 0.05) if mode == "timeout" else patch.object(t2c_connect, "LOGIN_TIMEOUT_S", 30.0)
+                    try:
+                        with (
+                            patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+                            patch.object(t2c_connect.selectors.DefaultSelector, "select", _ctrlc_select),
+                            timeout_patch,
+                        ):
+                            rc = cli_entry.run(
+                                ["local", "connect", label, "--install-root", str(inst)],
+                                stdout=out, stderr=err,
+                                manager_factory=lambda: mgr,
+                                auth_runner=runner,
+                                allow_closed_live_route_for_testing=True,
+                            )
+                        return rc, out.getvalue(), err.getvalue()
+                    finally:
+                        for lp in leaked_procs:
+                            if lp.poll() is None:
+                                lp.kill()
+                                lp.wait(timeout=3.0)
+                            t2c_connect._close_proc_pipes(lp)
+
+                # Run EVERY recoverable abort/error case on BOTH first sign-in AND reconnect!
+                recoverable_modes = (
+                    ("ctrlc_at_prompt", 1),
+                    ("ctrlc_before_url", 130),
+                    ("empty_input", 1),
+                    ("timeout", 1),
+                    ("egress_refusal", 1),
+                    ("launch_fail_refusal", 1),
+                    ("launch_fail_bridge", 1),
+                    ("launch_fail_oserror", 1),
+                    ("wrong_code", 1),
+                )
+                for phase in ("first", "reconnect"):
+                    lbl = f"lc-{phase}"
+                    if phase == "reconnect":
+                        rc_init, _o, e_init = _run_cli_connect(lbl, mode="ok")
+                        self.assertEqual(rc_init, 0, msg=e_init)
+                    for mode, exp_rc in recoverable_modes:
+                        rc, _out, err_txt = _run_cli_connect(lbl, mode=mode)
+                        self.assertEqual(rc, exp_rc, msg=f"{phase}/{mode}: {err_txt}")
+                        if mode == "launch_fail_oserror":
+                            self.assertNotIn("/secret/host/path", err_txt)
+                        # Marker MUST be removed, short runtime root MUST be cleaned up!
+                        self.assertFalse(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl))
+                        self.assertEqual(list(short_base.iterdir()), [])
+                        if phase == "first":
+                            self.assertFalse((mgr.profiles_root / lbl).exists())
+                        else:
+                            recs = {r.label: r for r in mgr.load_records()}
+                            self.assertEqual(recs[lbl].state, "ready")
+                        # Immediate subsequent connect MUST succeed!
+                        rc_ok, _o2, e_ok = _run_cli_connect(lbl, mode="ok")
+                        self.assertEqual(rc_ok, 0, msg=f"retry after {phase}/{mode}: {e_ok}")
+                        if phase == "first":
+                            self.assertEqual(mgr.disconnect(lbl, stream=io.StringIO()), 0)
+
+                # Unconfirmed reap on FIRST sign-in: marker stays, NO profile dir created, connect names disconnect, disconnect clears marker, next connect succeeds!
+                lbl_u1 = "unreap-first"
+                rc_u1, _o, e_u1 = _run_cli_connect(lbl_u1, mode="unconfirmed_reap_hang")
+                self.assertEqual(rc_u1, 1)
+                self.assertTrue(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_u1))
+                self.assertFalse((mgr.profiles_root / lbl_u1).exists())
+                # Second connect refuses BEFORE mkdir (no empty broken dir!) and names exact working command!
+                rc_ref, _o, e_ref = _run_cli_connect(lbl_u1, mode="ok")
+                self.assertEqual(rc_ref, 1)
+                self.assertIn(f"oc-sandbox claude disconnect {lbl_u1}", e_ref)
+                self.assertFalse((mgr.profiles_root / lbl_u1).exists())
+                # Helper to answer _default_attended_prompt on a REAL PTY for cli_entry.run disconnect/recover-hold
+                def _run_cli_attended(argv: list[str], *, answer: bytes) -> tuple[int, str, str]:
+                    am_fd, as_fd = pty.openpty()
+                    real_tp_open = t2c_profiles.os.open
+                    def _open_pty(path, *a, **kw):
+                        if str(path) == "/dev/tty":
+                            return os.dup(as_fd)
+                        return real_tp_open(path, *a, **kw)
+                    def _answer_after_prompt():
+                        seen = bytearray()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and b"[y/N]" not in seen:
+                            rlist, _, _ = __import__("select").select([am_fd], [], [], 0.02)
+                            if rlist:
+                                seen.extend(os.read(am_fd, 4096))
+                        os.write(am_fd, answer)
+                    feeder = threading.Thread(target=_answer_after_prompt, daemon=True)
+                    feeder.start()
+                    out_a, err_a = io.StringIO(), io.StringIO()
+                    try:
+                        with (
+                            patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                            patch.object(t2c_profiles.os, "open", side_effect=_open_pty),
+                            patch.object(t2c_profiles.os, "tcgetpgrp", return_value=os.getpgrp()),
+                        ):
+                            rc_a = cli_entry.run(argv, stdout=out_a, stderr=err_a, manager_factory=lambda: mgr)
+                        return rc_a, out_a.getvalue(), err_a.getvalue()
+                    finally:
+                        feeder.join(timeout=2.0)
+                        os.close(am_fd)
+                        os.close(as_fd)
+
+                # Declined disconnect on REAL PTY keeps marker (rc 1)
+                rc_d0, _o_d0, _e_d0 = _run_cli_attended(["local", "disconnect", lbl_u1], answer=b"n\n")
+                self.assertEqual(rc_d0, 1)
+                self.assertTrue(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_u1))
+                # Live slot active blocks orphan-marker disconnect!
+                hstore = OrdinaryHoldStore(mgr.holds_root, "claude", require_scope_key=True, sandbox_root=sb)
+                live_lock = hstore.acquire_live_slot("a" * 64)
+                try:
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ls:
+                        mgr.disconnect(lbl_u1, confirm_fn=lambda _p: True, stream=io.StringIO())
+                    self.assertEqual(e_ls.exception.code, "live_slot_active")
+                finally:
+                    hstore.release_live_slot_clean(live_lock)
+                # Removal failure on orphan marker raises run_marker_remove_failed
+                with patch.object(t2c_profiles, "remove_profile_run_open_marker", return_value=False):
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_rf:
+                        mgr.disconnect(lbl_u1, confirm_fn=lambda _p: True, stream=io.StringIO())
+                    self.assertEqual(e_rf.exception.code, "run_marker_remove_failed")
+                # Approved disconnect via real cli_entry.run on REAL PTY clears marker, then next connect succeeds!
+                rc_d1, _o_d1, err_d1 = _run_cli_attended(["local", "disconnect", lbl_u1], answer=b"y\n")
+                self.assertEqual(rc_d1, 0, msg=err_d1)
+                self.assertFalse(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_u1))
+                rc_after1, _o, e_after1 = _run_cli_connect(lbl_u1, mode="ok")
+                self.assertEqual(rc_after1, 0, msg=e_after1)
+
+                # Orphan-marker disconnect also works when profiles_root does not exist at all!
+                state_nop = base / "state-noprofiles"
+                mgr_nop = t2c_profiles.ClaudeProfileManager(home_dir=base, sandbox_root=sb, state_root=state_nop)
+                t2c_profiles._ensure_private_dir(mgr_nop.locks_root, sandbox_root=sb, uid=os.getuid())
+                t2c_namespace.create_profile_run_open_marker(mgr_nop.locks_root, "orphan-only", launch_id="0" * 32)
+                self.assertFalse(mgr_nop.profiles_root.exists())
+                self.assertEqual(mgr_nop.disconnect("orphan-only", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+                self.assertFalse(t2c_namespace.check_profile_run_open_marker(mgr_nop.locks_root, "orphan-only"))
+
+                # Unconfirmed reap (kill_fn raises unit_stop_unconfirmed) on RECONNECT: prior profile intact, connect names recover-hold, recover-hold clears it, next connect succeeds!
+                lbl_u2 = "unreap-reconn"
+                rc_i2, _o, e_i2 = _run_cli_connect(lbl_u2, mode="ok")
+                self.assertEqual(rc_i2, 0, msg=e_i2)
+                rc_u2, _o, _e = _run_cli_connect(lbl_u2, mode="unconfirmed_reap_kill_err")
+                self.assertEqual(rc_u2, 1)
+                self.assertTrue(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_u2))
+                rc_ref2, _o, e_ref2 = _run_cli_connect(lbl_u2, mode="ok")
+                self.assertEqual(rc_ref2, 1)
+                self.assertIn(f"oc-sandbox claude recover-hold {lbl_u2}", e_ref2)
+                rc_rh, _o_rh, err_rh = _run_cli_attended(["local", "recover-hold", lbl_u2], answer=b"y\n")
+                self.assertEqual(rc_rh, 0, msg=err_rh)
+                self.assertFalse(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_u2))
+                rc_after2, _o, e_after2 = _run_cli_connect(lbl_u2, mode="ok")
+                self.assertEqual(rc_after2, 0, msg=e_after2)
+
+                # KeyboardInterrupt inside _open_confined_step (ambiguous spawn state) preserves .run-open
+                lbl_kbi = "kbi-prespawn"
+                with patch.object(t2c_connect, "_open_confined_step", side_effect=KeyboardInterrupt()):
+                    rc_kbi, _ok, _ek = _run_cli_connect(lbl_kbi, mode="ok")
+                self.assertEqual(rc_kbi, 130)
+                self.assertTrue(t2c_namespace.check_profile_run_open_marker(mgr.locks_root, lbl_kbi))
+                self.assertEqual(mgr.disconnect(lbl_kbi, confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+            finally:
+                stop_drain.set()
+                drainer.join(timeout=2.0)
+                os.close(m_fd)
+                os.close(s_fd)
+                t2c_connect._remove_private_dir_tree(short_base)
+
+    def test_signin_r2_interleaved_streams_post_run_scan_tail_invalid_grant_and_edge_branches(self) -> None:
+        """Regressions for interleaved stdout/stderr URL relay, F5 post-run scan rollback, tail/stdout invalid_grant, and complete branch coverage."""
+        import errno
+        import pty
+        import subprocess
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect, t2c_launch, t2c_namespace, t2c_preflight
+
+        def _make_plan(ns_root: Path, cfg_dir: Path) -> t2c_namespace.T2cNamespacePlan:
+            ws, ms, et, sc = ns_root / "empty", ns_root / "managed", ns_root / "etc", ns_root / "scratch"
+            for d in (ws, ms, et, sc, sc / "tmp", sc / "runtime", sc / "home"):
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return t2c_namespace.T2cNamespacePlan(
+                unit=t2c_namespace.reserve_t2c_unit(), description="test",
+                argv=("/usr/bin/systemd-run", "--property=UMask=0077", "--", "/usr/bin/bwrap"),
+                workspace_dir=ws, managed_settings_dir=ms, etc_dir=et, scratch_dir=sc,
+                config_lock_path=cfg_dir / "refresh.lock", post_execve_dumpable_note="test",
+            )
+
+        class _Ctrl:
+            def __init__(self, post_reap_refusal=None, proc_ref=None):
+                self._post_reap_refusal = post_reap_refusal
+                self._proc_ref = proc_ref
+
+            def consume_egress_refusal(self):
+                if self._post_reap_refusal is not None and (self._proc_ref is None or self._proc_ref.poll() is not None):
+                    val = self._post_reap_refusal
+                    self._post_reap_refusal = None
+                    return val
+                return None
+
+            def close(self):
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-edges-") as td:
+            base = Path(td)
+            sb = base / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            inst = _make_fake_install(base)
+            state_dir = base / "state"
+            short_base = Path("/tmp") / f"oc-ed-{secrets.token_hex(4)}"
+            short_base.mkdir(mode=0o700)
+            m_fd, s_fd = pty.openpty()
+            stop_drain2 = threading.Event()
+            def _drain_pty2():
+                while not stop_drain2.is_set():
+                    try:
+                        rlist, _, _ = __import__("select").select([m_fd], [], [], 0.02)
+                        if rlist:
+                            os.read(m_fd, 4096)
+                    except OSError:
+                        break
+            drainer2 = threading.Thread(target=_drain_pty2, daemon=True)
+            drainer2.start()
+            try:
+                mgr = t2c_profiles.ClaudeProfileManager(
+                    home_dir=base, sandbox_root=sb, state_root=state_dir, allow_closed_live_route_for_testing=True,
+                )
+
+                # Closed route & invalid label guards
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cl:
+                    t2c_connect.run_interactive_claude_signin(
+                        label="a", bin_dir=inst, cfg_dir=base, state_root=state_dir, sandbox_root=sb,
+                        allow_closed_live_route_for_testing=False,
+                    )
+                self.assertEqual(e_cl.exception.code, "claude_live_route_closed")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_il:
+                    t2c_connect.run_interactive_claude_signin(
+                        label="BAD!", bin_dir=inst, cfg_dir=base, state_root=state_dir, sandbox_root=sb,
+                        allow_closed_live_route_for_testing=True,
+                    )
+                self.assertEqual(e_il.exception.code, "invalid_label")
+
+                # 1. Interleaved split-chunk stdout URL + concurrent stderr warning + trailing blank line immediate flush
+                def _run_scenario(label: str, *, login_script: str, status_script: str, login_refusals=None, status_refusals=None, preflight_fn=None):
+                    def _start(**kw):
+                        ns_root, cfg_dir = kw["ns_root"], kw["claude_config_dir"]
+                        plan = _make_plan(ns_root, cfg_dir)
+                        is_login = tuple(kw["holder_argv"][1:]) == ("auth", "login")
+                        raw_code = login_script if is_login else status_script
+                        code = raw_code.replace("__CFG__", str(cfg_dir)).replace("__WS__", str(plan.workspace_dir)).replace("__SCR__", str(plan.scratch_dir))
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", code],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        )
+                        ctrl = _Ctrl(login_refusals if is_login else status_refusals, proc_ref=proc)
+                        def _kill():
+                            if proc.poll() is None:
+                                proc.kill()
+                                proc.wait(timeout=3.0)
+                        return proc, plan, ctrl, _kill
+
+                    deps = t2c_connect.SigninRuntimeDeps(
+                        open_tty_fn=lambda: os.dup(s_fd),
+                        preflight_fn=preflight_fn or (lambda paths, sandbox_root: None),
+                        probe_version_fn=lambda b, p, **kw: ("2.1.355", p.tree_sha256),
+                        start_bridged_fn=_start,
+                        read_secret_fn=lambda *a, **kw: bytearray(b"code-1"),
+                        passwd_home_fn=lambda: str(base),
+                        runtime_tmp_root=short_base,
+                    )
+                    runner = t2c_connect.make_interactive_auth_runner(
+                        label=label, state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                    with patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"):
+                        return mgr.connect(label, install_root=inst, auth_runner=runner, stream=io.StringIO())
+
+                ok_status = (
+                    "import json, sys; sys.stdout.write(json.dumps("
+                    "{'loggedIn': True, 'storedClaudeAiLogin': True, 'authMethod': 'claude.ai', "
+                    "'apiProvider': 'firstParty', 'apiKeySource': 'none'})); sys.stdout.flush()"
+                )
+                interleaved_login = (
+                    "import os, pathlib, sys, time\n"
+                    "sys.stdout.write('https://claude.ai/oauth/auth'); sys.stdout.flush()\n"
+                    "sys.stderr.write('stderr-warning-mid-url\\n'); sys.stderr.flush()\n"
+                    "time.sleep(0.02)\n"
+                    "sys.stdout.write('orize?client_id=1\\n&state=2\\n\\n'); sys.stdout.flush()\n"
+                    "sys.stdin.readline()\n"
+                    "p = pathlib.Path('__CFG__') / '.credentials.json'; p.write_text('{\"t\":1}\\n'); os.chmod(p, 0o600)\n"
+                )
+                rec_il = _run_scenario("interleave", login_script=interleaved_login, status_script=ok_status)
+                self.assertEqual(rec_il.state, "ready")
+
+                # 2. F5 post-run state scan anomaly on auth login (symlink & 0000 scratch dir!) AND on auth status -> rolls back before commit & cleans 0000 dir!
+                login_plant_symlink = (
+                    "import os, pathlib, sys\n"
+                    "sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); sys.stdin.readline()\n"
+                    "p = pathlib.Path('__CFG__') / '.credentials.json'; p.write_text('{\"t\":1}\\n'); os.chmod(p, 0o600)\n"
+                    "os.symlink('/etc/passwd', pathlib.Path('__SCR__') / 'tmp' / 'bad-link')\n"
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_s1:
+                    _run_scenario("anom-login", login_script=login_plant_symlink, status_script=ok_status)
+                self.assertEqual(e_s1.exception.code, "post_run_state_anomaly")
+                self.assertFalse((mgr.profiles_root / "anom-login").exists())
+
+                login_plant_0000 = (
+                    "import os, pathlib, sys\n"
+                    "sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); sys.stdin.readline()\n"
+                    "p = pathlib.Path('__CFG__') / '.credentials.json'; p.write_text('{\"t\":1}\\n'); os.chmod(p, 0o600)\n"
+                    "d0 = pathlib.Path('__SCR__') / 'tmp' / 'ro000'; d0.mkdir(mode=0o700); (d0 / 'f').write_text('y'); os.chmod(d0, 0o000)\n"
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_s0:
+                    _run_scenario("anom-0000", login_script=login_plant_0000, status_script=ok_status)
+                self.assertEqual(e_s0.exception.code, "post_run_state_anomaly")
+                self.assertFalse((mgr.profiles_root / "anom-0000").exists())
+                # 0000 dir was still removed cleanly by fd-relative chmod-before-unlink!
+                self.assertEqual(list(short_base.iterdir()), [])
+
+                ok_login = (
+                    "import os, pathlib, sys\n"
+                    "sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); sys.stdin.readline()\n"
+                    "p = pathlib.Path('__CFG__') / '.credentials.json'; p.write_text('{\"t\":1}\\n'); os.chmod(p, 0o600)\n"
+                )
+                status_plant_symlink = (
+                    "import os, pathlib, json, sys\n"
+                    "os.symlink('/etc/passwd', pathlib.Path('__SCR__') / 'tmp' / 'bad-status-link')\n"
+                    "sys.stdout.write(json.dumps({'loggedIn': True, 'storedClaudeAiLogin': True, "
+                    "'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'apiKeySource': 'none'})); sys.stdout.flush()\n"
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_s2:
+                    _run_scenario("anom-status", login_script=ok_login, status_script=status_plant_symlink)
+                self.assertEqual(e_s2.exception.code, "post_run_state_anomaly")
+                self.assertFalse((mgr.profiles_root / "anom-status").exists())
+
+                # 3. P2-3 invalid_grant beyond 16 KiB of stderr AND on stdout on non-zero exit (login & status)
+                login_tail_ig = (
+                    "import sys; sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); "
+                    "sys.stdin.readline(); sys.stderr.write(('n' * 20000) + ' invalid_grant\\n'); sys.exit(1)"
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ig1:
+                    _run_scenario("ig-tail", login_script=login_tail_ig, status_script=ok_status)
+                self.assertEqual(e_ig1.exception.code, "invalid_grant_reauth_required")
+
+                login_stdout_ig = (
+                    "import sys; sys.stdout.write('https://claude.ai/oauth/authorize?a=1\\n'); sys.stdout.flush(); "
+                    "sys.stdin.readline(); sys.stdout.write('error: invalid_grant\\n'); sys.exit(1)"
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ig2:
+                    _run_scenario("ig-out", login_script=login_stdout_ig, status_script=ok_status)
+                self.assertEqual(e_ig2.exception.code, "invalid_grant_reauth_required")
+
+                status_stdout_ig = "import sys; sys.stdout.write('invalid_grant'); sys.exit(1)"
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ig3:
+                    _run_scenario("ig-sout", login_script=ok_login, status_script=status_stdout_ig)
+                self.assertEqual(e_ig3.exception.code, "invalid_grant_reauth_required")
+
+                status_err_fail = "import sys; sys.stderr.write('boom'); sys.exit(2)"
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sf:
+                    _run_scenario("st-fail", login_script=ok_login, status_script=status_err_fail)
+                self.assertEqual(e_sf.exception.code, "auth_status_failed")
+
+                # 4. Missing auth URL, auth status >64 KiB cap, preflight failure, post-read egress refusals
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_mu:
+                    _run_scenario("no-url", login_script="import sys; sys.stdout.write('hello\\n')", status_script=ok_status)
+                self.assertEqual(e_mu.exception.code, "missing_auth_url")
+
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_big:
+                    _run_scenario("big-st", login_script=ok_login, status_script="import sys; sys.stdout.write('x' * 70000)")
+                self.assertEqual(e_big.exception.code, "invalid_auth_status")
+
+                def _bad_pre(_paths, *, sandbox_root):
+                    raise t2c_preflight.WorkstationClaudePreflightError("claude_systemd_bus_unavailable", "no bus", "start systemd")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_pf:
+                    _run_scenario("bad-pf", login_script=ok_login, status_script=ok_status, preflight_fn=_bad_pre)
+                self.assertEqual(e_pf.exception.code, "claude_systemd_bus_unavailable")
+
+                # Post-read egress refusals on login and status
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_pr1:
+                    _run_scenario("pr-log", login_script=ok_login, status_script=ok_status, login_refusals=("bad.host", "x"))
+                self.assertEqual(e_pr1.exception.code, "claude_egress_refused")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_pr2:
+                    _run_scenario("pr-st", login_script=ok_login, status_script=ok_status, status_refusals=("bad2.host", "x"))
+                self.assertEqual(e_pr2.exception.code, "claude_egress_refused")
+
+                # 5. Direct helper edge branches for 100% branch coverage on t2c_connect.py
+                # _flush_partial_login_tail with pending_url_lines + tail_text AND pending_url_lines alone AND tail_text alone
+                t_u = t2c_connect.AuthUrlTracker()
+                pend: list[str] = ["https://claude.ai/oauth/auth"]
+                lb = bytearray(b"orize?x=1")
+                t2c_connect._flush_partial_login_tail(line_buf=lb, pending_url_lines=pend, tracker=t_u, tty_fd=s_fd)
+                self.assertEqual(t_u.seen_url, "https://claude.ai/oauth/authorize?x=1")
+                pend2: list[str] = ["https://claude.ai/oauth/authorize?x=1"]
+                t2c_connect._flush_partial_login_tail(line_buf=bytearray(), pending_url_lines=pend2, tracker=t_u, tty_fd=s_fd)
+                t2c_connect._flush_partial_login_tail(line_buf=bytearray(b"tail"), pending_url_lines=[], tracker=t_u, tty_fd=s_fd)
+                t2c_connect._flush_partial_login_tail(line_buf=bytearray(), pending_url_lines=[], tracker=t_u, tty_fd=s_fd)
+                # _handle_complete_login_line when continuation keeps ending with URL (stays pending)
+                pend3: list[str] = ["https://claude.ai/oauth/auth"]
+                t2c_connect._handle_complete_login_line(b"orize?x=1", pending_url_lines=pend3, tracker=t_u, tty_fd=s_fd)
+                self.assertEqual(len(pend3), 2)
+
+                # _send_paste_code_to_child OSError zeroes code_buf
+                class _BrokenStdin:
+                    def write(self, _d):
+                        raise OSError("broken pipe")
+                    def flush(self):
+                        return None
+                    def close(self):
+                        return None
+                sec_b = bytearray(b"secret")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sp:
+                    t2c_connect._send_paste_code_to_child(SimpleNamespace(stdin=_BrokenStdin()), sec_b)  # type: ignore[arg-type]
+                self.assertEqual(e_sp.exception.code, "signin_failed")
+                self.assertEqual(bytes(sec_b), b"\x00" * 6)
+
+                # _handle_login_stream_read: InterruptedError, EIO, other OSError, sanitized-to-empty chunk, non-empty flush tail on EOF
+                st_line = t2c_connect._StreamLineState(t2c_connect.TerminalOutputSanitizer(), bytearray(), [], bytearray())
+                with patch.object(t2c_connect.os, "read", side_effect=InterruptedError()):
+                    self.assertTrue(t2c_connect._handle_login_stream_read(0, st_line))
+                with patch.object(t2c_connect.os, "read", return_value=b"\x00\x07"):
+                    self.assertTrue(t2c_connect._handle_login_stream_read(0, st_line))
+                with patch.object(t2c_connect.os, "read", side_effect=OSError(errno.EIO, "eio")):
+                    self.assertFalse(t2c_connect._handle_login_stream_read(0, st_line))
+                with patch.object(t2c_connect.os, "read", side_effect=OSError(errno.EBADF, "badf")):
+                    with self.assertRaises(OSError):
+                        t2c_connect._handle_login_stream_read(0, st_line)
+                # EOF with pending incomplete UTF-8 byte in sanitizer triggers flush tail append
+                st_line.sanitizer.feed(b"\xe2")
+                class _FakeSel:
+                    def unregister(self, _fd):
+                        return None
+                st_relay = t2c_connect._LoginRelayState(st_line, t2c_connect._StreamLineState(t2c_connect.TerminalOutputSanitizer(), bytearray(), [], bytearray()), t2c_connect.AuthUrlTracker())
+                with patch.object(t2c_connect.os, "read", return_value=b""):
+                    t2c_connect._process_login_events(_FakeSel(), [(SimpleNamespace(fd=1, data="out"), 1)], st_relay)  # type: ignore[arg-type]
+                self.assertTrue(st_line.tail_capture)
+
+                # _read_auth_status_fd: InterruptedError, EIO, other OSError; _read_bounded_auth_status_streams: InterruptedError select/read & no-stdin
+                with patch.object(t2c_connect.os, "read", side_effect=InterruptedError()):
+                    self.assertIsNone(t2c_connect._read_auth_status_fd(0))
+                with patch.object(t2c_connect.os, "read", side_effect=OSError(errno.EIO, "eio")):
+                    self.assertEqual(t2c_connect._read_auth_status_fd(0), b"")
+                with patch.object(t2c_connect.os, "read", side_effect=OSError(errno.EBADF, "badf")):
+                    with self.assertRaises(OSError):
+                        t2c_connect._read_auth_status_fd(0)
+                r_out, w_out = os.pipe()
+                r_err, w_err = os.pipe()
+                os.write(w_out, b'{"ok":1}')
+                os.close(w_out)
+                os.close(w_err)
+                fake_st_proc = SimpleNamespace(stdin=None, stdout=os.fdopen(r_out, "rb", buffering=0), stderr=os.fdopen(r_err, "rb", buffering=0))
+                sel_calls = [0]
+                real_sel = t2c_connect.selectors.DefaultSelector.select
+                def _intr_sel(self_s, timeout=None):
+                    sel_calls[0] += 1
+                    if sel_calls[0] == 1:
+                        raise InterruptedError()
+                    return real_sel(self_s, timeout=timeout)
+                rd_calls = [0]
+                real_rd_as = t2c_connect._read_auth_status_fd
+                def _none_rd(fd):
+                    rd_calls[0] += 1
+                    if rd_calls[0] == 1:
+                        return None
+                    return real_rd_as(fd)
+                try:
+                    with (
+                        patch.object(t2c_connect.selectors.DefaultSelector, "select", _intr_sel),
+                        patch.object(t2c_connect, "_read_auth_status_fd", side_effect=_none_rd),
+                    ):
+                        got_o, got_e = t2c_connect._read_bounded_auth_status_streams(
+                            proc=fake_st_proc, control_srv=_Ctrl(), kill_fn=lambda: None,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(got_o, b'{"ok":1}')
+                    self.assertEqual(got_e, b"")
+                finally:
+                    t2c_connect._close_proc_pipes(fake_st_proc)  # type: ignore[arg-type]
+
+                # Login relay loop InterruptedError select retry
+                r_lo, w_lo = os.pipe()
+                r_le, w_le = os.pipe()
+                os.close(w_lo)
+                os.close(w_le)
+                fake_l_proc = SimpleNamespace(stdin=None, stdout=os.fdopen(r_lo, "rb", buffering=0), stderr=os.fdopen(r_le, "rb", buffering=0), poll=lambda: 0)
+                lsel = [0]
+                def _intr_lsel(self_s, timeout=None):
+                    lsel[0] += 1
+                    if lsel[0] == 1:
+                        raise InterruptedError()
+                    return real_sel(self_s, timeout=timeout)
+                try:
+                    with patch.object(t2c_connect.selectors.DefaultSelector, "select", _intr_lsel):
+                        u_seen, _ob, _eb = t2c_connect._run_login_relay_loop(
+                            proc=fake_l_proc, control_srv=_Ctrl(), kill_fn=lambda: None, tty_fd=s_fd,  # type: ignore[arg-type]
+                            read_secret_fn=lambda *a, **kw: bytearray(b"x"),
+                        )
+                    self.assertIsNone(u_seen)
+                finally:
+                    t2c_connect._close_proc_pipes(fake_l_proc)  # type: ignore[arg-type]
+
+                # Marker write failure, marker remove failure, and connect_ns_root cleanup failure (both standalone & unwinding)
+                with patch.object(
+                    t2c_connect, "create_profile_run_open_marker",
+                    side_effect=t2c_launch.T2cRefusal("run_marker_write_failed", direction="host", message_type="namespace"),
+                ):
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_mw:
+                        _run_scenario("mk-fail", login_script=ok_login, status_script=ok_status)
+                    self.assertEqual(e_mw.exception.code, "run_marker_write_failed")
+                with patch.object(t2c_connect, "remove_profile_run_open_marker", return_value=False):
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_mr:
+                        _run_scenario("mr-fail", login_script=ok_login, status_script=ok_status)
+                    self.assertEqual(e_mr.exception.code, "run_marker_remove_failed")
+                    t2c_namespace.remove_profile_run_open_marker(mgr.locks_root, "mr-fail")
+                with patch.object(t2c_connect, "_remove_private_dir_tree", return_value=False):
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cf1:
+                        _run_scenario("cl-fail1", login_script=ok_login, status_script=ok_status)
+                    self.assertEqual(e_cf1.exception.code, "signin_cleanup_failed")
+                    err_cap = io.StringIO()
+                    with patch.object(t2c_connect.sys, "stderr", err_cap):
+                        with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cf2:
+                            _run_scenario("cl-fail2", login_script="import sys; sys.exit(1)", status_script=ok_status)
+                    self.assertEqual(e_cf2.exception.code, "signin_failed")
+                    self.assertIn("failed to remove temporary sign-in runtime directory", err_cap.getvalue())
+
+                # _ensure_step_process_reaped with has_unit=False and already-exited proc
+                p_done = SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, stdin=None, stdout=None, stderr=None)
+                self.assertEqual(t2c_connect._ensure_step_process_reaped(p_done, lambda: None, has_unit=False), 0)  # type: ignore[arg-type]
+                # _check_run_open_marker_for_profile damaged existing profile refusal branch (already in pkg2c; verify message)
+                dmg_lbl = "dmg-mk"
+                dmg_dir = mgr.profiles_root / dmg_lbl
+                dmg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (dmg_dir / "profile.json").write_text("not-json", encoding="utf-8")
+                t2c_namespace.create_profile_run_open_marker(mgr.locks_root, dmg_lbl, launch_id="1" * 32)
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_dm:
+                    mgr.connect(dmg_lbl, install_root=inst, auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.355", "claude"), stream=io.StringIO())
+                self.assertIn(f"oc-sandbox claude disconnect {dmg_lbl}", str(e_dm.exception))
+                self.assertEqual(mgr.disconnect(dmg_lbl, confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+                # Symlinked profile dir -> profile_not_found; tampered symlink marker -> untrusted_run_marker
+                sym_lbl = "sym-prof"
+                os.symlink(str(base), mgr.profiles_root / sym_lbl)
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sp2:
+                    mgr.disconnect(sym_lbl, confirm_fn=lambda _p: True, stream=io.StringIO())
+                self.assertEqual(e_sp2.exception.code, "profile_not_found")
+                (mgr.profiles_root / sym_lbl).unlink()
+                bad_mk_lbl = "bad-mk"
+                os.symlink("/etc/passwd", mgr.locks_root / f"{bad_mk_lbl}.run-open")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bm:
+                    mgr.disconnect(bad_mk_lbl, confirm_fn=lambda _p: True, stream=io.StringIO())
+                self.assertEqual(e_bm.exception.code, "untrusted_run_marker")
+                (mgr.locks_root / f"{bad_mk_lbl}.run-open").unlink()
+            finally:
+                stop_drain2.set()
+                drainer2.join(timeout=2.0)
+                os.close(m_fd)
+                os.close(s_fd)
+                t2c_connect._remove_private_dir_tree(short_base)
+
+    def test_signin_r3_devbox_sticky_tmp_ancestor_custody_and_strict_state_walk(self) -> None:
+        """P1 regression (devbox /tmp uid 65534): sticky /tmp allowed ONLY as ancestor of short runtime root."""
+        import stat
+        from oc_claude import t2c_connect
+
+        uid = os.getuid()
+        tmp_path = Path("/", "tmp")
+        var_tmp_path = Path("/", "var", "tmp")
+        sb = Path("/", "home", "user", "opencode-sandbox")
+        real_lstat = Path.lstat
+        real_fstat = os.fstat
+        real_os_open = os.open
+
+        def _mk_stat(st_mode: int, st_uid: int) -> os.stat_result:
+            return os.stat_result((st_mode, 1, 1, 1, st_uid, st_uid, 0, 0, 0, 0))
+
+        # 1. Owner 65534 with sticky bit on /tmp PASSES for _create_short_connect_ns_root (direct /tmp AND /tmp/<sub>)
+        with tempfile.TemporaryDirectory(prefix="oc-r3-base-", dir=str(tmp_path)) as sub_td:
+            sub_base = Path(sub_td)
+            opened_flags: list[tuple[object, int, int | None]] = []
+
+            def _lstat_tmp_nobody_sticky(self_p: Path) -> os.stat_result:
+                if self_p == tmp_path:
+                    return _mk_stat(stat.S_IFDIR | 0o1777, 65534)
+                return real_lstat(self_p)
+
+            def _fstat_tmp_nobody_sticky(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                tmp_real = real_lstat(tmp_path)
+                if (st.st_dev, st.st_ino) == (tmp_real.st_dev, tmp_real.st_ino):
+                    return _mk_stat(stat.S_IFDIR | 0o1777, 65534)
+                return st
+
+            def _track_open(path, flags, *args, **kwargs):
+                opened_flags.append((path, flags, kwargs.get("dir_fd")))
+                return real_os_open(path, flags, *args, **kwargs)
+
+            with (
+                patch.object(Path, "lstat", _lstat_tmp_nobody_sticky),
+                patch.object(t2c_connect.os, "fstat", side_effect=_fstat_tmp_nobody_sticky),
+                patch.object(t2c_connect.os, "open", side_effect=_track_open),
+            ):
+                ns_direct = t2c_connect._create_short_connect_ns_root(tmp_path, sandbox_root=sb, uid=uid)
+                try:
+                    self.assertEqual(ns_direct.parent, tmp_path)
+                    st_ns = real_lstat(ns_direct)
+                    self.assertTrue(stat.S_ISDIR(st_ns.st_mode))
+                    self.assertEqual(st_ns.st_uid, uid)
+                    self.assertEqual(stat.S_IMODE(st_ns.st_mode), 0o700)
+                    # Verify child was opened with O_NOFOLLOW through parent dir_fd
+                    child_opens = [
+                        (f, dfd) for (p, f, dfd) in opened_flags
+                        if p == ns_direct.name and dfd is not None
+                    ]
+                    self.assertEqual(len(child_opens), 1)
+                    self.assertTrue(bool(child_opens[0][0] & os.O_NOFOLLOW))
+                finally:
+                    self.assertTrue(t2c_connect._remove_private_dir_tree(ns_direct))
+
+                ns_nested = t2c_connect._create_short_connect_ns_root(sub_base, sandbox_root=sb, uid=uid)
+                try:
+                    self.assertEqual(ns_nested.parent, sub_base)
+                    self.assertEqual(stat.S_IMODE(real_lstat(ns_nested).st_mode), 0o700)
+                finally:
+                    self.assertTrue(t2c_connect._remove_private_dir_tree(ns_nested))
+
+            # 2. Strict state/profile walk STILL refuses /tmp owned by 65534+sticky (allow_sticky_tmp_ancestor=False)
+            with patch.object(Path, "lstat", _lstat_tmp_nobody_sticky):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_strict:
+                    t2c_profiles._verify_trusted_ancestor_walk(
+                        sub_base / "state", sandbox_root=sb, uid=uid,
+                    )
+                self.assertEqual(e_strict.exception.code, "untrusted_owner")
+
+                # 3. /tmp as the TARGET itself is NEVER allowed (even with allow_sticky_tmp_ancestor=True)
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_target_nobody:
+                    t2c_profiles._verify_trusted_ancestor_walk(
+                        tmp_path, sandbox_root=sb, uid=uid, allow_sticky_tmp_ancestor=True,
+                    )
+                self.assertEqual(e_target_nobody.exception.code, "untrusted_owner")
+
+        # 4. /tmp as target with owner 0 + sticky is also refused when allow_sticky_tmp_ancestor=True
+        def _lstat_override(overrides: dict[Path, os.stat_result]):
+            def _fn(self_p: Path) -> os.stat_result:
+                if self_p in overrides:
+                    return overrides[self_p]
+                return real_lstat(self_p)
+            return _fn
+
+        with patch.object(Path, "lstat", _lstat_override({tmp_path: _mk_stat(stat.S_IFDIR | 0o1777, 0)})):
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_target_root:
+                t2c_profiles._verify_trusted_ancestor_walk(
+                    tmp_path, sandbox_root=sb, uid=uid, allow_sticky_tmp_ancestor=True,
+                )
+            self.assertEqual(e_target_root.exception.code, "writable_ancestor")
+
+        # 5. Negative cases: missing sticky (65534 and 0), another uid (1234), another path (/var/tmp with 65534 or 0), symlink
+        other_uid = 1234 if uid != 1234 else 2345
+        negative_cases = [
+            ("nobody_no_sticky_777", tmp_path, {tmp_path: _mk_stat(stat.S_IFDIR | 0o0777, 65534)}, "untrusted_owner"),
+            ("nobody_no_sticky_755", tmp_path, {tmp_path: _mk_stat(stat.S_IFDIR | 0o0755, 65534)}, "untrusted_owner"),
+            ("root_no_sticky_777", tmp_path, {tmp_path: _mk_stat(stat.S_IFDIR | 0o0777, 0)}, "writable_ancestor"),
+            ("other_uid_sticky", tmp_path, {tmp_path: _mk_stat(stat.S_IFDIR | 0o1777, other_uid)}, "untrusted_owner"),
+            (
+                "other_path_nobody_sticky",
+                var_tmp_path,
+                {Path("/", "var"): _mk_stat(stat.S_IFDIR | 0o0755, 0), var_tmp_path: _mk_stat(stat.S_IFDIR | 0o1777, 65534)},
+                "untrusted_owner",
+            ),
+            (
+                "other_path_root_sticky",
+                var_tmp_path,
+                {Path("/", "var"): _mk_stat(stat.S_IFDIR | 0o0755, 0), var_tmp_path: _mk_stat(stat.S_IFDIR | 0o1777, 0)},
+                "writable_ancestor",
+            ),
+            ("symlink_tmp_root", tmp_path, {tmp_path: _mk_stat(stat.S_IFLNK | 0o0777, 0)}, "symlink_in_path"),
+            ("symlink_tmp_nobody", tmp_path, {tmp_path: _mk_stat(stat.S_IFLNK | 0o0777, 65534)}, "symlink_in_path"),
+        ]
+        for label_case, base_candidate, ov, expected_code in negative_cases:
+            with self.subTest(case=label_case):
+                with patch.object(Path, "lstat", _lstat_override(ov)):
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_neg:
+                        t2c_connect._create_short_connect_ns_root(base_candidate, sandbox_root=sb, uid=uid)
+                    self.assertEqual(e_neg.exception.code, expected_code)
+
+        # 6. TOCTOU defense: fstat(base_fd) disagrees with lstat after open
+        with (
+            patch.object(Path, "lstat", _lstat_override({tmp_path: _mk_stat(stat.S_IFDIR | 0o1777, 65534)})),
+            patch.object(t2c_connect.os, "fstat", return_value=_mk_stat(stat.S_IFDIR | 0o1777, other_uid)),
+        ):
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_toctou:
+                t2c_connect._create_short_connect_ns_root(tmp_path, sandbox_root=sb, uid=uid)
+            self.assertEqual(e_toctou.exception.code, "untrusted_owner")
+
+        # 7. Same-class devbox /run/host/home -> var/home uid-65534 symlink in t2c_preflight
+        from oc_claude import t2c_preflight
+
+        run_host = Path("/", "run", "host")
+        host_home_link = run_host / "home"
+        host_twin_leaf = host_home_link / "user" / "bridge.py"
+        other_link = run_host / "other"
+        other_twin_leaf = other_link / "bridge.py"
+        real_os_lstat = os.lstat
+
+        def _os_lstat_override(overrides: dict[Path, os.stat_result]):
+            def _fn(p):
+                pp = Path(p)
+                if pp in overrides:
+                    return overrides[pp]
+                if pp in (run_host, Path("/", "run"), Path("/")):
+                    return _mk_stat(stat.S_IFDIR | 0o0755, 0)
+                if pp in (host_home_link / "user", host_twin_leaf, other_twin_leaf):
+                    return _mk_stat(stat.S_IFREG | 0o0644, uid)
+                return real_os_lstat(p)
+            return _fn
+
+        # Exact /run/host/home -> var/home owned by uid 65534 passes ONLY with run_host_root=run_host
+        with (
+            patch.object(t2c_preflight.os, "lstat", side_effect=_os_lstat_override({host_home_link: _mk_stat(stat.S_IFLNK | 0o0777, 65534)})),
+            patch.object(t2c_preflight.os, "readlink", return_value="var/home"),
+        ):
+            self.assertFalse(t2c_preflight._has_user_symlink_component(host_twin_leaf, run_host_root=run_host))
+            self.assertTrue(t2c_preflight._has_user_symlink_component(host_twin_leaf))
+            # Leaf symlink at /run/host/home itself is STILL refused
+            self.assertTrue(t2c_preflight._has_user_symlink_component(host_home_link, run_host_root=run_host))
+        # /run/host/home pointing elsewhere or unreadable readlink is STILL refused
+        with (
+            patch.object(t2c_preflight.os, "lstat", side_effect=_os_lstat_override({host_home_link: _mk_stat(stat.S_IFLNK | 0o0777, 65534)})),
+            patch.object(t2c_preflight.os, "readlink", return_value="/etc"),
+        ):
+            self.assertTrue(t2c_preflight._has_user_symlink_component(host_twin_leaf, run_host_root=run_host))
+        with (
+            patch.object(t2c_preflight.os, "lstat", side_effect=_os_lstat_override({host_home_link: _mk_stat(stat.S_IFLNK | 0o0777, 65534)})),
+            patch.object(t2c_preflight.os, "readlink", side_effect=OSError("boom")),
+        ):
+            self.assertTrue(t2c_preflight._has_user_symlink_component(host_twin_leaf, run_host_root=run_host))
+        # Non-/run/host/home symlink under /run/host owned by 65534 is STILL refused
+        with patch.object(t2c_preflight.os, "lstat", side_effect=_os_lstat_override({other_link: _mk_stat(stat.S_IFLNK | 0o0777, 65534)})):
+            self.assertTrue(t2c_preflight._has_user_symlink_component(other_twin_leaf, run_host_root=run_host))
+        # User-owned or other-uid symlink at /run/host/home is STILL refused
+        for bad_uid in (uid, other_uid):
+            with (
+                patch.object(t2c_preflight.os, "lstat", side_effect=_os_lstat_override({host_home_link: _mk_stat(stat.S_IFLNK | 0o0777, bad_uid)})),
+                patch.object(t2c_preflight.os, "readlink", return_value="var/home"),
+            ):
+                self.assertTrue(t2c_preflight._has_user_symlink_component(host_twin_leaf, run_host_root=run_host))
 
 
 if __name__ == "__main__":

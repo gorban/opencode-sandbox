@@ -85,11 +85,20 @@ def _usage(stderr) -> int:
     return 2
 
 
-def _default_closed_auth_runner(_bin_dir: Path, _cfg_dir: Path):
-    from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE
-    from oc_claude.t2c_profiles import ClaudeProfileError
+def _build_default_connect_runner(
+    *,
+    label: str,
+    manager,
+    allow_closed_live_route_for_testing: bool,
+):
+    from oc_claude.t2c_connect import make_interactive_auth_runner
 
-    raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+    return make_interactive_auth_runner(
+        label=label,
+        state_root=manager.state_root,
+        sandbox_root=manager.sandbox_root,
+        allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+    )
 
 
 def _parse_attest_billing_args(rest: list[str]) -> tuple[str, int | None] | None:
@@ -109,6 +118,38 @@ def _parse_attest_billing_args(rest: list[str]) -> tuple[str, int | None] | None
     return None
 
 
+def _dispatch_connect(
+    rest: list[str],
+    *,
+    manager,
+    auth_runner,
+    stdout,
+    allow_closed_live_route_for_testing: bool,
+) -> int:
+    from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
+    from oc_claude.t2c_profiles import ClaudeProfileError
+
+    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
+        raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+    runner = (
+        _build_default_connect_runner(
+            label=rest[0],
+            manager=manager,
+            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+        )
+        if auth_runner is None
+        else auth_runner
+    )
+    manager.connect(
+        rest[0],
+        install_root=Path(rest[2]),
+        auth_runner=runner,
+        stream=stdout,
+        allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+    )
+    return 0
+
+
 def _dispatch(
     subcommand: str,
     rest: list[str],
@@ -122,13 +163,13 @@ def _dispatch(
     if subcommand == "status" and not rest:
         return manager.status(stream=stdout)
     if subcommand == "connect" and len(rest) == 3 and rest[1] == "--install-root":
-        from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
-        from oc_claude.t2c_profiles import ClaudeProfileError
-
-        if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
-            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
-        manager.connect(rest[0], install_root=Path(rest[2]), auth_runner=auth_runner, stream=stdout)
-        return 0
+        return _dispatch_connect(
+            rest,
+            manager=manager,
+            auth_runner=auth_runner,
+            stdout=stdout,
+            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+        )
     if subcommand == "attest-billing":
         parsed = _parse_attest_billing_args(rest)
         if parsed is None:
@@ -172,13 +213,15 @@ def run(
         return _usage(stderr)
 
     manager = t2c_profiles.ClaudeProfileManager() if manager_factory is None else manager_factory()
-    runner = _default_closed_auth_runner if auth_runner is None else auth_runner
     try:
         return _dispatch(
             argv[1], list(argv[2:]),
-            manager=manager, auth_runner=runner, stdout=stdout, stderr=stderr,
+            manager=manager, auth_runner=auth_runner, stdout=stdout, stderr=stderr,
             allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )
+    except KeyboardInterrupt:
+        print("oc-sandbox claude: cancelled.", file=stderr)
+        return 130
     except t2c_profiles.CLI_HANDLED_ERRORS as exc:
         msg = str(exc).strip() or "Claude workstation command failed."
         print(f"oc-sandbox claude: {msg}", file=stderr)

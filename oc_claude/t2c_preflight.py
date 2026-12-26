@@ -247,7 +247,31 @@ def _inspect_rel_candidate(
     return _classify_candidate_bytes(raw, fstatus, label=label, predicate=predicate, allow_jsonc=allow_jsonc)
 
 
-def _has_user_symlink_component(path: Path) -> bool:
+_NOBODY_UID = 65534
+
+
+def _is_host_ostree_home_link(
+    cur: Path,
+    *,
+    leaf: Path,
+    st: os.stat_result,
+    run_host_root: Path | None,
+) -> bool:
+    if run_host_root is None or cur == leaf or st.st_uid not in (0, _NOBODY_UID):
+        return False
+    if cur != run_host_root / "home":
+        return False
+    try:
+        return os.readlink(cur) in ("var/home", "/var/home")
+    except OSError:
+        return False
+
+
+def _has_user_symlink_component(
+    path: Path,
+    *,
+    run_host_root: Path | None = None,
+) -> bool:
     cur = path
     while True:
         try:
@@ -257,7 +281,11 @@ def _has_user_symlink_component(path: Path) -> bool:
         except OSError:
             return True
         else:
-            if stat.S_ISLNK(st.st_mode) and st.st_uid != 0:
+            if (
+                stat.S_ISLNK(st.st_mode)
+                and st.st_uid != 0
+                and not _is_host_ostree_home_link(cur, leaf=path, st=st, run_host_root=run_host_root)
+            ):
                 return True
         if cur == cur.parent:
             return False
@@ -780,7 +808,7 @@ def _verify_host_shared_path(
             "keep Claude scripts, binaries, and state on a host-shared directory visible under /run/host",
         )
     host_twin = run_host_root / resolved.relative_to("/")
-    if _has_user_symlink_component(host_twin):
+    if _has_user_symlink_component(host_twin, run_host_root=run_host_root):
         raise WorkstationClaudePreflightError(
             "claude_path_not_host_shared",
             f"Host twin for '{_sanitize_ascii(str(resolved))}' contains an untrusted symlink",

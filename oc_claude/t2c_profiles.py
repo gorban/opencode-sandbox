@@ -206,7 +206,42 @@ def _is_under(candidate: Path, root: Path) -> bool:
     return nc == nr or nr in nc.parents
 
 
-def _check_ancestor_component(cur: Path, *, uid: int) -> bool:
+_STICKY_TMP = Path("/", "tmp")
+_NOBODY_UID = 65534
+
+
+def _check_dir_stat_trusted(
+    info: os.stat_result,
+    cur: Path,
+    *,
+    uid: int,
+    is_target: bool = False,
+    allow_sticky_tmp_ancestor: bool = False,
+) -> None:
+    if (
+        allow_sticky_tmp_ancestor
+        and not is_target
+        and cur == _STICKY_TMP
+        and info.st_uid in (0, _NOBODY_UID)
+        and bool(info.st_mode & stat.S_ISVTX)
+    ):
+        return
+    if info.st_uid not in (0, uid):
+        raise ClaudeProfileError("untrusted_owner", f"Refusing directory '{cur}' owned by uid {info.st_uid}.")
+    writable_forbidden = bool(info.st_mode & 0o022) and (
+        allow_sticky_tmp_ancestor or not (info.st_mode & stat.S_ISVTX)
+    )
+    if writable_forbidden:
+        raise ClaudeProfileError("writable_ancestor", f"Refusing group/world-writable directory '{cur}'.")
+
+
+def _check_ancestor_component(
+    cur: Path,
+    *,
+    uid: int,
+    is_target: bool = False,
+    allow_sticky_tmp_ancestor: bool = False,
+) -> bool:
     """Validate one path component; return False when the component does not yet exist."""
     try:
         info = cur.lstat()
@@ -219,14 +254,23 @@ def _check_ancestor_component(cur: Path, *, uid: int) -> bool:
             return True
         raise ClaudeProfileError("symlink_in_path", f"Refusing symlink component '{cur}'.")
     if stat.S_ISDIR(info.st_mode):
-        if info.st_uid not in (0, uid):
-            raise ClaudeProfileError("untrusted_owner", f"Refusing directory '{cur}' owned by uid {info.st_uid}.")
-        if (info.st_mode & 0o022) and not (info.st_mode & stat.S_ISVTX):
-            raise ClaudeProfileError("writable_ancestor", f"Refusing group/world-writable directory '{cur}'.")
+        _check_dir_stat_trusted(
+            info,
+            cur,
+            uid=uid,
+            is_target=is_target,
+            allow_sticky_tmp_ancestor=allow_sticky_tmp_ancestor,
+        )
     return True
 
 
-def _verify_trusted_ancestor_walk(target: Path, *, sandbox_root: Path, uid: int) -> Path:
+def _verify_trusted_ancestor_walk(
+    target: Path,
+    *,
+    sandbox_root: Path,
+    uid: int,
+    allow_sticky_tmp_ancestor: bool = False,
+) -> Path:
     """Hop-by-hop ancestor walk rejecting traversal, symlinks, non-owner/writable components, and sandbox escapes."""
     if not isinstance(target, Path) or not target.is_absolute():
         raise ClaudeProfileError("untrusted_path", "Claude path must be absolute.")
@@ -237,9 +281,16 @@ def _verify_trusted_ancestor_walk(target: Path, *, sandbox_root: Path, uid: int)
     if _is_under(target, resolved_sbox):
         raise ClaudeProfileError("path_inside_sandbox", "Refusing Claude state path inside the agent-writable sandbox.")
     cur = Path("/")
-    for part in target.parts[1:]:
+    parts = target.parts[1:]
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
         cur = cur / part
-        if not _check_ancestor_component(cur, uid=uid):
+        if not _check_ancestor_component(
+            cur,
+            uid=uid,
+            is_target=(idx == last_idx),
+            allow_sticky_tmp_ancestor=allow_sticky_tmp_ancestor,
+        ):
             break
     return target
 
@@ -1167,6 +1218,14 @@ class ClaudeProfileManager:
         self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
 
     @property
+    def state_root(self) -> Path:
+        return self._state_root
+
+    @property
+    def sandbox_root(self) -> Path:
+        return self._sandbox_root
+
+    @property
     def profiles_root(self) -> Path:
         return self._state_root / "profiles"
 
@@ -1229,6 +1288,11 @@ class ClaudeProfileManager:
             )
         if action == "disconnect":
             return True
+        if rec is None:
+            raise ClaudeProfileError(
+                "previous_run_not_finished",
+                f"Previous run for '{label}' did not finish cleanly; run `oc-sandbox claude disconnect {label}` before reconnecting.",
+            )
         raise ClaudeProfileError(
             "previous_run_not_finished",
             f"Profile '{label}' is damaged with an unfinished-run marker; run `oc-sandbox claude disconnect {label}` before reconnecting.",
@@ -1276,7 +1340,7 @@ class ClaudeProfileManager:
                 bound_canonical = existing.account_hold_key
             elif existing.state != _STATE_READY and prev_hist is not None and prev_hist["identity_mode"] == IDENTITY_MODE_CANONICAL:
                 bound_canonical = prev_hist["account_hold_key"]
-        if bound_canonical is not None and identity_mode == IDENTITY_MODE_CANONICAL and bound_canonical != account_key:
+        if bound_canonical is not None and (identity_mode != IDENTITY_MODE_CANONICAL or bound_canonical != account_key):
             raise ClaudeProfileError(
                 "different_account_reconnect_refused",
                 f"Label '{label}' is already bound to a different Claude account; run `oc-sandbox claude disconnect {label}` first.",
@@ -1391,10 +1455,9 @@ class ClaudeProfileManager:
             raise ClaudeProfileError("no_approved_models", "No approved Claude models available.")
         return models
 
-    def _prepare_label_dir_for_connect(self, profiles_dir: Path, label: str, *, uid: int) -> tuple[Path, LoadedProfileRecord | None]:
+    def _inspect_label_dir_for_connect(self, profiles_dir: Path, label: str, *, uid: int) -> tuple[Path, LoadedProfileRecord | None]:
         label_dir = profiles_dir / label
-        if not label_dir.exists():
-            label_dir.mkdir(mode=0o700)
+        if not label_dir.exists() and not label_dir.is_symlink():
             return label_dir, None
         existing = _parse_profile_record(label, label_dir, uid=uid)
         self._assert_disconnect_allowed(label, label_dir, existing, action="connect")
@@ -1536,6 +1599,24 @@ class ClaudeProfileManager:
             return None
         return parsed if isinstance(parsed, dict) else None
 
+    def _prepare_staged_label_dir(
+        self,
+        label_dir: Path,
+        existing: LoadedProfileRecord | None,
+        *,
+        uid: int,
+    ) -> dict[str, object] | None:
+        if existing is None:
+            label_dir.mkdir(mode=0o700)
+            return None
+        prior_billing = self._snapshot_existing_billing(label_dir, uid=uid)
+        self._sweep_orphan_entries(
+            label_dir,
+            keep_cfg=existing.config_dir.name if existing.state == _STATE_READY else None,
+            keep_bin=existing.install_root.name if existing.state == _STATE_READY else None,
+        )
+        return prior_billing
+
     def connect(
         self,
         label: str,
@@ -1565,17 +1646,11 @@ class ClaudeProfileManager:
         with _registration_lock(profiles_dir, uid=uid), self._hold_profile_lock(label, action="connect", uid=uid):
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
-            label_dir, existing = self._prepare_label_dir_for_connect(profiles_dir, label, uid=uid)
+            label_dir, existing = self._inspect_label_dir_for_connect(profiles_dir, label, uid=uid)
             self._check_run_open_marker_for_profile(
                 label, existing, action="connect", hold_store=hold_store, uid=uid,
             )
-            prior_billing = self._snapshot_existing_billing(label_dir, uid=uid) if existing is not None else None
-            if existing is not None:
-                self._sweep_orphan_entries(
-                    label_dir,
-                    keep_cfg=existing.config_dir.name if existing.state == _STATE_READY else None,
-                    keep_bin=existing.install_root.name if existing.state == _STATE_READY else None,
-                )
+            prior_billing = self._prepare_staged_label_dir(label_dir, existing, uid=uid)
             cfg_name = f"cfg-{secrets.token_hex(8)}"
             bin_name = f"bin-{secrets.token_hex(8)}"
             (label_dir / cfg_name).mkdir(mode=0o700)
@@ -1822,6 +1897,33 @@ class ClaudeProfileManager:
         finally:
             os.close(ldfd)
 
+    def _disconnect_orphan_run_marker(
+        self,
+        label: str,
+        *,
+        uid: int,
+        confirm_fn: Callable[[str], bool],
+        out,
+    ) -> int:
+        if not self._check_trusted_marker_present(label, uid=uid):
+            raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+        if _has_any_live_claude_slot(self.holds_root):
+            raise ClaudeProfileError(
+                "live_slot_active",
+                f"Profile '{label}' is not registered; refusing disconnect while any Claude live slot is active.",
+            )
+        prompt = (
+            f"Claude profile '{label}' is not registered, but an unfinished-run marker exists.\n"
+            f"Remove the unfinished-run marker for '{label}'? [y/N] "
+        )
+        if not confirm_fn(prompt):
+            out.write("Disconnect cancelled.\n")
+            return 1
+        if not remove_profile_run_open_marker(self.locks_root, label, uid=uid):
+            raise ClaudeProfileError("run_marker_remove_failed", f"Could not remove unfinished-run marker for '{label}'.")
+        out.write(f"Cleared unfinished-run marker for '{label}'.\n")
+        return 0
+
     def disconnect(
         self,
         label: str,
@@ -1836,12 +1938,16 @@ class ClaudeProfileManager:
         out = sys.stdout if stream is None else stream
         _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         if not self.profiles_root.is_dir():
-            raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+            if not self._check_trusted_marker_present(label, uid=uid):
+                raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+            _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
         hold_store = self._make_hold_store()
         with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="disconnect", uid=uid):
             label_dir = self.profiles_root / label
-            if not label_dir.exists() or label_dir.is_symlink():
+            if label_dir.is_symlink():
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+            if not label_dir.exists():
+                return self._disconnect_orphan_run_marker(label, uid=uid, confirm_fn=confirm_fn, out=out)
             rec = _parse_profile_record(label, label_dir, uid=uid)
             self._assert_disconnect_allowed(label, label_dir, rec)
             damaged_with_marker = self._check_run_open_marker_for_profile(
