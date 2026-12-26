@@ -263,14 +263,13 @@ class AdmissionTests(unittest.TestCase):
         runtime_dir = f"/run/user/{os.getuid()}"
         host_overrides = [f"CONTAINERS_CONF_OVERRIDE={self.state / 'worker-attach.conf'}"] if prepared else []
         event_options = ["--events-backend=file"] if prepared else []
-        detach_options = ["--detach-keys="] if expected_source in ("--mini", "providers.toml") else []
         popen.assert_called_once_with(
             [
                 "/usr/bin/host-spawn", "--env=", "/usr/bin/env", "-i",
                 "PATH=/usr/bin:/bin", f"HOME={home}", "TERM=xterm", f"XDG_RUNTIME_DIR={runtime_dir}",
                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus", *host_overrides,
                 "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null", *event_options,
-                "start", "-ai", *detach_options, *selector,
+                "start", "-ai", "--detach-keys=", *selector,
             ],
             env={
                 "PATH": "/usr/bin:/bin", "HOME": str(home), "TERM": "xterm",
@@ -278,7 +277,7 @@ class AdmissionTests(unittest.TestCase):
             },
         )
 
-    def test_attach_argv_enables_palette_for_resolved_mini_only(self):
+    def test_attach_argv_disables_detach_keys_for_full_and_mini(self):
         for cli, configured_mini, source in (
             ("mini", False, "--mini"),
             ("default", True, "providers.toml"),
@@ -761,9 +760,8 @@ class AdmissionTests(unittest.TestCase):
             self.assertNotIn(grants[0][0].reference.value, cfg.read_text())
             return "e" * 64
 
-        def attach(_agent, coordinator, stopped, _root, cleanup, cutover, *, ui_mode):
+        def attach(_agent, coordinator, stopped, _root, cleanup, cutover):
             self.assertIsNone(cutover)
-            self.assertEqual(ui_mode, plan.ui_mode)
             broker._release_session_creation_guard(coordinator, stopped, cleanup)
             return 0
 
@@ -966,7 +964,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(broker, "podman", side_effect=runtime.JobRuntimeError("Podman stop failed")) as stop,
                 self.assertRaises(runtime.JobRuntimeError),
             ):
-                broker._launch_agent_tty("e" * 64, stop_event, ui_mode="full")
+                broker._launch_agent_tty("e" * 64, stop_event)
             stop.assert_called_once_with("stop", "-t", "2", "e" * 64, check=False, timeout=6)
             self.assertIsNotNone(process.returncode, "Owned transport survived failed Podman stop")
         finally:
@@ -994,7 +992,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker, "podman", return_value=rejected_stop),
             self.assertRaisesRegex(broker._AgentTransportUnverified, "Could not reap"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None)
         child.terminate.assert_called_once()
         child.kill.assert_called_once()
         self.assertEqual(child.wait.call_count, 2)
@@ -1215,7 +1213,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker.subprocess, "Popen", return_value=child),
             self.assertRaisesRegex(broker._AgentAttachUnverified, "attached worker selection"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None)
         self.assertIsNone(coordinator._cleanup_error)
         evidence.verify.assert_called_once()
 

@@ -1569,7 +1569,7 @@ class AgentAttachTests(unittest.TestCase):
         with patch.object(sb.subprocess, 'Popen', return_value=child), \
                 patch.object(sb, 'account_home', return_value=Path('/home/u')), \
                 patch.object(sb, 'podman', return_value=_done()):
-            return sb._launch_agent_tty('a' * 64, stop, ui_mode='full', **kwargs)
+            return sb._launch_agent_tty('a' * 64, stop, **kwargs)
 
     def test_a_stopped_or_interrupted_attach_is_cancelled(self):
         stop = threading.Event()
@@ -2074,18 +2074,18 @@ class SessionTeardownTests(unittest.TestCase):
             sb._release_session_creation_guard(self.coordinator, self.stop, state)
         self.assertFalse(self.coordinator.guarded_creation)
         with self.assertRaisesRegex(ConnectionError, 'connection_retired'):
-            sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {}, None, ui_mode='full')
+            sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {}, None)
         self.stop.clear()
         runner = unittest.mock.Mock(return_value=0)
         cutover = types.SimpleNamespace(arm_turn_route='arm')
         with patch.object(self.coordinator, 'any_active', return_value=True):
             state = {'proof_options': types.SimpleNamespace(agent_runner=runner)}
             self.assertEqual(sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, state,
-                                                       cutover, ui_mode='full'), 0)
+                                                       cutover), 0)
             runner.assert_called_once_with('a' * 64, self.stop, 'arm')
             with self.assertRaisesRegex(RuntimeError, 'no verified launch receipt'):
                 sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {'prepared_pod': 'p'},
-                                          None, ui_mode='full')
+                                          None)
 
 
 def _approval(**changes):
