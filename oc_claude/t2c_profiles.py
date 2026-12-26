@@ -29,6 +29,7 @@ from oc_providers.ordinary_holds import (
     OrdinaryHoldStore,
     derive_keyed_account_key,
 )
+from oc_providers.signin_ui import _ascii_local_tz
 
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
@@ -67,6 +68,17 @@ _BILLING_ATTESTATION_FILE = "billing-attestation.json"
 _SIGNED_OUT_FILE = "signed-out.json"
 _HISTORY_FILE = "account-history.json"
 _REG_LOCK = ".registration.lock"
+_REG_LOCK_WAIT_S = 30
+_REG_LOCK_POLL_S = 0.1
+_REG_LOCK_COMMANDS = {
+    f"{command}\n".encode("ascii"): f"`oc-sandbox claude {command}`"
+    for command in ("connect", "disconnect", "recover-hold", "attest-billing")
+}
+_REG_LOCK_METADATA_CAP = max(map(len, _REG_LOCK_COMMANDS))
+_REG_LOCK_REMEDIATION = (
+    "Check .registration.lock in the Claude profiles folder and make sure it is your own regular file, "
+    "with mode 0600 and no second link."
+)
 _MAX_PROFILE_BYTES = 32 * 1024
 _MAX_BILLING_ATTESTATION_BYTES = 4 * 1024
 _MAX_SIGNED_OUT_BYTES = 4 * 1024
@@ -784,18 +796,66 @@ def write_billing_attestation(
     return label_dir / _BILLING_ATTESTATION_FILE
 
 
+def _wait_for_registration_lock(fd: int, out) -> None:
+    deadline = None
+    while deadline is None or time.clock_gettime(time.CLOCK_BOOTTIME) < deadline:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if deadline is None:
+                deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + _REG_LOCK_WAIT_S
+                wait_end = datetime.fromtimestamp(time.time() + _REG_LOCK_WAIT_S).astimezone()
+                holder = "Another Claude command"
+                with suppress(OSError):
+                    raw = os.pread(fd, _REG_LOCK_METADATA_CAP + 1, 0)
+                    holder = _REG_LOCK_COMMANDS.get(raw, holder)
+                print(
+                    f"{holder} is still running for a Claude account. "
+                    f"Waiting for it until {wait_end:%H:%M:%S} {_ascii_local_tz(wait_end)} at most.",
+                    file=out, flush=True,
+                )
+        remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+        time.sleep(max(0.0, min(_REG_LOCK_POLL_S, remaining)))
+    raise ClaudeProfileError(
+        "registration_lock_busy", "Another Claude command is still running. Try again when it has finished.",
+    )
+
+
+def _annotate_registration_lock(fd: int, metadata: bytes) -> None:
+    try:
+        os.ftruncate(fd, 0)
+        if os.pwrite(fd, metadata, 0) == len(metadata):
+            return
+    except OSError:
+        pass
+    with suppress(OSError):
+        os.ftruncate(fd, 0)
+
+
 @contextmanager
-def _registration_lock(profiles_root: Path, *, uid: int):
+def _registration_lock(profiles_root: Path, *, uid: int, command: str, out):
+    metadata = f"{command}\n".encode("ascii")
+    if metadata not in _REG_LOCK_COMMANDS:
+        raise ValueError("Unknown Claude registration command.")
     lock_path = profiles_root / _REG_LOCK
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise ClaudeProfileError("untrusted_lock", _REG_LOCK_REMEDIATION) from None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
-            raise ClaudeProfileError("untrusted_lock", "Registration lock is untrusted.")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ClaudeProfileError("untrusted_lock", _REG_LOCK_REMEDIATION)
+        _wait_for_registration_lock(fd, out)
+        try:
+            _annotate_registration_lock(fd, metadata)
+            yield
+        finally:
+            with suppress(OSError):
+                os.ftruncate(fd, 0)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        # Closing the descriptor releases the flock after clearing the advisory metadata.
         os.close(fd)
 
 
@@ -1743,7 +1803,10 @@ class ClaudeProfileManager:
         shared_key = derive_keyed_account_key("claude", scope_key, SHARED_UNVERIFIED_ACCOUNT_SEED)
 
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid), self._hold_profile_lock(label, action="connect", uid=uid):
+        with (
+            _registration_lock(profiles_dir, uid=uid, command="connect", out=out),
+            self._hold_profile_lock(label, action="connect", uid=uid),
+        ):
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
             label_dir, existing = self._inspect_label_dir_for_connect(profiles_dir, label, uid=uid)
@@ -1818,7 +1881,7 @@ class ClaudeProfileManager:
         _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid):
+        with _registration_lock(profiles_dir, uid=uid, command="attest-billing", out=out):
             label_dir = profiles_dir / label
             dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
             os.close(dfd)
@@ -1980,7 +2043,10 @@ class ClaudeProfileManager:
         _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         if not self.profiles_root.is_dir():
             raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
-        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="recover-hold", uid=uid):
+        with (
+            _registration_lock(self.profiles_root, uid=uid, command="recover-hold", out=out),
+            self._hold_profile_lock(label, action="recover-hold", uid=uid),
+        ):
             rc, co_affected = self._recover_hold_locked(label, uid=uid, confirm_fn=confirm_fn, out=out)
         if co_affected:
             out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
@@ -2062,7 +2128,10 @@ class ClaudeProfileManager:
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
             _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
         hold_store = self._make_hold_store()
-        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="disconnect", uid=uid):
+        with (
+            _registration_lock(self.profiles_root, uid=uid, command="disconnect", out=out),
+            self._hold_profile_lock(label, action="disconnect", uid=uid),
+        ):
             label_dir = self.profiles_root / label
             if label_dir.is_symlink():
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")

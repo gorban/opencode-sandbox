@@ -697,8 +697,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             p_tmp = base / "plock"
             p_tmp.mkdir(mode=0o700)
             with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=uid + 1)):
-                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
-                    with t2c_profiles._registration_lock(p_tmp, uid=uid):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, r"Check \.registration\.lock"):
+                    with t2c_profiles._registration_lock(p_tmp, uid=uid, command="connect", out=io.StringIO()):
                         pass
 
             # _copy_reg_file_bounded size cap (fstat + streaming) & copy_install_root_immutable non-dir
@@ -3018,7 +3018,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             secret_buf = t2c_connect.read_secret_code_from_tty(
                 s_fd,
                 b"Code-1: ",
-                deadline=time.monotonic() + 5.0,
+                deadline=t2c_connect._signin_clock() + 5.0,
                 consume_egress_refusal=lambda: None,
                 is_child_done=lambda: False,
                 on_abort=lambda: None,
@@ -3035,7 +3035,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             t2, m2 = _feed_tty(b"   \n", expect=b"Code-2: ")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_empty:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-2: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-2: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: False,
                     on_abort=lambda: aborted_flag.__setitem__(0, True),
                 )
@@ -3048,7 +3048,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             t3, m3 = _feed_tty(b"abc\x01\n", expect=b"Code-3: ")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ctl:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-3: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-3: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
                 )
             t3.join(timeout=2.0)
@@ -3057,7 +3057,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             t4, m4 = _feed_tty(b"abcdef\n", expect=b"Code-4: ")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_len:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-4: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-4: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
                     max_bytes=4,
                 )
@@ -3068,20 +3068,20 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             # Egress refusal, timeout, child exit, signal abort, and InterruptedError during select/read
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_eg:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-eg: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-eg: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: ("evil.example", "refused"),
                     is_child_done=lambda: False, on_abort=lambda: None,
                 )
             self.assertEqual(e_eg.exception.code, "claude_egress_refused")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_to:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-to: ", deadline=time.monotonic() - 1.0,
+                    s_fd, b"Code-to: ", deadline=t2c_connect._signin_clock() - 1.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
                 )
             self.assertEqual(e_to.exception.code, "signin_timeout")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_done:
                 t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-done: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-done: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: True, on_abort=lambda: None,
                 )
             self.assertEqual(e_done.exception.code, "signin_failed")
@@ -3094,7 +3094,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             with patch.object(t2c_connect.selectors.DefaultSelector, "select", side_effect=_send_sigint_on_first_select):
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sig:
                     t2c_connect.read_secret_code_from_tty(
-                        s_fd, b"Code-sig: ", deadline=time.monotonic() + 5.0,
+                        s_fd, b"Code-sig: ", deadline=t2c_connect._signin_clock() + 5.0,
                         consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
                     )
                 self.assertEqual(e_sig.exception.code, "signin_cancelled")
@@ -3122,7 +3122,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 patch.object(t2c_connect.selectors.DefaultSelector, "select", _none_once_select),
             ):
                 got_code = t2c_connect.read_secret_code_from_tty(
-                    s_fd, b"Code-5: ", deadline=time.monotonic() + 5.0,
+                    s_fd, b"Code-5: ", deadline=t2c_connect._signin_clock() + 5.0,
                     consume_egress_refusal=lambda: None, is_child_done=lambda: False, on_abort=lambda: None,
                 )
                 self.assertEqual(bytes(got_code), b"okcode")
@@ -3403,7 +3403,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         real_secret = t2c_connect.read_secret_code_from_tty(
                             real_tty_fd,
                             b"Enter-real: ",
-                            deadline=time.monotonic() + 5.0,
+                            deadline=t2c_connect._signin_clock() + 5.0,
                             consume_egress_refusal=lambda: None,
                             is_child_done=lambda: False,
                             on_abort=lambda: None,
@@ -3761,6 +3761,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 def _run_cli_connect(label: str, *, mode: str) -> tuple[int, str, str]:
                     leaked_procs: list[subprocess.Popen[bytes]] = []
+                    code_sent = False
+                    tty_output = bytearray()
                     def _start_bridged(**kw):
                         ns_root = kw["ns_root"]
                         cfg_dir = kw["claude_config_dir"]
@@ -3845,9 +3847,23 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     )
                     out, err = io.StringIO(), io.StringIO()
                     orig_select = t2c_connect.selectors.DefaultSelector.select
+                    send_paste = t2c_connect._send_paste_code_to_child
+                    write_all = t2c_connect._write_all_fd
+
+                    def _send(*args, **kwargs):
+                        nonlocal code_sent
+                        send_paste(*args, **kwargs)
+                        code_sent = True
+
+                    def _capture_tty(fd, data):
+                        tty_output.extend(data)
+                        write_all(fd, data)
+
                     def _ctrlc_select(self_sel, timeout=None):
-                        if mode == "ctrlc_before_url":
+                        if mode == "ctrlc_before_url" or (mode == "ctrlc_after_code" and code_sent):
                             raise KeyboardInterrupt()
+                        if mode == "cancel_after_code" and code_sent:
+                            raise t2c_profiles.ClaudeProfileError("signin_cancelled", "Claude sign-in was cancelled.")
                         return orig_select(self_sel, timeout=timeout)
                     timeout_patch = patch.object(t2c_connect, "LOGIN_TIMEOUT_S", 0.05) if mode == "timeout" else patch.object(t2c_connect, "LOGIN_TIMEOUT_S", 30.0)
                     try:
@@ -3855,6 +3871,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                             patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
                             patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
                             patch.object(t2c_connect.selectors.DefaultSelector, "select", _ctrlc_select),
+                            patch.object(t2c_connect, "_send_paste_code_to_child", side_effect=_send),
+                            patch.object(t2c_connect, "_write_all_fd", side_effect=_capture_tty),
                             timeout_patch,
                         ):
                             rc = cli_entry.run(
@@ -3864,6 +3882,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                                 auth_runner=runner,
                                 allow_closed_live_route_for_testing=True,
                             )
+                        warning = b"The sign-in may still be listed in your Anthropic account. You can remove it there."
+                        self.assertEqual(warning in tty_output, mode == "ctrlc_after_code")
+                        self.assertEqual(warning in err.getvalue().encode(), mode == "cancel_after_code")
+                        if mode in ("ctrlc_after_code", "cancel_after_code"):
+                            self.assertTrue(code_sent)
                         return rc, out.getvalue(), err.getvalue()
                     finally:
                         for lp in leaked_procs:
@@ -3876,6 +3899,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 recoverable_modes = (
                     ("ctrlc_at_prompt", 1),
                     ("ctrlc_before_url", 130),
+                    ("ctrlc_after_code", 130),
+                    ("cancel_after_code", 1),
                     ("empty_input", 1),
                     ("timeout", 1),
                     ("egress_refusal", 1),
@@ -4339,7 +4364,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     with patch.object(t2c_connect.selectors.DefaultSelector, "select", _intr_lsel):
                         u_seen, _ob, _eb = t2c_connect._run_login_relay_loop(
                             proc=fake_l_proc, control_srv=_Ctrl(), kill_fn=lambda: None, tty_fd=s_fd,  # type: ignore[arg-type]
-                            read_secret_fn=lambda *a, **kw: bytearray(b"x#y"),
+                            read_secret_fn=lambda *a, **kw: bytearray(b"x#y"), deadline=t2c_connect._signin_clock() + 10.0,
                         )
                     self.assertIsNone(u_seen)
                 finally:
@@ -4693,7 +4718,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 seen_url, out_t, err_t = t2c_connect._run_login_relay_loop(
                     proc=proc, control_srv=_Ctrl(), kill_fn=proc.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=_read_seq, timeout_s=10.0,
+                    read_secret_fn=_read_seq, deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertEqual(proc.wait(timeout=3.0), 0)
             finally:
@@ -4747,7 +4772,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 t2c_connect._run_login_relay_loop(
                     proc=proc2, control_srv=_Ctrl(), kill_fn=proc2.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=_read_r, timeout_s=10.0,
+                    read_secret_fn=_read_r, deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertEqual(proc2.wait(timeout=3.0), 0)
             finally:
@@ -4911,7 +4936,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 seen_a, out_a, _err_a = t2c_connect._run_login_relay_loop(
                     proc=proc_a, control_srv=_Ctrl(), kill_fn=proc_a.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=_read_a, timeout_s=10.0,
+                    read_secret_fn=_read_a, deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertEqual(proc_a.wait(timeout=3.0), 0)
             finally:
@@ -4960,7 +4985,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             try:
                 seen_b, out_b, _err_b = t2c_connect._run_login_relay_loop(
                     proc=proc_b, control_srv=_Ctrl(), kill_fn=proc_b.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=t2c_connect.read_secret_code_from_tty, timeout_s=10.0,
+                    read_secret_fn=t2c_connect.read_secret_code_from_tty, deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertEqual(proc_b.wait(timeout=3.0), 0)
             finally:
@@ -5004,7 +5029,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_c:
                         t2c_connect._run_login_relay_loop(
                             proc=proc_c, control_srv=_Ctrl(), kill_fn=proc_c.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                            read_secret_fn=_read_c, timeout_s=10.0,
+                            read_secret_fn=_read_c, deadline=t2c_connect._signin_clock() + 10.0,
                         )
                     self.assertEqual(e_c.exception.code, "disallowed_auth_url")
                     proc_c.wait(timeout=3.0)
@@ -5048,7 +5073,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 _u_d, out_d, _e_d = t2c_connect._run_login_relay_loop(
                     proc=proc_d, control_srv=_Ctrl(), kill_fn=proc_d.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=_read_d, timeout_s=10.0,
+                    read_secret_fn=_read_d, deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertEqual(proc_d.wait(timeout=3.0), 0)
             finally:
@@ -5081,7 +5106,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_e1:
                     t2c_connect._run_login_relay_loop(
                         proc=proc_e1, control_srv=_Ctrl(), kill_fn=proc_e1.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                        read_secret_fn=_read_e1, timeout_s=10.0,
+                        read_secret_fn=_read_e1, deadline=t2c_connect._signin_clock() + 10.0,
                     )
                 self.assertEqual(e_e1.exception.code, "signin_failed")
             finally:
@@ -5117,7 +5142,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
                 t2c_connect._run_login_relay_loop(
                     proc=proc_e2, control_srv=_Ctrl(), kill_fn=proc_e2.kill, tty_fd=s_fd,  # type: ignore[arg-type]
-                    read_secret_fn=_read_e2, timeout_s=10.0,
+                    read_secret_fn=_read_e2, deadline=t2c_connect._signin_clock() + 10.0,
                 )
             finally:
                 if proc_e2.poll() is None:
@@ -5141,7 +5166,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 )
                 io_cap = t2c_connect._LoginRelayIO(
                     proc=SimpleNamespace(poll=lambda: None), control_srv=_Ctrl(), kill_fn=lambda: None,  # type: ignore[arg-type]
-                    tty_fd=s_fd, read_secret_fn=lambda *_a, **_k: bytearray(), deadline=time.monotonic() + 10.0,
+                    tty_fd=s_fd, read_secret_fn=lambda *_a, **_k: bytearray(), deadline=t2c_connect._signin_clock() + 10.0,
                 )
                 self.assertTrue(
                     t2c_connect._drain_pre_send_child_output(sel_cap, state=st_cap, io_ctx=io_cap, max_reads=1)
@@ -5159,7 +5184,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
             io_first_exit = t2c_connect._LoginRelayIO(
                 proc=SimpleNamespace(poll=lambda: 1), control_srv=_Ctrl(), kill_fn=lambda: None,  # type: ignore[arg-type]
-                tty_fd=s_fd, read_secret_fn=_read_first_exit, deadline=time.monotonic() + 10.0,
+                tty_fd=s_fd, read_secret_fn=_read_first_exit, deadline=t2c_connect._signin_clock() + 10.0,
             )
             with self.assertRaises(t2c_profiles.ClaudeProfileError):
                 t2c_connect._read_valid_paste_code(io_first_exit, allow_child_exit=False)
@@ -5168,6 +5193,527 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         finally:
             os.close(m_fd)
             os.close(s_fd)
+
+    def test_signin_displays_shared_window_and_keeps_separate_status_limit(self) -> None:
+        from oc_claude import t2c_connect
+        from oc_providers.signin_ui import format_signin_window
+
+        wall_start = 1_800_000_010.0
+        boot_start = 4_000.0
+        boot_now = boot_start
+        limits = []
+        tty_output = bytearray()
+
+        def run_step(_ctx, *, runtime_max_sec, step_fn, **_kwargs):
+            nonlocal boot_now
+            limits.append(runtime_max_sec)
+            boot_now += 7.0  # Time spent starting a holder is part of the login window.
+            return step_fn(None, None, None), 0, None, None
+
+        def read_login(*, deadline, **_kwargs):
+            self.assertEqual(deadline, boot_start + 600)
+            self.assertEqual(deadline - boot_now, 593)
+            return "https://claude.ai/oauth/authorize?test", b"", b""
+
+        def read_status(*, timeout_s, **_kwargs):
+            self.assertEqual(timeout_s, 30)
+            return (
+                b'{"loggedIn":true,"storedClaudeAiLogin":true,"authMethod":"claude.ai",'
+                b'"apiProvider":"firstParty","apiKeySource":"none"}',
+                b"",
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            tempfile.TemporaryFile() as tty,
+            patch.object(t2c_connect, "_create_short_connect_ns_root", return_value=Path(td)),
+            patch.object(t2c_connect, "resolve_pinned_entrypoint_relpath", return_value="claude"),
+            patch.object(t2c_connect, "compute_tree_digest", return_value="unused"),
+            patch.object(t2c_connect, "_ensure_private_dir", return_value=Path(td)),
+            patch.object(t2c_connect, "verify_signin_claude_version", return_value="2.1.355"),
+            patch.object(t2c_connect, "_cleanup_oauth_refresh_lock"),
+            patch.object(t2c_connect, "_verify_post_run_state"),
+            patch.object(t2c_connect, "verify_credentials_file_lstat"),
+            patch.object(t2c_connect, "_run_confined_step_with_marker", side_effect=run_step),
+            patch.object(t2c_connect, "_run_login_relay_loop", side_effect=read_login),
+            patch.object(t2c_connect, "_read_bounded_auth_status_streams", side_effect=read_status),
+            patch.object(t2c_connect, "_write_all_fd", side_effect=lambda _fd, data: tty_output.extend(data)),
+            patch.object(t2c_connect.time, "time", return_value=wall_start),
+            patch.object(t2c_connect.time, "clock_gettime", side_effect=lambda _clock: boot_now) as clock,
+        ):
+            base = Path(td)
+            deps = t2c_connect.SigninRuntimeDeps(
+                open_tty_fn=lambda: os.dup(tty.fileno()),
+                passwd_home_fn=lambda: str(base),
+                preflight_fn=lambda *_args, **_kwargs: None,
+            )
+            t2c_connect.run_interactive_claude_signin(
+                label="work", bin_dir=base, cfg_dir=base, state_root=base, sandbox_root=base,
+                allow_closed_live_route_for_testing=True, deps=deps,
+            )
+            clock.assert_called_once_with(time.CLOCK_BOOTTIME)
+        self.assertEqual(limits, [600, 30])
+        self.assertIn(format_signin_window(600, now=wall_start).encode("ascii"), tty_output)
+        self.assertIn(b"Press Ctrl-C to cancel.", tty_output)
+        self.assertIn(b"Verifying Claude sign-in", tty_output)
+
+    def test_signin_boottime_jump_refuses_late_paste_and_warns_after_send(self) -> None:
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        boot_start = 5_000.0
+        deadline = boot_start + 600
+        real_drain = t2c_connect._drain_pre_send_child_output
+        for expire in ("first paste", "exchange", "retry paste"):
+            with self.subTest(expire=expire), contextlib.ExitStack() as stack:
+                boot_now = boot_start
+                reads = []
+                received = bytearray()
+                stopped = []
+                tty = stack.enter_context(tempfile.TemporaryFile())
+                out_fd, out_writer = os.pipe()
+                err_fd, err_writer = os.pipe()
+                stack.callback(os.close, out_writer)
+                stack.callback(os.close, err_writer)
+                stdout = stack.enter_context(os.fdopen(out_fd, "rb", buffering=0))
+                stderr = stack.enter_context(os.fdopen(err_fd, "rb", buffering=0))
+                os.write(out_writer, b"https://claude.ai/oauth/authorize?test\n")
+
+                def read_clock(clock_id):
+                    self.assertEqual(clock_id, time.CLOCK_BOOTTIME)
+                    return boot_now
+
+                def read_paste(_tty_fd, _prompt, *, deadline, **_kwargs):
+                    nonlocal boot_now
+                    self.assertEqual(deadline, boot_start + 600)
+                    boot_now = deadline - 1
+                    code = bytearray(b"first#state" if not reads else b"retry#state")
+                    reads.append(code)
+                    return code
+
+                def after_flush():
+                    nonlocal boot_now
+                    if expire == "exchange":
+                        boot_now = deadline
+                    elif expire == "retry paste":
+                        os.write(out_writer, b"Paste code here if prompted >\n")
+
+                def drain_then_suspend(*args, **kwargs):
+                    nonlocal boot_now
+                    streams_open = real_drain(*args, **kwargs)
+                    if expire == "first paste" or len(reads) == 2:
+                        boot_now = deadline
+                    return streams_open
+
+                stdin = SimpleNamespace(write=received.extend, flush=after_flush, close=lambda: None)
+                proc = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=stderr, poll=lambda: None)
+                control = SimpleNamespace(consume_egress_refusal=lambda: None)
+                progress = t2c_connect._SigninProgress()
+                with (
+                    patch.object(t2c_connect.time, "clock_gettime", side_effect=read_clock),
+                    patch.object(t2c_connect.time, "monotonic", return_value=123.0),
+                    patch.object(t2c_connect, "URL_SETTLE_DELAY_S", 0.0),
+                    patch.object(t2c_connect, "RELAY_POLL_INTERVAL_S", 0.0),
+                    patch.object(t2c_connect, "_drain_pre_send_child_output", side_effect=drain_then_suspend),
+                    self.assertRaises(t2c_profiles.ClaudeProfileError) as error,
+                ):
+                    t2c_connect._run_login_relay_loop(
+                        proc=proc, control_srv=control, kill_fn=lambda: stopped.append(True),
+                        tty_fd=tty.fileno(), read_secret_fn=read_paste, deadline=deadline, progress=progress,
+                    )
+                self.assertEqual(error.exception.code, "signin_timeout")
+                self.assertEqual(stopped, [True])
+                self.assertIn("Staged files were removed.", str(error.exception))
+                if expire == "first paste":
+                    progress.warn_on_abort(error.exception, tty.fileno())
+                    self.assertNotIn("Anthropic account", str(error.exception))
+                else:
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as warned:
+                        progress.warn_on_abort(error.exception, tty.fileno())
+                    self.assertEqual(warned.exception.code, "signin_timeout")
+                    self.assertIn("Staged files were removed.", str(warned.exception))
+                    self.assertIn("may still be listed in your Anthropic account", str(warned.exception))
+                self.assertEqual(received, b"" if expire == "first paste" else b"first#state\n")
+                self.assertEqual(len(reads), 2 if expire == "retry paste" else 1)
+                self.assertTrue(all(buf == b"\x00" * len(buf) for buf in reads))
+
+    def test_signin_boottime_jump_restores_hidden_tty(self) -> None:
+        import pty
+        import termios
+        from oc_claude import t2c_connect
+
+        master, tty = pty.openpty()
+        try:
+            deadline = 1_600.0
+            now = deadline - 1
+            before = termios.tcgetattr(tty)
+            aborted = []
+
+            def read_byte(*_args, **_kwargs):
+                nonlocal now
+                self.assertFalse(termios.tcgetattr(tty)[3] & termios.ECHO)
+                now = deadline
+                return b"c"
+
+            with (
+                patch.object(t2c_connect.time, "clock_gettime", side_effect=lambda _clock: now) as clock,
+                patch.object(t2c_connect, "_read_one_secret_byte", side_effect=read_byte),
+                patch.object(t2c_connect, "zero_bytearray", wraps=t2c_connect.zero_bytearray) as zero,
+                self.assertRaises(t2c_profiles.ClaudeProfileError) as error,
+            ):
+                t2c_connect.read_secret_code_from_tty(
+                    tty, b"Code: ", deadline=deadline, consume_egress_refusal=lambda: None,
+                    is_child_done=lambda: False, on_abort=lambda: aborted.append(True),
+                )
+            self.assertEqual(error.exception.code, "signin_timeout")
+            self.assertEqual(aborted, [True])
+            self.assertEqual(termios.tcgetattr(tty), before)
+            zero.assert_called_once_with(bytearray(b"\x00"))
+            self.assertEqual([call.args for call in clock.call_args_list], [(time.CLOCK_BOOTTIME,)] * 2)
+        finally:
+            os.close(master)
+            os.close(tty)
+
+    def test_registration_contention_guides_all_commands_and_times_out(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        class Output(io.StringIO):
+            flush_count = 0
+
+            def flush(self):
+                self.flush_count += 1
+                super().flush()
+
+        wall_start = 1_800_000_010.0
+        wait_end = datetime(2027, 1, 15, 17, 32, 10, tzinfo=timezone(timedelta(hours=-6), "CST"))
+        tmp_root = Path("/tmp")
+        profile_tmp_root = tmp_root if tmp_root.stat().st_uid in (0, os.getuid()) else Path.home().resolve()
+        with tempfile.TemporaryDirectory(dir=profile_tmp_root) as td:
+            base = Path(td)
+            sandbox = base / "sandbox"
+            sandbox.mkdir(mode=0o700)
+            manager = t2c_profiles.ClaudeProfileManager(
+                home_dir=base, state_root=base / "state", sandbox_root=sandbox,
+                allow_closed_live_route_for_testing=True,
+            )
+            manager.profiles_root.mkdir(mode=0o700, parents=True)
+            lock_path = manager.profiles_root / ".registration.lock"
+            uid = os.getuid()
+            commands = {
+                "connect": lambda out: manager.connect(
+                    "other", install_root=base / "unused", stream=out,
+                    auth_runner=lambda *_args: self.fail("contender reached sign-in"),
+                ),
+                "disconnect": lambda out: manager.disconnect("other", stream=out),
+                "recover-hold": lambda out: manager.recover_hold("other", stream=out),
+                "attest-billing": lambda out: manager.attest_billing("other", stream=out),
+            }
+            with t2c_profiles._registration_lock(manager.profiles_root, uid=uid, command="connect", out=io.StringIO()):
+                inode = lock_path.stat().st_ino
+                self.assertEqual(lock_path.read_bytes(), b"connect\n")
+                for name, run in commands.items():
+                    with self.subTest(command=name):
+                        out = Output()
+                        now = 100.0
+
+                        def sleep(duration):
+                            nonlocal now
+                            self.assertGreater(duration, 0)
+                            self.assertEqual(out.flush_count, 1)
+                            self.assertEqual(
+                                out.getvalue(),
+                                "`oc-sandbox claude connect` is still running for a Claude account. "
+                                "Waiting for it until 17:32:10 CST at most.\n",
+                            )
+                            now += 1 if now == 100 else 29
+
+                        with (
+                            patch.object(t2c_profiles.time, "clock_gettime", side_effect=lambda _clock: now),
+                            patch.object(t2c_profiles.time, "time", return_value=wall_start),
+                            patch.object(t2c_profiles.time, "sleep", side_effect=sleep) as slept,
+                            patch.object(t2c_profiles, "datetime") as local_datetime,
+                            self.assertRaises(t2c_profiles.ClaudeProfileError) as error,
+                        ):
+                            local_datetime.fromtimestamp.return_value.astimezone.return_value = wait_end
+                            run(out)
+                        self.assertEqual(error.exception.code, "registration_lock_busy", str(error.exception))
+                        self.assertEqual(
+                            str(error.exception), "Another Claude command is still running. Try again when it has finished.",
+                        )
+                        local_datetime.fromtimestamp.assert_called_once_with(wall_start + 30)
+                        self.assertEqual(slept.call_count, 2)
+                        self.assertEqual(lock_path.read_bytes(), b"connect\n")
+            self.assertEqual(lock_path.read_bytes(), b"")
+            self.assertEqual(lock_path.stat().st_ino, inode)
+
+            with self.assertRaisesRegex(RuntimeError, "command failed"):
+                with t2c_profiles._registration_lock(
+                    manager.profiles_root, uid=uid, command="disconnect", out=io.StringIO(),
+                ):
+                    self.assertEqual(lock_path.read_bytes(), b"disconnect\n")
+                    raise RuntimeError("command failed")
+            self.assertEqual(lock_path.read_bytes(), b"")
+            self.assertEqual(lock_path.stat().st_ino, inode)
+
+    def test_registration_wait_handles_legacy_metadata_and_release_at_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profiles = Path(td)
+            lock_path = profiles / ".registration.lock"
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                scenarios = ((b"", 30), (b"connect\n\x1b[2J" + b"x" * 64, 1))
+                for contents, wait in scenarios:
+                    with self.subTest(wait=wait):
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, contents, 0)
+                        out = io.StringIO()
+                        now = 100.0
+
+                        def release(_duration):
+                            nonlocal now
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            now += wait
+
+                        with (
+                            patch.object(t2c_profiles.time, "clock_gettime", side_effect=lambda _clock: now),
+                            patch.object(t2c_profiles.time, "sleep", side_effect=release) as slept,
+                        ):
+                            contender = t2c_profiles._registration_lock(
+                                profiles, uid=os.getuid(), command="recover-hold", out=out,
+                            )
+                            if wait == 30:
+                                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Try again when it has finished"):
+                                    with contender:
+                                        self.fail("waiter acquired registration lock after its cutoff")
+                            else:
+                                with contender:
+                                    self.assertEqual(lock_path.read_bytes(), b"recover-hold\n")
+                        slept.assert_called_once()
+                        self.assertTrue(out.getvalue().startswith(
+                            "Another Claude command is still running for a Claude account. Waiting for it until "
+                        ))
+                        self.assertNotIn("\x1b", out.getvalue())
+                        self.assertEqual(lock_path.read_bytes(), b"")
+            finally:
+                os.close(fd)
+
+    def test_registration_rejects_unsafe_lock_inode_without_writing_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profiles = Path(td)
+            lock_path = profiles / ".registration.lock"
+            original = profiles / "original"
+            original.write_bytes(b"original data")
+            original.chmod(0o600)
+
+            def make_world_readable():
+                lock_path.touch()
+                lock_path.chmod(0o644)
+
+            for make_unsafe in (
+                lambda: lock_path.symlink_to(original),
+                lambda: os.link(original, lock_path),
+                make_world_readable,
+            ):
+                make_unsafe()
+                try:
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as error:
+                        with t2c_profiles._registration_lock(
+                            profiles, uid=os.getuid(), command="connect", out=io.StringIO(),
+                        ):
+                            self.fail("unsafe lock inode accepted")
+                    self.assertEqual(error.exception.code, "untrusted_lock")
+                    self.assertIn(".registration.lock in the Claude profiles folder", str(error.exception))
+                    self.assertIn("own regular file, with mode 0600 and no second link", str(error.exception))
+                    self.assertEqual(original.read_bytes(), b"original data")
+                finally:
+                    lock_path.unlink()
+
+            with self.assertRaisesRegex(ValueError, "Unknown Claude registration command"):
+                with t2c_profiles._registration_lock(profiles, uid=os.getuid(), command="status", out=io.StringIO()):
+                    self.fail("non-registration command acquired the lock")
+            self.assertFalse(lock_path.exists())
+
+    def test_registration_metadata_failure_keeps_command_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profiles = Path(td)
+            lock_path = profiles / ".registration.lock"
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                cases = (
+                    ("ftruncate", {"side_effect": OSError("full")}, "disconnect"),
+                    ("pwrite", {"side_effect": OSError("full")}, "recover-hold"),
+                    ("pwrite", {"return_value": 1}, "connect"),
+                )
+                for operation, behavior, command in cases:
+                    with self.subTest(operation=operation, command=command):
+                        with patch.object(t2c_profiles.os, operation, **behavior):
+                            with t2c_profiles._registration_lock(
+                                profiles, uid=os.getuid(), command=command, out=io.StringIO(),
+                            ):
+                                self.assertEqual(lock_path.read_bytes(), b"")
+                                with self.assertRaises(BlockingIOError):
+                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(lock_path.read_bytes(), b"")
+            finally:
+                os.close(fd)
+            with t2c_profiles._registration_lock(profiles, uid=os.getuid(), command="connect", out=io.StringIO()):
+                self.assertEqual(lock_path.read_bytes(), b"connect\n")
+
+    def test_signin_refuses_egress_after_login_reader_returns(self) -> None:
+        self._check_egress_refusal_after_reader_returns("login")
+
+    def test_signin_refuses_egress_after_status_reader_returns(self) -> None:
+        self._check_egress_refusal_after_reader_returns("status")
+
+    def test_signed_out_probe_refuses_egress_after_status_reader_returns(self) -> None:
+        self._check_egress_refusal_after_reader_returns("status", signed_out_probe=True)
+
+    def test_signin_warns_after_code_for_late_login_and_status_egress_refusals(self) -> None:
+        for step in ("login", "status"):
+            with self.subTest(step=step):
+                self._check_egress_refusal_after_reader_returns(step, sent_code=True)
+
+    def _check_egress_refusal_after_reader_returns(
+        self, refused_step: str, *, signed_out_probe: bool = False, sent_code: bool = False,
+    ) -> None:
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        # Runtime custody accepts sticky /tmp mapped to nobody, but profile custody requires a trusted owner.
+        tmp_root = Path("/tmp")
+        profile_tmp_root = tmp_root if tmp_root.stat().st_uid in (0, os.getuid()) else Path.home().resolve()
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-refusal-", dir=profile_tmp_root) as td,
+            tempfile.TemporaryDirectory(prefix="oc-refusal-", dir=tmp_root) as runtime_td,
+            contextlib.ExitStack() as resources,
+        ):
+            base = Path(td)
+            runtime_root = Path(runtime_td)
+            sandbox = base / "sandbox"
+            sandbox.mkdir(mode=0o700)
+            install = _make_fake_install(base)
+            cfg = base / "cfg"
+            cfg.mkdir(mode=0o700)
+            state = base / "state"
+            label = "late-refusal"
+            marker = state / "locks" / f"{label}.run-open"
+            tty = resources.enter_context(tempfile.TemporaryFile(dir=base))
+            holder_streams = []
+            events = []
+            refused_host = "blocked.example"
+
+            def start_holder(*, ns_root, holder_argv, claude_config_dir, **_kwargs):
+                self.assertTrue(marker.is_file())
+                step = holder_argv[2]
+                if step == "login":
+                    self.assertTrue((claude_config_dir.parent / "profile.json").is_file())
+                    cred = claude_config_dir / ".credentials.json"
+                    cred.write_bytes(b"{}")
+                    cred.chmod(0o600)
+
+                workspace = ns_root / "workspace"
+                scratch = ns_root / "scratch"
+                for directory in (workspace, scratch / "tmp", scratch / "runtime", scratch / "home"):
+                    directory.mkdir(mode=0o700, parents=True)
+                plan = t2c_namespace.T2cNamespacePlan(
+                    unit="oc-claude-test.service", description="test", argv=holder_argv,
+                    workspace_dir=workspace, managed_settings_dir=ns_root / "managed", etc_dir=ns_root / "etc",
+                    scratch_dir=scratch, config_lock_path=claude_config_dir / "refresh.lock",
+                    post_execve_dumpable_note="test",
+                )
+                pipes = tuple(resources.enter_context(io.BytesIO()) for _ in range(3))
+                connection = resources.enter_context(io.BytesIO())
+                holder_streams.extend((*pipes, connection))
+                proc = SimpleNamespace(stdin=pipes[0], stdout=pipes[1], stderr=pipes[2], poll=lambda: 0)
+                refusal = None
+
+                def consume_refusal():
+                    nonlocal refusal
+                    result, refusal = refusal, None
+                    if result is not None:
+                        self.assertTrue(all(pipe.closed for pipe in pipes))
+                    events.append((step, "refusal consumed" if result else "control clear"))
+                    return result
+
+                def stop_unit():
+                    nonlocal refusal
+                    # The real reap path stops the unit after the reader has returned its payload.
+                    events.append((step, "unit stopped"))
+                    if step == refused_step:
+                        refusal = (refused_host, "blocked")
+
+                control = SimpleNamespace(consume_egress_refusal=consume_refusal, close=connection.close)
+                return proc, plan, control, stop_unit
+
+            def finish_reader(step, control_srv, payload):
+                self.assertIsNone(control_srv.consume_egress_refusal())
+                events.append((step, "reader returned"))
+                return payload
+
+            def read_login(*, proc, control_srv, progress, **_kwargs):
+                if sent_code:
+                    t2c_connect._send_paste_code_to_child(proc, bytearray(b"test-code#state"), progress=progress)
+                    self.assertEqual(proc.stdin.getvalue(), b"test-code#state\n")
+                return finish_reader("login", control_srv, ("https://claude.ai/oauth/authorize?test", b"", b""))
+
+            def read_status(*, control_srv, **_kwargs):
+                if signed_out_probe:
+                    raw_status = b'{"loggedIn":false,"authMethod":"none"}'
+                else:
+                    raw_status = (b'{"loggedIn":true,"storedClaudeAiLogin":true,"authMethod":"claude.ai",'
+                                  b'"apiProvider":"firstParty","apiKeySource":"none"}')
+                return finish_reader("status", control_srv, (raw_status, b""))
+
+            deps = t2c_connect.SigninRuntimeDeps(
+                open_tty_fn=lambda: os.dup(tty.fileno()),
+                preflight_fn=lambda _paths, *, sandbox_root: None,
+                probe_version_fn=lambda _bin, pin, **_kwargs: ("2.1.355", pin.tree_sha256),
+                start_bridged_fn=start_holder,
+                passwd_home_fn=lambda: str(base),
+                runtime_tmp_root=runtime_root,
+            )
+            manager = t2c_profiles.ClaudeProfileManager(
+                home_dir=base, sandbox_root=sandbox, state_root=state, allow_closed_live_route_for_testing=True,
+            )
+            with (
+                patch.object(t2c_connect, "_run_login_relay_loop", side_effect=read_login),
+                patch.object(t2c_connect, "_read_bounded_auth_status_streams", side_effect=read_status),
+                self.assertRaises(t2c_profiles.ClaudeProfileError) as error,
+            ):
+                if signed_out_probe:
+                    t2c_connect.probe_confined_auth_status_signed_out(
+                        label=label, bin_dir=install, cfg_dir=cfg, state_root=state, sandbox_root=sandbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                else:
+                    runner = t2c_connect.make_interactive_auth_runner(
+                        label=label, state_root=state, sandbox_root=sandbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                    manager.connect(
+                        label, install_root=install, auth_runner=runner, stream=io.StringIO(),
+                        billing_prompt_fn=lambda _prompt: self.fail("refused sign-in reached billing confirmation"),
+                    )
+
+            subject = "Claude sign-in" if refused_step == "login" else "Claude auth status"
+            self.assertEqual(error.exception.code, "claude_egress_refused")
+            expected_message = f"{subject} attempted a disallowed network connection ({refused_host})."
+            if sent_code:
+                expected_message += " The sign-in may still be listed in your Anthropic account. You can remove it there."
+            self.assertEqual(str(error.exception), expected_message)
+            expected_steps = ("login", "status") if refused_step == "status" and not signed_out_probe else (refused_step,)
+            expected_events = []
+            for step in expected_steps:
+                expected_events.extend([
+                    (step, "control clear"), (step, "reader returned"), (step, "unit stopped"),
+                    (step, "refusal consumed" if step == refused_step else "control clear"),
+                ])
+            self.assertEqual(events, expected_events)
+            self.assertTrue(all(stream.closed for stream in holder_streams))
+            self.assertFalse(marker.exists())
+            self.assertEqual(list(runtime_root.iterdir()), [])
+            self.assertFalse((manager.profiles_root / label).exists())
 
     def test_signed_out_marker_status_connect_clear_and_confined_auth_status_probe(self) -> None:
         import builtins
