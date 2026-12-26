@@ -2882,9 +2882,17 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
                 r_se = cl2.run_control_stream(bootstrap_bytes=b"", on_line=lambda _b: None, max_stderr=100)
             self.assertEqual(r_se.stderr, b"warn\n")
 
-            # _podman_env when /run/user/<uid> is not 0700.
-            with mock.patch("os.lstat", return_value=mock.MagicMock(st_mode=stat.S_IFDIR | 0o755, st_uid=os.getuid())):
-                self.assertNotIn("XDG_RUNTIME_DIR", image_builder._podman_env(home))
+            # _podman_env passes /run/user/<uid> on only if it is a 0700 folder of this user.
+            uid = os.getuid()
+            for mode, owner, expected in (
+                (stat.S_IFDIR | 0o700, uid, f"/run/user/{uid}"),
+                (stat.S_IFDIR | 0o755, uid, None),
+                (stat.S_IFDIR | 0o700, uid + 1, None),
+                (stat.S_IFREG | 0o700, uid, None),
+            ):
+                entry = mock.MagicMock(st_mode=mode, st_uid=owner)
+                with self.subTest(mode=oct(mode), own=owner == uid), mock.patch("os.lstat", return_value=entry):
+                    self.assertEqual(image_builder._podman_env(home).get("XDG_RUNTIME_DIR"), expected)
 
             # Watchdog stdin read error branches, non-empty byte loop, stopped-before-EOF, _drain_stream cap, _wait_with_heartbeats post-exit abort.
             class _ErrStream:
