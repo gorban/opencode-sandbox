@@ -251,7 +251,7 @@ def base_ssh_argv(
         "-o", f"HostName={resolved_ip}",
         "-o", f"HostKeyAlias={host_key_alias(profile.host, profile.port)}",
         "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=3",
         "-p", str(profile.port),
     ]

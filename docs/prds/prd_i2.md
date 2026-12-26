@@ -127,9 +127,11 @@ Approved slice limits:
 - Remote `podman inspect` / `getfattr` verification catches misconfiguration and drift on an
   honest remote host, not a compromised remote host OS. While a session runs, a compromised
   remote host can use open reverse-forwarded provider sockets, single-launch proofs and the
-  remote workspace; workstation credentials, budgets, holds, canary scanners and unilateral
-  slot revocation (`< 100ms` on exit/RST, `<= 45s` on silent drop) remain enforced on the
-  workstation.
+  remote workspace. Workstation credentials, budgets, holds, canary scanners and unilateral
+  slot revocation stay on the workstation. With 10-second keepalives and a count of three,
+  OpenSSH gives up after about 40 seconds of silence. A later VM acceptance test will
+  measure the time until the last workstation slot denies access against the targets of
+  `< 100 ms` after exit or reset and `<= 45 s` after silent loss.
 - Interactive terminal attach (`ssh -tt` with `EscapeChar=none` and `EnableEscapeCommandline=no`)
   shares the same terminal-emulator escape-sequence surface as local `podman exec -it`; confined
   terminal rendering follows later. Remote pods use rootless `pasta` with empty host
