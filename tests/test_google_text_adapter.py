@@ -4111,6 +4111,90 @@ class GoogleSessionAdapterCoverageTests(unittest.TestCase):
         self.assertEqual(order, ["live lock", "runner"])
         self.assertTrue(broker._revoked.is_set())
 
+    def test_preflight_marks_revoked_attempted_and_tampered_siblings_unready_until_reconnected(self):
+        from oc_google import registration as reg, session_adapter as sa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "google-state"
+            state_dir.mkdir(mode=0o700)
+            acct_key = "a" * 64
+            gen_old = "1" * 32
+            gen_new = "2" * 32
+            spec_old = ProviderInstanceSpec(kind="google", label="work", enabled=True, auth_mode="subscription")
+            spec_new = ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription")
+            snaps = {
+                "work": sa.GoogleProfileSnapshot(
+                    label="work", generation=gen_old, build_digest="d" * 64,
+                    models=("gemini-2.5-flash",), profile_dir=state_dir / "profiles" / gen_old,
+                    account_hold_key=acct_key, record_mtime_ns=100,
+                ),
+                "personal": sa.GoogleProfileSnapshot(
+                    label="personal", generation=gen_new, build_digest="d" * 64,
+                    models=("gemini-2.5-flash",), profile_dir=state_dir / "profiles" / gen_new,
+                    account_hold_key=acct_key, record_mtime_ns=100,
+                ),
+            }
+            adapter = sa.GoogleSessionAdapter(
+                profile_loader=lambda: snaps,
+                expected_build_digest=lambda: "d" * 64,
+                hold_state_dir=state_dir,
+            )
+
+            # Initially both READY
+            self.assertIs(adapter.preflight_instance(spec_old).readiness, ReadinessState.READY)
+
+            # Attempted revocation marks sibling NEEDS_VERIFY ("may need sign in again")
+            reg.record_account_revocation(
+                acct_key, state="attempted", trigger_label="personal",
+                extra_generations=(gen_old,), state_root=state_dir,
+            )
+            pf_att = adapter.preflight_instance(spec_old)
+            self.assertIs(pf_att.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("may need sign in again", pf_att.route_policy)
+
+            # Finalized revocation marks sibling NEEDS_VERIFY ("sign in again")
+            reg.record_account_revocation(
+                acct_key, state="revoked", trigger_label="personal",
+                extra_generations=(gen_old,), state_root=state_dir,
+            )
+            pf_rev = adapter.preflight_instance(spec_old)
+            self.assertIs(pf_rev.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("sign in again", pf_rev.route_policy)
+
+            # Freshly reconnected generation becomes READY while older sibling stays NEEDS_VERIFY
+            reg.mark_generation_fresh(acct_key, gen_new, state_root=state_dir)
+            self.assertIs(adapter.preflight_instance(spec_new).readiness, ReadinessState.READY)
+            self.assertIs(adapter.preflight_instance(spec_old).readiness, ReadinessState.NEEDS_VERIFY)
+
+            # Tampered revocation marker fails closed with NEEDS_VERIFY
+            rev_file = state_dir / "revoked-accounts" / f"{acct_key}.json"
+            rev_file.write_text("{corrupt", encoding="ascii")
+            pf_bad = adapter.preflight_instance(spec_new)
+            self.assertIs(pf_bad.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("inspection", pf_bad.route_policy)
+
+            # Hold check precedes revocation check (consistent with status_report order)
+            from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore
+            store = OrdinaryHoldStore(state_dir, "google", sandbox_root=Path(tmp) / "sb")
+            store.load_or_create_scope_key()
+            live = store.acquire_live_slot(acct_key)
+            store.settle_pending_send(
+                acct_key,
+                operation_id="2" * 32,
+                settlement_outcome="overage_hold",
+                hold_on_ambiguity=False,
+                hold_record=OrdinaryHoldRecord(
+                    provider="google", account_key=acct_key, reason="overage_hold",
+                    created_at_unix=1_760_000_000, launch_id="1" * 32, slot_live_id=live.slot_live_id,
+                    operation_id="2" * 32, model="gemini-2.5-flash", worst_case_input=10,
+                    worst_case_output=10, worst_case_units=20, observed_input=10,
+                    observed_output=30, consecutive_missing_usage=0,
+                ),
+            )
+            store.release_live_slot_clean(live)
+            pf_held = adapter.preflight_instance(spec_new)
+            self.assertIs(pf_held.readiness, ReadinessState.HELD)
+
     def test_malformed_sse_forwarder_refusal_and_settlement_policy(self):
         import secrets
         import shutil
@@ -7285,6 +7369,32 @@ class TestMultiModelPickerRuntimeAndGuardrails(unittest.TestCase):
         r4 = _post(brk_txt, {"model": "gemini-2.5-flash", "input": hist4})
         self.assertIn(b"google_model_unavailable", r4)
         self.assertEqual(brk_txt._main_session_id, "ts-3")
+
+    def test_verify_slot_catalog_after_lock_refuses_revoked_registration(self):
+        from oc_google import registration as _reg
+        from oc_providers.contracts import ProviderIntegrityError
+
+        snap = sa.GoogleProfileSnapshot(
+            label="personal",
+            generation="1" * 32,
+            build_digest="a" * 64,
+            models=("gemini-2.5-flash",),
+            profile_dir=Path("/tmp/unused-profile"),
+            account_hold_key="e" * 64,
+            record_mtime_ns=100,
+        )
+        st = _reg.RegistrationStatus(
+            "personal", "r" * 32, "1" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64, "e" * 64, record_mtime_ns=100,
+        )
+        adapter = sa.GoogleSessionAdapter(hold_state_dir=Path("/tmp/unused-state"))
+        revoked = SimpleNamespace(state="revoked", trigger_label="work")
+        with (
+            patch.object(_reg.RegistrationJournal, "status", return_value=st),
+            patch.object(sa, "is_registration_revoked", return_value=revoked),
+            self.assertRaises(ProviderIntegrityError) as err,
+        ):
+            adapter._verify_slot_catalog_after_lock(snap)
+        self.assertEqual(err.exception.code, "google_account_revoked")
 
 
 if __name__ == "__main__":

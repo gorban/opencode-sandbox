@@ -89,8 +89,25 @@ def load_cli():
 
 
 def _usage(stderr) -> int:
-    print("usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}", file=stderr)
+    print(
+        "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}",
+        file=stderr,
+    )
     return 2
+
+
+def _dispatch_signout(connect, subcommand: str, rest: list[str], stderr) -> int:
+    if subcommand == "disconnect":
+        if len(rest) == 1:
+            return connect.disconnect_for(rest[0])
+        if len(rest) == 2 and rest[1] == "--local-only":
+            return connect.disconnect_for(rest[0], local_only=True)
+    if subcommand == "cleanup":
+        if not rest:
+            return connect.cleanup_for()
+        if rest == ["--local-only"]:
+            return connect.cleanup_for(local_only=True)
+    return _usage(stderr)
 
 
 def _dispatch(connect, subcommand: str, rest: list[str], stdout, stderr) -> int:
@@ -102,9 +119,7 @@ def _dispatch(connect, subcommand: str, rest: list[str], stdout, stderr) -> int:
         return connect.refresh_for(rest[0])
     if subcommand == "recover-hold" and len(rest) == 1:
         return connect.recover_hold_for(rest[0], stream=stdout, err_stream=stderr)
-    if subcommand == "disconnect" and len(rest) == 1:
-        return connect.disconnect_for(rest[0])
-    return _usage(stderr)
+    return _dispatch_signout(connect, subcommand, rest, stderr)
 
 
 def run(argv, *, stdout=sys.stdout, stderr=sys.stderr) -> int:

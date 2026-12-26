@@ -27,13 +27,17 @@ _INVALID_RESPONSE_FRAMING = "Invalid Google metadata response framing"
 _HEADER_LIMIT = 8192
 _ADDRESS_LIMIT = 32
 _MAX_OPERATION_SECONDS = 30
+_MAX_REVOKE_SECONDS = 15
 _MAX_INFERENCE_SECONDS = 180
+_REVOKE_ERROR_DESC_LIMIT = 512
 _JSON = b"application/json"
 _SSE = b"text/event-stream"
 _FORM = b"application/x-www-form-urlencoded"
 _DELIMITER = b"\r\n\r\n"
 _HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LENGTH = re.compile(rb"[1-9]\d{0,5}")
+_REVOKE_LENGTH = re.compile(rb"(?:0|[1-9]\d{0,3})")
+_REVOKE_BODY_RE = re.compile(rb"token=(?:[A-Za-z0-9._~+-]|%[0-9A-Fa-f]{2})+")
 _INFERENCE_REPLY_LENGTH = re.compile(rb"(?:0|[1-9]\d{0,6})")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
 _CHUNK_LINE_LIMIT = 10
@@ -58,6 +62,14 @@ class MetadataRoute(Enum):
         524_288,
         4 * 1024 * 1024,
     )
+    REVOKE = ("oauth2.googleapis.com", b"POST", b"/revoke", _FORM, 4096, 4096)
+
+
+class RevokeOutcome(Enum):
+    """Confirmed upstream outcomes of a host-only OAuth refresh-token revocation."""
+
+    ACCEPTED = "accepted"
+    INVALID_TOKEN = "invalid_token"
 
 
 class MetadataDestinationError(RuntimeError):
@@ -116,6 +128,8 @@ def _request(route, authorization, body):
         raise _MetadataSetupError("Invalid Google metadata request size")
     if route is MetadataRoute.TOKEN:
         authorized = authorization is None or _valid_client(authorization)
+    elif route is MetadataRoute.REVOKE:
+        authorized = authorization is None
     else:
         authorized = (type(authorization) is bytes and len(authorization) <= 8199
                       and authorization.startswith(b"Bearer ") and _valid_bearer(authorization[7:]))
@@ -273,7 +287,7 @@ class _ChunkReader:
         return self.cursor < len(self.pending)
 
 
-def _chunked_body(connection, pending, limit, deadline):
+def _chunked_body(connection, pending, limit, deadline, *, allow_empty=False):
     reader = _ChunkReader(connection, pending, deadline)
     body = bytearray()
     overhead = 0
@@ -284,7 +298,7 @@ def _chunked_body(connection, pending, limit, deadline):
             raise _invalid_chunks()
         size, width = reader.size(line_limit)
         overhead += width + 2
-        if size > limit - len(body) or (size == 0 and not body):
+        if size > limit - len(body) or (size == 0 and not body and not allow_empty):
             raise _invalid_chunks()
         reader.append(body, size)
         reader.delimiter()
@@ -318,10 +332,7 @@ def _response_head(connection, deadline):
     return buffer.partition(_DELIMITER)
 
 
-def _response_fields(head):
-    status, *lines = bytes(head).split(b"\r\n")
-    if not re.fullmatch(rb"HTTP/1\.1 200 [ -~]*", status):
-        raise _ResponseRefused("Unexpected Google metadata HTTP status", _status_stage(status))
+def _parse_header_lines(lines):
     fields = {}
     for line in lines:
         name, separator, value = line.partition(b":")
@@ -335,14 +346,23 @@ def _response_fields(head):
         fields[name] = value.strip(b" ")
     if ({b"trailer", b"upgrade"} & fields.keys()
             or fields.get(b"content-encoding", b"identity").lower() != b"identity"
-            or fields.get(b"connection", b"close").lower() != b"close"
-            or fields.get(b"content-type", b"").lower() not in {_JSON, _JSON + b"; charset=utf-8"}):
+            or fields.get(b"connection", b"close").lower() != b"close"):
         raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
     return fields
 
 
-def _read_sized_body(connection, body, length, limit, deadline):
-    if not _LENGTH.fullmatch(length) or not len(body) <= int(length) <= limit:
+def _response_fields(head):
+    status, *lines = bytes(head).split(b"\r\n")
+    if not re.fullmatch(rb"HTTP/1\.1 200 [ -~]*", status):
+        raise _ResponseRefused("Unexpected Google metadata HTTP status", _status_stage(status))
+    fields = _parse_header_lines(lines)
+    if fields.get(b"content-type", b"").lower() not in {_JSON, _JSON + b"; charset=utf-8"}:
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    return fields
+
+
+def _read_sized_body(connection, body, length, limit, deadline, *, pattern=_LENGTH):
+    if not pattern.fullmatch(length) or not len(body) <= int(length) <= limit:
         raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
     size = int(length)
     while len(body) < size:
@@ -350,6 +370,90 @@ def _read_sized_body(connection, body, length, limit, deadline):
         if not chunk:
             raise _ResponseRefused("Incomplete Google metadata response", TokenStage.FRAMING)
         body.extend(chunk)
+
+
+def _revoke_response_fields(head):
+    status, *lines = bytes(head).split(b"\r\n")
+    match = re.fullmatch(rb"HTTP/1\.1 (200|400) [ -~]*", status)
+    if match is None:
+        raise _ResponseRefused("Unexpected Google revocation HTTP status", _status_stage(status))
+    return int(match[1]), _parse_header_lines(lines)
+
+
+def _read_revoke_body(connection, body, fields, limit, deadline, *, allow_empty):
+    transfer = fields.get(b"transfer-encoding")
+    if transfer is not None:
+        if transfer.lower() != b"chunked" or b"content-length" in fields:
+            raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+        body = _chunked_body(connection, body, limit, deadline, allow_empty=allow_empty)
+    else:
+        length = fields.get(b"content-length", b"")
+        pattern = _REVOKE_LENGTH if allow_empty else _LENGTH
+        _read_sized_body(connection, body, length, limit, deadline, pattern=pattern)
+    _check_response_end(connection, deadline)
+    return bytes(body)
+
+
+def _decode_revoke_json(raw):
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+    except (ValueError, RecursionError):
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING) from None
+    if type(parsed) is not dict:
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    return parsed
+
+
+def _validate_revoke_reply(status_code, fields, raw):
+    is_json = fields.get(b"content-type", b"").lower() in {_JSON, _JSON + b"; charset=utf-8"}
+    if status_code == 200:
+        if not raw:
+            return RevokeOutcome.ACCEPTED
+        if not is_json:
+            raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+        _decode_revoke_json(raw)
+        return RevokeOutcome.ACCEPTED
+    if not is_json:
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    parsed = _decode_revoke_json(raw)
+    keys = parsed.keys()
+    if not ({"error"} <= keys <= {"error", "error_description"} and parsed["error"] == "invalid_token"):
+        raise _ResponseRefused("Google revocation refused with unconfirmed error", TokenStage.HTTP_400)
+    if "error_description" in parsed:
+        desc = parsed["error_description"]
+        if type(desc) is not str or len(desc) > _REVOKE_ERROR_DESC_LIMIT:
+            raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    return RevokeOutcome.INVALID_TOKEN
+
+
+def exchange_revoke(body: bytes, *, deadline: float) -> RevokeOutcome:
+    """Send one host-only OAuth refresh-token revocation POST to oauth2.googleapis.com/revoke."""
+    try:
+        remaining = _remaining(deadline)
+    except _MetadataDeadlineError as error:
+        raise _MetadataSetupError(str(error)) from None
+    if remaining > _MAX_REVOKE_SECONDS:
+        raise _MetadataSetupError("Google revocation deadline exceeds the operation limit")
+    if type(body) is not bytes or len(body) > 4096 or _REVOKE_BODY_RE.fullmatch(body) is None:
+        raise _MetadataSetupError("Invalid Google revocation request body")
+    host, packet, limit = _request(MetadataRoute.REVOKE, None, body)
+    sent_started = False
+    try:
+        with _metadata_connection(host, deadline) as connection:
+            try:
+                connection.settimeout(_remaining(deadline))
+            except _MetadataDeadlineError as error:
+                raise _MetadataSetupError(str(error)) from None
+            sent_started = True
+            connection.sendall(packet)
+            head, _, pending = _response_head(connection, deadline)
+            status_code, fields = _revoke_response_fields(head)
+            raw = _read_revoke_body(connection, pending, fields, limit, deadline, allow_empty=(status_code == 200))
+    except OSError:
+        if not sent_started:
+            raise _MetadataSetupError("Google revocation connection could not be established") from None
+        raise MetadataDestinationError("Google revocation transport did not settle") from None
+    return _validate_revoke_reply(status_code, fields, raw)
 
 
 def _response(connection, limit, deadline):
@@ -442,6 +546,8 @@ def exchange(
         return deliver(send)
 
     try:
+        if route is MetadataRoute.REVOKE:
+            raise _MetadataSetupError("Google revocation route is host-only")
         if _remaining(deadline) > _MAX_OPERATION_SECONDS:
             raise _MetadataSetupError("Google metadata deadline exceeds the operation limit")
         host, packet, limit = _request(route, authorization, body)

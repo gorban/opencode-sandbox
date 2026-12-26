@@ -2227,5 +2227,1325 @@ class MultiModelRegistrationTests(RegistrationTests):
                     pass
 
 
+class RevocationStateAndCleanupTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name) / "home"
+        self.home.mkdir(mode=0o700)
+        self.rt_parent = Path(self.temp.name) / "rt"
+        self.rt_parent.mkdir(mode=0o700)
+        self.enterContext(patch.object(registration, "_account_home", return_value=self.home))
+
+    def _cred_bytes(self, refresh="1//fake-refresh-token"):
+        from oc_google.auth_offer import CLIENT_ID, SCOPES
+        return json.dumps({
+            "client_id": CLIENT_ID,
+            "client_secret": "fake-secret-value",
+            "refresh_token": refresh,
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "scopes": sorted(SCOPES),
+            "project_id": "",
+        }).encode("ascii")
+
+    def _write_token(self, base_dir: Path, payload: bytes | None = None):
+        acp = base_dir / "antigravity-acp"
+        acp.mkdir(mode=0o700, exist_ok=True)
+        tok = acp / "acp_token.json"
+        tok.write_bytes(self._cred_bytes() if payload is None else payload)
+        tok.chmod(0o600)
+        return tok
+
+    def test_account_revocation_state_lifecycle_and_fail_closed_tampering(self):
+        key1 = "a" * 64
+        key2 = "b" * 64
+        gen_old = "1" * 32
+        gen_new = "2" * 32
+
+        self.assertIsNone(registration.read_account_revocation(key1))
+        self.assertIsNone(registration.is_registration_revoked(None, gen_old, 1))
+        self.assertIsNone(registration.is_registration_revoked(key1, gen_old, 1))
+
+        # Pre-request attempted -> finalized revoked
+        att = registration.record_account_revocation(
+            key1, state="attempted", trigger_label="personal", extra_generations=(gen_old,),
+        )
+        self.assertEqual(att.state, "attempted")
+        self.assertIn(gen_old, att.revoked_generations)
+        self.assertEqual(registration.is_registration_revoked(key1, gen_old, None).state, "attempted")
+
+        rev = registration.record_account_revocation(
+            key1, state="revoked", trigger_label="personal", extra_generations=(gen_old,),
+        )
+        self.assertEqual(rev.state, "revoked")
+        # Clock-skew immune: older generation stays revoked even with huge future mtime
+        self.assertEqual(registration.is_registration_revoked(key1, gen_old, rev.revoked_at_ns + 10**12).state, "revoked")
+        # Un-snapshotted older mtime also caught
+        self.assertEqual(registration.is_registration_revoked(key1, "3" * 32, rev.revoked_at_ns - 1).state, "revoked")
+        # Newer generation after revocation marked fresh is NOT falsely marked revoked
+        registration.mark_generation_fresh(key1, gen_new)
+        registration.mark_generation_fresh(key1, gen_new)  # idempotent
+        registration.mark_generation_fresh("bad", gen_new)
+        registration.mark_generation_fresh(key2, gen_new)  # no-op when absent
+        self.assertIsNone(registration.is_registration_revoked(key1, gen_new, rev.revoked_at_ns - 1))
+        self.assertIsNone(registration.is_registration_revoked(key1, "4" * 32, rev.revoked_at_ns + 1000))
+        # Different account key unaffected
+        self.assertIsNone(registration.is_registration_revoked(key2, gen_old, 1))
+
+        # Invalid args and state_root
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.read_account_revocation("short")
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.record_account_revocation(key1, state="bogus", trigger_label="personal")
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.record_account_revocation(key1, state="revoked", trigger_label="BAD!")
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration._open_anchor_dir(ExitStack(), Path("relative/path"), create=False, owned_ancestor=None)
+
+        # Custom state_root works cleanly
+        custom_root = Path(self.temp.name) / "custom-state"
+        custom_root.mkdir(mode=0o700)
+        self.assertIsNone(registration.read_account_revocation(key1, state_root=custom_root))
+        registration.record_account_revocation(
+            key1, state="revoked", trigger_label="work", extra_generations=(gen_old,), state_root=custom_root,
+        )
+        self.assertEqual(registration.read_account_revocation(key1, state_root=custom_root).trigger_label, "work")
+
+        # Tampered revocation file (bad mode, corrupt JSON, bad fields, symlink, hardlink) fails closed
+        rev_file = self.home / ".local/state/oc-sandbox/google/revoked-accounts" / f"{key1}.json"
+        rev_file.chmod(0o644)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.read_account_revocation(key1)
+        rev_file.chmod(0o600)
+
+        for bad_raw in (
+            b"{bad", b"x" * 9000, b"\x00", b"[]",
+            b'{"version":2,"state":"revoked","trigger_label":"a","revoked_at_ns":1,"revoked_generations":[],"cleared_generations":[]}',
+            b'{"version":1,"state":"revoked","trigger_label":"a","revoked_at_ns":1,"revoked_generations":["bad"],"cleared_generations":[]}',
+            b'{"version":1,"state":"revoked","trigger_label":"a","revoked_at_ns":1,"revoked_generations":"bad","cleared_generations":[]}',
+        ):
+            rev_file.write_bytes(bad_raw)
+            rev_file.chmod(0o600)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.read_account_revocation(key1)
+
+        rev_file.unlink()
+        target = self.home / "outside.json"
+        target.write_bytes(b"{}")
+        target.chmod(0o600)
+        rev_file.symlink_to(target)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.read_account_revocation(key1)
+
+    def test_pinned_token_discovery_live_moved_runtime_and_refusals(self):
+        journal = registration.RegistrationJournal("personal")
+        enrolled = journal.begin(BUILD)
+        state = self.home / ".local/state/oc-sandbox/google"
+        prof = state / "profiles" / enrolled.generation
+
+        # 1. Absent token -> None
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            self.assertIsNone(plan.read_pinned_refresh_token())
+        self.assertFalse(registration.label_has_token_on_disk("personal"))
+        self.assertFalse(registration.label_has_token_on_disk("BAD!"))
+        self.assertFalse(registration.label_has_token_on_disk("missing"))
+
+        # 2. Live profile token
+        tok = self._write_token(prof, self._cred_bytes("1//live-tok"))
+        self.assertTrue(registration.label_has_token_on_disk("personal"))
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            buf = plan.read_pinned_refresh_token()
+            self.assertEqual(buf.form_body(), b"token=1%2F%2Flive-tok")
+            buf.clear()
+
+        # Bad mode / symlink / corrupt / oversized fail closed
+        tok.chmod(0o644)
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            with self.assertRaises(registration.RegistrationUnavailable):
+                plan.read_pinned_refresh_token()
+        tok.chmod(0o600)
+        tok.write_bytes(b"{" + b" " * 70000 + b"}")
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            with self.assertRaises(registration.RegistrationUnavailable):
+                plan.read_pinned_refresh_token()
+        tok.write_bytes(b"{corrupt")
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            with self.assertRaises(registration.RegistrationUnavailable):
+                plan.read_pinned_refresh_token()
+        tok.unlink()
+        other = self.home / "sym.json"
+        other.write_bytes(self._cred_bytes())
+        other.chmod(0o600)
+        tok.symlink_to(other)
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            with self.assertRaises(registration.RegistrationUnavailable):
+                plan.read_pinned_refresh_token()
+        tok.unlink()
+
+        # 3. Crash-resumed .disconnect-profile-<gen> token when live profile absent
+        moved = state / "profiles" / f".disconnect-profile-{enrolled.generation}"
+        prof.rename(moved)
+        self._write_token(moved, self._cred_bytes("1//moved-tok"))
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            buf = plan.read_pinned_refresh_token()
+            self.assertEqual(buf.form_body(), b"token=1%2F%2Fmoved-tok")
+            buf.clear()
+
+        # 4. Runtime target token (live, quarantined, moved) when profile token absent
+        (moved / "antigravity-acp" / "acp_token.json").unlink()
+        rt_leaf = "oc-g-" + "a" * 24
+        rt_dir = self.rt_parent / rt_leaf
+        rt_dir.mkdir(mode=0o700)
+        (rt_dir / "profile").mkdir(mode=0o700)
+        self._write_token(rt_dir / "profile", self._cred_bytes("1//rt-live-tok"))
+        rt_info = rt_dir.lstat()
+        receipt = state / "registrations" / "personal" / "enrollment-native-launch.json"
+        receipt.write_text(json.dumps({
+            "root": str(rt_dir), "device": rt_info.st_dev, "inode": rt_info.st_ino, "uid": os.geteuid(),
+        }), encoding="ascii")
+        receipt.chmod(0o600)
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            buf = plan.read_pinned_refresh_token()
+            self.assertEqual(buf.form_body(), b"token=1%2F%2Frt-live-tok")
+            buf.clear()
+
+        # Quarantined runtime variant
+        qdir = self.rt_parent / f".{rt_leaf}-retire"
+        qdir.mkdir(mode=0o700)
+        rt_dir.rename(qdir / "runtime")
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            buf = plan.read_pinned_refresh_token()
+            self.assertEqual(buf.form_body(), b"token=1%2F%2Frt-live-tok")
+            buf.clear()
+
+        # Moved disconnect runtime variant
+        moved_rt = self.rt_parent / f".disconnect-runtime-{'a' * 24}"
+        (qdir / "runtime").rename(moved_rt)
+        qdir.rmdir()
+        with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent) as plan:
+            buf = plan.read_pinned_refresh_token()
+            self.assertEqual(buf.form_body(), b"token=1%2F%2Frt-live-tok")
+            buf.clear()
+
+    def test_scan_and_execute_cleanup_targets_and_toctou_guards(self):
+        # Empty state root -> scans only runtimes
+        rt_alone = self.rt_parent / ("oc-g-" + "1" * 24)
+        rt_alone.mkdir(mode=0o700)
+        scan0 = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertEqual([t.name for t in scan0.targets], ["oc-g-" + "1" * 24])
+        rt_alone.rmdir()
+
+        # Create valid registration (referenced) + orphan profile (with token) + leftover runtime + ambiguous reg + unsafe entries
+        journal = registration.RegistrationJournal("active")
+        enrolled = journal.begin(BUILD)
+        state = self.home / ".local/state/oc-sandbox/google"
+
+        orphan_gen = "e" * 32
+        orphan_dir = state / "profiles" / orphan_gen
+        orphan_dir.mkdir(mode=0o700)
+        self._write_token(orphan_dir, self._cred_bytes("1//orphan-tok"))
+
+        unsafe_prof = state / "profiles" / "stray-file"
+        unsafe_prof.write_text("x", encoding="ascii")
+        unsafe_prof.chmod(0o600)
+
+        # Leftover quarantined runtime with token
+        q_rt = self.rt_parent / f".oc-g-{'2' * 24}-retire"
+        q_rt.mkdir(mode=0o700)
+        (q_rt / "runtime").mkdir(mode=0o700)
+        (q_rt / "runtime" / "profile").mkdir(mode=0o700)
+        self._write_token(q_rt / "runtime" / "profile", self._cred_bytes("1//q-rt-tok"))
+
+        # Ambiguous registration (corrupt record + 2 subject keys)
+        amb_dir = state / "registrations" / "broken"
+        amb_dir.mkdir(mode=0o700)
+        (amb_dir / "registration.lock").write_bytes(b"R")
+        (amb_dir / "registration.lock").chmod(0o600)
+        (amb_dir / "registration.json").write_text("{corrupt", encoding="ascii")
+        (amb_dir / "registration.json").chmod(0o600)
+        for ch in ("a", "b"):
+            sk = amb_dir / f"subject-{ch * 32}.key"
+            sk.write_bytes(b"k" * 32)
+            sk.chmod(0o600)
+
+        scan = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertEqual(scan.busy_labels, ())
+        self.assertIn(enrolled.generation, scan.referenced_generations)
+        kinds = {t.kind: t for t in scan.targets}
+        self.assertEqual(set(kinds), {"orphan_profile", "runtime_leftover", "ambiguous_registration"})
+        self.assertTrue(kinds["orphan_profile"].has_token)
+        self.assertTrue(kinds["runtime_leftover"].has_token)
+        self.assertEqual(len(scan.refusals), 1)
+
+        # Execute orphan_profile with revoke callback
+        revoked_bodies: list[bytes] = []
+        out = registration.execute_cleanup_target(
+            kinds["orphan_profile"], local_only=False,
+            revoke_fn=lambda tok: (revoked_bodies.append(tok.form_body()), "accepted")[1],
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(out, "accepted")
+        self.assertEqual(revoked_bodies, [b"token=1%2F%2Forphan-tok"])
+        self.assertFalse(orphan_dir.exists())
+
+        # Execute runtime_leftover with local_only=True
+        out2 = registration.execute_cleanup_target(
+            kinds["runtime_leftover"], local_only=True,
+            revoke_fn=lambda _tok: self.fail("should not revoke"),
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(out2, "local_only")
+        self.assertFalse(q_rt.exists())
+
+        # Execute ambiguous_registration (holds lock and removes cleanly)
+        out3 = registration.execute_cleanup_target(
+            kinds["ambiguous_registration"], local_only=False,
+            revoke_fn=lambda _tok: self.fail("should not revoke"),
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(out3, "no_token")
+        self.assertFalse(amb_dir.exists())
+
+        # TOCTOU: inode swap between scan and execute is refused
+        toctou_gen = "f" * 32
+        toctou_dir = state / "profiles" / toctou_gen
+        toctou_dir.mkdir(mode=0o700)
+        scan2 = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        target_t = [t for t in scan2.targets if t.name == toctou_gen][0]
+        toctou_dir.rmdir()
+        toctou_dir.mkdir(mode=0o700)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed during confirmation"):
+            registration.execute_cleanup_target(
+                target_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+
+    def test_revocation_and_cleanup_edge_branches(self):
+        state = self.home / ".local/state/oc-sandbox/google"
+        journal = registration.RegistrationJournal("edge")
+        enrolled = journal.begin(BUILD)
+        prof = state / "profiles" / enrolled.generation
+
+        # _read_pinned_token_from_profile_fd / _read_profile_dir_token error edges
+        pfd = os.open(state / "profiles", os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, pfd)
+        self.assertIsNone(registration._read_profile_dir_token(pfd, "f" * 32, None))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "identity mismatch"):
+            registration._read_profile_dir_token(pfd, enrolled.generation, registration.FileIdentity(0, 0))
+        with patch.object(registration, "_verify_private_dir_fd", side_effect=OSError("boom")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_profile_dir_token(pfd, enrolled.generation, None)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_pinned_token_from_profile_fd(pfd)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_runtime_dir_token(pfd)
+
+        # _read_pinned_token_from_acp_fd read OSError
+        acp_dir = prof / "antigravity-acp"
+        acp_dir.mkdir(mode=0o700, exist_ok=True)
+        tok = self._write_token(prof, self._cred_bytes("1//edge-tok"))
+        acp_fd = os.open(acp_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, acp_fd)
+        with patch.object(os, "fstat", side_effect=OSError("io")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_pinned_token_from_acp_fd(acp_fd)
+
+        # _read_runtime_target_token / _probe_runtime_target_variants edge cases
+        missing_rt = registration.RuntimeTarget(self.home / "no-such-rt", "oc-g-" + "0" * 24, 1, 2, os.geteuid())
+        self.assertIsNone(registration._read_runtime_target_token(missing_rt))
+        with patch.object(os, "open", side_effect=OSError("perm")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_runtime_target_token(missing_rt)
+        self.rt_parent.chmod(0o755)
+        try:
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private"):
+                registration._read_runtime_target_token(
+                    registration.RuntimeTarget(self.rt_parent, "oc-g-" + "0" * 24, 1, 2, os.geteuid())
+                )
+        finally:
+            self.rt_parent.chmod(0o700)
+
+        rt_leaf = "oc-g-" + "9" * 24
+        rt_dir = self.rt_parent / rt_leaf
+        rt_dir.mkdir(mode=0o700)
+        rt_st = rt_dir.lstat()
+        bad_rt_target = registration.RuntimeTarget(self.rt_parent, rt_leaf, 0, 0, os.geteuid())
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "identity mismatch"):
+            registration._read_runtime_target_token(bad_rt_target)
+        # Live runtime has no token -> falls through to empty quarantined runtime -> None
+        q_empty = self.rt_parent / f".{rt_leaf}-retire"
+        q_empty.mkdir(mode=0o700)
+        good_rt_target = registration.RuntimeTarget(self.rt_parent, rt_leaf, rt_st.st_dev, rt_st.st_ino, os.geteuid())
+        self.assertIsNone(registration._read_runtime_target_token(good_rt_target))
+        # Quarantined runtime identity mismatch
+        (q_empty / "runtime").mkdir(mode=0o700)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "quarantined runtime identity mismatch"):
+            registration._read_runtime_target_token(good_rt_target)
+        (q_empty / "runtime").rmdir()
+        q_empty.rmdir()
+        rt_dir.rmdir()
+
+        # label_has_token_on_disk subject-key fallback (1 key -> True, 0 keys -> False, missing profiles -> False)
+        rec_file = state / "registrations" / "edge" / "registration.json"
+        rec_file.unlink()
+        self.assertTrue(registration.label_has_token_on_disk("edge"))
+        (state / "registrations" / "edge" / f"subject-{enrolled.generation}.key").unlink()
+        self.assertFalse(registration.label_has_token_on_disk("edge"))
+
+        # Revocation storage OSError edges (read, replace fail + unlink fail, snapshot error)
+        key = "c" * 64
+        with patch.object(registration, "_open_revoked_root", side_effect=OSError("io")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.read_account_revocation(key)
+        registration.record_account_revocation(key, state="attempted", trigger_label="edge")
+        self.assertIsNone(registration.read_account_revocation("d" * 64))
+        with patch.object(os, "fstat", side_effect=OSError("io")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.read_account_revocation(key)
+        with patch.object(os, "replace", side_effect=OSError("disk full")), \
+                patch.object(os, "unlink", side_effect=OSError("unlink fail")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.record_account_revocation(key, state="revoked", trigger_label="edge")
+        with patch.object(registration.RegistrationJournal, "list_labels", side_effect=OSError("io")):
+            self.assertEqual(registration._snapshot_account_generations(key), ())
+        with (
+            patch.object(registration.RegistrationJournal, "list_labels", return_value=registration.LabelInventory(("edge",), (), ())),
+            patch.object(registration.RegistrationJournal, "status", side_effect=registration.RegistrationBusy("busy")),
+        ):
+            self.assertEqual(registration._snapshot_account_generations(key), ())
+
+        # Cleanup scan + execution edge branches
+        # 1. Busy registration + unsafe registration + resumable corrupt disconnect + ambiguous with unsafe subdir + active unit
+        busy_j = registration.RegistrationJournal("busylbl")
+        busy_enr = busy_j.begin(BUILD)
+        bad_reg = state / "registrations" / "BAD_NAME"
+        bad_reg.mkdir(mode=0o700)
+        res_dir = state / "registrations" / ".disconnect-resbad"
+        res_dir.mkdir(mode=0o700)
+        (res_dir / "registration.json").write_text("{corrupt", encoding="ascii")
+        (res_dir / "registration.json").chmod(0o600)
+        amb_sub = state / "registrations" / "ambsub"
+        amb_sub.mkdir(mode=0o700)
+        (amb_sub / "registration.lock").write_bytes(b"R")
+        (amb_sub / "registration.lock").chmod(0o600)
+        (amb_sub / "registration.json").write_text("{corrupt", encoding="ascii")
+        (amb_sub / "registration.json").chmod(0o600)
+        (amb_sub / "subdir").mkdir(mode=0o700)
+        amb_unit = state / "registrations" / "ambunit"
+        amb_unit.mkdir(mode=0o700)
+        (amb_unit / "registration.lock").write_bytes(b"R")
+        (amb_unit / "registration.lock").chmod(0o600)
+        (amb_unit / "registration.json").write_text("{corrupt", encoding="ascii")
+        (amb_unit / "registration.json").chmod(0o600)
+        (amb_unit / "enrollment-native-launch.json").write_text(
+            json.dumps({"unit": f"oc-google-acp-{'1' * 24}.service"}), encoding="ascii"
+        )
+        (amb_unit / "enrollment-native-launch.json").chmod(0o600)
+        amb_nolock = state / "registrations" / "ambnolock"
+        amb_nolock.mkdir(mode=0o700)
+        (amb_nolock / "stray.txt").write_text("x", encoding="ascii")
+        (amb_nolock / "stray.txt").chmod(0o600)
+
+        # Runtime leftovers: non-matching ignored, unsafe runtime file, .disconnect-runtime-*, live oc-g-* with token, empty retire
+        (self.rt_parent / "unrelated").mkdir(mode=0o700)
+        unsafe_rt = self.rt_parent / ("oc-g-" + "5" * 24)
+        unsafe_rt.write_text("not-a-dir", encoding="ascii")
+        unsafe_rt.chmod(0o600)
+        moved_rt = self.rt_parent / (".disconnect-runtime-" + "6" * 24)
+        moved_rt.mkdir(mode=0o700)
+        live_rt = self.rt_parent / ("oc-g-" + "7" * 24)
+        live_rt.mkdir(mode=0o700)
+        (live_rt / "profile").mkdir(mode=0o700)
+        self._write_token(live_rt / "profile", self._cred_bytes("1//live-clean-tok"))
+        q_tok_rt = self.rt_parent / f".oc-g-{'8' * 24}-retire"
+        q_tok_rt.mkdir(mode=0o700)
+        (q_tok_rt / "runtime").mkdir(mode=0o700)
+        (q_tok_rt / "runtime" / "profile").mkdir(mode=0o700)
+        self._write_token(q_tok_rt / "runtime" / "profile", self._cred_bytes("1//q-clean-tok"))
+        q_bare_rt = self.rt_parent / f".oc-g-{'4' * 24}-retire"
+        q_bare_rt.mkdir(mode=0o700)
+
+        # Hold lock on busylbl so scan sees it busy
+        with busy_j.enrollment_profile(busy_enr):
+            scan_busy = registration.scan_cleanup_targets(
+                check_unit_inactive=lambda _u: (_ for _ in ()).throw(registration.RegistrationUnavailable("active")),
+                runtime_parent=self.rt_parent,
+            )
+            self.assertIn("busylbl", scan_busy.busy_labels)
+            self.assertTrue(scan_busy.refusals)
+            # _verify_cleanup_not_raced raises RegistrationBusy when any label is busy
+            target_live = registration.CleanupTarget(
+                "runtime_leftover", live_rt.name, live_rt, 1.0,
+                registration.FileIdentity.of(live_rt.lstat()), True, None, self.rt_parent,
+            )
+            with self.assertRaises(registration.RegistrationBusy):
+                registration.execute_cleanup_target(
+                    target_live, local_only=True, revoke_fn=lambda _t: "local_only",
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+
+        # Now busylbl is idle -> P2-2: BAD_NAME / ambnolock / resbad have unknown refs so NO profiles or runtimes are offered!
+        scan_blocked = registration.scan_cleanup_targets(
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertTrue(scan_blocked.unknown_ref_sources)
+        self.assertFalse(any(t.kind in ("orphan_profile", "runtime_leftover") for t in scan_blocked.targets))
+        # Also verify _verify_cleanup_not_raced blocks when unknown_ref_sources is non-empty
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "registration references are unknown"):
+            registration._verify_cleanup_not_raced(
+                registration.CleanupTarget(
+                    "runtime_leftover", live_rt.name, live_rt, 1.0,
+                    registration.FileIdentity.of(live_rt.lstat()), True, None, self.rt_parent,
+                ),
+                check_unit_inactive=lambda _u: None,
+                runtime_parent=self.rt_parent,
+            )
+
+        # Clean up the synthetic broken registrations so runtimes can be cleanly scanned and executed
+        import shutil
+        for d in (bad_reg, res_dir, amb_sub, amb_unit, amb_nolock, state / "registrations" / "edge"):
+            shutil.rmtree(d)
+
+        scan_idle = registration.scan_cleanup_targets(
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(scan_idle.unknown_ref_sources, ())
+        by_name = {t.name: t for t in scan_idle.targets}
+        rev_list: list[bytes] = []
+        self.assertEqual(
+            registration.execute_cleanup_target(
+                by_name[live_rt.name], local_only=False,
+                revoke_fn=lambda t: (rev_list.append(t.form_body()), "accepted")[1],
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            ),
+            "accepted",
+        )
+        self.assertEqual(
+            registration.execute_cleanup_target(
+                by_name[q_tok_rt.name], local_only=False,
+                revoke_fn=lambda t: (rev_list.append(t.form_body()), "invalid_token")[1],
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            ),
+            "invalid_token",
+        )
+        self.assertEqual(
+            registration.execute_cleanup_target(
+                by_name[q_bare_rt.name], local_only=False,
+                revoke_fn=lambda _t: self.fail("no token"),
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            ),
+            "no_token",
+        )
+        self.assertEqual(
+            registration.execute_cleanup_target(
+                by_name[moved_rt.name], local_only=False,
+                revoke_fn=lambda _t: self.fail("no token"),
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            ),
+            "no_token",
+        )
+        self.assertEqual(rev_list, [b"token=1%2F%2Flive-clean-tok", b"token=1%2F%2Fq-clean-tok"])
+
+        # Non-private rt_parent refusal during scan and execute
+        self.rt_parent.chmod(0o755)
+        try:
+            s_bad_rt = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            self.assertTrue(any("not private" in r.reason for r in s_bad_rt.refusals))
+        finally:
+            self.rt_parent.chmod(0o700)
+
+        # Missing rt_parent returns cleanly
+        s_no_rt = registration.scan_cleanup_targets(
+            check_unit_inactive=lambda _u: None, runtime_parent=self.home / "absent-rt",
+        )
+        self.assertIsNotNone(s_no_rt)
+
+    def test_revocation_and_cleanup_remaining_branches(self):
+        state = self.home / ".local/state/oc-sandbox/google"
+        state.mkdir(mode=0o700, parents=True)
+        state.chmod(0o700)
+
+        # scan_cleanup_targets when registrations/ and profiles/ are absent, plus _state_root OSError
+        s_empty = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertEqual(s_empty.targets, ())
+        with patch.object(registration, "_state_root", side_effect=OSError("io")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+
+        # _DisconnectPlan.read_pinned_refresh_token when generation is None and runtime_targets has no-token entry
+        rt_empty = self.rt_parent / ("oc-g-" + "a" * 24)
+        rt_empty.mkdir(mode=0o700)
+        rt_st = rt_empty.lstat()
+        rt_target = registration.RuntimeTarget(self.rt_parent, rt_empty.name, rt_st.st_dev, rt_st.st_ino, os.geteuid())
+        stub_dir = state / "registrations" / "empty-stub"
+        stub_dir.mkdir(mode=0o700, parents=True)
+        (state / "registrations").chmod(0o700)
+        stub_dir.chmod(0o700)
+        plan = registration._DisconnectPlan(
+            label="empty-stub",
+            summary=None,
+            registrations=registration._Directory(state / "registrations", 0),
+            profiles=None,
+            generation=None,
+            expected_profile_id=None,
+            runtime_targets=(rt_target,),
+        )
+        self.assertIsNone(plan.read_pinned_refresh_token())
+
+        # label_has_token_on_disk when profiles/ missing
+        j = registration.RegistrationJournal("noprofdir")
+        enr = j.begin(BUILD)
+        (state / "profiles" / enr.generation).rmdir()
+        self.assertFalse(registration.label_has_token_on_disk("noprofdir"))
+
+        # _snapshot_account_generations matching & non-matching account_hold_key (with exclude_label)
+        key = "e" * 64
+        with (
+            patch.object(registration.RegistrationJournal, "list_labels", return_value=registration.LabelInventory(("skip", "a", "b", "c"), (), ())),
+            patch.object(
+                registration.RegistrationJournal, "status",
+                side_effect=[
+                    registration.RegistrationStatus("a", "r1", "1" * 32, registration.Phase.COLD_RETIREMENT_OBSERVED, BUILD, key),
+                    registration.RegistrationStatus("b", "r2", "2" * 32, registration.Phase.COLD_RETIREMENT_OBSERVED, BUILD, "f" * 64),
+                    None,
+                ],
+            ),
+        ):
+            self.assertEqual(registration._snapshot_account_generations(key, exclude_label="skip"), ("1" * 32,))
+
+        # read_account_revocation stream read OSError
+        registration.record_account_revocation(key, state="revoked", trigger_label="a")
+        with patch.object(os, "fdopen", side_effect=OSError("read err")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.read_account_revocation(key)
+
+        # _inspect_token_summary corrupt token -> (True, reason, False)
+        self.assertEqual(
+            registration._inspect_token_summary(lambda: (_ for _ in ()).throw(registration.RegistrationUnavailable("bad"))),
+            (True, "corrupt or unsafe acp_token.json", False),
+        )
+
+        # _record_refs_from_entries: valid custody receipt (ref_rts.add) AND invalid receipt (except RegistrationUnavailable)
+        reg_dir = state / "registrations" / "noprofdir"
+        (reg_dir / "enrollment-native-launch.json").write_text(
+            json.dumps({"root": str(rt_empty), "device": rt_st.st_dev, "inode": rt_st.st_ino, "uid": os.geteuid()}),
+            encoding="ascii",
+        )
+        (reg_dir / "enrollment-native-launch.json").chmod(0o600)
+        s_ref = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertIn(rt_empty.name, s_ref.referenced_runtimes)
+        (reg_dir / "enrollment-native-launch.json").write_text("{bad", encoding="ascii")
+        s_bad_rcpt = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertNotIn(rt_empty.name, s_bad_rcpt.referenced_runtimes)
+
+        # _check_ambiguous_dir_entries os.stat OSError
+        rfd = os.open(reg_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, rfd)
+        with patch.object(os, "stat", side_effect=OSError("stat err")):
+            self.assertIn("unreadable entry", registration._check_ambiguous_dir_entries(registration._Directory(reg_dir, rfd), ["x"]))
+
+        # _scan_cleanup_runtimes OSError opening rt_parent
+        refusals: list[registration.CleanupRefusal] = []
+        with patch.object(os, "open", side_effect=OSError("perm")):
+            registration._scan_cleanup_runtimes(self.rt_parent, set(), time.time(), [], refusals)
+        self.assertEqual(len(refusals), 1)
+
+        # _verify_cleanup_not_raced: profile becomes referenced, runtime becomes referenced
+        prof_t = registration.CleanupTarget(
+            "orphan_profile", enr.generation, state / "profiles" / enr.generation, 1.0,
+            registration.FileIdentity(1, 1), False, None, state / "profiles",
+        )
+        with patch.object(
+            registration, "scan_cleanup_targets",
+            return_value=registration.CleanupScan((), (), (), frozenset({enr.generation}), frozenset({rt_empty.name})),
+        ):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "profile became referenced"):
+                registration._verify_cleanup_not_raced(prof_t, check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            rt_t = registration.CleanupTarget(
+                "runtime_leftover", rt_empty.name, rt_empty, 1.0,
+                registration.FileIdentity(rt_st.st_dev, rt_st.st_ino), False, None, self.rt_parent,
+            )
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "runtime directory became referenced"):
+                registration._verify_cleanup_not_raced(rt_t, check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+
+        # _cleanup_remove_ambiguous_reg post-confirm race edges (identity changed, unsafe entry, active unit)
+        amb = state / "registrations" / "amb-race"
+        amb.mkdir(mode=0o700)
+        (amb / "registration.lock").write_bytes(b"R")
+        (amb / "registration.lock").chmod(0o600)
+        (amb / "registration.json").write_text("{bad", encoding="ascii")
+        (amb / "registration.json").chmod(0o600)
+        (amb / "enrollment-native-launch.json").write_text(
+            json.dumps({"unit": f"oc-google-acp-{'2' * 24}.service"}), encoding="ascii"
+        )
+        (amb / "enrollment-native-launch.json").chmod(0o600)
+        amb_id = registration.FileIdentity.of(amb.lstat())
+        amb_t_wrong_id = registration.CleanupTarget(
+            "ambiguous_registration", "amb-race", amb, 1.0, registration.FileIdentity(0, 0), False, None, state / "registrations",
+        )
+        amb_t = registration.CleanupTarget(
+            "ambiguous_registration", "amb-race", amb, 1.0, amb_id, False, None, state / "registrations",
+        )
+        with patch.object(registration, "_verify_cleanup_not_raced"):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed during confirmation"):
+                registration.execute_cleanup_target(
+                    amb_t_wrong_id, local_only=True, revoke_fn=lambda _t: "no_token",
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "active unit"):
+                registration.execute_cleanup_target(
+                    amb_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                    check_unit_inactive=lambda _u: (_ for _ in ()).throw(registration.RegistrationUnavailable("active unit")),
+                    runtime_parent=self.rt_parent,
+                )
+            (amb / "sneaky-dir").mkdir(mode=0o700)
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "unsafe or unexpected entry"):
+                registration.execute_cleanup_target(
+                    amb_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+            (amb / "sneaky-dir").rmdir()
+
+            # execute_cleanup_target missing profiles / registrations / non-private rt_parent
+            self.rt_parent.chmod(0o755)
+            try:
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private"):
+                    registration.execute_cleanup_target(
+                        rt_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                        check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                    )
+            finally:
+                self.rt_parent.chmod(0o700)
+            with patch.object(registration, "_open_optional_private_dir", return_value=None):
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "profiles directory is unavailable"):
+                    registration.execute_cleanup_target(
+                        prof_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                        check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                    )
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "registrations directory is unavailable"):
+                    registration.execute_cleanup_target(
+                        amb_t, local_only=True, revoke_fn=lambda _t: "no_token",
+                        check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                    )
+
+    def test_pr1d_r2_session_lock_dedup_unknown_ref_gate_and_marker_restore(self):
+        state = self.home / ".local/state/oc-sandbox/google"
+        j = registration.RegistrationJournal("work")
+        enr = j.begin(BUILD)
+        prof = state / "profiles" / enr.generation
+        self._write_token(prof, self._cred_bytes("1//active-work-token"))
+
+        # P2-1A: Running session holds session.lock -> cleanup refuses with "in use by a running oc-sandbox"
+        live_sess = self.rt_parent / ("oc-g-" + "a" * 24)
+        live_sess.mkdir(mode=0o700)
+        lock_fd = registration.acquire_session_runtime_lock(
+            live_sess, label="work", generation=enr.generation, account_hold_key="a" * 64,
+        )
+        try:
+            sess_tok = live_sess / "acp_token.json"
+            sess_tok.write_bytes(self._cred_bytes("1//active-work-token"))
+            sess_tok.chmod(0o400)
+            self.assertTrue(registration.is_runtime_dir_in_use(self.rt_parent, live_sess.name))
+            self.assertFalse(registration.is_runtime_dir_in_use(self.rt_parent, "not-a-runtime"))
+            self.assertFalse(registration.is_runtime_dir_in_use(self.home / "no-dir", live_sess.name))
+            self.assertTrue(registration.active_session_for_disconnect(
+                self.rt_parent, generation=enr.generation, account_hold_key=None,
+            ))
+            self.assertTrue(registration.active_session_for_disconnect(
+                self.rt_parent, generation=None, account_hold_key="a" * 64,
+            ))
+            self.assertFalse(registration.active_session_for_disconnect(
+                self.rt_parent, generation="0" * 32, account_hold_key="b" * 64,
+            ))
+            scan_live = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            self.assertEqual([t for t in scan_live.targets if t.name == live_sess.name], [])
+            self.assertTrue(any(r.path == live_sess and "in use by a running oc-sandbox" in r.reason for r in scan_live.refusals))
+
+            # Direct execute_cleanup_target against a locked session raises RegistrationBusy
+            stale_t = registration.CleanupTarget(
+                "runtime_leftover", live_sess.name, live_sess, 1.0,
+                registration.FileIdentity.of(live_sess.lstat()), True, None, self.rt_parent,
+            )
+            with self.assertRaisesRegex(registration.RegistrationBusy, "in use by a running oc-sandbox"):
+                registration.execute_cleanup_target(
+                    stale_t, local_only=False, revoke_fn=lambda _t: self.fail("should not revoke"),
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+        finally:
+            os.close(lock_fd)
+
+        # P2-1B: Crashed session (unlocked session.lock) whose 0400 acp_token.json matches active registered profile
+        # -> detected as has_token=True, matches_registered_profile=True, removed WITHOUT revoking at Google!
+        self.assertFalse(registration.is_runtime_dir_in_use(self.rt_parent, live_sess.name))
+        scan_crashed = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        crashed_t = [t for t in scan_crashed.targets if t.name == live_sess.name][0]
+        self.assertTrue(crashed_t.has_token)
+        self.assertTrue(crashed_t.matches_registered_profile)
+        out_copy = registration.execute_cleanup_target(
+            crashed_t, local_only=False, revoke_fn=lambda _t: self.fail("must not revoke active profile token"),
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(out_copy, "skipped_registered_copy")
+        self.assertFalse(live_sess.exists())
+        self.assertTrue((prof / "antigravity-acp" / "acp_token.json").exists())
+
+        # P2-1C: Crashed session with an UNKNOWN 0400 token (does NOT match any registered profile) -> DOES revoke first!
+        old_sess = self.rt_parent / ("oc-g-" + "b" * 24)
+        old_sess.mkdir(mode=0o700)
+        (old_sess / "acp_token.json").write_bytes(self._cred_bytes("1//stale-unregistered-token"))
+        (old_sess / "acp_token.json").chmod(0o400)
+        scan_old = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        old_t = [t for t in scan_old.targets if t.name == old_sess.name][0]
+        self.assertTrue(old_t.has_token)
+        self.assertFalse(old_t.matches_registered_profile)
+        rev_bodies: list[bytes] = []
+        out_rev = registration.execute_cleanup_target(
+            old_t, local_only=False,
+            revoke_fn=lambda tok: (rev_bodies.append(tok.form_body()), "accepted")[1],
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        )
+        self.assertEqual(out_rev, "accepted")
+        self.assertEqual(rev_bodies, [b"token=1%2F%2Fstale-unregistered-token"])
+        self.assertFalse(old_sess.exists())
+
+        # P2-2: Mode 0755 on registrations/work -> work's profile MUST NOT be offered as orphan_profile!
+        work_reg = state / "registrations" / "work"
+        work_reg.chmod(0o755)
+        try:
+            scan_0755 = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            self.assertEqual([t for t in scan_0755.targets if t.kind in ("orphan_profile", "runtime_leftover")], [])
+            self.assertTrue(any("work" in src for src in scan_0755.unknown_ref_sources))
+        finally:
+            work_reg.chmod(0o700)
+
+        # P2-2: Corrupt custody receipt -> NO profiles or runtimes offered!
+        rcpt = work_reg / "enrollment-native-launch.json"
+        rcpt.write_text("{corrupt", encoding="ascii")
+        rcpt.chmod(0o600)
+        orphan_p = state / "profiles" / ("9" * 32)
+        orphan_p.mkdir(mode=0o700)
+        try:
+            scan_rcpt = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            self.assertEqual([t for t in scan_rcpt.targets if t.kind in ("orphan_profile", "runtime_leftover")], [])
+            self.assertTrue(scan_rcpt.unknown_ref_sources)
+        finally:
+            rcpt.unlink()
+            orphan_p.rmdir()
+
+        # P2-3: restore_account_revocation restores None (unlinks) or exact prior state when attempt matches
+        key = "f" * 64
+        dummy_att = registration.AccountRevocationState("attempted", "work", 1, ())
+        self.assertFalse(registration.restore_account_revocation(key, None, expected_attempt=dummy_att))  # absent no-op
+        prior_att = registration.record_account_revocation(key, state="attempted", trigger_label="work", extra_generations=(enr.generation,))
+        att2 = registration.record_account_revocation(key, state="attempted", trigger_label="work", extra_generations=(enr.generation,))
+        self.assertTrue(registration.restore_account_revocation(key, prior_att, expected_attempt=att2))
+        self.assertEqual(registration.read_account_revocation(key), prior_att)
+        self.assertTrue(registration.restore_account_revocation(key, None, expected_attempt=prior_att))
+        self.assertIsNone(registration.read_account_revocation(key))
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.restore_account_revocation("short", None, expected_attempt=dummy_att)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.restore_account_revocation(
+                key, None, expected_attempt=registration.AccountRevocationState("revoked", "work", 1, ()),
+            )
+
+        # Edge branches for restore_account_revocation, session lock probes, and token dedup
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+        import fcntl
+
+        self.assertFalse(
+            registration.restore_account_revocation(key, None, expected_attempt=dummy_att, state_root=self.home / "no-such-root")
+        )
+        with patch.object(registration, "_open_revoked_root", side_effect=OSError("io")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.restore_account_revocation(key, None, expected_attempt=dummy_att)
+        att3 = registration.record_account_revocation(key, state="attempted", trigger_label="work")
+        self.assertFalse(registration.restore_account_revocation("e" * 64, None, expected_attempt=att3))
+        with patch.object(os, "unlink", side_effect=OSError("perm")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.restore_account_revocation(key, None, expected_attempt=att3)
+        with patch.object(os, "unlink", side_effect=FileNotFoundError("gone")):
+            self.assertFalse(registration.restore_account_revocation(key, None, expected_attempt=att3))
+        self.assertTrue(registration.restore_account_revocation(key, None, expected_attempt=att3))
+
+        # acquire_session_runtime_lock cleanup on pwrite failure
+        err_sess = self.rt_parent / ("oc-g-" + "c" * 24)
+        err_sess.mkdir(mode=0o700)
+        with patch.object(os, "pwrite", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                registration.acquire_session_runtime_lock(err_sess, label="work", generation=enr.generation, account_hold_key=None)
+        (err_sess / "session.lock").chmod(0o644)
+        efd = os.open(err_sess, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, efd)
+        self.assertEqual(registration._open_session_lock_nb(efd), (None, "unsafe", None))
+        (err_sess / "session.lock").chmod(0o600)
+        (err_sess / "session.lock").write_bytes(b"")
+        lfd, lstate, meta = registration._open_session_lock_nb(efd)
+        self.assertIsNotNone(lfd)
+        self.assertEqual(lstate, "acquired")
+        self.assertIsNone(meta)
+        os.close(lfd)
+        (err_sess / "session.lock").write_bytes(b"{bad")
+        lfd2, lstate2, meta2 = registration._open_session_lock_nb(efd)
+        self.assertEqual(lstate2, "acquired")
+        self.assertIsNone(meta2)
+        os.close(lfd2)
+        with patch.object(os, "fstat", side_effect=OSError("stat")):
+            self.assertEqual(registration._open_session_lock_nb(efd), (None, "unsafe", None))
+
+        # Locked session with empty/unreadable metadata -> conservative active_session_for_disconnect
+        (err_sess / "session.lock").write_bytes(b"{bad")
+        raw_lock = os.open(err_sess / "session.lock", os.O_RDWR)
+        try:
+            fcntl.flock(raw_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(
+                registration.active_session_for_disconnect(self.rt_parent, generation="0" * 32, account_hold_key=None),
+                registration._SESSION_IN_USE_MSG,
+            )
+        finally:
+            os.close(raw_lock)
+        # Unlocked session -> None; missing rt_parent -> None; non-private rt_parent -> fail-closed unverifiable; missing leaf -> None/False
+        self.assertIsNone(registration.active_session_for_disconnect(self.rt_parent, generation="0" * 32, account_hold_key=None))
+        self.assertIsNone(registration.active_session_for_disconnect(self.home / "no-rt", generation=None, account_hold_key=None))
+        self.rt_parent.chmod(0o755)
+        try:
+            self.assertEqual(
+                registration.active_session_for_disconnect(self.rt_parent, generation=None, account_hold_key=None),
+                registration._SESSION_UNVERIFIABLE_MSG,
+            )
+            self.assertTrue(registration.is_runtime_dir_in_use(self.rt_parent, err_sess.name))
+        finally:
+            self.rt_parent.chmod(0o700)
+        self.assertFalse(registration.is_runtime_dir_in_use(self.rt_parent, "oc-g-" + "0" * 24))
+        rt_pfd = os.open(self.rt_parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, rt_pfd)
+        self.assertIsNone(registration._session_lock_issue_for_disconnect(rt_pfd, "oc-g-" + "0" * 24, None, None))
+        self.assertEqual(
+            registration._runtime_entry_lock_refusal(rt_pfd, "oc-g-" + "0" * 24),
+            registration._SESSION_UNVERIFIABLE_MSG,
+        )
+
+        # _token_matches_any_registered_profile & _label_profile_matches_token fail-closed "unknown" branches
+        cand = RefreshTokenBuffer(b"1//cand-tok")
+        try:
+            with patch.object(registration, "_state_root", side_effect=OSError("io")):
+                self.assertEqual(registration._token_matches_any_registered_profile(cand)[0], "unknown")
+            with patch.object(registration, "_state_root", side_effect=FileNotFoundError("none")):
+                self.assertEqual(registration._token_matches_any_registered_profile(cand), ("no_match", ()))
+            with patch.object(registration, "_open_optional_private_dir", return_value=None):
+                self.assertEqual(registration._token_matches_any_registered_profile(cand), ("no_match", ()))
+            with patch.object(registration, "_open_optional_private_dir", side_effect=registration.RegistrationUnavailable("bad")):
+                self.assertEqual(registration._token_matches_any_registered_profile(cand)[0], "unknown")
+            # Corrupt profile token under work -> returns "unknown" naming work
+            (prof / "antigravity-acp" / "acp_token.json").write_bytes(b"{corrupt")
+            self.assertEqual(registration._token_matches_any_registered_profile(cand), ("unknown", ("work",)))
+            with patch.object(registration, "_child", side_effect=OSError("io")):
+                self.assertEqual(
+                    registration._label_profile_matches_token(
+                        registration._Directory(state / "registrations", 0),
+                        registration._Directory(state / "profiles", 0),
+                        "work",
+                        cand,
+                    ),
+                    "unknown",
+                )
+        finally:
+            cand.clear()
+
+    def test_pr1d_r3_fail_closed_dedup_locks_toctou_and_anchor_parent(self):
+        """PR 1d r3 fail-before-fix regressions for all r2/Security P2+P3 findings."""
+        import fcntl
+        import threading
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+
+        # 1. P2-1(a): Unreadable active registered profile (antigravity-acp mode 0755) -> unknown -> NO revoke, NO delete; --local-only works
+        enr = registration.RegistrationJournal("work").begin(BUILD)
+        state = self.home / ".local/state/oc-sandbox/google"
+        prof = state / "profiles" / enr.generation
+        prof.mkdir(mode=0o700, exist_ok=True)
+        tok_path = self._write_token(prof, self._cred_bytes("1//shared-r3-tok"))
+        crashed = self.rt_parent / ("oc-g-" + "1" * 24)
+        crashed.mkdir(mode=0o700)
+        c_tok = crashed / "acp_token.json"
+        c_tok.write_bytes(self._cred_bytes("1//shared-r3-tok"))
+        c_tok.chmod(0o400)
+        (prof / "antigravity-acp").chmod(0o755)
+        try:
+            scan_u = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+            target_u = [t for t in scan_u.targets if t.name == crashed.name][0]
+            self.assertFalse(target_u.matches_registered_profile)
+            self.assertIsNotNone(target_u.token_error)
+            self.assertIn("work", target_u.token_error)
+            revoked: list[bytes] = []
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "work"):
+                registration.execute_cleanup_target(
+                    target_u, local_only=False,
+                    revoke_fn=lambda tok: (revoked.append(tok.form_body()), "accepted")[1],
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+            self.assertEqual(revoked, [])
+            self.assertTrue(crashed.exists())
+            # Also direct call with token_error cleared still hits _check_runtime_match_promise unknown refusal
+            forced = registration.CleanupTarget(
+                target_u.kind, target_u.name, target_u.path, target_u.age_seconds, target_u.identity,
+                True, None, target_u.parent_path, matches_registered_profile=False,
+            )
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "work"):
+                registration.execute_cleanup_target(
+                    forced, local_only=False,
+                    revoke_fn=lambda tok: (revoked.append(tok.form_body()), "accepted")[1],
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                )
+            self.assertEqual(revoked, [])
+            self.assertTrue(crashed.exists())
+            # --local-only stays possible
+            self.assertEqual(
+                registration.execute_cleanup_target(
+                    target_u, local_only=True,
+                    revoke_fn=lambda _tok: self.fail("must not revoke"),
+                    check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+                ),
+                "local_only",
+            )
+            self.assertFalse(crashed.exists())
+        finally:
+            (prof / "antigravity-acp").chmod(0o700)
+
+        # 2. P2-1(b): Prompt-promise preservation in BOTH directions + token-appeared-after-scan
+        crashed2 = self.rt_parent / ("oc-g-" + "2" * 24)
+        crashed2.mkdir(mode=0o700)
+        (crashed2 / "acp_token.json").write_bytes(self._cred_bytes("1//shared-r3-tok"))
+        (crashed2 / "acp_token.json").chmod(0o400)
+        s_match = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        t_match = [t for t in s_match.targets if t.name == crashed2.name][0]
+        self.assertTrue(t_match.matches_registered_profile)
+        tok_path.unlink()
+        revoked2: list[bytes] = []
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "promised not to be revoked"):
+            registration.execute_cleanup_target(
+                t_match, local_only=False,
+                revoke_fn=lambda tok: (revoked2.append(tok.form_body()), "accepted")[1],
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        self.assertEqual(revoked2, [])
+        self.assertTrue(crashed2.exists())
+
+        # Reverse direction: scanned as "will revoke" (matches_registered_profile=False), then active profile matches before execute
+        s_nomatch = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        t_nomatch = [t for t in s_nomatch.targets if t.name == crashed2.name][0]
+        self.assertFalse(t_nomatch.matches_registered_profile)
+        tok_path = self._write_token(prof, self._cred_bytes("1//shared-r3-tok"))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "now matches an active registered profile"):
+            registration.execute_cleanup_target(
+                t_nomatch, local_only=False,
+                revoke_fn=lambda tok: (revoked2.append(tok.form_body()), "accepted")[1],
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        self.assertEqual(revoked2, [])
+        self.assertTrue(crashed2.exists())
+        (crashed2 / "acp_token.json").unlink()
+        crashed2.rmdir()
+
+        # Token appearing after scan (has_token=False -> token present at execute) refused
+        gained = self.rt_parent / ("oc-g-" + "3" * 24)
+        gained.mkdir(mode=0o700)
+        s_gain = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        t_gain = [t for t in s_gain.targets if t.name == gained.name][0]
+        self.assertFalse(t_gain.has_token)
+        (gained / "acp_token.json").write_bytes(self._cred_bytes("1//brand-new"))
+        (gained / "acp_token.json").chmod(0o400)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "gained a token"):
+            registration.execute_cleanup_target(
+                t_gain, local_only=False,
+                revoke_fn=lambda _tok: self.fail("must not revoke"),
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        (gained / "acp_token.json").unlink()
+        gained.rmdir()
+
+        # 3. Security P2-3(a): ambiguous_registration repaired to valid live registration on same inode during confirm -> refused
+        repaired_enr = registration.RegistrationJournal("repaired").begin(BUILD)
+        amb_dir = state / "registrations" / "repaired"
+        orig_rec = (amb_dir / "registration.json").read_bytes()
+        (amb_dir / "registration.json").write_bytes(b"{corrupt")
+        extra_sk = amb_dir / f"subject-{'b' * 32}.key"
+        extra_sk.write_bytes(b"k" * 32)
+        extra_sk.chmod(0o600)
+        s_amb = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        t_amb = [t for t in s_amb.targets if t.kind == "ambiguous_registration" and t.name == "repaired"][0]
+        # Repair on SAME directory inode!
+        extra_sk.unlink()
+        (amb_dir / "registration.json").write_bytes(orig_rec)
+        (amb_dir / "registration.json").chmod(0o600)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "became valid during confirmation"):
+            registration.execute_cleanup_target(
+                t_amb, local_only=False,
+                revoke_fn=lambda _tok: self.fail("no token"),
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        self.assertTrue(amb_dir.exists())
+        with registration.RegistrationJournal("repaired").prepare_disconnect(
+            check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+        ) as rep_plan:
+            rep_plan.execute()
+        del repaired_enr
+
+        # 4. Security P2-3(b): orphan_profile swapped during revoke_fn -> refuses removal on fresh inode!
+        swap_gen = "d" * 32
+        swap_prof = state / "profiles" / swap_gen
+        swap_prof.mkdir(mode=0o700)
+        self._write_token(swap_prof, self._cred_bytes("1//swap-tok"))
+        s_swap = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        t_swap = [t for t in s_swap.targets if t.name == swap_gen][0]
+        moved_aside = state / "profiles" / "moved-aside"
+
+        def _swap_during_revoke(_tok):
+            swap_prof.rename(moved_aside)
+            swap_prof.mkdir(mode=0o700)
+            (swap_prof / "fresh-marker").write_text("keep-me")
+            return "accepted"
+
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed during confirmation"):
+            registration.execute_cleanup_target(
+                t_swap, local_only=False, revoke_fn=_swap_during_revoke,
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        self.assertTrue((swap_prof / "fresh-marker").exists())
+        (swap_prof / "fresh-marker").unlink()
+        swap_prof.rmdir()
+        pfd = os.open(state / "profiles", os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, pfd)
+        registration._rmtree_dir_fd(pfd, "moved-aside")
+
+        # Also cover missing name during _verify_target_name_identity
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration._verify_target_name_identity(pfd, "does-not-exist", t_swap.identity)
+
+        # 5. Security P2-5 + P3-2: cleared_generations reset on new revocation, per-account flock serializes concurrent RMW, conditional restore preserves newer "revoked"
+        key_r3 = "9" * 64
+        gen_sib = "8" * 32
+        rev1 = registration.record_account_revocation(key_r3, state="revoked", trigger_label="work", extra_generations=("7" * 32,))
+        registration.mark_generation_fresh(key_r3, gen_sib)
+        self.assertIsNone(registration.is_registration_revoked(key_r3, gen_sib, rev1.revoked_at_ns - 1))
+        # Revocation #2 resets cleared_generations so gen_sib (predating rev2) is NOW revoked even if skipped from snapshot!
+        rev2 = registration.record_account_revocation(key_r3, state="revoked", trigger_label="work")
+        self.assertEqual(rev2.cleared_generations, ())
+        self.assertIsNotNone(registration.is_registration_revoked(key_r3, gen_sib, rev2.revoked_at_ns - 1))
+        self.assertGreater(rev2.revoked_at_ns, rev1.revoked_at_ns)
+
+        # Conditional restore refuses to clobber a newer concurrent "revoked" write!
+        att_a = registration.record_account_revocation(key_r3, state="attempted", trigger_label="work")
+        rev_b = registration.record_account_revocation(key_r3, state="revoked", trigger_label="work")
+        self.assertFalse(registration.restore_account_revocation(key_r3, None, expected_attempt=att_a))
+        self.assertEqual(registration.read_account_revocation(key_r3), rev_b)
+
+        # Real flock serialization on <key>.lock: thread holding lock blocks mark_generation_fresh until release
+        lock_file = state / "revoked-accounts" / f"{key_r3}.lock"
+        self.assertTrue(lock_file.exists())
+        holder = os.open(lock_file, os.O_RDWR)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        done_evt = threading.Event()
+        new_gen = "6" * 32
+
+        def _bg_mark():
+            registration.mark_generation_fresh(key_r3, new_gen)
+            done_evt.set()
+
+        th = threading.Thread(target=_bg_mark)
+        th.start()
+        self.assertFalse(done_evt.wait(0.08))
+        os.close(holder)
+        th.join(timeout=2.0)
+        self.assertTrue(done_evt.is_set())
+        after_mark = registration.read_account_revocation(key_r3)
+        self.assertEqual(after_mark.state, "revoked")
+        self.assertIn(new_gen, after_mark.cleared_generations)
+
+        # Tampered 0644 <key>.lock fails closed
+        lock_file.chmod(0o644)
+        try:
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.record_account_revocation(key_r3, state="revoked", trigger_label="work")
+        finally:
+            lock_file.chmod(0o600)
+        with patch.object(fcntl, "flock", side_effect=OSError("lockfail")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.record_account_revocation(key_r3, state="revoked", trigger_label="work")
+        with patch.object(os, "open", side_effect=OSError("openfail")):
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._open_revocation_lock_fd(pfd, "x.lock")
+
+        # 6. P3-1: Unsafe/symlinked/non-0600 session.lock fails closed in scan, execute, is_runtime_dir_in_use, disconnect
+        bad_rt = self.rt_parent / ("oc-g-" + "4" * 24)
+        bad_rt.mkdir(mode=0o700)
+        bad_lock = bad_rt / "session.lock"
+        bad_lock.write_text("{}")
+        bad_lock.chmod(0o644)
+        s_badlock = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
+        self.assertEqual([t for t in s_badlock.targets if t.name == bad_rt.name], [])
+        self.assertTrue(any(r.path == bad_rt and "cannot confirm" in r.reason for r in s_badlock.refusals))
+        self.assertTrue(registration.is_runtime_dir_in_use(self.rt_parent, bad_rt.name))
+        self.assertEqual(
+            registration.active_session_for_disconnect(self.rt_parent, generation="0" * 32, account_hold_key=None),
+            registration._SESSION_UNVERIFIABLE_MSG,
+        )
+        # Direct execute_cleanup_target against unsafe session.lock refuses
+        fake_bad_t = registration.CleanupTarget(
+            "runtime_leftover", bad_rt.name, bad_rt, 1.0,
+            registration.FileIdentity.of(bad_rt.lstat()), False, None, self.rt_parent,
+        )
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "cannot confirm"):
+            registration.execute_cleanup_target(
+                fake_bad_t, local_only=False, revoke_fn=lambda _t: "accepted",
+                check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent,
+            )
+        # Symlink session.lock -> OSError (ELOOP) -> unsafe
+        bad_lock.unlink()
+        bad_lock.symlink_to("/etc/passwd")
+        bfd = os.open(bad_rt, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, bfd)
+        self.assertEqual(registration._open_session_lock_nb(bfd), (None, "unsafe", None))
+        bad_lock.unlink()
+        bad_rt.rmdir()
+
+        # 7. Security P2-7: runtime_parent inside ~/opencode-sandbox OR via symlink ancestor is rejected EVERYWHERE!
+        sb_rt = self.home / "opencode-sandbox" / "rt"
+        sb_rt.mkdir(mode=0o700, parents=True)
+        sb_rt.chmod(0o700)
+        sb_leaf = sb_rt / ("oc-g-" + "5" * 24)
+        sb_leaf.mkdir(mode=0o700)
+        sym_anc = Path(self.temp.name) / "sym-anc"
+        sym_anc.symlink_to(self.rt_parent)
+        sym_rt = sym_anc / "sub"
+        (self.rt_parent / "sub").mkdir(mode=0o700)
+        for bad_parent in (sb_rt, sym_rt, self.rt_parent / ".." / self.rt_parent.name):
+            s_bp = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=bad_parent)
+            self.assertEqual([t for t in s_bp.targets if t.kind == "runtime_leftover"], [])
+            self.assertTrue(any(r.path == bad_parent for r in s_bp.refusals))
+            self.assertTrue(registration.is_runtime_dir_in_use(bad_parent, sb_leaf.name))
+            self.assertEqual(
+                registration.active_session_for_disconnect(bad_parent, generation=None, account_hold_key=None),
+                registration._SESSION_UNVERIFIABLE_MSG,
+            )
+            rt_t = registration.RuntimeTarget(bad_parent, sb_leaf.name, 1, 1, os.geteuid())
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._read_runtime_target_token(rt_t)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration._remove_runtime_target(rt_t, None)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.acquire_session_runtime_lock(bad_parent, label="work", generation=enr.generation, account_hold_key=None)
+            fake_bp_t = registration.CleanupTarget(
+                "runtime_leftover", sb_leaf.name, bad_parent / sb_leaf.name, 1.0,
+                registration.FileIdentity(1, 1), False, None, bad_parent,
+            )
+            with self.assertRaises(registration.RegistrationUnavailable):
+                registration.execute_cleanup_target(
+                    fake_bp_t, local_only=False, revoke_fn=lambda _t: "accepted",
+                    check_unit_inactive=lambda _u: None, runtime_parent=bad_parent,
+                )
+        (self.rt_parent / "sub").rmdir()
+        sym_anc.unlink()
+        sb_leaf.rmdir()
+        sb_rt.rmdir()
+
+        # Also cover _label_profile_matches_token with missing profiles dir -> "unknown",
+        # monotonic timestamp bump, missing-root mark_generation_fresh, invalid trigger_label on restore,
+        # non-oc-g entry and 0755 oc-g leaf in rt_parent.
+        cand_r3 = RefreshTokenBuffer(b"1//other-tok")
+        try:
+            self.assertEqual(
+                registration._label_profile_matches_token(
+                    registration._Directory(state / "registrations", 0), None, "work", cand_r3,
+                ),
+                "unknown",
+            )
+        finally:
+            cand_r3.clear()
+        registration.mark_generation_fresh(key_r3, "5" * 32, state_root=self.home / "no-such-root")
+        with patch.object(registration.time, "time_ns", return_value=after_mark.revoked_at_ns):
+            bumped = registration.record_account_revocation(key_r3, state="attempted", trigger_label="work")
+        self.assertEqual(bumped.revoked_at_ns, after_mark.revoked_at_ns + 1)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration.restore_account_revocation(
+                key_r3, registration.AccountRevocationState("revoked", "BAD!", 1, ()), expected_attempt=bumped,
+            )
+        (self.rt_parent / "ignored-note").write_text("hi")
+        bad_leaf = self.rt_parent / ("oc-g-" + "6" * 24)
+        bad_leaf.mkdir(mode=0o755)
+        try:
+            self.assertTrue(registration.is_runtime_dir_in_use(self.rt_parent, bad_leaf.name))
+            self.assertEqual(
+                registration.active_session_for_disconnect(self.rt_parent, generation=None, account_hold_key=None),
+                registration._SESSION_UNVERIFIABLE_MSG,
+            )
+        finally:
+            bad_leaf.rmdir()
+            (self.rt_parent / "ignored-note").unlink()
+
+    def test_pr1d_r4_atomic_begin_attempt_and_lock_status(self):
+        """PR 1d r4 fail-before-fix: atomic (prior, attempt) under lock + 3-state runtime_dir_lock_status."""
+        key = "a" * 64
+        prior0, att0 = registration.begin_account_revocation_attempt(key, trigger_label="work")
+        self.assertIsNone(prior0)
+        self.assertEqual(att0.state, "attempted")
+        rev_b = registration.record_account_revocation(key, state="revoked", trigger_label="other")
+        prior1, att1 = registration.begin_account_revocation_attempt(key, trigger_label="work")
+        self.assertEqual(prior1, rev_b)
+        self.assertEqual(att1.state, "attempted")
+        self.assertTrue(registration.restore_account_revocation(key, prior1, expected_attempt=att1))
+        self.assertEqual(registration.read_account_revocation(key), rev_b)
+
+        rt = self.rt_parent / ("oc-g-" + "7" * 24)
+        rt.mkdir(mode=0o700)
+        self.assertEqual(registration.runtime_dir_lock_status(self.rt_parent, rt.name), "unused")
+        fd = registration.acquire_session_runtime_lock(rt, label="work", generation="1" * 32, account_hold_key=None)
+        try:
+            self.assertEqual(registration.runtime_dir_lock_status(self.rt_parent, rt.name), "in_use")
+        finally:
+            os.close(fd)
+        self.assertEqual(registration.runtime_dir_lock_status(self.rt_parent, rt.name), "unused")
+        (rt / "session.lock").chmod(0o644)
+        try:
+            self.assertEqual(registration.runtime_dir_lock_status(self.rt_parent, rt.name), "unverifiable")
+        finally:
+            (rt / "session.lock").unlink()
+            rt.rmdir()
+
+    def test_account_revocation_state_behind_symlinked_home(self):
+        """Symlinked home (/home -> /var/home) resolves once via real _account_home() without loosening O_NOFOLLOW."""
+        from oc_google import connect
+        from oc_providers import config as provider_config
+
+        var_home_parent = Path(self.temp.name) / "var" / "home"
+        real_home = var_home_parent / "user"
+        real_home.mkdir(parents=True, mode=0o700)
+        real_home.chmod(0o700)
+        linked_home_parent = Path(self.temp.name) / "linked-home"
+        os.symlink(var_home_parent, linked_home_parent)
+        logical_home = linked_home_parent / "user"
+
+        key = "c" * 64
+        gen_old = "3" * 32
+        gen_new = "4" * 32
+        with (
+            patch.object(provider_config.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(logical_home))),
+            patch.object(registration, "_account_home", side_effect=provider_config._account_home),
+            patch.object(connect, "_account_home", side_effect=provider_config._account_home),
+        ):
+            self.assertEqual(connect._google_state_dir(), real_home.resolve() / ".local" / "state" / "oc-sandbox" / "google")
+            rev = registration.record_account_revocation(
+                key, state="revoked", trigger_label="personal", extra_generations=(gen_old,),
+            )
+            self.assertEqual(rev.state, "revoked")
+            loaded = registration.read_account_revocation(key)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.trigger_label, "personal")
+            registration.mark_generation_fresh(key, gen_new)
+            self.assertIsNone(registration.is_registration_revoked(key, gen_new, rev.revoked_at_ns - 1))
+            marker = real_home.resolve() / ".local" / "state" / "oc-sandbox" / "google" / "revoked-accounts" / f"{key}.json"
+            self.assertTrue(marker.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

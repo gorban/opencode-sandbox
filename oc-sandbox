@@ -72,7 +72,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
        ${0##*/} --remote[=NAME] [-i NAME] pull-patch | pull-files --dest NEW_DIR [--compress]   (not yet verified)
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
-       ${0##*/} google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}
+       ${0##*/} google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}
        ${0##*/} claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}
        ${0##*/} orchestrate [--synthetic-check]
        ${0##*/} orchestrate --synthetic-check --provider claude
@@ -252,13 +252,24 @@ fi
 
 if [[ ${1:-} == google ]]; then
   case $#:${2:-} in
-    2:status) ;;
+    2:status|2:cleanup) ;;
+    3:cleanup)
+      [[ $3 == --local-only ]] ||
+        die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}"
+      ;;
     3:connect|3:refresh|3:disconnect|3:recover-hold)
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
       ;;
-    *) die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}" ;;
+    4:disconnect)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ $4 == --local-only ]] ||
+        die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}"
+      ;;
+    *) die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}" ;;
   esac
   google_pkg=$SCRIPT_DIR/oc_google
   [[ -d $google_pkg && ! -L $google_pkg ]] || die "refusing an unsafe Google package path"

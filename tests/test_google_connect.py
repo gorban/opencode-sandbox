@@ -1789,6 +1789,19 @@ def _cli_write_json(directory: Path, name: str, payload: dict) -> Path:
     return path
 
 
+def _cli_fake_credential_json(refresh_token: str = "fake-refresh-token-never-real") -> str:
+    from oc_google.auth_offer import CLIENT_ID, SCOPES
+
+    return _cli_json.dumps({
+        "client_id": CLIENT_ID,
+        "client_secret": "fake-client-secret-never-real",
+        "refresh_token": refresh_token,
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "scopes": sorted(SCOPES),
+        "project_id": "",
+    }) + "\n"
+
+
 def _cli_fake_reg(
     home: Path,
     label: str,
@@ -1830,7 +1843,7 @@ def _cli_fake_reg(
     cred_id = None
     token_path = acp_dir / "acp_token.json"
     if with_token:
-        token_path.write_text('{"refresh_token":"fake-token-never-real"}\n', encoding="ascii")
+        token_path.write_text(_cli_fake_credential_json(), encoding="ascii")
         token_path.chmod(0o600)
         cred_id = _cli_reg.FileIdentity.of(token_path.lstat())
 
@@ -1910,18 +1923,21 @@ def _cli_fake_reg(
 
 
 class _CliFakeOwner:
-    def __init__(self, *, confirm_answer: bool = True):
+    def __init__(self, *, confirm_answer: bool = True, signal_val=None, cancelled: bool = False):
         self.confirm_answer = confirm_answer
+        self.signal = signal_val
+        self.cancelled = cancelled
         self.written: list[str] = []
         self.prompts: list[str] = []
 
     def authorized(self) -> bool:
-        return True
+        return not self.cancelled and self.signal is None
 
     def write_once(self, message: str) -> None:
         self.written.append(message)
 
-    def confirm_prompt(self, prompt: str) -> bool:
+    def confirm_prompt(self, prompt: str, *, cancel_on_decline: bool = True) -> bool:
+        del cancel_on_decline
         self.prompts.append(prompt)
         return self.confirm_answer
 
@@ -1939,8 +1955,17 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
         self.enterContext(patch.object(connect, "scratch_parent", return_value=self.runtime))
         self.enterContext(patch.object(_cli_orch_runtime, "_HOST_MODE", "distrobox"))
 
-    def _run_disconnect(self, label: str, *, confirm: bool = True, hook=None, unit_host=None):
+    def _run_disconnect(self, label: str, *, confirm: bool = True, hook=None, unit_host=None,
+                        local_only: bool = False, revoke=None):
+        from oc_google.metadata_destination import RevokeOutcome
+
         owner = _CliFakeOwner(confirm_answer=confirm)
+        revoke_calls: list[bytes] = []
+
+        def default_revoke(body, *, deadline):
+            del deadline
+            revoke_calls.append(body)
+            return RevokeOutcome.ACCEPTED
 
         def fake_host(program, *args, **kwargs):
             if unit_host is not None:
@@ -1953,7 +1978,14 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
         ):
             attended.return_value.__enter__.return_value = owner
             attended.return_value.__exit__.return_value = False
-            rc = connect.disconnect_for(label, runtime_parent=self.runtime, _hook=hook)
+            rc = connect.disconnect_for(
+                label,
+                local_only=local_only,
+                runtime_parent=self.runtime,
+                _hook=hook,
+                _revoke=revoke if revoke is not None else default_revoke,
+            )
+        owner.revoke_calls = revoke_calls
         return rc, owner
 
     def _assert_clean(self, state: Path, generation: str, label: str):
@@ -1971,8 +2003,10 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
         self._assert_clean(target["state"], target["generation"], "personal")
         self.assertTrue(sibling["token_path"].exists())
         self.assertTrue(sibling["reg_dir"].exists())
-        self.assertIn("Removed local Google registration personal", "".join(owner.written))
-        self.assertIn("Google account settings", "".join(owner.written))
+        self.assertIn("Revocation request accepted by Google", "".join(owner.written))
+        self.assertIn("removed local registration personal", "".join(owner.written))
+        self.assertNotIn("Local delete only", "".join(owner.written))
+        self.assertEqual(len(owner.revoke_calls), 1)
         self.assertIn(target["generation"], "".join(owner.prompts))
 
     def test_disconnect_crash_resume_at_every_deletion_step(self):
@@ -1999,7 +2033,7 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
                 rt_acp = rt_profile / "antigravity-acp"
                 rt_acp.mkdir(mode=0o700)
                 rt_acp.chmod(0o700)
-                (rt_acp / "acp_token.json").write_text('{"refresh_token":"copy"}\n', encoding="ascii")
+                (rt_acp / "acp_token.json").write_text(_cli_fake_credential_json("fake-runtime-copy-token"), encoding="ascii")
                 (rt_acp / "acp_token.json").chmod(0o600)
                 rt_stat = rt_dir.lstat()
                 unit = f"oc-google-acp-{_cli_secrets.token_hex(12)}.service"
@@ -2038,7 +2072,7 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self._assert_clean(info["state"], info["generation"], label)
                 self.assertFalse(rt_dir.exists())
-                self.assertIn(f"Removed local Google registration {label}", "".join(second_owner.written))
+                self.assertIn(label, "".join(second_owner.written))
 
     def test_begin_refuses_interrupted_disconnect_and_dual_moved_live_does_not_enotempty(self):
         # Regression for Gate 2 Security P2-1 & General P2-1:
@@ -2062,7 +2096,7 @@ class GoogleStandaloneDisconnectTests(unittest.TestCase):
         rc, owner = self._run_disconnect("work")
         self.assertEqual(rc, 0)
         self._assert_clean(second["state"], second["generation"], "work")
-        self.assertIn("Removed local Google registration work", "".join(owner.written))
+        self.assertIn("removed local registration work", "".join(owner.written))
 
     def test_disconnect_handles_readonly_profile_subdir_and_wraps_oserror_cleanly(self):
         # Regression for Gate 2 Security P2-2 & General P2-1:
@@ -2424,7 +2458,10 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
     def test_launcher_dispatch_strict_verify_package_and_error_handling(self):
         help_res = self._launch("-h")
         self.assertEqual(help_res.returncode, 0)
-        self.assertIn("google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
+        self.assertIn(
+            "google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}",
+            help_res.stdout,
+        )
 
         for bad in (("google",), ("google", "bogus"), ("google", "status", "extra"), ("google", "disconnect")):
             r = self._launch(*bad)
@@ -2594,7 +2631,10 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
 
         # Shell wrapper accepts google recover-hold LABEL and rejects bad labels with exit 2.
         help_res = self._launch("-h")
-        self.assertIn("google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
+        self.assertIn(
+            "google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}",
+            help_res.stdout,
+        )
         self.assertEqual(self._launch("google", "recover-hold").returncode, 2)
         self.assertEqual(self._launch("google", "recover-hold", "BAD_LABEL").returncode, 2)
 
@@ -2935,6 +2975,7 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
                     generation=None,
                     label_path=home / "reg",
                     runtime_targets=(),
+                    account_hold_key=None,
                 )
 
             def __enter__(self):
@@ -2942,6 +2983,9 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
 
             def __exit__(self, *args):
                 return False
+
+            def read_pinned_refresh_token(self):
+                return None
 
             def execute(self, _hook=None):
                 return self._executed
@@ -3413,3 +3457,956 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
             self.assertEqual(connect.status_report(stream=buf_real_v2, runtime_parent=self.runtime), 0)
         self.assertIn("legacyv2: ready", buf_real_v2.getvalue())
         self.assertIn("legacy 1-model receipt; run 'oc-sandbox google refresh legacyv2'", buf_real_v2.getvalue())
+
+
+class GoogleRevocationAndCleanupEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        self.home = scratch / "home"
+        self.runtime = scratch / "runtime"
+        self.home.mkdir(mode=0o700)
+        self.runtime.mkdir(mode=0o700)
+        self.enterContext(patch.object(_cli_reg, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "scratch_parent", return_value=self.runtime))
+        self.enterContext(patch.object(_cli_orch_runtime, "_HOST_MODE", "distrobox"))
+
+    def _run_disconnect(self, label, *, confirm=True, local_only=False, hook=None, revoke=None):
+        from oc_google.metadata_destination import RevokeOutcome
+
+        owner = _CliFakeOwner(confirm_answer=confirm)
+        calls: list[bytes] = []
+
+        def default_revoke(body, *, deadline):
+            del deadline
+            calls.append(body)
+            return RevokeOutcome.ACCEPTED
+
+        def fake_host(_program, *_args, **_kwargs):
+            return _cli_NS(returncode=0, stdout=b"ActiveState=inactive\nSubState=dead\n", stderr=b"")
+
+        with (
+            patch.object(connect, "_attended_owner") as attended,
+            patch.object(connect, "host", side_effect=fake_host),
+        ):
+            attended.return_value.__enter__.return_value = owner
+            attended.return_value.__exit__.return_value = False
+            rc = connect.disconnect_for(
+                label,
+                local_only=local_only,
+                runtime_parent=self.runtime,
+                _hook=hook,
+                _revoke=revoke if revoke is not None else default_revoke,
+            )
+        owner.revoke_calls = calls
+        return rc, owner
+
+    def test_strict_order_pre_prompt_validation_decline_outcomes_and_interrupts(self):
+        from oc_google.metadata_destination import MetadataDestinationError, RevokeOutcome
+
+        # 1. Strict order: confirm -> POST /revoke -> unlink acp_token.json -> delete profile & record
+        events: list[str] = []
+        reg = _cli_fake_reg(self.home, "ordered")
+        token_path = reg["token_path"]
+
+        def recording_revoke(body, *, deadline):
+            self.assertGreater(deadline, time.monotonic())
+            self.assertTrue(body.startswith(b"token="))
+            self.assertTrue(token_path.exists())
+            events.append("revoke")
+            return RevokeOutcome.ACCEPTED
+
+        rc, owner = self._run_disconnect(
+            "ordered",
+            revoke=recording_revoke,
+            hook=lambda stage: events.append(stage),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[0], "revoke")
+        self.assertIn("after_profile_token_unlink", events)
+        self.assertFalse(reg["prof_dir"].exists())
+        self.assertFalse(reg["reg_dir"].exists())
+        self.assertNotIn("fake-refresh-token-never-real", "".join(owner.written) + "".join(owner.prompts))
+
+        # 2. Pre-prompt validation: corrupt, symlinked, or bad-mode acp_token.json fails with 0 prompts, 0 HTTP, 0 deletes
+        for kind in ("corrupt", "badmode", "symlink"):
+            with self.subTest(preprompt=kind):
+                r = _cli_fake_reg(self.home, f"bad-{kind}")
+                if kind == "corrupt":
+                    r["token_path"].write_text("{corrupt", encoding="ascii")
+                elif kind == "badmode":
+                    r["token_path"].chmod(0o644)
+                else:
+                    r["token_path"].unlink()
+                    other = self.home / f"target-{kind}.json"
+                    other.write_text(_cli_fake_credential_json(), encoding="ascii")
+                    other.chmod(0o600)
+                    r["token_path"].symlink_to(other)
+                http_calls = []
+                owner_bad = _CliFakeOwner(confirm_answer=True)
+                with (
+                    patch.object(connect, "_attended_owner") as attended,
+                    patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")),
+                    self.assertRaises(_cli_reg.RegistrationUnavailable),
+                ):
+                    attended.return_value.__enter__.return_value = owner_bad
+                    attended.return_value.__exit__.return_value = False
+                    connect.disconnect_for(
+                        f"bad-{kind}", runtime_parent=self.runtime,
+                        _revoke=lambda b, *, deadline: (http_calls.append(b), RevokeOutcome.ACCEPTED)[1],
+                    )
+                self.assertEqual(owner_bad.prompts, [])
+                self.assertEqual(http_calls, [])
+                self.assertTrue(r["reg_dir"].exists())
+
+        # 3. Decline at prompt -> 0 HTTP calls, 0 deletes
+        dec = _cli_fake_reg(self.home, "declined")
+        rc, owner = self._run_disconnect("declined", confirm=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(owner.revoke_calls, [])
+        self.assertTrue(dec["token_path"].exists())
+
+        # 4. INVALID_TOKEN wording -> honest message and local delete
+        inv = _cli_fake_reg(self.home, "expired")
+        rc, owner = self._run_disconnect("expired", revoke=lambda _b, *, deadline: RevokeOutcome.INVALID_TOKEN)
+        self.assertEqual(rc, 0)
+        self.assertIn("Google does not recognise this token", "".join(owner.written))
+        self.assertFalse(inv["reg_dir"].exists())
+
+        # 5. Network/5xx failure during /revoke -> keeps ALL files, exit 1, prints retry + --local-only
+        fail_reg = _cli_fake_reg(self.home, "netfail")
+        rc, owner = self._run_disconnect(
+            "netfail",
+            revoke=lambda _b, *, deadline: (_ for _ in ()).throw(MetadataDestinationError("Unexpected Google revocation HTTP status")),
+        )
+        self.assertEqual(rc, 1)
+        self.assertTrue(fail_reg["token_path"].exists())
+        self.assertTrue(fail_reg["reg_dir"].exists())
+        out_text = "".join(owner.written)
+        self.assertIn("local profile and registration were kept", out_text)
+        self.assertIn("oc-sandbox google disconnect netfail --local-only", out_text)
+        self.assertNotIn("fake-refresh-token-never-real", out_text)
+
+        # 6. KeyboardInterrupt during /revoke -> keeps ALL files, exit 130
+        rc, owner = self._run_disconnect(
+            "netfail",
+            revoke=lambda _b, *, deadline: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        self.assertEqual(rc, 130)
+        self.assertTrue(fail_reg["token_path"].exists())
+        self.assertIn("interrupted", "".join(owner.written))
+
+        # 7. --local-only skips /revoke (0 HTTP calls) with explicit valid-at-Google warning
+        rc, owner = self._run_disconnect("netfail", local_only=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(owner.revoke_calls, [])
+        self.assertIn("valid at Google", "".join(owner.prompts))
+        self.assertIn("Local delete only", "".join(owner.written))
+        self.assertFalse(fail_reg["reg_dir"].exists())
+
+        # 8. Absent token past begin prints remote warning; empty stub does not
+        past = _cli_fake_reg(self.home, "notok", with_token=False, phase=_cli_reg.Phase.ENROLLING)
+        rc, owner = self._run_disconnect("notok")
+        self.assertEqual(rc, 0)
+        self.assertEqual(owner.revoke_calls, [])
+        self.assertIn("No local token file found; Google may still list access", "".join(owner.written))
+        self.assertFalse(past["reg_dir"].exists())
+
+        stub_dir = self.home / ".local/state/oc-sandbox/google/registrations/stub"
+        stub_dir.mkdir(mode=0o700, parents=True)
+        rc, owner = self._run_disconnect("stub")
+        self.assertEqual(rc, 0)
+        self.assertEqual(owner.revoke_calls, [])
+        self.assertNotIn("Google may still list access", "".join(owner.written))
+
+    def test_same_account_blast_radius_status_propagation_and_hold_preservation(self):
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore
+
+        shared_key = "a" * 64
+        other_key = "b" * 64
+        _cli_fake_reg(self.home, "acct-a", account_hold_key=shared_key)
+        _cli_fake_reg(self.home, "acct-b", account_hold_key=shared_key)
+        _cli_fake_reg(self.home, "acct-c", account_hold_key=other_key)
+
+        # Create an ordinary hold on shared_key -> must NOT be cleared by disconnect!
+        store = OrdinaryHoldStore(self.home / ".local/state/oc-sandbox/google", "google", sandbox_root=self.home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        live = store.acquire_live_slot(shared_key)
+        store.settle_pending_send(
+            shared_key,
+            operation_id="2" * 32,
+            settlement_outcome="overage_hold",
+            hold_on_ambiguity=False,
+            hold_record=OrdinaryHoldRecord(
+                provider="google",
+                account_key=shared_key,
+                reason="overage_hold",
+                created_at_unix=1_700_000_000,
+                launch_id="1" * 32,
+                slot_live_id=live.slot_live_id,
+                operation_id="2" * 32,
+                model="gemini-2.5-flash",
+                worst_case_input=10,
+                worst_case_output=10,
+                worst_case_units=20,
+                observed_input=10,
+                observed_output=30,
+                consecutive_missing_usage=0,
+            ),
+        )
+        store.release_live_slot_clean(live)
+
+        rc, owner = self._run_disconnect("acct-a")
+        self.assertEqual(rc, 0)
+        self.assertIn("google/acct-b", "".join(owner.prompts))
+        self.assertTrue(store.inspect_account(shared_key).held)
+
+        # Clear hold to verify status shows sign-in-again for acct-b while acct-c stays ready!
+        plan = store.prepare_recovery(shared_key, affected_labels=("google/acct-b",))
+        store.execute_recovery(plan)
+
+        out = _cli_io.StringIO()
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+            status_rc = connect.status_report(stream=out, runtime_parent=self.runtime)
+        text = out.getvalue()
+        self.assertEqual(status_rc, 1)
+        self.assertIn("acct-b: sign in again (account OAuth access was revoked via acct-a", text)
+        self.assertIn("acct-c: ready", text)
+
+        # Attempted-state marker shows "may need sign in again"
+        _cli_reg.record_account_revocation(other_key, state="attempted", trigger_label="acct-x")
+        out2 = _cli_io.StringIO()
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+            connect.status_report(stream=out2, runtime_parent=self.runtime)
+        self.assertIn("acct-c: may need sign in again (revocation was attempted via acct-x", out2.getvalue())
+
+        # Tampered revocation marker causes status to show needs inspection
+        rev_file = self.home / ".local/state/oc-sandbox/google/revoked-accounts" / f"{other_key}.json"
+        rev_file.write_text("{tampered", encoding="ascii")
+        out3 = _cli_io.StringIO()
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+            connect.status_report(stream=out3, runtime_parent=self.runtime)
+        self.assertIn("acct-c: needs inspection", out3.getvalue())
+
+    def test_failed_enrollment_rollback_auto_ask_custody_retention_and_guidance(self):
+        from oc_google.metadata_destination import MetadataDestinationError, RevokeOutcome
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+
+        self.assertIn("revoke the grant at Google", connect._CONSENT)
+
+        # 1. No conflicts -> automatic revoke + local cleanup via prepare_disconnect
+        reg1 = _cli_fake_reg(self.home, "enr-auto")
+        owner1 = _CliFakeOwner(confirm_answer=False)
+        revoked1: list[bytes] = []
+        buf1 = RefreshTokenBuffer(b"1//auto-rollback-tok")
+        with patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")):
+            connect._rollback_failed_enrollment(
+                owner1, "enr-auto", buf1, RuntimeError("load failed"),
+                runtime_parent=self.runtime,
+                revoke_fn=lambda b, *, deadline: (revoked1.append(b), RevokeOutcome.ACCEPTED)[1],
+            )
+        buf1.clear()
+        self.assertEqual(revoked1, [b"token=1%2F%2Fauto-rollback-tok"])
+        self.assertFalse(reg1["reg_dir"].exists())
+        self.assertEqual(owner1.prompts, [])
+
+        # 2. CustodyUnconfirmed -> still revokes upstream, RETAINS local custody/profile evidence!
+        reg2 = _cli_fake_reg(self.home, "enr-custody")
+        owner2 = _CliFakeOwner(confirm_answer=True)
+        revoked2: list[bytes] = []
+        buf2 = RefreshTokenBuffer(b"1//custody-tok")
+        connect._rollback_failed_enrollment(
+            owner2, "enr-custody", buf2, connect.CustodyUnconfirmed("unconfirmed"),
+            runtime_parent=self.runtime,
+            revoke_fn=lambda b, *, deadline: (revoked2.append(b), RevokeOutcome.ACCEPTED)[1],
+        )
+        buf2.clear()
+        self.assertEqual(revoked2, [b"token=1%2F%2Fcustody-tok"])
+        self.assertTrue(reg2["reg_dir"].exists())
+        self.assertIn("retained local custody evidence", "".join(owner2.written))
+
+        # 3. Unknown identity + another registration exists -> asks [y/N]; decline skips revoke and branches on disk token!
+        _cli_fake_reg(self.home, "enr-other")
+        reg3 = _cli_fake_reg(self.home, "enr-unk", account_hold_key=None, with_token=False, phase=_cli_reg.Phase.ENROLLING)
+        owner3 = _CliFakeOwner(confirm_answer=False)
+        revoked3: list[bytes] = []
+        buf3 = RefreshTokenBuffer(b"1//unk-tok")
+        connect._rollback_failed_enrollment(
+            owner3, "enr-unk", buf3, RuntimeError("userinfo failed"),
+            runtime_parent=self.runtime,
+            revoke_fn=lambda b, *, deadline: (revoked3.append(b), RevokeOutcome.ACCEPTED)[1],
+        )
+        buf3.clear()
+        self.assertEqual(revoked3, [])
+        self.assertIn("enr-other", "".join(owner3.prompts))
+        self.assertIn("revoke access in your Google account settings", "".join(owner3.written))
+        self.assertNotIn("retry revocation with: oc-sandbox google disconnect enr-unk", "".join(owner3.written))
+
+        # 4. Revoke fails WITH token on disk -> guides retry with disconnect <label>
+        reg4 = _cli_fake_reg(self.home, "enr-disk", account_hold_key="c" * 64, with_token=True)
+        owner4 = _CliFakeOwner(confirm_answer=True)
+        buf4 = RefreshTokenBuffer(b"1//disk-tok")
+        connect._rollback_failed_enrollment(
+            owner4, "enr-disk", buf4, RuntimeError("cold failed"),
+            runtime_parent=self.runtime,
+            revoke_fn=lambda _b, *, deadline: (_ for _ in ()).throw(MetadataDestinationError("timeout")),
+        )
+        buf4.clear()
+        self.assertIn("retry revocation with: oc-sandbox google disconnect enr-disk", "".join(owner4.written))
+        self.assertTrue(reg4["token_path"].exists())
+
+        # 5. End-to-end _connect_metadata_for KeyboardInterrupt after on_grant_issued triggers rollback and re-raises
+        reg_cfg = _cli_NS(get=lambda _k, _l: _cli_NS(enabled=True, auth_mode="subscription", cli_path=None))
+        owner5 = _CliFakeOwner(confirm_answer=True)
+        owner5.fence = _cli_reg.threading.RLock()
+        owner5.consent = lambda _l: True
+        owner5.offer = lambda _o: None
+        owner5.deadline = time.monotonic() + 60.0
+        revoked5: list[bytes] = []
+
+        def fake_enroll(_journal, _initial, **kwargs):
+            kwargs["on_grant_issued"](b"1//ctrlc-grant-tok")
+            raise KeyboardInterrupt()
+
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(reg_cfg, "d" * 64)),
+            patch.object(connect, "_attended_owner") as att5,
+            patch.object(connect, "_preflight"),
+            patch.object(connect, "_artifacts") as art5,
+            patch.object(connect, "verify_standalone_source"),
+            patch.object(connect, "_private_runtime") as pr5,
+            patch.object(connect, "_prepare_runtime", return_value=object()),
+            patch.object(connect, "enroll_metadata", side_effect=fake_enroll),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            att5.return_value.__enter__.return_value = owner5
+            att5.return_value.__exit__.return_value = False
+            art5.return_value.__enter__.return_value = 0
+            art5.return_value.__exit__.return_value = False
+            pr5.return_value.__enter__.return_value = object()
+            pr5.return_value.__exit__.return_value = False
+            connect._connect_metadata_for(
+                "enr-ctrlc",
+                _revoke=lambda b, *, deadline: (revoked5.append(b), RevokeOutcome.ACCEPTED)[1],
+            )
+        # Other registrations exist so unknown identity asks; owner5 answers True -> revokes!
+        self.assertEqual(revoked5, [b"token=1%2F%2Fctrlc-grant-tok"])
+
+    def test_cleanup_for_revokes_removes_multi_target_and_refuses_unsafe_and_busy(self):
+        from oc_google.metadata_destination import RevokeOutcome
+
+        state = self.home / ".local/state/oc-sandbox/google"
+        state.mkdir(mode=0o700, parents=True)
+        state.chmod(0o700)
+        (state / "profiles").mkdir(mode=0o700)
+        (state / "profiles").chmod(0o700)
+        (state / "registrations").mkdir(mode=0o700)
+        (state / "registrations").chmod(0o700)
+
+        # Clean empty state
+        owner0 = _CliFakeOwner(confirm_answer=True)
+        with patch.object(connect, "_attended_owner") as att:
+            att.return_value.__enter__.return_value = owner0
+            att.return_value.__exit__.return_value = False
+            self.assertEqual(connect.cleanup_for(runtime_parent=self.runtime, _check_unit=lambda _u: None), 0)
+        self.assertIn("No orphan Google profiles", "".join(owner0.written))
+
+        # Two orphan profiles (one with token, one with corrupt token) + leftover runtime
+        o1 = state / "profiles" / ("1" * 32)
+        o1.mkdir(mode=0o700)
+        (o1 / "antigravity-acp").mkdir(mode=0o700)
+        (o1 / "antigravity-acp" / "acp_token.json").write_text(_cli_fake_credential_json("1//clean-tok"), encoding="ascii")
+        (o1 / "antigravity-acp" / "acp_token.json").chmod(0o600)
+
+        o2 = state / "profiles" / ("2" * 32)
+        o2.mkdir(mode=0o700)
+        (o2 / "antigravity-acp").mkdir(mode=0o700)
+        (o2 / "antigravity-acp" / "acp_token.json").write_text("{corrupt", encoding="ascii")
+        (o2 / "antigravity-acp" / "acp_token.json").chmod(0o600)
+
+        rt = self.runtime / ("oc-g-" + "a" * 24)
+        rt.mkdir(mode=0o700)
+
+        # Multi-target: accept o1 (revokes & reminds to check google status), refuse corrupt o2, decline rt
+        answers = iter([True, False])
+        owner1 = _CliFakeOwner(confirm_answer=True)
+        owner1.confirm_prompt = lambda prompt, *, cancel_on_decline=True: (owner1.prompts.append(prompt), next(answers))[1]
+        revoked: list[bytes] = []
+        with patch.object(connect, "_attended_owner") as att:
+            att.return_value.__enter__.return_value = owner1
+            att.return_value.__exit__.return_value = False
+            rc = connect.cleanup_for(
+                runtime_parent=self.runtime,
+                _revoke=lambda b, *, deadline: (revoked.append(b), RevokeOutcome.ACCEPTED)[1],
+                _check_unit=lambda _u: None,
+            )
+        self.assertEqual(rc, 1)  # corrupt o2 refused
+        self.assertEqual(revoked, [b"token=1%2F%2Fclean-tok"])
+        self.assertFalse(o1.exists())
+        self.assertTrue(o2.exists())
+        self.assertTrue(rt.exists())
+        written_text = "".join(owner1.written)
+        self.assertIn("Check the others with oc-sandbox google status; they may need a new sign-in", written_text)
+        self.assertIn("Refusing", written_text)
+
+        # Ctrl-C during /revoke in cleanup keeps target intact and exits 130
+        o3 = state / "profiles" / ("3" * 32)
+        o3.mkdir(mode=0o700)
+        (o3 / "antigravity-acp").mkdir(mode=0o700)
+        (o3 / "antigravity-acp" / "acp_token.json").write_text(_cli_fake_credential_json("1//int-tok"), encoding="ascii")
+        (o3 / "antigravity-acp" / "acp_token.json").chmod(0o600)
+        owner_int = _CliFakeOwner(confirm_answer=True)
+        with patch.object(connect, "_attended_owner") as att:
+            att.return_value.__enter__.return_value = owner_int
+            att.return_value.__exit__.return_value = False
+            rc_int = connect.cleanup_for(
+                runtime_parent=self.runtime,
+                _revoke=lambda _b, *, deadline: (_ for _ in ()).throw(KeyboardInterrupt()),
+                _check_unit=lambda _u: None,
+            )
+        self.assertEqual(rc_int, 130)
+        self.assertTrue(o3.exists())
+
+        # --local-only removes corrupt o2, o3, and rt without HTTP calls
+        owner_loc = _CliFakeOwner(confirm_answer=True)
+        with patch.object(connect, "_attended_owner") as att:
+            att.return_value.__enter__.return_value = owner_loc
+            att.return_value.__exit__.return_value = False
+            rc_loc = connect.cleanup_for(
+                local_only=True,
+                runtime_parent=self.runtime,
+                _revoke=lambda _b, *, deadline: self.fail("should not revoke"),
+                _check_unit=lambda _u: None,
+            )
+        self.assertEqual(rc_loc, 0)
+        self.assertFalse(o2.exists())
+        self.assertFalse(o3.exists())
+        self.assertFalse(rt.exists())
+
+    def test_cli_entry_and_shell_allowlist_for_local_only_and_cleanup(self):
+        from oc_google import cli_entry
+
+        calls: list[tuple] = []
+        fake_connect = _cli_NS(
+            ConnectError=connect.ConnectError,
+            CustodyUnconfirmed=connect.CustodyUnconfirmed,
+            status_report=lambda stream=None: 0,
+            connect_for=lambda label: 0,
+            recover_hold_for=lambda label, stream=None, err_stream=None: 0,
+            disconnect_for=lambda label, local_only=False: (calls.append(("disconnect", label, local_only)), 0)[1],
+            cleanup_for=lambda local_only=False: (calls.append(("cleanup", local_only)), 0)[1],
+        )
+        fake_runtime = _cli_NS(Failure=_cli_orch_runtime.Failure, configure_host_mode=lambda _m: None)
+        fake_bundle = (fake_connect, _cli_artifacts, _cli_reg, fake_runtime, _cli_provider_config)
+        with patch.object(cli_entry, "load_cli", return_value=fake_bundle):
+            self.assertEqual(cli_entry.run(["local", "disconnect", "personal", "--local-only"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 0)
+            self.assertEqual(cli_entry.run(["local", "cleanup"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 0)
+            self.assertEqual(cli_entry.run(["local", "cleanup", "--local-only"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 0)
+            for bad in (
+                ["local", "connect", "personal", "--local-only"],
+                ["local", "status", "--local-only"],
+                ["local", "recover-hold", "personal", "--local-only"],
+                ["local", "disconnect", "personal", "--bogus"],
+                ["local", "cleanup", "--bogus"],
+                ["local", "cleanup", "personal"],
+            ):
+                self.assertEqual(cli_entry.run(bad, stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 2)
+        self.assertEqual(calls, [("disconnect", "personal", True), ("cleanup", False), ("cleanup", True)])
+
+    def test_pr1d_r2_marker_restore_session_protection_and_cleanup_wording(self):
+        from oc_google.metadata_destination import MetadataDestinationError, RevokeOutcome, _MetadataSetupError
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+
+        key = "d" * 64
+        r_a = _cli_fake_reg(self.home, "acct-a", account_hold_key=key)
+        r_b = _cli_fake_reg(self.home, "acct-b", account_hold_key=key)
+
+        # P2-3A: Offline (_MetadataSetupError: nothing sent) -> restores None, sibling stays READY!
+        rc_off, _ = self._run_disconnect(
+            "acct-a",
+            revoke=lambda _b, *, deadline: (_ for _ in ()).throw(_MetadataSetupError("no DNS")),
+        )
+        self.assertEqual(rc_off, 1)
+        self.assertIsNone(_cli_reg.read_account_revocation(key))
+        self.assertTrue(r_a["token_path"].exists())
+        out_st = _cli_io.StringIO()
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+            self.assertEqual(connect.status_report(stream=out_st, runtime_parent=self.runtime), 0)
+        self.assertIn("acct-b: ready", out_st.getvalue())
+
+        # P2-3B: INVALID_TOKEN with no prior marker -> restores None, sibling stays READY, own registration removed!
+        rc_inv, owner_inv = self._run_disconnect(
+            "acct-a",
+            revoke=lambda _b, *, deadline: RevokeOutcome.INVALID_TOKEN,
+        )
+        self.assertEqual(rc_inv, 0)
+        self.assertIsNone(_cli_reg.read_account_revocation(key))
+        self.assertFalse(r_a["reg_dir"].exists())
+        self.assertIn("Google does not recognise this token", "".join(owner_inv.written))
+
+        # P2-3C: Post-write timeout (MetadataDestinationError, NOT setup) -> keeps "attempted"!
+        r_a2 = _cli_fake_reg(self.home, "acct-a", account_hold_key=key)
+        rc_to, _ = self._run_disconnect(
+            "acct-a",
+            revoke=lambda _b, *, deadline: (_ for _ in ()).throw(MetadataDestinationError("timeout after send")),
+        )
+        self.assertEqual(rc_to, 1)
+        self.assertEqual(_cli_reg.read_account_revocation(key).state, "attempted")
+
+        # P2-3D: Subsequent retry returning INVALID_TOKEN preserves the EARLIER "attempted" marker!
+        rc_inv2, _ = self._run_disconnect(
+            "acct-a",
+            revoke=lambda _b, *, deadline: RevokeOutcome.INVALID_TOKEN,
+        )
+        self.assertEqual(rc_inv2, 0)
+        self.assertEqual(_cli_reg.read_account_revocation(key).state, "attempted")
+        self.assertFalse(r_a2["reg_dir"].exists())
+
+        # P2-3E: _rollback_failed_enrollment restores prior marker on _MetadataSetupError and INVALID_TOKEN
+        prev_att = _cli_reg.read_account_revocation(key)
+        _cli_reg.restore_account_revocation(key, None, expected_attempt=prev_att)
+        r_enr = _cli_fake_reg(self.home, "enr-r2", account_hold_key=key)
+        owner_r2 = _CliFakeOwner(confirm_answer=True)
+        buf = RefreshTokenBuffer(b"1//r2-tok")
+        connect._rollback_failed_enrollment(
+            owner_r2, "enr-r2", buf, RuntimeError("fail"),
+            runtime_parent=self.runtime,
+            revoke_fn=lambda _b, *, deadline: (_ for _ in ()).throw(_MetadataSetupError("offline")),
+        )
+        self.assertIsNone(_cli_reg.read_account_revocation(key))
+        with patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")):
+            connect._rollback_failed_enrollment(
+                owner_r2, "enr-r2", buf, RuntimeError("fail"),
+                runtime_parent=self.runtime,
+                revoke_fn=lambda _b, *, deadline: RevokeOutcome.INVALID_TOKEN,
+            )
+        buf.clear()
+        self.assertIsNone(_cli_reg.read_account_revocation(key))
+        self.assertFalse(r_enr["reg_dir"].exists())
+
+        # P2-1 + P3-1: Running session is ignored by status AND blocks disconnect of same profile/account!
+        live_sess = self.runtime / ("oc-g-" + "c" * 24)
+        live_sess.mkdir(mode=0o700)
+        lock_fd = _cli_reg.acquire_session_runtime_lock(
+            live_sess, label="acct-b", generation=r_b["generation"], account_hold_key=key,
+        )
+        try:
+            out_st2 = _cli_io.StringIO()
+            with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+                self.assertEqual(connect.status_report(stream=out_st2, runtime_parent=self.runtime), 0)
+            self.assertNotIn(live_sess.name, out_st2.getvalue())
+
+            with self.assertRaisesRegex(_cli_reg.RegistrationBusy, "running oc-sandbox session"):
+                self._run_disconnect("acct-b")
+        finally:
+            os.close(lock_fd)
+        live_sess.joinpath("session.lock").unlink()
+        live_sess.rmdir()
+
+        # P3-2 + P2-1 cleanup wording: INVALID_TOKEN does NOT warn to check other registrations; skipped_registered_copy states skip
+        dummy_t = _cli_reg.CleanupTarget(
+            "runtime_leftover", "oc-g-" + "1" * 24, self.runtime / ("oc-g-" + "1" * 24),
+            1.0, _cli_reg.FileIdentity(1, 1), True, None, self.runtime, matches_registered_profile=True,
+        )
+        self.assertIn("will NOT revoke", connect._format_cleanup_prompt(dummy_t, local_only=False))
+        self.assertNotIn("Check the others", connect._cleanup_outcome_message(dummy_t, "invalid_token"))
+        self.assertIn("Check the others", connect._cleanup_outcome_message(dummy_t, "accepted"))
+        self.assertIn("skipped Google server revocation", connect._cleanup_outcome_message(dummy_t, "skipped_registered_copy"))
+
+        # Defensive fallback: _rollback_conflict_labels returns ("unknown",) on list_labels failure
+        with patch.object(_cli_reg.RegistrationJournal, "list_labels", side_effect=OSError("io")):
+            self.assertEqual(connect._rollback_conflict_labels("personal", None), ("unknown",))
+
+    def test_pr1d_r3_damaged_marker_conflict_unsafe_disconnect_and_prompt_exit(self):
+        """PR 1d r3 fail-before-fix end-to-end regressions for connect/disconnect/cleanup."""
+        import signal
+        from oc_google.metadata_destination import RevokeOutcome, _MetadataSetupError
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+
+        key = "e" * 64
+        r_a = _cli_fake_reg(self.home, "acct-r3", account_hold_key=key)
+
+        # 1. P2-2: Damaged revocation marker is NEVER deleted by _rollback_failed_enrollment on offline or INVALID_TOKEN
+        _cli_reg.record_account_revocation(key, state="revoked", trigger_label="acct-r3", extra_generations=("1" * 32,))
+        rev_file = self.home / ".local/state/oc-sandbox/google/revoked-accounts" / f"{key}.json"
+        rev_file.write_bytes(b"{damaged")
+        owner_dmg = _CliFakeOwner(confirm_answer=True)
+        buf = RefreshTokenBuffer(b"1//dmg-tok")
+        seen_sig_handlers: list[object] = []
+
+        def _offline_revoke(_b, *, deadline):
+            del deadline
+            seen_sig_handlers.append(signal.getsignal(signal.SIGINT))
+            raise _MetadataSetupError("no DNS")
+
+        old_sig = signal.signal(signal.SIGINT, lambda _n, _f: None)
+        try:
+            connect._rollback_failed_enrollment(
+                owner_dmg, "acct-r3", buf, RuntimeError("fail"),
+                runtime_parent=self.runtime, revoke_fn=_offline_revoke,
+            )
+            self.assertEqual(seen_sig_handlers, [signal.default_int_handler])
+            self.assertTrue(rev_file.exists())
+            self.assertEqual(rev_file.read_bytes(), b"{damaged")
+            with patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")):
+                connect._rollback_failed_enrollment(
+                    owner_dmg, "acct-r3", buf, RuntimeError("fail"),
+                    runtime_parent=self.runtime,
+                    revoke_fn=lambda _b, *, deadline: RevokeOutcome.INVALID_TOKEN,
+                )
+            self.assertTrue(rev_file.exists())
+            self.assertEqual(rev_file.read_bytes(), b"{damaged")
+        finally:
+            signal.signal(signal.SIGINT, old_sig)
+            buf.clear()
+        rev_file.unlink()
+
+        # 2. Security P2-6: _rollback_conflict_labels returns "unknown" when inventory.unsafe_positions is non-empty
+        bad_reg = self.home / ".local/state/oc-sandbox/google/registrations" / "unsafe-other"
+        bad_reg.mkdir(mode=0o755)
+        try:
+            self.assertIn("unknown", connect._rollback_conflict_labels("acct-r3", key))
+        finally:
+            bad_reg.rmdir()
+
+        # 3. P3-1: disconnect_for refuses when session.lock is unsafe (0644) -> RegistrationUnavailable "cannot confirm"
+        r_b = _cli_fake_reg(self.home, "acct-r3b", account_hold_key=key)
+        bad_rt = self.runtime / ("oc-g-" + "a" * 24)
+        bad_rt.mkdir(mode=0o700)
+        bad_lk = bad_rt / "session.lock"
+        bad_lk.write_text("{}")
+        bad_lk.chmod(0o644)
+        try:
+            with self.assertRaisesRegex(_cli_reg.RegistrationUnavailable, "cannot confirm"):
+                self._run_disconnect("acct-r3b")
+        finally:
+            bad_lk.unlink()
+            bad_rt.rmdir()
+
+        # 4. P2-1(a) CLI: cleanup_for(local_only=False) refuses unreadable active profile and names it; --local-only works
+        crashed = self.runtime / ("oc-g-" + "b" * 24)
+        crashed.mkdir(mode=0o700)
+        (crashed / "acp_token.json").write_bytes(r_b["token_path"].read_bytes())
+        (crashed / "acp_token.json").chmod(0o400)
+        (r_b["prof_dir"] / "antigravity-acp").chmod(0o755)
+        from contextlib import nullcontext
+        try:
+            revoked: list[bytes] = []
+            owner_ref = _CliFakeOwner(confirm_answer=True)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(owner_ref)):
+                rc_ref = connect.cleanup_for(
+                    local_only=False, runtime_parent=self.runtime, _check_unit=lambda _u: None,
+                    _revoke=lambda b, *, deadline: (revoked.append(b), RevokeOutcome.ACCEPTED)[1],
+                )
+            self.assertEqual(rc_ref, 1)
+            self.assertEqual(revoked, [])
+            self.assertTrue(crashed.exists())
+            self.assertIn("acct-r3b", "".join(owner_ref.written))
+
+            owner_loc = _CliFakeOwner(confirm_answer=True)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(owner_loc)):
+                rc_loc = connect.cleanup_for(
+                    local_only=True, runtime_parent=self.runtime, _check_unit=lambda _u: None,
+                )
+            self.assertEqual(rc_loc, 0)
+            self.assertFalse(crashed.exists())
+        finally:
+            (r_b["prof_dir"] / "antigravity-acp").chmod(0o700)
+
+        # 5. Security P3-3: cleanup_for exits 130 on Ctrl-C at prompt, 1 on EOF/timeout/cancel (stops loop), 0 on intentional decline
+        d1 = self.runtime / ("oc-g-" + "c" * 24)
+        d2 = self.runtime / ("oc-g-" + "d" * 24)
+        d1.mkdir(mode=0o700)
+        d2.mkdir(mode=0o700)
+        try:
+            sig_owner = _CliFakeOwner(confirm_answer=False, signal_val=signal.SIGINT, cancelled=True)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(sig_owner)):
+                rc_sig = connect.cleanup_for(runtime_parent=self.runtime, _check_unit=lambda _u: None)
+            self.assertEqual(rc_sig, 130)
+            self.assertEqual(len(sig_owner.prompts), 1)
+
+            eof_owner = _CliFakeOwner(confirm_answer=False, signal_val=None, cancelled=True)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(eof_owner)):
+                rc_eof = connect.cleanup_for(runtime_parent=self.runtime, _check_unit=lambda _u: None)
+            self.assertEqual(rc_eof, 1)
+            self.assertEqual(len(eof_owner.prompts), 1)
+
+            dec_owner = _CliFakeOwner(confirm_answer=False, signal_val=None, cancelled=False)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(dec_owner)):
+                rc_dec = connect.cleanup_for(runtime_parent=self.runtime, _check_unit=lambda _u: None)
+            self.assertEqual(rc_dec, 0)
+            self.assertEqual(len(dec_owner.prompts), 2)
+        finally:
+            d1.rmdir()
+            d2.rmdir()
+        del r_a
+
+    def test_pr1d_r4_atomic_prior_rollback_accepted_and_status_unverifiable(self):
+        """PR 1d r4 fail-before-fix: locked prior capture, transient disk-full ACCEPTED, and status unsafe lock."""
+        from oc_google.metadata_destination import RevokeOutcome, _MetadataSetupError
+        from oc_google.oauth_exchange import RefreshTokenBuffer
+
+        key = "d" * 64
+        _cli_fake_reg(self.home, "acct-r4a", account_hold_key=key)
+
+        # 1. P2-1 (PoC 1D-A & 1D-A2): Terminal B writes "revoked" just before Terminal A acquires lock;
+        # A's offline failure MUST restore B's "revoked" (never unlink it!).
+        orig_lock = _cli_reg._account_revocation_lock
+        b_fired = [False]
+
+        def _interleave_b(account_hold_key, *, create, state_root):
+            if create and not b_fired[0]:
+                b_fired[0] = True
+                _cli_reg.record_account_revocation(key, state="revoked", trigger_label="other-term")
+            return orig_lock(account_hold_key, create=create, state_root=state_root)
+
+        owner_a = _CliFakeOwner(confirm_answer=True)
+        buf = RefreshTokenBuffer(b"1//r4-race-tok")
+        try:
+            with patch.object(_cli_reg, "_account_revocation_lock", side_effect=_interleave_b):
+                connect._rollback_failed_enrollment(
+                    owner_a, "acct-r4a", buf, RuntimeError("fail"),
+                    runtime_parent=self.runtime,
+                    revoke_fn=lambda _b, *, deadline: (_ for _ in ()).throw(_MetadataSetupError("offline")),
+                )
+        finally:
+            buf.clear()
+        after_rb = _cli_reg.read_account_revocation(key)
+        self.assertIsNotNone(after_rb)
+        self.assertEqual(after_rb.state, "revoked")
+        self.assertEqual(after_rb.trigger_label, "other-term")
+
+        # Same race on disconnect (_revoke_for_disconnect): clear marker first, then interleave B right before A's lock
+        (_cli_reg._account_home() / ".local/state/oc-sandbox/google/revoked-accounts" / f"{key}.json").unlink()
+        b_fired[0] = False
+        with patch.object(_cli_reg, "_account_revocation_lock", side_effect=_interleave_b):
+            rc_disc, _ = self._run_disconnect(
+                "acct-r4a",
+                revoke=lambda _b, *, deadline: (_ for _ in ()).throw(_MetadataSetupError("offline")),
+            )
+        self.assertEqual(rc_disc, 1)
+        after_disc = _cli_reg.read_account_revocation(key)
+        self.assertIsNotNone(after_disc)
+        self.assertEqual(after_disc.state, "revoked")
+        self.assertEqual(after_disc.trigger_label, "other-term")
+
+        # 2. P2-2 (PoC 1D-B): Transient OSError(28) on pre-write "attempted" still writes "revoked" after ACCEPTED!
+        (_cli_reg._account_home() / ".local/state/oc-sandbox/google/revoked-accounts" / f"{key}.json").unlink()
+        buf2 = RefreshTokenBuffer(b"1//r4-acc-tok")
+        try:
+            with (
+                patch.object(connect, "begin_account_revocation_attempt", side_effect=OSError(28, "No space left")),
+                patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")),
+            ):
+                connect._rollback_failed_enrollment(
+                    _CliFakeOwner(confirm_answer=True), "acct-r4a", buf2, RuntimeError("fail"),
+                    runtime_parent=self.runtime,
+                    revoke_fn=lambda _b, *, deadline: RevokeOutcome.ACCEPTED,
+                )
+        finally:
+            buf2.clear()
+        after_acc = _cli_reg.read_account_revocation(key)
+        self.assertIsNotNone(after_acc)
+        self.assertEqual(after_acc.state, "revoked")
+
+        # Damaged marker STILL stays intact even on ACCEPTED (fail-closed inside record_account_revocation)
+        rev_file = self.home / ".local/state/oc-sandbox/google/revoked-accounts" / f"{key}.json"
+        rev_file.write_bytes(b"{damaged")
+        _cli_fake_reg(self.home, "acct-r4b", account_hold_key=key)
+        buf3 = RefreshTokenBuffer(b"1//r4-dmg-acc")
+        try:
+            with patch.object(connect, "host", return_value=_cli_NS(returncode=0, stdout=b"ActiveState=inactive\n", stderr=b"")):
+                connect._rollback_failed_enrollment(
+                    _CliFakeOwner(confirm_answer=True), "acct-r4b", buf3, RuntimeError("fail"),
+                    runtime_parent=self.runtime,
+                    revoke_fn=lambda _b, *, deadline: RevokeOutcome.ACCEPTED,
+                )
+        finally:
+            buf3.clear()
+        self.assertEqual(rev_file.read_bytes(), b"{damaged")
+        rev_file.unlink()
+
+        # 3. P3-4: google status surfaces unsafe session.lock with "cannot confirm that it is unused"
+        bad_rt = self.runtime / ("oc-g-" + "e" * 24)
+        bad_rt.mkdir(mode=0o700)
+        (bad_rt / "session.lock").write_text("{}")
+        (bad_rt / "session.lock").chmod(0o644)
+        try:
+            out_st = _cli_io.StringIO()
+            with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, "")):
+                self.assertEqual(connect.status_report(stream=out_st, runtime_parent=self.runtime), 1)
+            self.assertIn(bad_rt.name, out_st.getvalue())
+            self.assertIn("cannot confirm that it is unused", out_st.getvalue())
+        finally:
+            (bad_rt / "session.lock").unlink()
+            bad_rt.rmdir()
+
+    def test_pr1d_r5_connect_full_branch_coverage(self):
+        """PR 1d r5: behavioral assertions covering every remaining branch in oc_google/connect.py."""
+        import fcntl
+        import sys
+        import threading
+        from contextlib import nullcontext
+        from oc_google.metadata_destination import MetadataDestinationError
+        from oc_google.oauth_exchange import OAuthExchangeError, RefreshTokenBuffer
+
+        # 1. _TerminalOwner._settle_confirm_line with cancel_on_decline=False returns False without cancelling
+        stub_owner = object.__new__(connect._TerminalOwner)
+        stub_owner.cancelled = False
+        stub_owner.authorized = lambda: True
+        self.assertIs(stub_owner._settle_confirm_line(b"n", cancel_on_decline=False), False)
+        self.assertFalse(stub_owner.cancelled)
+
+        # 2. _write_operator_note stderr fallback on unauthorized owner AND on write_once ConnectError
+        unauth = _CliFakeOwner(confirm_answer=False, cancelled=True)
+        err_buf = _cli_io.StringIO()
+        with patch.object(sys, "stderr", err_buf):
+            connect._write_operator_note(unauth, "note-unauth\n")
+        self.assertEqual(err_buf.getvalue(), "note-unauth\n")
+
+        broken_owner = _CliFakeOwner(confirm_answer=True)
+        broken_owner.write_once = lambda _msg: (_ for _ in ()).throw(connect.ConnectError("tty lost"))
+        err_buf2 = _cli_io.StringIO()
+        with patch.object(sys, "stderr", err_buf2):
+            connect._write_operator_note(broken_owner, "note-err\n")
+        self.assertEqual(err_buf2.getvalue(), "note-err\n")
+
+        # 3. _label_conflicts_with_rollback returns True when RegistrationJournal.status raises RegistrationUnavailable
+        key = "b" * 64
+        with patch.object(_cli_reg.RegistrationJournal, "status", side_effect=_cli_reg.RegistrationUnavailable("corrupt")):
+            self.assertTrue(connect._label_conflicts_with_rollback("other-broken", key))
+
+        # 4. _rollback_conflict_labels includes other resumable disconnects and skips self label
+        fake_inv = _cli_reg.LabelInventory(
+            valid=(),
+            resumable_disconnects=("self-lbl", "other-resumed"),
+            unsafe_positions=(),
+        )
+        with patch.object(_cli_reg.RegistrationJournal, "list_labels", return_value=fake_inv):
+            self.assertEqual(connect._rollback_conflict_labels("self-lbl", key), ("other-resumed",))
+
+        # 5. _rollback_failed_enrollment treats ConnectError from confirm_prompt as decline (no revoke, keeps files)
+        r_rb = _cli_fake_reg(self.home, "rb-prompt-err", account_hold_key=key)
+        _cli_fake_reg(self.home, "rb-sib", account_hold_key=key)
+        err_prompt_owner = _CliFakeOwner(confirm_answer=True)
+        err_prompt_owner.confirm_prompt = lambda _p, **kw: (_ for _ in ()).throw(connect.ConnectError("tty gone"))
+        buf_rb = RefreshTokenBuffer(b"1//rb-err-tok")
+        called_revoke: list[bytes] = []
+        try:
+            connect._rollback_failed_enrollment(
+                err_prompt_owner, "rb-prompt-err", buf_rb, RuntimeError("fail"),
+                runtime_parent=self.runtime,
+                revoke_fn=lambda b, *, deadline: called_revoke.append(b),
+            )
+        finally:
+            buf_rb.clear()
+        self.assertEqual(called_revoke, [])
+        self.assertTrue(r_rb["reg_dir"].exists())
+        self.assertIn("Grant may still be valid at Google", "".join(err_prompt_owner.written))
+
+        # 6. _clear_grant_slot clears a populated RefreshTokenBuffer and nulls the slot
+        buf_slot = RefreshTokenBuffer(b"1//slot-tok")
+        slot = [buf_slot]
+        connect._clear_grant_slot(slot)
+        self.assertEqual(slot, [None])
+        with self.assertRaises(OAuthExchangeError):
+            buf_slot.form_body()
+
+        # 7. _interruptible_revoke works cleanly outside the main thread (signal.signal raises ValueError)
+        ran_in_thread = []
+
+        def _worker():
+            with connect._interruptible_revoke():
+                ran_in_thread.append("ok")
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        th.join(timeout=2.0)
+        self.assertEqual(ran_in_thread, ["ok"])
+
+        # 8. _cleanup_outcome_message default ("no_token") message
+        dummy_path = self.runtime / ("oc-g-" + "9" * 24)
+        dummy_target = _cli_reg.CleanupTarget(
+            "runtime_leftover", dummy_path.name, dummy_path, 1.0,
+            _cli_reg.FileIdentity(1, 1), False, None, self.runtime,
+        )
+        self.assertEqual(connect._cleanup_outcome_message(dummy_target, "no_token"), f"Removed {dummy_path}.\n")
+
+        # 9. _run_cleanup_target catches MetadataDestinationError -> rc=1, exact message, directory kept intact
+        fail_rt = self.runtime / ("oc-g-" + "8" * 24)
+        fail_rt.mkdir(mode=0o700)
+        (fail_rt / "acp_token.json").write_text(_cli_fake_credential_json("1//orphan-fail-tok"), encoding="ascii")
+        (fail_rt / "acp_token.json").chmod(0o600)
+        fail_owner = _CliFakeOwner(confirm_answer=True)
+        try:
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(fail_owner)):
+                rc_err = connect.cleanup_for(
+                    local_only=False, runtime_parent=self.runtime, _check_unit=lambda _u: None,
+                    _revoke=lambda _b, *, deadline: (_ for _ in ()).throw(MetadataDestinationError("boom")),
+                )
+            self.assertEqual(rc_err, 1)
+            self.assertTrue(fail_rt.exists())
+            self.assertIn(f"Could not clean {fail_rt} (boom); kept intact.\n", "".join(fail_owner.written))
+        finally:
+            (fail_rt / "acp_token.json").unlink()
+            fail_rt.rmdir()
+
+        # 10. cleanup_for refuses cleanly (rc=1) when scan.refusals is non-empty (unsafe session.lock)
+        ref_rt = self.runtime / ("oc-g-" + "7" * 24)
+        ref_rt.mkdir(mode=0o700)
+        (ref_rt / "session.lock").write_text("{}")
+        (ref_rt / "session.lock").chmod(0o644)
+        ref_owner = _CliFakeOwner(confirm_answer=True)
+        try:
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(ref_owner)):
+                rc_ref = connect.cleanup_for(local_only=False, runtime_parent=self.runtime, _check_unit=lambda _u: None)
+            self.assertEqual(rc_ref, 1)
+            self.assertTrue(ref_rt.exists())
+            self.assertIn(f"Refusing {ref_rt}: cannot confirm that it is unused\n", "".join(ref_owner.written))
+        finally:
+            (ref_rt / "session.lock").unlink()
+            ref_rt.rmdir()
+
+        # 11. cleanup_for refuses cleanly (rc=1) while a registration lock is busy
+        lock_fd = os.open(r_rb["lock_path"], os.O_RDWR)
+        busy_owner = _CliFakeOwner(confirm_answer=True)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(connect, "_attended_owner", return_value=nullcontext(busy_owner)):
+                rc_busy = connect.cleanup_for(local_only=False, runtime_parent=self.runtime, _check_unit=lambda _u: None)
+            self.assertEqual(rc_busy, 1)
+            self.assertIn("Active Google sign-in(s) in progress (rb-prompt-err)", "".join(busy_owner.written))
+        finally:
+            os.close(lock_fd)
+
+    def test_refresh_refuses_revoked_registration_pre_lock_and_under_lock(self):
+        from oc_google import registration as _reg
+        from oc_providers.config import ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+
+        key = "e" * 64
+        gen = "1" * 32
+        digest = connect.pinned_build_digest()
+        cfg = ProviderConfig(
+            instances=(ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription"),),
+            provider_defaults={},
+            launch=None,
+        )
+        st = _reg.RegistrationStatus(
+            "personal", "r" * 32, gen, _reg.Phase.COLD_RETIREMENT_OBSERVED, digest, key, record_mtime_ns=100,
+        )
+        _reg.record_account_revocation(key, state="revoked", trigger_label="work", extra_generations=(gen,))
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=st),
+            self.assertRaisesRegex(connect.ConnectError, "was revoked at Google \\(via work\\)"),
+        ):
+            connect.refresh_for("personal")
+
+        # Also verify _reverify_refresh_under_lock refuses if revoked after preflight!
+        with (
+            patch.object(_reg.RegistrationJournal, "status", return_value=st),
+            self.assertRaisesRegex(connect.ConnectError, "was revoked at Google \\(via work\\)"),
+        ):
+            connect._reverify_refresh_under_lock("personal", _reg.RegistrationJournal("personal"), st, digest)

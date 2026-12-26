@@ -105,7 +105,9 @@ from .registration import (
     RegistrationBusy,
     RegistrationJournal,
     RegistrationUnavailable,
+    acquire_session_runtime_lock,
     google_account_session_lock,
+    is_registration_revoked,
 )
 
 
@@ -201,6 +203,7 @@ class GoogleProfileSnapshot:
     profile_dir: Path
     account_hold_key: str | None = None
     model_specs: tuple[CatalogModelSpec, ...] = ()
+    record_mtime_ns: int | None = None
 
     def spec_for_model(self, model: str) -> CatalogModelSpec:
         for spec in self.model_specs:
@@ -1617,6 +1620,7 @@ class _LiveAgyProcessRunner:
         self._on_async_fault = on_async_fault
         self._closed = False
         self._root: Path | None = None
+        self._session_lock_fd: int | None = None
         self._gate: InferenceGateState | None = None
         self._forwarder: _InferenceForwardServer | None = None
         self._mcp_bridge: VirtualMcpBridgeServer | None = None
@@ -1659,6 +1663,12 @@ class _LiveAgyProcessRunner:
         parent = scratch_parent()
         self._root = parent / ("oc-g-" + secrets.token_hex(12))
         self._root.mkdir(mode=0o700)
+        self._session_lock_fd = acquire_session_runtime_lock(
+            self._root,
+            label=snapshot.label,
+            generation=snapshot.generation,
+            account_hold_key=snapshot.account_hold_key,
+        )
         acp_state = self._root / "acp-state"
         acp_state.mkdir(mode=0o700)
         sock_dir = self._root / "sock"
@@ -1844,6 +1854,11 @@ class _LiveAgyProcessRunner:
                 self._service_cm.__exit__(None, None, None)
         if self._root is not None:
             _safe_remove_runtime_root(self._root)
+        lock_fd = getattr(self, "_session_lock_fd", None)
+        if lock_fd is not None:
+            self._session_lock_fd = None
+            with suppress(OSError):
+                os.close(lock_fd)
 
 
 def _budget_error_status_and_retry(exc: Exception) -> tuple[int, str, str, int | None]:
@@ -3307,6 +3322,7 @@ def _default_profile_loader() -> dict[str, GoogleProfileSnapshot]:
                 profile_dir=profiles_root / st.generation,
                 account_hold_key=st.account_hold_key,
                 model_specs=specs,
+                record_mtime_ns=st.record_mtime_ns,
             )
     return ready
 
@@ -3376,6 +3392,39 @@ class GoogleSessionAdapter:
             home / _LOCAL_DIR / "state" / "oc-sandbox" / "google"
         )
         return OrdinaryHoldStore(state_dir, "google", sandbox_root=home / "opencode-sandbox")
+
+    def _inspect_account_revocation(
+        self, instance: ProviderInstanceSpec, snap: GoogleProfileSnapshot,
+    ) -> InstancePreflight | None:
+        try:
+            revoked = is_registration_revoked(
+                snap.account_hold_key,
+                snap.generation,
+                snap.record_mtime_ns,
+                state_root=self._hold_state_dir,
+            )
+        except RegistrationUnavailable:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="google account revocation state requires inspection",
+            )
+        if revoked is None:
+            return None
+        prefix = "sign in again" if revoked.state == "revoked" else "may need sign in again"
+        reason = (
+            f"account OAuth access was revoked via {revoked.trigger_label}"
+            if revoked.state == "revoked"
+            else f"revocation was attempted via {revoked.trigger_label}"
+        )
+        return InstancePreflight(
+            spec=instance,
+            readiness=ReadinessState.NEEDS_VERIFY,
+            route_policy=(
+                f"{prefix} ({reason}; run `oc-sandbox google disconnect {instance.label} --local-only` "
+                f"and `oc-sandbox google connect {instance.label}`)"
+            ),
+        )
 
     def _inspect_ordinary_hold(
         self, instance: ProviderInstanceSpec, account_key: str,
@@ -3476,6 +3525,9 @@ class GoogleSessionAdapter:
         held = self._inspect_ordinary_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
+        revoked = self._inspect_account_revocation(instance, snap)
+        if revoked is not None:
+            return revoked
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,
@@ -3561,6 +3613,13 @@ class GoogleSessionAdapter:
                 raise ProviderIntegrityError(
                     "google_catalog_changed",
                     f"Google registration '{snap.label}' changed before launch; retry.",
+                )
+            if is_registration_revoked(
+                st.account_hold_key, st.generation, st.record_mtime_ns, state_root=self._hold_state_dir
+            ) is not None:
+                raise ProviderIntegrityError(
+                    "google_account_revoked",
+                    f"Google registration '{snap.label}' was revoked before launch; reconnect.",
                 )
             catalog = journal.read_historical_catalog(
                 expected_build_digest=snap.build_digest, deadline=time.monotonic() + 2.0

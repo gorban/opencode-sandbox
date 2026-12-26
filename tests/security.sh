@@ -3715,5 +3715,30 @@ check "real oc_dns.py installs hardened oc-dns.socket" grep -q 'SocketMode=0600'
 check "real oc_dns.py installs hardened oc-dns.service without [Install]" \
   sh -c "grep -q 'TimeoutStopSec=5' '$real_dns_h/.config/systemd/user/oc-dns.service' && ! grep -q '^\[Install\]' '$real_dns_h/.config/systemd/user/oc-dns.service'"
 
+# 5. Google CLI allowlist for disconnect --local-only and cleanup [--local-only]
+G_CLI_REPO=$(mktemp -d /tmp/oc-google-cli-sec.XXXXXX) || exit 2
+mkdir -p "$G_CLI_REPO/oc_google" "$T/gcli-home"
+chmod 700 "$G_CLI_REPO" "$G_CLI_REPO/oc_google" "$T/gcli-home"
+cp "$SCRIPT" "$G_CLI_REPO/oc-sandbox"
+chmod +x "$G_CLI_REPO/oc-sandbox"
+cat > "$G_CLI_REPO/oc_google/cli_entry.py" <<'PY'
+import sys
+print("DISPATCH:" + "|".join(sys.argv[1:]))
+PY
+chmod 600 "$G_CLI_REPO/oc_google/cli_entry.py"
+g_run() {
+  env -u CONTAINER_ID HOME="$T/gcli-home" PATH=/usr/bin:/bin "$G_CLI_REPO/oc-sandbox" "$@" 2>&1 </dev/null
+}
+check "google disconnect LABEL --local-only allowed" test "$(g_run google disconnect personal --local-only)" = "DISPATCH:local|disconnect|personal|--local-only"
+check "google cleanup allowed" test "$(g_run google cleanup)" = "DISPATCH:local|cleanup"
+check "google cleanup --local-only allowed" test "$(g_run google cleanup --local-only)" = "DISPATCH:local|cleanup|--local-only"
+for bad_g in "connect personal --local-only" "status --local-only" "recover-hold personal --local-only" "disconnect personal --force" "cleanup --force" "cleanup personal"; do
+  g_rc=0
+  # shellcheck disable=SC2086
+  g_out=$(g_run google $bad_g) || g_rc=$?
+  check "google CLI rejects: $bad_g" test "$g_rc" -eq 2
+done
+rm -rf "$G_CLI_REPO"
+
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

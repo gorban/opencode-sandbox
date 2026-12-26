@@ -187,7 +187,7 @@ def _drain_credential_phase(diagnostic, stage, owner, service, drain):
 
 
 def enroll_metadata(journal, runtime, *, disclose_offer, destination, authorized, fence, diagnostic=None,
-                    post_diagnostic=None):
+                    post_diagnostic=None, on_grant_issued=None):
     """Enroll under one owner and return an exact credential-bearing local registration.
 
     The caller owns the trusted attended gate, route destination and runtime
@@ -234,7 +234,8 @@ def enroll_metadata(journal, runtime, *, disclose_offer, destination, authorized
                     observed = serve_initial_metadata(offer=offer, callback_gate=gate, profile=profile,
                                                       deadline=deadline, accept=accept, fence=owner.fence,
                                                       authorized=owner.active, destination=destination,
-                                                      diagnostic=diagnostic, post_diagnostic=post_diagnostic)
+                                                      diagnostic=diagnostic, post_diagnostic=post_diagnostic,
+                                                      on_grant_issued=on_grant_issued)
                     live = _live_acp_diagnostic(post_diagnostic, owner, profile)
                     with observe_post_token(live, PostTokenStage.AUTH_COMPLETE,
                                             NativeAcpError, MetadataDestinationError):

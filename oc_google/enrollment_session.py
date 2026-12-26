@@ -41,7 +41,7 @@ class InitialMetadataObservation:
 
 def serve_initial_metadata(
     *, offer, callback_gate, profile, deadline, accept, fence, authorized, destination, diagnostic=None,
-    post_diagnostic=None,
+    post_diagnostic=None, on_grant_issued=None,
 ):
     """Serve the ordered native token and load requests and return a redacted observation.
 
@@ -52,7 +52,7 @@ def serve_initial_metadata(
     return _serve_metadata(
         offer=offer, callback_gate=callback_gate, profile=profile, deadline=deadline, accept=accept,
         fence=fence, authorized=authorized, destination=destination, cold=False, diagnostic=diagnostic,
-        post_diagnostic=post_diagnostic,
+        post_diagnostic=post_diagnostic, on_grant_issued=on_grant_issued,
     )
 
 
@@ -115,7 +115,7 @@ def _check_owner(profile, deadline, cold, active_authority):
 
 
 def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, authorized, destination, cold,
-                    diagnostic=None, post_diagnostic=None):
+                    diagnostic=None, post_diagnostic=None, on_grant_issued=None):
     channel_in_use = None
     live_diagnostic = None
 
@@ -166,7 +166,7 @@ def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, a
         return verify_initial_exchange(
             offer=offer, callback_gate=callback_gate, authorization=token.authorization,
             form=token.body, bind_subject=bind_subject, deadline=deadline, spend=spend, destination=dispatch,
-            diagnostic=diagnostic,
+            diagnostic=diagnostic, on_grant_issued=on_grant_issued,
         )
 
     def native_round_trip(route, handle):
