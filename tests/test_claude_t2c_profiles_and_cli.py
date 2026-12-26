@@ -1,13 +1,1556 @@
-"""Placeholder coverage registration suite for Claude profiles and CLI tests."""
+"""Offline tests for Claude T2c workstation profiles, key transitions, CLI entry, and oc-sandbox dispatcher.
+
+Strictly offline under Stage 0: fake `claude` installs and scratch `HOME` with stubbed `podman` only.
+Zero live Claude logins, zero real credentials, zero host probes when Stage 0 is absent.
+"""
 
 from __future__ import annotations
 
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
+
+from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_namespace, t2c_pin, t2c_profiles, t2c_session_adapter
+from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+from oc_providers.launch_limits import LaunchBudgetCoordinator
+from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, derive_keyed_account_key
 
 
-class ClaudeT2cProfilesAndCliRegistrationTests(unittest.TestCase):
-    def test_suite_registered(self) -> None:
-        self.assertEqual(__name__, "test_claude_t2c_profiles_and_cli")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_fake_install(root: Path, name: str = "src-install") -> Path:
+    inst = root / name
+    inst.mkdir(mode=0o700, exist_ok=True)
+    exe = inst / "claude"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    exe.chmod(0o700)
+    (inst / "data.txt").write_text("v2.1.257\n", encoding="ascii")
+    (inst / "data.txt").chmod(0o600)
+    sub = inst / "sub"
+    sub.mkdir(mode=0o700, exist_ok=True)
+    (sub / "rel.lnk").symlink_to("../data.txt")
+    return inst
+
+
+def _enable_stage0(cfg_root: Path) -> None:
+    cfg_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    p = cfg_root / "claude-stage0.toml"
+    p.write_text("authorized = true\n", encoding="ascii")
+    p.chmod(0o600)
+
+
+def _latch_hold(store: OrdinaryHoldStore, account_key: str, reason: str = "overage_hold") -> None:
+    op_id = secrets.token_hex(16)
+    carried = reason if reason in ("overage_hold", "telemetry_missing_hold") else "ambiguous_send_hold"
+    outcome = carried if carried in ("overage_hold", "telemetry_missing_hold") else "uncertain_charged"
+    rec = OrdinaryHoldRecord(
+        provider="claude", account_key=account_key, reason=carried,
+        created_at_unix=int(time.time()), launch_id=secrets.token_hex(16), slot_live_id=secrets.token_hex(16),
+        operation_id=op_id, model="claude-sonnet-4-6",
+        worst_case_input=200_000, worst_case_output=32_768, worst_case_units=232_768,
+        observed_input=None, observed_output=None, consecutive_missing_usage=0,
+    )
+    store.settle_pending_send(
+        account_key, operation_id=op_id, settlement_outcome=outcome,
+        hold_on_ambiguity=True, hold_record=rec,
+    )
+
+
+class TestClaudeT2cProfilesAndCli(unittest.TestCase):
+    def test_connect_copy_custody_shared_vs_canonical_and_gate2_check2_transitions(self):
+        """3-state journal, bounded immutable bin copy, providers.toml untouched, different-account refusal,
+        and Gate 2 Check #2 bidirectional shared_unverified <-> canonical_uuid hold & 5h/7d preservation."""
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            providers_toml = cfg / "providers.toml"
+            providers_toml.write_text("# operator file\n", encoding="ascii")
+            providers_before = providers_toml.read_bytes()
+            inst = _make_fake_install(base)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+
+            # 1. Stage 0 absent -> connect fails closed with 0 spawns and 0 writes
+            called = [0]
+            def _auth_shared(_bin, _cfg):
+                called[0] += 1
+                return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id=None)
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_s0:
+                mgr.connect("work", install_root=inst, auth_runner=_auth_shared)
+            self.assertEqual(e_s0.exception.code, "stage0_unauthorized")
+            self.assertEqual(called[0], 0)
+            self.assertFalse(mgr.profiles_root.exists())
+
+            # Enable Stage 0
+            _enable_stage0(cfg)
+
+            # 2. Connect in shared_unverified mode -> RO immutable bin copy, providers.toml untouched!
+            out_buf = io.StringIO()
+            rec_shared = mgr.connect("work", install_root=inst, auth_runner=_auth_shared, stream=out_buf)
+            self.assertEqual(rec_shared.identity_mode, t2c_profiles.IDENTITY_MODE_SHARED)
+            self.assertEqual(providers_toml.read_bytes(), providers_before)
+            self.assertEqual(rec_shared.install_root.lstat().st_mode & 0o777, 0o500)
+            self.assertEqual((rec_shared.install_root / "claude").lstat().st_mode & 0o777, 0o500)
+            self.assertEqual((rec_shared.install_root / "data.txt").lstat().st_mode & 0o777, 0o400)
+
+            # Second unverified label shares the exact same shared fallback account_hold_key!
+            rec_personal = mgr.connect("personal", install_root=inst, auth_runner=_auth_shared, stream=io.StringIO())
+            self.assertEqual(rec_personal.account_hold_key, rec_shared.account_hold_key)
+
+            # 3. Gate 2 Check #2 — Direction A: shared_unverified -> canonical_uuid preserves BOTH hold AND 5h/7d usage!
+            store = mgr._make_hold_store()
+            shared_key = rec_shared.account_hold_key
+            _latch_hold(store, shared_key, reason="overage_hold")
+            led_shared = t2c_accounting.DurableRollingLedger(mgr.rolling_root / shared_key)
+            led_shared.record_tokens(123_456)
+            self.assertEqual(led_shared.check_headroom(0), (123_456, 123_456))
+
+            # Disconnect 'work' (holds & rolling preserved!) then reconnect 'work' with canonical UUID
+            self.assertEqual(mgr.disconnect("work", stream=io.StringIO()), 0)
+            self.assertTrue(store.inspect_account(shared_key).held)
+
+            def _auth_canon_a(_bin, _cfg):
+                return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id="acct-uuid-AAA")
+
+            rec_canon = mgr.connect("work", install_root=inst, auth_runner=_auth_canon_a, stream=io.StringIO())
+            self.assertEqual(rec_canon.identity_mode, t2c_profiles.IDENTITY_MODE_CANONICAL)
+            self.assertNotEqual(rec_canon.account_hold_key, shared_key)
+            # BOTH active hold AND 5h/7d rolling usage carried over to canonical_key!
+            self.assertTrue(store.inspect_account(rec_canon.account_hold_key).held)
+            self.assertEqual(store.inspect_account(rec_canon.account_hold_key).reason, "overage_hold")
+            led_canon = t2c_accounting.DurableRollingLedger(mgr.rolling_root / rec_canon.account_hold_key)
+            self.assertEqual(led_canon.check_headroom(0), (123_456, 123_456))
+
+            # 4. Different canonical account reconnect on already-registered label MUST be refused!
+            def _auth_canon_b(_bin, _cfg):
+                return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id="acct-uuid-BBB")
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_diff:
+                mgr.connect("work", install_root=inst, auth_runner=_auth_canon_b, stream=io.StringIO())
+            self.assertEqual(e_diff.exception.code, "different_account_reconnect_refused")
+
+            # 5. Gate 2 Check #2 — Direction B: canonical_uuid -> shared_unverified preserves BOTH hold AND 5h/7d usage!
+            # Add extra usage + hold on a fresh canonical label 'ops', then transition canonical -> shared_unverified!
+            def _auth_canon_c(_bin, _cfg):
+                return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id="acct-uuid-CCC")
+
+            # Clear prior holds on shared_key and rec_canon first so ONLY ops_key holds ambiguous_send_hold!
+            plan_sh = store.prepare_recovery(shared_key, affected_labels=("personal",))
+            store.execute_recovery(plan_sh)
+            plan_w = store.prepare_recovery(rec_canon.account_hold_key, affected_labels=("work",))
+            store.execute_recovery(plan_w)
+            self.assertFalse(store.inspect_account(shared_key).held)
+
+            rec_ops = mgr.connect("ops", install_root=inst, auth_runner=_auth_canon_c, stream=io.StringIO())
+            ops_key = rec_ops.account_hold_key
+            _latch_hold(store, ops_key, reason="ambiguous_send_hold")
+            led_ops = t2c_accounting.DurableRollingLedger(mgr.rolling_root / ops_key)
+            led_ops.record_tokens(50_000)
+
+            # Reconnect 'ops' in-place without canonical UUID (canonical_uuid -> shared_unverified)!
+            rec_ops_shared = mgr.connect("ops", install_root=inst, auth_runner=_auth_shared, stream=io.StringIO())
+            self.assertEqual(rec_ops_shared.identity_mode, t2c_profiles.IDENTITY_MODE_SHARED)
+            self.assertEqual(rec_ops_shared.account_hold_key, shared_key)
+            self.assertTrue(store.inspect_account(shared_key).held)
+            self.assertEqual(store.inspect_account(shared_key).reason, "ambiguous_send_hold")
+            # Shared ledger now includes BOTH the prior 123_456 AND ops's 50_000 = 173_456!
+            self.assertEqual(led_shared.check_headroom(0), (173_456, 173_456))
+
+            # 6. Bounded copy refusals: escaping symlink, absolute symlink, FIFO, sandbox path, file count cap
+            bad_esc = base / "bad_esc"
+            bad_esc.mkdir(mode=0o700)
+            (bad_esc / "escape").symlink_to("../../etc/passwd")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_esc:
+                mgr.connect("bad1", install_root=bad_esc, auth_runner=_auth_shared)
+            self.assertEqual(e_esc.exception.code, "install_symlink_escape")
+
+            bad_abs = base / "bad_abs"
+            bad_abs.mkdir(mode=0o700)
+            (bad_abs / "abs").symlink_to("/etc/passwd")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_abs:
+                mgr.connect("bad2", install_root=bad_abs, auth_runner=_auth_shared)
+            self.assertEqual(e_abs.exception.code, "install_symlink_escape")
+
+            bad_fifo = base / "bad_fifo"
+            bad_fifo.mkdir(mode=0o700)
+            os.mkfifo(bad_fifo / "pipe")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_fifo:
+                mgr.connect("bad3", install_root=bad_fifo, auth_runner=_auth_shared)
+            self.assertEqual(e_fifo.exception.code, "install_special_file")
+
+            sbox_inst = sbox / "evil-inst"
+            sbox_inst.mkdir(mode=0o700)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sb:
+                mgr.connect("bad4", install_root=sbox_inst, auth_runner=_auth_shared)
+            self.assertEqual(e_sb.exception.code, "path_inside_sandbox")
+
+            with patch.object(t2c_profiles, "_MAX_TREE_FILES", 1):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cap:
+                    mgr.connect("bad5", install_root=inst, auth_runner=_auth_shared)
+                self.assertEqual(e_cap.exception.code, "install_tree_too_many_files")
+
+    def test_status_recover_hold_toctou_damaged_disconnect_and_adapter_fault_isolation(self):
+        """Stage-0-independent status/recover-hold/disconnect, TOCTOU digest check, refresh.lock & live-slot refusals,
+        damaged profile disconnect, and per-label NEEDS_VERIFY fault isolation in ClaudeT2cSessionAdapter."""
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            _enable_stage0(cfg)
+            inst = _make_fake_install(base)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            auth_sh = lambda _b, _c: t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude")
+            rec_a = mgr.connect("alpha", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
+            rec_b = mgr.connect("beta", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
+
+            # Remove Stage 0 -> status, recover-hold, and disconnect MUST ALL still work!
+            (cfg / "claude-stage0.toml").unlink()
+
+            # status discloses shared-fallback-key and returns 0 when clean
+            st_buf = io.StringIO()
+            self.assertEqual(mgr.status(stream=st_buf), 0)
+            self.assertIn("shared-fallback-key", st_buf.getvalue())
+            self.assertIn("closed", st_buf.getvalue())
+
+            # recover-hold with NO active hold -> 0 prompt, exit 0!
+            prompted = [0]
+            rh_buf = io.StringIO()
+            self.assertEqual(mgr.recover_hold("alpha", confirm_fn=lambda _p: (prompted.__setitem__(0, 1), True)[1], stream=rh_buf), 0)
+            self.assertEqual(prompted[0], 0)
+
+            # Latch hold on shared account -> recover-hold refuses while live slot active!
+            store = mgr._make_hold_store()
+            _latch_hold(store, rec_a.account_hold_key, reason="overage_hold")
+            live = store.acquire_live_slot(rec_a.account_hold_key)
+            try:
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_live:
+                    mgr.recover_hold("alpha", confirm_fn=lambda _p: True, stream=io.StringIO())
+                self.assertEqual(e_live.exception.code, "live_slot_active")
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_disc_live:
+                    mgr.disconnect("alpha", stream=io.StringIO())
+                self.assertEqual(e_disc_live.exception.code, "live_slot_active")
+            finally:
+                store.release_live_slot_clean(live)
+
+            # Declining recovery leaves hold intact
+            seen_prompts: list[str] = []
+            self.assertEqual(mgr.recover_hold("alpha", confirm_fn=lambda p: (seen_prompts.append(p), False)[1], stream=io.StringIO()), 1)
+            self.assertIn("alpha, beta", seen_prompts[0])
+            self.assertTrue(store.inspect_account(rec_a.account_hold_key).held)
+
+            # TOCTOU: mutating hold between prepare_recovery and execute_recovery fails closed!
+            def _tamper_during_prompt(_p: str) -> bool:
+                hold_file = mgr.holds_root / "ordinary-holds" / rec_a.account_hold_key / "ordinary-hold.json"
+                data = json.loads(hold_file.read_text(encoding="utf-8"))
+                data["operation_id"] = secrets.token_hex(16)
+                hold_file.write_text(json.dumps(data), encoding="utf-8")
+                return True
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_toctou:
+                mgr.recover_hold("alpha", confirm_fn=_tamper_during_prompt, stream=io.StringIO())
+            self.assertEqual(e_toctou.exception.code, "recovery_failed")
+
+            # Clean approval clears hold + reconciles orphan rolling ledger reservations
+            led = t2c_accounting.DurableRollingLedger(mgr.rolling_root / rec_a.account_hold_key)
+            led.reserve("orphan-1", 5000)
+            self.assertTrue(led.has_reservations())
+            self.assertEqual(mgr.recover_hold("alpha", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+            self.assertFalse(store.inspect_account(rec_a.account_hold_key).held)
+            self.assertFalse(led.has_reservations())
+
+            # refresh.lock held -> disconnect refuses!
+            rlock = rec_a.config_dir / t2c_namespace._REFRESH_LOCK
+            rfd = os.open(rlock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fcntl.flock(rfd, fcntl.LOCK_EX)
+            try:
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ref:
+                    mgr.disconnect("alpha", stream=io.StringIO())
+                self.assertEqual(e_ref.exception.code, "refresh_lock_busy")
+            finally:
+                fcntl.flock(rfd, fcntl.LOCK_UN)
+                os.close(rfd)
+
+            # Corrupt 'beta/profile.json' -> status reports DAMAGED (rc=1) while 'alpha' stays healthy!
+            (mgr.profiles_root / "beta" / "profile.json").write_text("{corrupt", encoding="ascii")
+            st_dmg = io.StringIO()
+            self.assertEqual(mgr.status(stream=st_dmg), 1)
+            self.assertIn("DAMAGED", st_dmg.getvalue())
+            self.assertIn("- alpha: ready", st_dmg.getvalue())
+
+            # ClaudeT2cSessionAdapter default loader isolates damaged 'beta' -> NEEDS_VERIFY while 'alpha' stays READY!
+            _enable_stage0(cfg)
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            self.assertEqual(
+                ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="alpha", enabled=True, auth_mode="subscription")).readiness,
+                ReadinessState.READY,
+            )
+            pf_beta = ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="beta", enabled=True, auth_mode="subscription"))
+            self.assertEqual(pf_beta.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("damaged", pf_beta.route_policy)
+
+            # Damaged 'beta' disconnect refuses while ANY Claude live slot is active, then succeeds once released!
+            (cfg / "claude-stage0.toml").unlink()
+            live2 = store.acquire_live_slot(rec_a.account_hold_key)
+            try:
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_dmg_live:
+                    mgr.disconnect("beta", stream=io.StringIO())
+                self.assertEqual(e_dmg_live.exception.code, "live_slot_active")
+            finally:
+                store.release_live_slot_clean(live2)
+            disc_buf = io.StringIO()
+            self.assertEqual(mgr.disconnect("beta", stream=disc_buf), 0)
+            self.assertIn("Anthropic account settings", disc_buf.getvalue())
+            self.assertFalse((mgr.profiles_root / "beta").exists())
+
+            # Clean disconnect of 'alpha' works too
+            self.assertEqual(mgr.disconnect("alpha", stream=io.StringIO()), 0)
+            self.assertFalse((mgr.profiles_root / "alpha").exists())
+
+    def test_cli_entry_package_verification_and_stubbed_oc_sandbox_dispatcher(self):
+        """cli_entry package integrity checks (including allowlisted non-.py files) and stubbed ./oc-sandbox CLI checks."""
+        # Package verifier accepts real checkout (with native_namespace.c and rule4_vectors.json)
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            pkg = base / "oc_claude"
+            pkg.mkdir(mode=0o700)
+            (pkg / "__init__.py").write_text("", encoding="ascii")
+            (pkg / "native_namespace.c").write_text("/* ok */\n", encoding="ascii")
+            cli_entry.verify_package(pkg, package_name="oc_claude")
+            # Reject unexpected non-.py file
+            (pkg / "rogue.txt").write_text("bad", encoding="ascii")
+            with self.assertRaises(ValueError):
+                cli_entry.verify_package(pkg, package_name="oc_claude")
+            (pkg / "rogue.txt").unlink()
+            # Reject __pycache__
+            (pkg / "__pycache__").mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                cli_entry.verify_package(pkg, package_name="oc_claude")
+            (pkg / "__pycache__").rmdir()
+            # Reject group-writable file
+            (pkg / "__init__.py").chmod(0o660)
+            with self.assertRaises(ValueError):
+                cli_entry.verify_package(pkg, package_name="oc_claude")
+            (pkg / "__init__.py").chmod(0o600)
+            # Reject hardlink (nlink != 1)
+            os.link(pkg / "__init__.py", base / "hardlink.py")
+            with self.assertRaises(ValueError):
+                cli_entry.verify_package(pkg, package_name="oc_claude")
+            (base / "hardlink.py").unlink()
+
+            # cli_entry.run dispatch branches with injected manager_factory (isolated check mocked when running under unittest)
+            home = base / "h"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            mgr = t2c_profiles.ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state)
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                out = io.StringIO()
+                err = io.StringIO()
+                self.assertEqual(cli_entry.run(["local", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 0)
+                self.assertIn("closed", out.getvalue())
+                self.assertEqual(cli_entry.run(["badmode", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
+                self.assertEqual(cli_entry.run(["local", "bogus"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
+                self.assertEqual(
+                    cli_entry.run(["local", "connect", "work", "--install-root", str(base)], stdout=out, stderr=err, manager_factory=lambda: mgr),
+                    1,
+                )
+                self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", err.getvalue())
+                self.assertEqual(cli_entry.run(["local", "disconnect", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
+                self.assertEqual(cli_entry.run(["local", "recover-hold", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
+            with patch.object(cli_entry, "load_cli", side_effect=ValueError("bad")):
+                err2 = io.StringIO()
+                self.assertEqual(cli_entry.run(["local", "status"], stderr=err2), 1)
+
+            # Stubbed real ./oc-sandbox bash CLI checks (scratch HOME + stub podman recording every call!)
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir(mode=0o700)
+            podman_log = base / "podman.log"
+            podman_stub = stub_bin / "podman"
+            podman_stub.write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
+            podman_stub.chmod(0o700)
+            env_cli = {
+                "HOME": str(home),
+                "PATH": f"{stub_bin}:/usr/bin:/bin",
+                "LC_ALL": "C",
+            }
+            # 1. `oc-sandbox claude status` works offline without Stage 0 and creates 0 podman calls!
+            r_st = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
+                env=env_cli, capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertEqual(r_st.returncode, 0, r_st.stderr)
+            self.assertIn("Stage 0 authorization: closed", r_st.stdout)
+            self.assertFalse(podman_log.exists())
+
+            # 2. `oc-sandbox claude connect work --install-root /tmp/x` fails closed while live route is closed (0 podman calls)
+            r_cn = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(base)],
+                env=env_cli, capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertNotEqual(r_cn.returncode, 0)
+            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", r_cn.stderr)
+            self.assertFalse(podman_log.exists())
+
+            # 3. Invalid label & misplaced --install-root rejected by bash dispatcher
+            r_lbl = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "disconnect", "Bad_Label"],
+                env=env_cli, capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertNotEqual(r_lbl.returncode, 0)
+            r_flag = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "status", "--install-root", str(base)],
+                env=env_cli, capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertNotEqual(r_flag.returncode, 0)
+
+            # 4. `oc-sandbox --provider claude` & `--provider claude/work` with Stage 0 absent fail closed with 0 Podman calls!
+            for prov in ("claude", "claude/work"):
+                r_p = subprocess.run(
+                    [str(REPO_ROOT / "oc-sandbox"), "--provider", prov],
+                    env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertNotEqual(r_p.returncode, 0)
+                self.assertIn("not yet qualified", r_p.stderr)
+                self.assertFalse(podman_log.exists())
+
+    def test_per_session_entered_pending_does_not_revoke_on_sibling_stream_exit(self):
+        """When stream A is in verdict_pending and sibling stream B exits normally, B MUST NOT revoke the route."""
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            holds = base / "holds"
+            inst = base / f"inst-{secrets.token_hex(8)}"
+            cfg_d = base / "cfg-plain"
+            for d in (sbox, holds, inst, cfg_d):
+                d.mkdir(mode=0o700)
+            ex = inst / "claude"
+            ex.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            ex.chmod(0o700)
+            store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"c6-p3-acct")
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst,
+                binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=cfg_d,
+            )
+            revoked = [0]
+            brk = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "p3.sock", relay_proof=b"p" * 32,
+                worker_token="tok-p3", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led"),
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    on_revoke=lambda: revoked.__setitem__(0, revoked[0] + 1),
+                    runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                        proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
+                    ),
+                ),
+            )
+            launch_obj = t2c_launch.validate_launch_inputs(
+                ["shim", "--model=oc-claude-0000000000000001"],
+                "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+            )
+            # Simulate stream A having set broker._admissions_closed; sibling stream B exits normally (entered_pending=False)
+            brk.close_new_admissions()
+            s_a, s_b = socket.socketpair()
+            s_a.settimeout(5.0)
+            s_b.settimeout(5.0)
+            try:
+                with patch.object(
+                    t2c_holder.ClaudeT2cHolder, "run_subprocess_session",
+                    return_value=t2c_holder.HolderOutcome(exit_reason="eof", route_retired=False),
+                ):
+                    brk._run_holder_session(s_a, ex, launch_obj, "oc-claude-0000000000000001", "claude-sonnet-4-6")
+                # Sibling stream B exiting MUST NOT revoke the broker while stream A waits!
+                self.assertEqual(revoked[0], 0)
+                self.assertFalse(brk._revoked.is_set())
+            finally:
+                s_a.close(); s_b.close(); brk.close()
+
+
+    def test_profiles_cli_and_ledger_merge_complete_branch_coverage(self) -> None:
+        """Exhaustive error-path & edge-branch coverage for t2c_profiles, cli_entry, and t2c_accounting.merge_from."""
+        import runpy
+        import stat
+        from types import SimpleNamespace
+        from oc_claude import t2c_accounting
+        from oc_claude.t2c_launch import T2cRefusal
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            _enable_stage0(cfg)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            uid = os.getuid()
+
+            # 1. _normalize_var_home & _default_home
+            self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home")), Path("/home"))
+            self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home/alice/x")), Path("/home/alice/x"))
+            self.assertTrue(t2c_profiles._default_home().is_absolute())
+            self.assertIsInstance(t2c_profiles.ClaudeProfileManager(), t2c_profiles.ClaudeProfileManager)
+
+            # 2. _verify_trusted_ancestor_walk edge cases: relative, lstat OSError, /home->/var/home, symlink, wrong owner, writable dir
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "absolute"):
+                t2c_profiles._verify_trusted_ancestor_walk(Path("rel/path"), sandbox_root=sbox, uid=uid)
+            sym_d = base / "symd"
+            sym_d.symlink_to(home)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "symlink"):
+                t2c_profiles._verify_trusted_ancestor_walk(sym_d / "sub", sandbox_root=sbox, uid=uid)
+            wr_d = base / "worldw"
+            wr_d.mkdir(mode=0o700)
+            os.chmod(wr_d, 0o777)
+            try:
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "writable"):
+                    t2c_profiles._verify_trusted_ancestor_walk(wr_d / "sub", sandbox_root=sbox, uid=uid)
+            finally:
+                os.chmod(wr_d, 0o700)
+            with patch.object(Path, "lstat", side_effect=PermissionError("no")):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "inspect"):
+                    t2c_profiles._verify_trusted_ancestor_walk(base / "x", sandbox_root=sbox, uid=uid)
+            with patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=uid + 1)):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "owned"):
+                    t2c_profiles._verify_trusted_ancestor_walk(base / "x", sandbox_root=sbox, uid=uid)
+            # /home -> /var/home symlink allowed
+            real_lstat = Path.lstat
+            def _home_lnk_lstat(p):
+                if str(p) == "/home":
+                    return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+                return real_lstat(p)
+            with (
+                patch.object(Path, "lstat", _home_lnk_lstat),
+                patch.object(Path, "resolve", lambda p, *a, **kw: Path("/var/home") if str(p) == "/home" else p),
+            ):
+                t2c_profiles._verify_trusted_ancestor_walk(Path("/home/nonexistent-c6-test-dir"), sandbox_root=sbox, uid=uid)
+
+            # _ensure_private_dir creates intermediate dirs 0o700 even under permissive umask & rejects non-dir/wrong-owner
+            f_not_dir = base / "file_as_dir"
+            f_not_dir.write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "trusted directory"):
+                t2c_profiles._ensure_private_dir(f_not_dir, sandbox_root=sbox, uid=uid)
+            d_other = base / "other_owner_dir"
+            d_other.mkdir(mode=0o700)
+            with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=uid + 1)):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "not owned"):
+                    t2c_profiles._ensure_private_dir(d_other, sandbox_root=sbox, uid=uid)
+            old_um = os.umask(0o022)
+            try:
+                nested = t2c_profiles._ensure_private_dir(base / "deep_a" / "deep_b", sandbox_root=sbox, uid=uid)
+            finally:
+                os.umask(old_um)
+            self.assertEqual(stat.S_IMODE((base / "deep_a").lstat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(nested.lstat().st_mode), 0o700)
+
+            # _read_bounded_file: oversize via st_size & streaming total > max_bytes
+            big_f = base / "big.json"
+            big_f.write_bytes(b"a" * 32)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                t2c_profiles._read_bounded_file(big_f, max_bytes=8, uid=uid)
+            with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=uid, st_size=4)):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "size cap"):
+                    t2c_profiles._read_bounded_file(big_f, max_bytes=8, uid=uid)
+
+            # _registration_lock untrusted uid
+            p_tmp = base / "plock"
+            p_tmp.mkdir(mode=0o700)
+            with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=uid + 1)):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                    with t2c_profiles._registration_lock(p_tmp, uid=uid):
+                        pass
+
+            # _copy_reg_file_bounded size cap (fstat + streaming) & copy_install_root_immutable non-dir
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "directory"):
+                t2c_profiles.copy_install_root_immutable(big_f, base / "dest_nd", sandbox_root=sbox, uid=uid)
+            src_c = base / "srcc"; dst_c = base / "dstc"
+            src_c.mkdir(mode=0o700); dst_c.mkdir(mode=0o700)
+            (src_c / "f").write_bytes(b"abcdef")
+            sfd = os.open(src_c, t2c_profiles._OPEN_DIR)
+            dfd = os.open(dst_c, t2c_profiles._OPEN_DIR)
+            try:
+                with patch.object(t2c_profiles, "_MAX_FILE_BYTES", 2):
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "byte limit"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600)
+                with (
+                    patch.object(t2c_profiles, "_MAX_FILE_BYTES", 2),
+                    patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1)),
+                ):
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "byte limit"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600)
+            finally:
+                os.close(sfd); os.close(dfd)
+
+            # _load_history fails closed on corrupt JSON, non-dict, invalid entry, or symlink/unreadable
+            hdir = base / "hdir"; hdir.mkdir(mode=0o700)
+            (hdir / t2c_profiles._HISTORY_FILE).write_text("{bad", encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "damaged"):
+                t2c_profiles._load_history(hdir, uid=uid)
+            (hdir / t2c_profiles._HISTORY_FILE).write_text("[1,2]", encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "JSON object"):
+                t2c_profiles._load_history(hdir, uid=uid)
+            (hdir / t2c_profiles._HISTORY_FILE).write_text(json.dumps({"bad!": {}}), encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "invalid entry"):
+                t2c_profiles._load_history(hdir, uid=uid)
+            (hdir / t2c_profiles._HISTORY_FILE).unlink()
+            (hdir / t2c_profiles._HISTORY_FILE).symlink_to(base / "nonexistent")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "unreadable"):
+                t2c_profiles._load_history(hdir, uid=uid)
+
+            # _carry_over_hold_and_rolling edge cases: same key, unheld source + no rolling dir, dest already held
+            hs = mgr._make_hold_store()
+            hs.load_or_create_scope_key()
+            k1 = "1" * 64
+            k2 = "2" * 64
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k1)
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k2)
+            for kk in (k1, k2):
+                op = secrets.token_hex(16)
+                hs.settle_pending_send(
+                    kk, operation_id=op, settlement_outcome="overage_hold", hold_on_ambiguity=True,
+                    hold_record=OrdinaryHoldRecord(
+                        provider="claude", account_key=kk, reason="overage_hold", created_at_unix=int(time.time()),
+                        launch_id=secrets.token_hex(16), slot_live_id=secrets.token_hex(16), operation_id=op,
+                        model="claude-sonnet-4-6", worst_case_input=100, worst_case_output=100, worst_case_units=200,
+                        observed_input=None, observed_output=None, consecutive_missing_usage=0,
+                    ),
+                )
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k2)
+
+            # _has_any_live_claude_slot missing dir & stale lock; _has_live_slot_for_account stale lock
+            self.assertFalse(t2c_profiles._has_any_live_claude_slot(base / "no-holds"))
+            stale_dir = mgr.holds_root / "ordinary-holds" / k1
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            stale_lock = stale_dir / f"live-{secrets.token_hex(16)}.lock"
+            stale_lock.write_text("", encoding="utf-8")
+            stale_lock.chmod(0o600)
+            self.assertFalse(t2c_profiles._has_any_live_claude_slot(mgr.holds_root))
+            self.assertFalse(t2c_profiles._has_live_slot_for_account(mgr.holds_root, k1))
+
+            # _parse_profile_record non-dict & schema invalid; _scan_profile_records bad entry
+            p_scan = base / "pscan"; p_scan.mkdir(mode=0o700)
+            (p_scan / "not-a-dir").write_text("x", encoding="utf-8")
+            (p_scan / "nondict").mkdir(mode=0o700)
+            (p_scan / "nondict" / "profile.json").write_text("[]", encoding="utf-8")
+            (p_scan / "badschema").mkdir(mode=0o700)
+            (p_scan / "badschema" / "profile.json").write_text('{"state":"ready"}', encoding="utf-8")
+            scanned = {r.label: r for r in t2c_profiles._scan_profile_records(p_scan, uid=uid)}
+            self.assertEqual(scanned["not-a-dir"].state, "damaged")
+            self.assertEqual(scanned["nondict"].state, "damaged")
+            self.assertEqual(scanned["badschema"].state, "damaged")
+
+            # _default_attended_prompt: no tty, background tty, yes, no
+            with patch.object(t2c_profiles.os, "open", side_effect=OSError("no tty")):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "controlling terminal"):
+                    t2c_profiles._default_attended_prompt("ok? ")
+            pr_t, pw_t = os.pipe()
+            with (
+                patch.object(t2c_profiles.os, "open", return_value=pr_t),
+                patch.object(t2c_profiles.os, "tcgetpgrp", return_value=os.getpgrp() + 999),
+            ):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "foreground"):
+                    t2c_profiles._default_attended_prompt("ok? ")
+            os.close(pw_t)
+            for answer, expected in ((b"y\n", True), (b"no\n", False), (b"123456789", False)):
+                pr_a, pw_a = os.pipe()
+                os.write(pw_a, answer)
+                os.close(pw_a)
+                with (
+                    patch.object(t2c_profiles.os, "open", return_value=pr_a),
+                    patch.object(t2c_profiles.os, "tcgetpgrp", return_value=os.getpgrp()),
+                    patch.object(t2c_profiles.termios, "tcflush", return_value=None),
+                    patch.object(t2c_profiles.os, "write", return_value=1),
+                ):
+                    self.assertIs(t2c_profiles._default_attended_prompt("ok? "), expected)
+
+            # connect/status/recover_hold/disconnect error branches
+            inst = _make_fake_install(base)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Invalid"):
+                mgr.connect("bad!label", install_root=inst, auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude"))
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Invalid"):
+                mgr.recover_hold("bad!label")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Invalid"):
+                mgr.disconnect("bad!label")
+            with patch.object(t2c_profiles, "verify_pinned_installation", side_effect=T2cRefusal("bad_pin")):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "bad_pin"):
+                    mgr.connect("pinerr", install_root=inst, auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude"))
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "approved"):
+                mgr.connect("nomod", install_root=inst, auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude", models=("claude-bad",)))
+
+            rec_w = mgr.connect(
+                "work", install_root=inst,
+                auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude", canonical_account_id="acct-same"),
+                stream=io.StringIO(),
+            )
+            # Reconnect keeping same canonical account (covers 693->692)
+            mgr.connect(
+                "work", install_root=inst,
+                auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude", canonical_account_id="acct-same"),
+                stream=io.StringIO(),
+            )
+            # Reconnect blocked when live slot active
+            with patch.object(t2c_profiles, "_has_live_slot_for_account", return_value=True):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "live Claude slot"):
+                    mgr.connect("work", install_root=inst, auth_runner=lambda b, c: t2c_profiles.AuthStatusResult("2.1.257", "claude"))
+            # Disconnect missing label when profiles_root exists (line 834)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "not registered"):
+                mgr.disconnect("nonexistent")
+
+            # status() with held account, lock-busy, and missing holds_root
+            op_w = secrets.token_hex(16)
+            hs.settle_pending_send(
+                rec_w.account_hold_key, operation_id=op_w, settlement_outcome="overage_hold", hold_on_ambiguity=True,
+                hold_record=OrdinaryHoldRecord(
+                    provider="claude", account_key=rec_w.account_hold_key, reason="overage_hold",
+                    created_at_unix=int(time.time()), launch_id=secrets.token_hex(16), slot_live_id=secrets.token_hex(16),
+                    operation_id=op_w, model="claude-sonnet-4-6", worst_case_input=100, worst_case_output=100,
+                    worst_case_units=200, observed_input=None, observed_output=None, consecutive_missing_usage=0,
+                ),
+            )
+            st_held = io.StringIO()
+            self.assertEqual(mgr.status(stream=st_held), 0)
+            self.assertIn("[HELD: overage_hold]", st_held.getvalue())
+            with patch.object(OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")):
+                st_busy = io.StringIO()
+                self.assertEqual(mgr.status(stream=st_busy), 0)
+                self.assertIn("[hold-lock-busy]", st_busy.getvalue())
+            # recover_hold on held account WITHOUT rolling ledger dir (branch 815->819)
+            self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _: True, stream=io.StringIO()), 0)
+            # recover_hold on orphan reservations ONLY without hold file (branch 813->815)
+            rl = t2c_accounting.DurableRollingLedger(mgr.rolling_root / rec_w.account_hold_key)
+            rl.reserve("claim-orphan", 1000)
+            self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _: True, stream=io.StringIO()), 0)
+            # status() when holds_root does not exist (branch 761->769)
+            mgr_nh = t2c_profiles.ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=base / "nh-state")
+            (base / "nh-state" / "profiles").mkdir(parents=True, mode=0o700)
+            os.rename(mgr.profiles_root / "work", base / "nh-state" / "profiles" / "work")
+            self.assertEqual(mgr_nh.status(stream=io.StringIO()), 0)
+
+            # 3. DurableRollingLedger.merge_from edge branches (same dir, empty source, expired entry, reservation)
+            l_a = t2c_accounting.DurableRollingLedger(base / "la")
+            l_b = t2c_accounting.DurableRollingLedger(base / "lb")
+            l_a.merge_from(l_a)
+            l_a.merge_from(l_b)
+            l_b.record_tokens(500)
+            l_b.reserve("res-1", 1200)
+            # Inject an expired entry & empty origin directly into export_origins_state to exercise filtering
+            with patch.object(
+                l_b, "export_origins_state",
+                return_value=({"lb": [[0, 99], [int(time.time()), 500]], "empty": []}, {"res-1": [int(time.time()), 1200]}),
+            ):
+                u5, u7 = l_a.merge_from(l_b)
+                self.assertEqual(u5, 1700)
+                self.assertEqual(u7, 1700)
+                # Merging again skips already-present claim_id and stays idempotent
+                self.assertEqual(l_a.merge_from(l_b), (1700, 1700))
+            # Post-merge record_tokens & clear_reservations update rolling-origins.json cleanly
+            l_a.record_tokens(200)
+            l_a.clear_reservations()
+            self.assertEqual(l_a.check_headroom(0), (1900, 1900))
+            # Corrupt/untrusted rolling-origins.json fails closed on every validation branch
+            orig_f = (base / "la") / t2c_accounting._ORIGINS_FILENAME
+            for bad_body in (b"{bad", b"[]", b'{"": []}', b'{"a": "not-list"}', b'{"a": [[1]]}'):
+                orig_f.write_bytes(bad_body)
+                with self.assertRaises(T2cRefusal):
+                    l_a.export_origins_state()
+            # Expired & valid entries in rolling-origins.json are pruned cleanly
+            now_o = int(time.time())
+            orig_f.write_text(json.dumps({"a": [[0, 10]], "b": [[now_o, 50]]}), encoding="ascii")
+            exp_o, _ = l_a.export_origins_state()
+            self.assertEqual(list(exp_o), ["b"])
+            # Symlink & wrong-owner rolling-origins.json rejected as untrusted_rolling_ledger
+            orig_f.unlink()
+            orig_f.symlink_to(base / "nowhere")
+            with self.assertRaisesRegex(T2cRefusal, "untrusted_rolling_ledger"):
+                l_a.export_origins_state()
+            orig_f.unlink()
+            orig_f.write_text("{}", encoding="ascii")
+            with patch.object(t2c_accounting.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=uid + 1, st_size=2)):
+                with self.assertRaisesRegex(T2cRefusal, "untrusted_rolling_ledger"):
+                    l_a.export_origins_state()
+
+            # 4. oc_claude/cli_entry.py complete coverage: recursive verify_package, _repo_root, _verified_spec,
+            # _load_package, load_cli, _default_stage0_auth_runner, connect returning 0, main(), and __main__
+            pkg_root = base / "pkgroot"
+            pkg_dir = pkg_root / "scratch_c6_pkg"
+            (pkg_dir / "sub").mkdir(parents=True, mode=0o700)
+            (pkg_dir / "__init__.py").write_text("VALUE = 7\n", encoding="utf-8")
+            (pkg_dir / "sub" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+            cli_entry.verify_package(pkg_dir, package_name="scratch_c6_pkg")
+            self.assertEqual(cli_entry._repo_root(), Path(cli_entry.__file__).parent.parent)
+            with patch.object(cli_entry, "_repo_root", return_value=pkg_root):
+                loaded_mod = cli_entry._load_package("scratch_c6_pkg")
+                self.assertEqual(loaded_mod.VALUE, 7)
+                sys.modules.pop("scratch_c6_pkg", None)
+                with patch.object(cli_entry.importlib.util, "spec_from_file_location", return_value=None):
+                    with self.assertRaisesRegex(ValueError, "unavailable"):
+                        cli_entry._verified_spec("scratch_c6_pkg")
+            with patch.object(cli_entry.sys, "flags", SimpleNamespace(isolated=0, dont_write_bytecode=1)):
+                with self.assertRaisesRegex(ValueError, "isolated"):
+                    cli_entry.load_cli()
+            with (
+                patch.object(cli_entry.sys, "flags", SimpleNamespace(isolated=1, dont_write_bytecode=1)),
+                patch.object(cli_entry, "_load_package") as mock_lp,
+            ):
+                mod_tp = cli_entry.load_cli()
+                self.assertIs(mod_tp, t2c_profiles)
+                self.assertEqual(mock_lp.call_count, 3)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Claude is not available yet"):
+                cli_entry._default_stage0_auth_runner(base, base)
+            ok_mgr = SimpleNamespace(connect=lambda *a, **kw: None)
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                self.assertEqual(
+                    cli_entry.run(
+                        ["local", "connect", "w", "--install-root", "/tmp"],
+                        manager_factory=lambda: ok_mgr,
+                        auth_runner=lambda b, c: None,
+                        allow_closed_live_route_for_testing=True,
+                    ),
+                    0,
+                )
+            with (
+                patch.object(cli_entry, "load_cli", side_effect=ValueError("bad")),
+                patch.object(sys, "argv", ["cli_entry.py", "local", "status"]),
+                patch.object(sys, "stderr", io.StringIO()),
+            ):
+                self.assertEqual(cli_entry.main(), 1)
+            with (
+                patch.object(sys, "argv", ["cli_entry.py"]),
+                patch.object(sys, "stderr", io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as cm_cli:
+                    runpy.run_path(str(Path(cli_entry.__file__)), run_name="__main__")
+                self.assertIn(cm_cli.exception.code, (1, 2))
+
+    def test_c6_r2_review_regressions_reconnect_traversal_locks_history_and_isolation(self) -> None:
+        """Regression tests for reconnect staging, traversal/lock checks, history, carry-over, and fault isolation."""
+        from oc_providers.ordinary_holds import OrdinaryHoldError
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            _enable_stage0(cfg)
+            inst = _make_fake_install(base)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            uid = os.getuid()
+
+            u1 = "11111111-1111-4111-8111-111111111111"
+            u2 = "22222222-2222-4222-8222-222222222222"
+
+            def _auth(acc: str | None):
+                def _run(_b: Path, c: Path):
+                    (c / "creds").write_text(f"fake-{acc}", encoding="utf-8")
+                    return t2c_profiles.AuthStatusResult("2.1.257", "claude", acc)
+                return _run
+
+            # 1. Cancelled reconnect & double different-account refusal
+            # preserve working `ready` profile and leave exactly 1 credential folder!
+            r0 = mgr.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "cancelled"):
+                mgr.connect(
+                    "work", install_root=inst,
+                    auth_runner=lambda _b, _c: (_ for _ in ()).throw(t2c_profiles.ClaudeProfileError("login_cancelled", "cancelled")),
+                    stream=io.StringIO(),
+                )
+            r_after_cancel = mgr.load_records()[0]
+            self.assertEqual(r_after_cancel.state, "ready")
+            self.assertEqual(r_after_cancel.config_dir, r0.config_dir)
+            self.assertTrue(r_after_cancel.config_dir.is_dir())
+            self.assertEqual(len(list((mgr.profiles_root / "work").glob("cfg-*"))), 1)
+            # Refused other account TWICE in a row must fail BOTH times and keep u1 intact
+            for _ in range(2):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "already bound"):
+                    mgr.connect("work", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+            self.assertEqual(mgr.load_records()[0].state, "ready")
+            self.assertEqual(
+                [p.read_text(encoding="utf-8") for p in (mgr.profiles_root / "work").glob("cfg-*/creds")],
+                [f"fake-{u1}"],
+            )
+            # Simulated crash leaving enrolling.json + orphan cfg-/bin- gets swept on next connect
+            wdir = mgr.profiles_root / "work"
+            (wdir / "enrolling.json").write_text("{}", encoding="utf-8")
+            (wdir / "cfg-deadbeef00000001").mkdir(mode=0o700)
+            (wdir / "bin-deadbeef00000001").mkdir(mode=0o700)
+            mgr.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            self.assertFalse((wdir / "enrolling.json").exists())
+            self.assertEqual(len(list(wdir.glob("cfg-*"))), 1)
+            self.assertEqual(len(list(wdir.glob("bin-*"))), 1)
+            # Damaged profile.json STILL enforces different-account refusal via prev_hist canonical identity
+            (wdir / "profile.json").write_text("{corrupt", encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "already bound"):
+                mgr.connect("work", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+            mgr.disconnect("work", stream=io.StringIO())
+
+            # 2. Verified U1 -> disconnect -> verified U2 does NOT carry over U1's hold or usage
+            r_u1 = mgr.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            _latch_hold(mgr._make_hold_store(), r_u1.account_hold_key, "overage_hold")
+            t2c_accounting.DurableRollingLedger(mgr.rolling_root / r_u1.account_hold_key).record_tokens(1000)
+            mgr.disconnect("work", stream=io.StringIO())
+            r_u2 = mgr.connect("work", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+            self.assertFalse(mgr._make_hold_store().inspect_account(r_u2.account_hold_key).held)
+            self.assertEqual(t2c_accounting.DurableRollingLedger(mgr.rolling_root / r_u2.account_hold_key).check_headroom(0), (0, 0))
+            mgr.disconnect("work", stream=io.StringIO())
+
+            # 3. Damaged account-history.json fails closed on connect
+            r_sh = mgr.connect("work", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
+            _latch_hold(mgr._make_hold_store(), r_sh.account_hold_key, "overage_hold")
+            mgr.disconnect("work", stream=io.StringIO())
+            (state / "account-history.json").write_text("{broken", encoding="utf-8")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "damaged"):
+                mgr.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            self.assertFalse((mgr.profiles_root / "work").exists())
+
+            # 4. `..` / `.` traversal & post-resolve sandbox escape refused + oc-sandbox rejects `..`
+            evil = sbox / "evil-install"
+            evil.mkdir(mode=0o700)
+            (evil / "claude").write_text("#!/bin/sh\n", encoding="ascii")
+            safe_sib = home / "safe-dir"
+            safe_sib.mkdir(mode=0o700)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Refusing '.' or '..'"):
+                t2c_profiles.copy_install_root_immutable(
+                    safe_sib / ".." / "opencode-sandbox" / "evil-install",
+                    base / "out-trav", sandbox_root=sbox, uid=uid,
+                )
+            with patch.object(t2c_profiles, "_verify_trusted_ancestor_walk", return_value=evil):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "resolving inside"):
+                    t2c_profiles.copy_install_root_immutable(evil, base / "out-res", sandbox_root=sbox, uid=uid)
+            r_dot = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(safe_sib / ".." / "opencode-sandbox")],
+                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertNotEqual(r_dot.returncode, 0)
+
+            # 5. Symlinked/untrusted refresh.lock and holds dirs fail closed
+            cfg_l = base / "cfg-lock"
+            cfg_l.mkdir(mode=0o700)
+            (cfg_l / "refresh.lock").symlink_to(base / "target")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                t2c_profiles._is_refresh_lock_busy(cfg_l)
+            (cfg_l / "refresh.lock").unlink()
+            (cfg_l / "refresh.lock").write_text("", encoding="ascii")
+            (cfg_l / "refresh.lock").chmod(0o644)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "ownership/mode"):
+                t2c_profiles._is_refresh_lock_busy(cfg_l)
+
+            holds_sym = base / "holds-sym"
+            holds_sym.mkdir(mode=0o700)
+            (holds_sym / "ordinary-holds").symlink_to(base / "nowhere")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                t2c_profiles._has_any_live_claude_slot(holds_sym)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                t2c_profiles._has_live_slot_for_account(holds_sym, "0" * 64)
+
+            holds_acct_sym = base / "holds-acct-sym"
+            (holds_acct_sym / "ordinary-holds").mkdir(parents=True, mode=0o700)
+            (holds_acct_sym / "ordinary-holds" / "account-scope.key").write_bytes(b"k" * 32)
+            (holds_acct_sym / "ordinary-holds" / ("a" * 64)).symlink_to(base / "nowhere")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "symlink"):
+                t2c_profiles._has_any_live_claude_slot(holds_acct_sym)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
+                t2c_profiles._has_live_slot_for_account(holds_acct_sym, "a" * 64)
+
+            # 6. Untrusted/symlinked Claude state dir returns NEEDS_VERIFY (never crashes preflight)
+            sym_state = base / "sym-state"
+            sym_state.symlink_to(state)
+            adapter_sym = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=sym_state,
+                allow_closed_live_route_for_testing=True,
+            )
+            spec_w = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            pf = adapter_sym.preflight_instance(spec_w)
+            self.assertEqual(pf.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("unavailable", pf.route_policy)
+
+            # 7. cli_entry.run catches OrdinaryHoldError and T2cRefusal cleanly (exit 1, no traceback)
+            for exc in (OrdinaryHoldError("hold lock busy"), t2c_launch.T2cRefusal("bad_ref")):
+                err_buf = io.StringIO()
+                bad_mgr = type("M", (), {"status": staticmethod(lambda **_kw: (_ for _ in ()).throw(exc))})()
+                with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                    rc = cli_entry.run(["local", "status"], stderr=err_buf, manager_factory=lambda: bad_mgr)
+                self.assertEqual(rc, 1)
+                self.assertIn("oc-sandbox claude:", err_buf.getvalue())
+
+            # 8. DurableRollingLedger.merge_from is idempotent across repeated round trips
+            l1 = t2c_accounting.DurableRollingLedger(base / "dedup1")
+            l2 = t2c_accounting.DurableRollingLedger(base / "dedup2")
+            l1.record_tokens(400)
+            l1.record_tokens(400)
+            for _ in range(3):
+                l2.merge_from(l1)
+                l1.merge_from(l2)
+            self.assertEqual(l1.check_headroom(0), (800, 800))
+            self.assertEqual(l2.check_headroom(0), (800, 800))
+
+            # 9. Cross-label shared_unverified -> canonical_uuid AND canonical_uuid -> shared_unverified carry-over
+            state_xl = base / "state-xl"
+            mgr_xl = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_xl,
+                allow_closed_live_route_for_testing=True,
+            )
+            r_xsh = mgr_xl.connect("sh-one", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
+            _latch_hold(mgr_xl._make_hold_store(), r_xsh.account_hold_key, "overage_hold")
+            t2c_accounting.DurableRollingLedger(mgr_xl.rolling_root / r_xsh.account_hold_key).record_tokens(50_000)
+            r_xver = mgr_xl.connect("ver-two", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            self.assertTrue(mgr_xl._make_hold_store().inspect_account(r_xver.account_hold_key).held)
+            self.assertEqual(t2c_accounting.DurableRollingLedger(mgr_xl.rolling_root / r_xver.account_hold_key).check_headroom(0), (50_000, 50_000))
+            # Reverse cross-label direction: canonical_uuid ("ver-only") held -> new shared label ("sh-two") inherits it!
+            state_rev = base / "state-rev"
+            mgr_rev = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_rev,
+                allow_closed_live_route_for_testing=True,
+            )
+            r_rv = mgr_rev.connect("ver-only", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            _latch_hold(mgr_rev._make_hold_store(), r_rv.account_hold_key, "overage_hold")
+            t2c_accounting.DurableRollingLedger(mgr_rev.rolling_root / r_rv.account_hold_key).record_tokens(75_000)
+            r_rsh = mgr_rev.connect("sh-two", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
+            self.assertTrue(mgr_rev._make_hold_store().inspect_account(r_rsh.account_hold_key).held)
+            self.assertEqual(t2c_accounting.DurableRollingLedger(mgr_rev.rolling_root / r_rsh.account_hold_key).check_headroom(0), (75_000, 75_000))
+            # Existing damaged profile with shared prev_hist (covers branch 691->693)
+            (mgr_rev.profiles_root / "sh-two" / "profile.json").write_text("{corrupt", encoding="utf-8")
+            mgr_rev.connect("sh-two", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+
+            # 10. Missing holds dir, tampered live lock, Phase-1 prepare_recovery error, and status exit 1 on corrupt hold
+            # recover_hold Phase 1 OrdinaryHoldError wrapped, and status() exits 1 on corrupt hold!
+            self.assertFalse(t2c_profiles._has_live_slot_for_account(base / "no-holds-at-all", "0" * 64))
+            tamper_dir = mgr_rev.holds_root / "ordinary-holds" / r_rv.account_hold_key
+            bad_live = tamper_dir / f"live-{secrets.token_hex(16)}.lock"
+            bad_live.write_text("", encoding="ascii")
+            bad_live.chmod(0o644)  # wrong perms -> OrdinaryHoldError -> ClaudeProfileError
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "permission"):
+                t2c_profiles._has_live_slot_for_account(mgr_rev.holds_root, r_rv.account_hold_key)
+            bad_live.unlink()
+            with patch.object(OrdinaryHoldStore, "prepare_recovery", side_effect=OrdinaryHoldError("hold_lock_busy", "busy")):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "busy"):
+                    mgr_rev.recover_hold("ver-only", confirm_fn=lambda _: True, stream=io.StringIO())
+            # Corrupt hold file -> status() prints [HELD: ordinary_hold_corrupt] and exits 1!
+            for hf in tamper_dir.iterdir():
+                if hf.name.endswith(".json"):
+                    hf.write_text("{corrupt", encoding="ascii")
+            st_cor = io.StringIO()
+            self.assertEqual(mgr_rev.status(stream=st_cor), 1)
+            self.assertIn("corrupt", st_cor.getvalue())
+
+            # 11. _copy_tree_recursive depth cap
+            deep_src = base / "deep-src"
+            cur_d = deep_src
+            for i in range(t2c_profiles._MAX_TREE_DEPTH + 2):
+                cur_d = cur_d / f"d{i}"
+            cur_d.mkdir(parents=True, mode=0o700)
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "depth"):
+                t2c_profiles.copy_install_root_immutable(deep_src, base / "deep-dst", sandbox_root=sbox, uid=uid)
+
+            # 12. Commit-point ordering, post-commit cleanup resilience, damaged-profile live-slot/refresh guard, and merge trade-off:
+            # (a) History write ENOSPC before commit keeps working reconnect intact; profile commit failure restores history;
+            # (b) Post-commit sweep OSError (warning, succeeds) & KeyboardInterrupt never roll back committed folders (first & reconnect);
+            # (c) Damaged profile with active live slot OR busy refresh.lock refuses connect before sweeping credentials;
+            # (d) Per-bucket max() trade-off documented & tested on same-minute distinct ledger usage.
+            state_c3 = base / "state-c3"
+            mgr_c3 = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_c3,
+                allow_closed_live_route_for_testing=True,
+            )
+            # First connect with post-commit sweep OSError -> warning printed, profile ready & folders exist
+            warn_out = io.StringIO()
+            with patch.object(t2c_profiles.ClaudeProfileManager, "_sweep_orphan_entries", side_effect=OSError("cleanup fail")):
+                r_first = mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=warn_out)
+            self.assertIn("Warning: deferred cleanup", warn_out.getvalue())
+            self.assertTrue(r_first.config_dir.is_dir() and r_first.install_root.is_dir())
+            # First connect with post-commit sweep KeyboardInterrupt -> committed profile & folders remain intact
+            with patch.object(t2c_profiles.ClaudeProfileManager, "_sweep_orphan_entries", side_effect=KeyboardInterrupt("ctrl-c")):
+                with self.assertRaises(KeyboardInterrupt):
+                    mgr_c3.connect("first-ki", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            r_fki = next(r for r in mgr_c3.load_records() if r.label == "first-ki")
+            self.assertEqual(r_fki.state, "ready")
+            self.assertTrue(r_fki.config_dir.is_dir() and r_fki.install_root.is_dir())
+            # Reconnect with _save_history ENOSPC -> rolls back candidate, preserves r_first intact
+            with patch.object(t2c_profiles, "_save_history", side_effect=OSError(28, "No space left on device")):
+                with self.assertRaises(OSError):
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            r_still = next(r for r in mgr_c3.load_records() if r.label == "first")
+            self.assertEqual(r_still.config_dir, r_first.config_dir)
+            self.assertTrue(r_still.config_dir.is_dir() and r_still.install_root.is_dir())
+            # Reconnect where _atomic_write_json(profile.json) fails after _save_history -> restores orig_history
+            real_awj = t2c_profiles._atomic_write_json
+            def _fail_ready_write(directory, filename, payload):
+                if filename == t2c_profiles._PROFILE_FILE and payload.get("state") == t2c_profiles._STATE_READY:
+                    raise OSError(28, "No space left on device")
+                return real_awj(directory, filename, payload)
+            with patch.object(t2c_profiles, "_atomic_write_json", side_effect=_fail_ready_write):
+                with self.assertRaises(OSError):
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
+            self.assertEqual(t2c_profiles._load_history(state_c3, uid=uid)["first"]["identity_mode"], t2c_profiles.IDENTITY_MODE_CANONICAL)
+            # Reconnect with post-commit sweep OSError -> warning printed, newly committed folders remain intact
+            warn_rc = io.StringIO()
+            sweep_err_calls = [0]
+            real_sweep = t2c_profiles.ClaudeProfileManager._sweep_orphan_entries
+            def _err_on_second_sweep(label_dir, *, keep_cfg, keep_bin):
+                sweep_err_calls[0] += 1
+                if sweep_err_calls[0] == 2:
+                    raise OSError("post-commit cleanup failed")
+                return real_sweep(label_dir, keep_cfg=keep_cfg, keep_bin=keep_bin)
+            with patch.object(t2c_profiles.ClaudeProfileManager, "_sweep_orphan_entries", side_effect=_err_on_second_sweep):
+                r_re_err = mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=warn_rc)
+            self.assertIn("Warning: deferred cleanup", warn_rc.getvalue())
+            self.assertTrue(r_re_err.config_dir.is_dir() and r_re_err.install_root.is_dir())
+            # Reconnect with post-commit sweep KeyboardInterrupt -> newly committed folders remain intact!
+            sweep_calls = [0]
+            def _ki_on_second_sweep(label_dir, *, keep_cfg, keep_bin):
+                sweep_calls[0] += 1
+                if sweep_calls[0] == 2:
+                    raise KeyboardInterrupt("ctrl-c during sweep")
+                return real_sweep(label_dir, keep_cfg=keep_cfg, keep_bin=keep_bin)
+            with patch.object(t2c_profiles.ClaudeProfileManager, "_sweep_orphan_entries", side_effect=_ki_on_second_sweep):
+                with self.assertRaises(KeyboardInterrupt):
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            r_ki = next(r for r in mgr_c3.load_records() if r.label == "first")
+            self.assertEqual(r_ki.state, "ready")
+            self.assertTrue(r_ki.config_dir.is_dir() and r_ki.install_root.is_dir())
+            # Damaged profile with active live slot OR busy refresh.lock refuses connect BEFORE sweeping credentials!
+            (mgr_c3.profiles_root / "first" / "profile.json").write_text("{corrupt", encoding="utf-8")
+            with patch.object(t2c_profiles, "_has_any_live_claude_slot", return_value=True):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "refusing connect"):
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            self.assertTrue(r_ki.config_dir.is_dir())
+            rlock_p = r_ki.config_dir / "refresh.lock"
+            rlock_p.write_text("", encoding="ascii")
+            rlock_p.chmod(0o600)
+            rfd = os.open(rlock_p, os.O_RDWR)
+            try:
+                fcntl.flock(rfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Cannot connect.*refresh"):
+                    mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+                self.assertTrue(r_ki.config_dir.is_dir())
+            finally:
+                fcntl.flock(rfd, fcntl.LOCK_UN)
+                os.close(rfd)
+            # Exact per-origin G-Counter merge: concurrent same-minute usage across distinct ledgers sums without loss,
+            # while repeated merges and round-trips (A -> B -> A) remain strictly idempotent!
+            t_base = 1_800_000_000
+            clk = [t_base]
+            lm1 = t2c_accounting.DurableRollingLedger(base / "lm1", wall_clock=lambda: clk[0])
+            lm2 = t2c_accounting.DurableRollingLedger(base / "lm2", wall_clock=lambda: clk[0])
+            for m_idx in range(60):
+                clk[0] = t_base + m_idx * 60
+                lm1.record_tokens(1000)
+                lm2.record_tokens(1000)
+            self.assertEqual(lm1.merge_from(lm2), (120_000, 120_000))
+            self.assertEqual(lm1.merge_from(lm2), (120_000, 120_000))
+            self.assertEqual(lm2.merge_from(lm1), (120_000, 120_000))
+            self.assertEqual(lm1.merge_from(lm2), (120_000, 120_000))
+
+            # 14. Post-rename directory fsync failures (OSError & KeyboardInterrupt on first connect and reconnect):
+            # profile.json commit is detected from disk -> never rolls back committed folders or history!
+            import stat as _stat
+            real_fsync = os.fsync
+            for err_kind in ("oserror", "kbint"):
+                for mode in ("first", "reconnect"):
+                    st_f = base / f"st-fsync-{err_kind}-{mode}"
+                    mgr_f = t2c_profiles.ClaudeProfileManager(
+                        home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=st_f,
+                        allow_closed_live_route_for_testing=True,
+                    )
+                    if mode == "reconnect":
+                        mgr_f.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+                    pfile = mgr_f.profiles_root / "work" / "profile.json"
+                    prior_txt = pfile.read_text(encoding="utf-8") if pfile.exists() else ""
+                    tripped = [False]
+                    def _fault_dir_fsync(fd, _ek=err_kind, _tr=tripped, _pf=pfile, _pt=prior_txt):
+                        if not _tr[0] and _stat.S_ISDIR(os.fstat(fd).st_mode):
+                            if _pf.exists():
+                                cur_txt = _pf.read_text(encoding="utf-8")
+                                if cur_txt != _pt and '"state":"ready"' in cur_txt:
+                                    _tr[0] = True
+                                    if _ek == "oserror":
+                                        raise OSError(5, "Input/output error")
+                                    raise KeyboardInterrupt("ctrl-c after rename")
+                        return real_fsync(fd)
+                    out_f = io.StringIO()
+                    with patch.object(t2c_profiles.os, "fsync", side_effect=_fault_dir_fsync):
+                        if err_kind == "oserror":
+                            rec_f = mgr_f.connect("work", install_root=inst, auth_runner=_auth(u1), stream=out_f)
+                            self.assertEqual(rec_f.state, "ready")
+                            self.assertIn("Warning: profile 'work' committed", out_f.getvalue())
+                        else:
+                            with self.assertRaises(KeyboardInterrupt):
+                                mgr_f.connect("work", install_root=inst, auth_runner=_auth(u1), stream=out_f)
+                    self.assertTrue(tripped[0])
+                    loaded_f = mgr_f.load_records()
+                    self.assertEqual(len(loaded_f), 1)
+                    self.assertEqual(loaded_f[0].state, "ready")
+                    self.assertTrue(loaded_f[0].config_dir.is_dir())
+                    self.assertTrue(loaded_f[0].install_root.is_dir())
+
+            # 13. _verify_trusted_ancestor_walk preserves /var/home/... prefix & _open_holds_base_fd checks mode/owner
+            vh_target = Path("/var/home/nonexistent-t2c-user/state")
+            self.assertEqual(
+                t2c_profiles._verify_trusted_ancestor_walk(vh_target, sandbox_root=Path("/home/nonexistent-t2c-user/opencode-sandbox"), uid=uid),
+                vh_target,
+            )
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "sandbox"):
+                t2c_profiles._verify_trusted_ancestor_walk(
+                    Path("/var/home/nonexistent-t2c-user/opencode-sandbox/evil"),
+                    sandbox_root=Path("/home/nonexistent-t2c-user/opencode-sandbox"),
+                    uid=uid,
+                )
+            # Group/world-readable ordinary-holds dir rejected by _open_holds_base_fd
+            holds_perm = base / "holds-perm"
+            (holds_perm / "ordinary-holds").mkdir(parents=True, mode=0o700)
+            os.chmod(holds_perm / "ordinary-holds", 0o755)
+            try:
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "ownership/mode"):
+                    t2c_profiles._open_holds_base_fd(holds_perm)
+            finally:
+                os.chmod(holds_perm / "ordinary-holds", 0o700)
+
+
+            # 15. Non-ready (enrolling) profile with active live slot on another account refuses connect before sweeping;
+            # symlinked cfg-* inside label_dir fails closed instead of being skipped.
+            st_enr = base / "st-enr-live"
+            mgr_enr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=st_enr,
+                allow_closed_live_route_for_testing=True,
+            )
+            r_live = mgr_enr.connect("live-acct", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
+            # Create a stuck `enrolling` profile with placeholder shared account_hold_key
+            stuck_dir = mgr_enr.profiles_root / "stuck"
+            stuck_dir.mkdir(mode=0o700)
+            stuck_cfg = stuck_dir / "cfg-0123456789abcdef"
+            stuck_bin = stuck_dir / "bin-0123456789abcdef"
+            stuck_cfg.mkdir(mode=0o700)
+            stuck_bin.mkdir(mode=0o700)
+            t2c_profiles._atomic_write_json(stuck_dir, "profile.json", {
+                "state": "enrolling",
+                "account_hold_key": "0" * 64,
+                "identity_mode": t2c_profiles.IDENTITY_MODE_SHARED,
+                "cfg_dir": stuck_cfg.name,
+                "bin_dir": stuck_bin.name,
+                "tree_sha256": "a" * 64,
+                "entrypoint_relpath": "claude",
+                "claude_version": "0.0.0",
+                "models": list(t2c_profiles.APPROVED_CLAUDE_MODELS),
+            })
+            # Hold a live slot on live-acct (NOT on stuck's placeholder key) -> connect("stuck") MUST refuse before sweeping!
+            live_acct_dir = mgr_enr.holds_root / "ordinary-holds" / r_live.account_hold_key
+            live_acct_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            live_lock_path = live_acct_dir / f"live-{secrets.token_hex(16)}.lock"
+            lfd_live = os.open(live_lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(lfd_live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "refusing connect"):
+                    mgr_enr.connect("stuck", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+                self.assertTrue(stuck_cfg.is_dir())
+            finally:
+                fcntl.flock(lfd_live, fcntl.LOCK_UN)
+                os.close(lfd_live)
+            # Symlinked cfg-* inside label_dir fails closed
+            sym_cfg = stuck_dir / "cfg-fedcba9876543210"
+            sym_cfg.symlink_to(base / "nowhere")
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "symlinked credential"):
+                mgr_enr.connect("stuck", install_root=inst, auth_runner=_auth(u2), stream=io.StringIO())
+            sym_cfg.unlink()
+
+
+    def test_rolling_origins_rejects_oversized_file(self):
+        from oc_claude.t2c_accounting import DurableRollingLedger, _MAX_LEDGER_BYTES, _ORIGINS_FILENAME
+        from oc_claude.t2c_launch import T2cRefusal
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-orig-") as td:
+            ldir = Path(td)
+            ldir.chmod(0o700)
+            ledger = DurableRollingLedger(ldir)
+            (ldir / _ORIGINS_FILENAME).write_bytes(b"x" * (_MAX_LEDGER_BYTES + 1))
+            with self.assertRaises(T2cRefusal) as ctx:
+                ledger.export_origins_state()
+            self.assertEqual(ctx.exception.code, "untrusted_rolling_ledger")
+
+    def test_live_route_closed_gate_product_audit_and_regressions(self) -> None:
+        """Prove LIVE_ROUTE_OPEN is False, no production code opens it, and every live Claude path refuses safely."""
+        import ast
+        from oc_claude import live_route, t2c_egress_bridge
+        from oc_providers.catalog import plan_interactive_launch
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import InstancePreflight, ProviderIntegrityError
+        from oc_providers.registry import default_session_adapters
+        from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal, _StubHttpProviderAdapter
+
+        expected_msg = "Claude is not available yet: sign-in and required protections are still missing."
+        self.assertIs(live_route.LIVE_ROUTE_OPEN, False)
+        self.assertEqual(live_route.CLAUDE_UNAVAILABLE_MESSAGE, expected_msg)
+        self.assertNotIn("claude connect", expected_msg.lower())
+        self.assertTrue(
+            any("registry.py" in item and "mounted_homes" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
+        )
+
+        # 1. Product code audit: live_route.py imports nothing beyond __future__ (no env/file/CLI reading);
+        #    zero product code passes allow_closed_live_route_for_testing=True (or any literal override).
+        live_route_src = (REPO_ROOT / "oc_claude" / "live_route.py").read_text(encoding="utf-8")
+        lr_ast = ast.parse(live_route_src, filename="oc_claude/live_route.py")
+        lr_imports: set[str] = set()
+        for node in ast.walk(lr_ast):
+            if isinstance(node, ast.Import):
+                lr_imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                lr_imports.add(node.module)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                self.assertNotIn(node.func.id, {"open", "eval", "exec", "__import__"})
+        self.assertEqual(lr_imports, {"__future__"})
+
+        product_py_files = [
+            p for p in sorted(REPO_ROOT.rglob("*.py"))
+            if "tests" not in p.relative_to(REPO_ROOT).parts
+            and ".git" not in p.relative_to(REPO_ROOT).parts
+            and "docs" not in p.relative_to(REPO_ROOT).parts
+        ]
+        self.assertGreater(len(product_py_files), 10)
+        for py_path in product_py_files:
+            rel = py_path.relative_to(REPO_ROOT).as_posix()
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                for kw in node.keywords:
+                    if kw.arg != "allow_closed_live_route_for_testing":
+                        continue
+                    # Only forwarding a False-defaulted parameter inside oc_claude/ is allowed;
+                    # no product call may ever pass a truthy literal or open the gate.
+                    self.assertTrue(
+                        rel.startswith("oc_claude/"),
+                        f"unexpected production test-gate keyword in {rel}:{node.lineno}",
+                    )
+                    self.assertNotIsInstance(
+                        kw.value,
+                        ast.Constant,
+                        f"production code in {rel}:{node.lineno} must never pass a literal override",
+                    )
+        self.assertNotIn(
+            "allow_closed_live_route_for_testing",
+            (REPO_ROOT / "oc-sandbox").read_text(encoding="utf-8"),
+        )
+        reg_claude = default_session_adapters(backend_factory=lambda: None)["claude"]
+        self.assertFalse(getattr(reg_claude, "_allow_closed_live_route_for_testing", True))
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-gate-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            _enable_stage0(cfg)
+            inst = _make_fake_install(base)
+
+            # 2. `connect` with Stage 0 enabled refuses BEFORE creating state_root or account-scope.key!
+            prod_mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+            )
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_conn:
+                prod_mgr.connect(
+                    "work",
+                    install_root=inst,
+                    auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+                )
+            self.assertEqual(e_conn.exception.code, "claude_live_route_closed")
+            self.assertEqual(str(e_conn.exception), expected_msg)
+            self.assertNotIn("claude connect", str(e_conn.exception).lower())
+            self.assertFalse(state.exists(), "connect must not create state dir or account-scope.key when closed")
+
+            # Also via cli_entry.run AND real stubbed `./oc-sandbox claude connect` with Stage 0 enabled
+            err_cli = io.StringIO()
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                rc_cli = cli_entry.run(
+                    ["local", "connect", "work", "--install-root", str(inst)],
+                    stderr=err_cli,
+                    manager_factory=lambda: prod_mgr,
+                )
+            self.assertEqual(rc_cli, 1)
+            self.assertIn(expected_msg, err_cli.getvalue())
+            self.assertFalse(state.exists())
+
+            r_sh = subprocess.run(
+                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(inst)],
+                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertEqual(r_sh.returncode, 1)
+            self.assertIn(expected_msg, r_sh.stderr)
+            self.assertNotIn("claude connect", r_sh.stderr.lower())
+            self.assertFalse(state.exists())
+
+            # 3. Complete copied ready profile with Stage 0 enabled -> production adapter still refuses!
+            test_mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+            ready_rec = test_mgr.connect(
+                "work",
+                install_root=inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+                stream=io.StringIO(),
+            )
+            prod_adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+            )
+            claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            self.assertFalse(prod_adapter.is_qualified("subscription", "sandbox"))
+            pf = prod_adapter.preflight_instance(claude_spec)
+            self.assertEqual(pf.readiness, ReadinessState.UNQUALIFIED)
+            self.assertEqual(pf.route_policy, expected_msg)
+            self.assertNotIn("claude connect", pf.route_policy.lower())
+
+            # Even a forged READY preflight cannot open a slot on the production adapter!
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label=ready_rec.label,
+                account_hold_key=ready_rec.account_hold_key,
+                install_root=ready_rec.install_root,
+                binary_pin=ready_rec.binary_pin,
+                observed_claude_version=ready_rec.observed_claude_version,
+                models=ready_rec.models,
+                config_dir=ready_rec.config_dir,
+            )
+            forged_pf = InstancePreflight(
+                spec=claude_spec, readiness=ReadinessState.READY, models=ready_rec.models, handle=snap,
+            )
+            with self.assertRaises(ProviderIntegrityError) as e_slot:
+                with prod_adapter.open_slot(
+                    forged_pf, slot_index=0, slot_root=base / "slot-forged", port=8401,
+                    worker_token="tok", acknowledged_exposure_digest=None,
+                    on_revoke=lambda _i: None,
+                    request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                ):
+                    pass
+            self.assertEqual(e_slot.exception.code, "route_unqualified")
+            self.assertEqual(str(e_slot.exception), expected_msg)
+
+            # 4. Direct calls to _default_namespace_runner and start_bridged_unit_process are refused!
+            ns_direct = base / "ns-direct"
+            with patch.object(t2c_session_adapter.subprocess, "Popen") as mock_p1:
+                with self.assertRaises(live_route.ClaudeLiveRouteClosedError) as e_run:
+                    t2c_session_adapter._default_namespace_runner(
+                        snapshot=snap,
+                        entrypoint=ready_rec.install_root / "claude",
+                        holder_argv=(str(ready_rec.install_root / "claude"), "--output-format", "stream-json"),
+                        holder_env={"PATH": str(ready_rec.install_root), "LANG": "C.UTF-8"},
+                        derived_cwd="/sandbox",
+                        private_root=ns_direct,
+                    )
+                self.assertEqual(str(e_run.exception), expected_msg)
+                mock_p1.assert_not_called()
+                self.assertFalse(ns_direct.exists())
+
+            ns_bridge = base / "ns-bridge"
+            popen_calls: list[object] = []
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError) as e_br:
+                t2c_egress_bridge.start_bridged_unit_process(
+                    ns_root=ns_bridge,
+                    pinned_tree_root=ready_rec.install_root,
+                    pinned_tree_sha256=ready_rec.binary_pin.tree_sha256,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=ready_rec.config_dir,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin"},
+                    passwd_home=str(home),
+                    popen_fn=lambda *a, **kw: popen_calls.append((a, kw)),
+                )
+            self.assertEqual(str(e_br.exception), expected_msg)
+            self.assertEqual(popen_calls, [])
+            self.assertFalse(ns_bridge.exists())
+
+            # 5. Launch with OpenAI + Google + Claude all enabled (and Stage 0 on + copied ready profile)
+            #    still succeeds cleanly with OpenAI and Google, excluding Claude!
+            oa_adapter = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
+            gg_adapter = _StubHttpProviderAdapter("google", "main", ("gemini-2.5-pro",))
+            multi_cfg = ProviderConfig(
+                instances=(
+                    ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
+                    ProviderInstanceSpec(kind="google", label="main", enabled=True, auth_mode="subscription"),
+                    claude_spec,
+                ),
+                provider_defaults={"openai": "main", "google": "main", "claude": "work"},
+                launch=LaunchDefaults(default_provider=("openai", "main"), default_model="gpt-5.4"),
+            )
+            plan = plan_interactive_launch(
+                instance_name="default",
+                cwd="app",
+                provider_filter="",
+                cli_ui_mode="full",
+                config=multi_cfg,
+                adapters={"openai": oa_adapter, "google": gg_adapter, "claude": prod_adapter},
+                terminal=_AutoTerminal(),
+            )
+            self.assertEqual([i.spec.scoped_id for i in plan.admitted], ["openai--main", "google--main"])
+            self.assertTrue(any(ex.kind == "claude" and ex.label == "work" for ex in plan.excluded))
+
+    def test_connect_objects_do_not_print_their_values(self) -> None:
+        for cls in (t2c_profiles._ConnectStorageContext, t2c_profiles._ConnectStagingTarget):
+            values = {name: f"value-of-{name}" for name in cls.__slots__}
+            shown = repr(cls(**values))
+            for name, value in values.items():
+                with self.subTest(cls=cls.__name__, field=name):
+                    self.assertNotIn(value, shown)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1196 @@
+"""Workstation Claude T2c 3-state registration journal, bounded bin copy, and profile lifecycle CLI."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import stat
+import sys
+import termios
+import time
+
+from oc_providers import ordinary_holds
+from oc_providers.contracts import is_valid_instance_label
+from oc_providers.ordinary_holds import (
+    OrdinaryHoldError,
+    OrdinaryHoldLockBusyError,
+    OrdinaryHoldRecord,
+    OrdinaryHoldStore,
+    derive_keyed_account_key,
+)
+
+from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
+from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
+from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal
+from .t2c_namespace import _REFRESH_LOCK
+from .t2c_pin import (
+    ClaudeBinaryPin,
+    _MAX_FILE_BYTES,
+    _MAX_TREE_FILES,
+    compute_tree_digest,
+    verify_pinned_installation,
+)
+from .t2c_preflight import check_stage0_authorization
+
+
+APPROVED_CLAUDE_MODELS: tuple[str, ...] = (
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-haiku-4-5",
+)
+SHARED_UNVERIFIED_ACCOUNT_SEED = b"claude-unverified-shared-account"
+IDENTITY_MODE_CANONICAL = "canonical_uuid"
+IDENTITY_MODE_SHARED = "shared_unverified"
+_STATE_ENROLLING = "enrolling"
+_STATE_READY = "ready"
+_STATE_DISCONNECTING = "disconnecting"
+_PROFILE_FILE = "profile.json"
+_ENROLLING_FILE = "enrolling.json"
+_HISTORY_FILE = "account-history.json"
+_REG_LOCK = ".registration.lock"
+_MAX_PROFILE_BYTES = 32 * 1024
+_MAX_HISTORY_BYTES = 256 * 1024
+_MAX_TREE_DEPTH = 16
+_DAMAGED_HOLD_REASONS = frozenset({
+    "ordinary_hold_corrupt",
+    "hold_store_untrusted",
+    "scope_key_missing_or_corrupt",
+    "untrusted_hold_store",
+})
+_HEX16_RE = re.compile(r"[0-9a-f]{16}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_VERSION_RE = re.compile(r"[0-9A-Za-z._-]{1,64}\Z", re.ASCII)
+_OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_OPEN_RO = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_ERR_PROFILE = "claude_profile_error"
+_DISCONNECT_REVOCATION_NOTE = (
+    "Local Claude credentials and pinned binary copy were deleted; holds and rolling usage logs are preserved. "
+    "To revoke server-side sessions, visit your Anthropic account settings."
+)
+
+
+class ClaudeProfileError(RuntimeError):
+    """Fail-closed error for Claude profile registration, status, recovery, or disconnect."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+CLI_HANDLED_ERRORS: tuple[type[BaseException], ...] = (
+    ClaudeProfileError,
+    OrdinaryHoldError,
+    T2cRefusal,
+    OSError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthStatusResult:
+    """Verified metadata returned by an attended offline/sandboxed `claude auth status` check."""
+
+    claude_version: str
+    entrypoint_relpath: str
+    canonical_account_id: str | None = None
+    auth_method: str = "oauth"
+    models: tuple[str, ...] = APPROVED_CLAUDE_MODELS
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedProfileRecord:
+    """Validated or fault-isolated Claude workstation profile record."""
+
+    label: str
+    state: str
+    account_hold_key: str
+    identity_mode: str
+    install_root: Path
+    config_dir: Path
+    binary_pin: ClaudeBinaryPin | None
+    observed_claude_version: str
+    models: tuple[str, ...]
+    damaged_reason: str = ""
+
+
+def _normalize_var_home(path: Path) -> Path:
+    text = os.fspath(path)
+    if text == "/var/home":
+        return Path("/home")
+    if text.startswith("/var/home/"):
+        return Path("/home/" + text[len("/var/home/") :])
+    return path
+
+
+def _default_home() -> Path:
+    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+
+
+def _is_under(candidate: Path, root: Path) -> bool:
+    nc = _normalize_var_home(candidate)
+    nr = _normalize_var_home(root)
+    return nc == nr or nr in nc.parents
+
+
+def _check_ancestor_component(cur: Path, *, uid: int) -> bool:
+    """Validate one path component; return False when the component does not yet exist."""
+    try:
+        info = cur.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ClaudeProfileError("untrusted_path", f"Cannot inspect path component '{cur}'.") from None
+    if stat.S_ISLNK(info.st_mode):
+        if str(cur) == "/home" and cur.resolve() == Path("/var/home"):
+            return True
+        raise ClaudeProfileError("symlink_in_path", f"Refusing symlink component '{cur}'.")
+    if stat.S_ISDIR(info.st_mode):
+        if info.st_uid not in (0, uid):
+            raise ClaudeProfileError("untrusted_owner", f"Refusing directory '{cur}' owned by uid {info.st_uid}.")
+        if (info.st_mode & 0o022) and not (info.st_mode & stat.S_ISVTX):
+            raise ClaudeProfileError("writable_ancestor", f"Refusing group/world-writable directory '{cur}'.")
+    return True
+
+
+def _verify_trusted_ancestor_walk(target: Path, *, sandbox_root: Path, uid: int) -> Path:
+    """Hop-by-hop ancestor walk rejecting traversal, symlinks, non-owner/writable components, and sandbox escapes."""
+    if not isinstance(target, Path) or not target.is_absolute():
+        raise ClaudeProfileError("untrusted_path", "Claude path must be absolute.")
+    raw_parts = os.fspath(target).split("/")
+    if any(seg in (".", "..") for seg in raw_parts):
+        raise ClaudeProfileError("traversal_in_path", "Refusing '.' or '..' components in Claude path.")
+    resolved_sbox = _normalize_var_home(sandbox_root.resolve()) if sandbox_root.exists() else _normalize_var_home(sandbox_root)
+    if _is_under(target, resolved_sbox):
+        raise ClaudeProfileError("path_inside_sandbox", "Refusing Claude state path inside the agent-writable sandbox.")
+    cur = Path("/")
+    for part in target.parts[1:]:
+        cur = cur / part
+        if not _check_ancestor_component(cur, uid=uid):
+            break
+    return target
+
+
+def _fchmod_owned_dir(cur: Path, *, uid: int) -> None:
+    try:
+        dfd = os.open(cur, _OPEN_DIR)
+    except OSError:
+        raise ClaudeProfileError("untrusted_dir", f"Directory '{cur}' is not a trusted directory.") from None
+    try:
+        info = os.fstat(dfd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise ClaudeProfileError("untrusted_dir", f"Directory '{cur}' is not owned by current user.")
+        os.fchmod(dfd, 0o700)
+    finally:
+        os.close(dfd)
+
+
+def _ensure_private_dir(path: Path, *, sandbox_root: Path, uid: int) -> Path:
+    checked = _verify_trusted_ancestor_walk(path, sandbox_root=sandbox_root, uid=uid)
+    cur = Path("/")
+    for part in checked.parts[1:]:
+        cur = cur / part
+        try:
+            os.mkdir(cur, 0o700)
+        except FileExistsError:
+            continue
+        _fchmod_owned_dir(cur, uid=uid)
+    _fchmod_owned_dir(checked, uid=uid)
+    return checked
+
+
+def _atomic_write_json(directory: Path, filename: str, payload: Mapping[str, object]) -> None:
+    raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    tmp = directory / f".{filename}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, directory / filename)
+    dfd = os.open(directory, _OPEN_DIR)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _read_bounded_file(path: Path, *, max_bytes: int, uid: int) -> bytes:
+    fd = os.open(path, _OPEN_RO)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > max_bytes:
+            raise ClaudeProfileError("untrusted_file", f"Refusing untrusted file '{path.name}'.")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ClaudeProfileError("file_too_large", f"File '{path.name}' exceeds size cap.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _registration_lock(profiles_root: Path, *, uid: int):
+    lock_path = profiles_root / _REG_LOCK
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            raise ClaudeProfileError("untrusted_lock", "Registration lock is untrusted.")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _copy_reg_file_bounded(src_dfd: int, dst_dfd: int, name: str, *, mode: int) -> None:
+    sfd = os.open(name, _OPEN_RO, dir_fd=src_dfd)
+    try:
+        sinfo = os.fstat(sfd)
+        if not stat.S_ISREG(sinfo.st_mode) or sinfo.st_size > _MAX_FILE_BYTES:
+            raise ClaudeProfileError("install_file_invalid", f"Install file '{name}' invalid or exceeds byte limit.")
+        target_mode = 0o500 if (stat.S_IMODE(mode) & 0o100) else 0o400
+        dfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_dfd)
+        try:
+            copied = 0
+            while True:
+                chunk = os.read(sfd, 65_536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > _MAX_FILE_BYTES:
+                    raise ClaudeProfileError("install_file_too_large", f"Install file '{name}' exceeded byte limit.")
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dfd, view)
+                    view = view[written:]
+            os.fchmod(dfd, target_mode)
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+
+
+def _copy_symlink_checked(src_dfd: int, dst_dfd: int, name: str, *, src_root_real: Path, rel: str) -> None:
+    target = os.readlink(name, dir_fd=src_dfd)
+    if os.path.isabs(target):
+        raise ClaudeProfileError("install_symlink_escape", f"Absolute symlink '{rel}' refused.")
+    resolved = (src_root_real / rel).parent.joinpath(target).resolve()
+    if resolved != src_root_real and src_root_real not in resolved.parents:
+        raise ClaudeProfileError("install_symlink_escape", f"Escaping symlink '{rel}' refused.")
+    os.symlink(target, name, dir_fd=dst_dfd)
+
+
+def _copy_subdir_recursive(
+    src_dfd: int, dst_dfd: int, name: str, *, src_root_real: Path, rel: str, file_count: list[int], depth: int,
+) -> None:
+    os.mkdir(name, 0o700, dir_fd=dst_dfd)
+    sub_src = os.open(name, _OPEN_DIR, dir_fd=src_dfd)
+    sub_dst = os.open(name, _OPEN_DIR, dir_fd=dst_dfd)
+    try:
+        _copy_tree_recursive(
+            sub_src, sub_dst, src_root_real=src_root_real, rel_prefix=rel, file_count=file_count, depth=depth + 1,
+        )
+        os.fchmod(sub_dst, 0o500)
+    finally:
+        os.close(sub_dst)
+        os.close(sub_src)
+
+
+def _copy_tree_recursive(
+    src_dfd: int, dst_dfd: int, *, src_root_real: Path, rel_prefix: str, file_count: list[int], depth: int = 0,
+) -> None:
+    if depth > _MAX_TREE_DEPTH:
+        raise ClaudeProfileError("install_tree_too_deep", "Install root exceeds maximum directory depth.")
+    for name in sorted(os.listdir(src_dfd)):
+        rel = f"{rel_prefix}/{name}" if rel_prefix else name
+        info = os.lstat(name, dir_fd=src_dfd)
+        file_count[0] += 1
+        if file_count[0] > _MAX_TREE_FILES:
+            raise ClaudeProfileError("install_tree_too_many_files", "Install root exceeds maximum entry count.")
+        if stat.S_ISDIR(info.st_mode):
+            _copy_subdir_recursive(
+                src_dfd, dst_dfd, name, src_root_real=src_root_real, rel=rel, file_count=file_count, depth=depth,
+            )
+        elif stat.S_ISREG(info.st_mode):
+            _copy_reg_file_bounded(src_dfd, dst_dfd, name, mode=info.st_mode)
+        elif stat.S_ISLNK(info.st_mode):
+            _copy_symlink_checked(src_dfd, dst_dfd, name, src_root_real=src_root_real, rel=rel)
+        else:
+            raise ClaudeProfileError("install_special_file", f"Special file '{rel}' refused in install root.")
+
+
+def copy_install_root_immutable(install_root: Path, dest_bin_dir: Path, *, sandbox_root: Path, uid: int) -> str:
+    """Copy --install-root into RO bin-<16hex> with file/byte caps and escaping-symlink refusal; return tree SHA-256."""
+    checked_src = _verify_trusted_ancestor_walk(install_root, sandbox_root=sandbox_root, uid=uid)
+    src_real = checked_src.resolve(strict=True)
+    resolved_sbox = _normalize_var_home(sandbox_root.resolve()) if sandbox_root.exists() else _normalize_var_home(sandbox_root)
+    if _is_under(src_real, resolved_sbox):
+        raise ClaudeProfileError("path_inside_sandbox", "Refusing install root resolving inside the agent-writable sandbox.")
+    src_info = src_real.lstat()
+    if not stat.S_ISDIR(src_info.st_mode):
+        raise ClaudeProfileError("invalid_install_root", "Install root must be a directory.")
+    dest_bin_dir.mkdir(mode=0o700)
+    src_dfd = os.open(src_real, _OPEN_DIR)
+    dst_dfd = os.open(dest_bin_dir, _OPEN_DIR)
+    try:
+        _copy_tree_recursive(src_dfd, dst_dfd, src_root_real=src_real, rel_prefix="", file_count=[0])
+        os.fchmod(dst_dfd, 0o500)
+    finally:
+        os.close(dst_dfd)
+        os.close(src_dfd)
+    return compute_tree_digest(dest_bin_dir)
+
+
+def _unlink_tree_fd_relative(parent_dfd: int, name: str) -> None:
+    """Safely remove a private directory tree (including 0500 read-only bin copies) via fd-relative O_NOFOLLOW."""
+    try:
+        info = os.lstat(name, dir_fd=parent_dfd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(name, dir_fd=parent_dfd)
+        return
+    with suppress(OSError):
+        os.chmod(name, 0o700, dir_fd=parent_dfd)
+    dfd = os.open(name, _OPEN_DIR, dir_fd=parent_dfd)
+    try:
+        with suppress(OSError):
+            os.fchmod(dfd, 0o700)
+        for child in sorted(os.listdir(dfd)):
+            cinfo = os.lstat(child, dir_fd=dfd)
+            if stat.S_ISDIR(cinfo.st_mode):
+                _unlink_tree_fd_relative(dfd, child)
+            else:
+                os.unlink(child, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    os.rmdir(name, dir_fd=parent_dfd)
+
+
+def _load_history(state_root: Path, *, uid: int) -> dict[str, dict[str, str]]:
+    hpath = state_root / _HISTORY_FILE
+    try:
+        raw = _read_bounded_file(hpath, max_bytes=_MAX_HISTORY_BYTES, uid=uid)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ClaudeProfileError):
+        raise ClaudeProfileError(
+            "history_damaged", "Claude account history is unreadable or damaged; refusing to connect.",
+        ) from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ClaudeProfileError(
+            "history_damaged", "Claude account history JSON is damaged; refusing to connect.",
+        ) from None
+    if type(data) is not dict:
+        raise ClaudeProfileError(
+            "history_damaged", "Claude account history must be a JSON object; refusing to connect.",
+        )
+    out: dict[str, dict[str, str]] = {}
+    for lbl, entry in data.items():
+        if not (
+            is_valid_instance_label(lbl)
+            and type(entry) is dict
+            and _HEX64_RE.fullmatch(str(entry.get("account_hold_key", "")))
+            and entry.get("identity_mode") in (IDENTITY_MODE_CANONICAL, IDENTITY_MODE_SHARED)
+        ):
+            raise ClaudeProfileError(
+                "history_damaged", "Claude account history contains an invalid entry; refusing to connect.",
+            )
+        out[lbl] = {
+            "account_hold_key": str(entry["account_hold_key"]),
+            "identity_mode": str(entry["identity_mode"]),
+        }
+    return out
+
+
+def _save_history(state_root: Path, history: Mapping[str, Mapping[str, str]]) -> None:
+    _atomic_write_json(state_root, _HISTORY_FILE, dict(history))
+
+
+def _carry_over_hold_and_rolling(
+    *,
+    hold_store: OrdinaryHoldStore,
+    rolling_root: Path,
+    source_key: str,
+    dest_key: str,
+) -> None:
+    """Preserve active durable holds and unexpired 5h/7d rolling usage across shared <-> canonical key transitions."""
+    if source_key == dest_key:
+        return
+    src_insp = hold_store.inspect_account(source_key)
+    if src_insp.held:
+        dest_insp = hold_store.inspect_account(dest_key)
+        if not dest_insp.held:
+            op_id = secrets.token_hex(16)
+            carried_reason = src_insp.reason if src_insp.reason in ("overage_hold", "telemetry_missing_hold") else "ambiguous_send_hold"
+            outcome = carried_reason if carried_reason in ("overage_hold", "telemetry_missing_hold") else "uncertain_charged"
+            rec = OrdinaryHoldRecord(
+                provider="claude",
+                account_key=dest_key,
+                reason=carried_reason,
+                created_at_unix=int(time.time()),
+                launch_id=secrets.token_hex(16),
+                slot_live_id=secrets.token_hex(16),
+                operation_id=op_id,
+                model=APPROVED_CLAUDE_MODELS[0],
+                worst_case_input=200_000,
+                worst_case_output=32_768,
+                worst_case_units=232_768,
+                observed_input=None,
+                observed_output=None,
+                consecutive_missing_usage=0,
+            )
+            hold_store.settle_pending_send(
+                dest_key,
+                operation_id=op_id,
+                settlement_outcome=outcome,
+                hold_on_ambiguity=True,
+                hold_record=rec,
+            )
+    src_ledger_dir = rolling_root / source_key
+    if src_ledger_dir.is_dir():
+        src_ledger = DurableRollingLedger(src_ledger_dir)
+        dst_ledger = DurableRollingLedger(rolling_root / dest_key)
+        dst_ledger.merge_from(src_ledger)
+
+
+def _open_holds_base_fd(holds_root: Path) -> int | None:
+    base = holds_root / "ordinary-holds"
+    try:
+        fd = os.open(base, _OPEN_DIR)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ClaudeProfileError("untrusted_hold_dir", "Claude holds directory is untrusted or unreadable.") from None
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o077):
+        os.close(fd)
+        raise ClaudeProfileError("untrusted_hold_dir", "Claude holds directory failed ownership/mode checks.")
+    return fd
+
+
+def _dir_has_live_slot(dfd: int) -> bool:
+    try:
+        for _name, slot_id in ordinary_holds._list_live_locks(dfd):
+            if ordinary_holds._probe_live_lock_is_alive(dfd, slot_id):
+                return True
+    except OrdinaryHoldError as exc:
+        raise ClaudeProfileError("untrusted_hold_store", str(exc)) from None
+    return False
+
+
+def _has_any_live_claude_slot(holds_root: Path) -> bool:
+    base_fd = _open_holds_base_fd(holds_root)
+    if base_fd is None:
+        return False
+    try:
+        for entry in sorted(os.listdir(base_fd)):
+            info = os.lstat(entry, dir_fd=base_fd)
+            if stat.S_ISLNK(info.st_mode):
+                raise ClaudeProfileError("untrusted_hold_dir", f"Refusing symlink '{entry}' in Claude holds store.")
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            dfd = os.open(entry, _OPEN_DIR, dir_fd=base_fd)
+            try:
+                if _dir_has_live_slot(dfd):
+                    return True
+            finally:
+                os.close(dfd)
+    finally:
+        os.close(base_fd)
+    return False
+
+
+def _has_live_slot_for_account(holds_root: Path, account_key: str) -> bool:
+    base_fd = _open_holds_base_fd(holds_root)
+    if base_fd is None:
+        return False
+    try:
+        try:
+            dfd = os.open(account_key, _OPEN_DIR, dir_fd=base_fd)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise ClaudeProfileError("untrusted_hold_dir", "Claude account hold directory is untrusted.") from None
+        try:
+            return _dir_has_live_slot(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(base_fd)
+
+
+def _is_refresh_lock_busy(cfg_dir: Path) -> bool:
+    lock_path = cfg_dir / _REFRESH_LOCK
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ClaudeProfileError("untrusted_refresh_lock", "Claude refresh lock is untrusted or unreadable.") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o077):
+            raise ClaudeProfileError("untrusted_refresh_lock", "Claude refresh lock failed ownership/mode checks.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedProfileRecord:
+    pfile = label_dir / _PROFILE_FILE
+    try:
+        raw = _read_bounded_file(pfile, max_bytes=_MAX_PROFILE_BYTES, uid=uid)
+        obj = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, ClaudeProfileError) as exc:
+        return LoadedProfileRecord(
+            label=label, state="damaged", account_hold_key="", identity_mode="",
+            install_root=label_dir, config_dir=label_dir,
+            binary_pin=None,
+            observed_claude_version="", models=(), damaged_reason=f"profile unreadable ({exc})",
+        )
+    if type(obj) is not dict:
+        return LoadedProfileRecord(
+            label=label, state="damaged", account_hold_key="", identity_mode="",
+            install_root=label_dir, config_dir=label_dir,
+            binary_pin=None,
+            observed_claude_version="", models=(), damaged_reason="profile JSON must be an object",
+        )
+    state = obj.get("state")
+    ak = obj.get("account_hold_key")
+    id_mode = obj.get("identity_mode")
+    cfg_name = obj.get("cfg_dir")
+    bin_name = obj.get("bin_dir")
+    tree_sha = obj.get("tree_sha256")
+    entry_rel = obj.get("entrypoint_relpath")
+    cver = obj.get("claude_version")
+    models_raw = obj.get("models")
+    if (
+        state not in (_STATE_ENROLLING, _STATE_READY, _STATE_DISCONNECTING)
+        or type(ak) is not str or _HEX64_RE.fullmatch(ak) is None
+        or id_mode not in (IDENTITY_MODE_CANONICAL, IDENTITY_MODE_SHARED)
+        or type(cfg_name) is not str or not cfg_name.startswith("cfg-") or _HEX16_RE.fullmatch(cfg_name[4:]) is None
+        or type(bin_name) is not str or not bin_name.startswith("bin-") or _HEX16_RE.fullmatch(bin_name[4:]) is None
+        or type(tree_sha) is not str or _HEX64_RE.fullmatch(tree_sha) is None
+        or type(entry_rel) is not str or not entry_rel or entry_rel.startswith("/") or ".." in entry_rel.split("/")
+        or type(cver) is not str or _VERSION_RE.fullmatch(cver) is None
+        or type(models_raw) is not list or not models_raw or not all(m in APPROVED_CLAUDE_MODELS for m in models_raw)
+    ):
+        return LoadedProfileRecord(
+            label=label, state="damaged", account_hold_key="", identity_mode="",
+            install_root=label_dir, config_dir=label_dir,
+            binary_pin=None,
+            observed_claude_version="", models=(), damaged_reason="profile schema invalid",
+        )
+    pin = ClaudeBinaryPin(
+        sdk_version=PINNED_SDK_VERSION,
+        claude_version=cver,
+        tree_sha256=tree_sha,
+        entrypoint_relpath=entry_rel,
+    )
+    return LoadedProfileRecord(
+        label=label, state=state, account_hold_key=ak, identity_mode=id_mode,
+        install_root=label_dir / bin_name, config_dir=label_dir / cfg_name,
+        binary_pin=pin, observed_claude_version=cver, models=tuple(models_raw),
+    )
+
+
+def _scan_profile_records(profiles_root: Path, *, uid: int) -> list[LoadedProfileRecord]:
+    if not profiles_root.is_dir():
+        return []
+    records: list[LoadedProfileRecord] = []
+    for entry in sorted(profiles_root.iterdir()):
+        if entry.name == _REG_LOCK:
+            continue
+        if not is_valid_instance_label(entry.name) or not entry.is_dir() or entry.is_symlink():
+            records.append(LoadedProfileRecord(
+                label=entry.name, state="damaged", account_hold_key="", identity_mode="",
+                install_root=entry, config_dir=entry,
+                binary_pin=None,
+                observed_claude_version="", models=(), damaged_reason="invalid profile directory entry",
+            ))
+            continue
+        records.append(_parse_profile_record(entry.name, entry, uid=uid))
+    return records
+
+
+def _default_attended_prompt(prompt: str) -> bool:
+    """Foreground controlling-TTY confirmation matching attended workstation recovery semantics."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        raise ClaudeProfileError("no_controlling_tty", "Claude recover-hold requires a foreground controlling terminal.") from None
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            raise ClaudeProfileError("not_foreground_tty", "Claude recover-hold requires a foreground terminal.")
+        termios.tcflush(fd, termios.TCIFLUSH)
+        os.write(fd, prompt.encode("ascii"))
+        buf = bytearray()
+        while len(buf) < 8:
+            ch = os.read(fd, 1)
+            if not ch or ch in (b"\n", b"\r"):
+                break
+            buf.extend(ch)
+        return bytes(buf).strip().lower() in (b"y", b"yes")
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ConnectStorageContext:
+    """Verified profile/state directories, hold store, and scope keys for one connect attempt."""
+
+    profiles_dir: Path
+    state_dir: Path
+    rolling_dir: Path
+    install_root: Path
+    hold_store: OrdinaryHoldStore
+    scope_key: bytes
+    shared_key: str
+    uid: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ConnectStagingTarget:
+    """Target label, staged directories, prior record, and history state for one connect commit."""
+
+    label: str
+    label_dir: Path
+    cfg_name: str
+    bin_name: str
+    existing: LoadedProfileRecord | None
+    history: dict[str, dict[str, str]]
+    history_written_flag: list[bool]
+
+
+class ClaudeProfileManager:
+    """Manages host-trusted Claude T2c workstation profiles, holds, and rolling ledgers."""
+
+    def __init__(
+        self,
+        *,
+        home_dir: Path | None = None,
+        config_root: Path | None = None,
+        sandbox_root: Path | None = None,
+        state_root: Path | None = None,
+        allow_closed_live_route_for_testing: bool = False,
+    ) -> None:
+        self._home = _default_home() if home_dir is None else Path(home_dir)
+        self._config_root = (self._home / ".config" / "oc-sandbox") if config_root is None else Path(config_root)
+        self._sandbox_root = (self._home / "opencode-sandbox") if sandbox_root is None else Path(sandbox_root)
+        self._state_root = (
+            (self._home / ".local" / "state" / "oc-sandbox" / "claude") if state_root is None else Path(state_root)
+        )
+        self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
+
+    @property
+    def profiles_root(self) -> Path:
+        return self._state_root / "profiles"
+
+    @property
+    def holds_root(self) -> Path:
+        return self._state_root / "holds"
+
+    @property
+    def rolling_root(self) -> Path:
+        return self._state_root / "rolling"
+
+    def _make_hold_store(self) -> OrdinaryHoldStore:
+        uid = os.getuid()
+        holds_dir = _ensure_private_dir(self.holds_root, sandbox_root=self._sandbox_root, uid=uid)
+        return OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=self._sandbox_root)
+
+    def load_records(self) -> list[LoadedProfileRecord]:
+        uid = os.getuid()
+        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
+        return _scan_profile_records(self.profiles_root, uid=uid)
+
+    @staticmethod
+    def _resolve_connect_identity(
+        *,
+        label: str,
+        auth_res: AuthStatusResult,
+        scope_key: bytes,
+        shared_key: str,
+        existing: LoadedProfileRecord | None,
+        prev_hist: Mapping[str, str] | None,
+    ) -> tuple[str, str]:
+        if auth_res.canonical_account_id:
+            identity_mode = IDENTITY_MODE_CANONICAL
+            account_key = derive_keyed_account_key(
+                "claude", scope_key, f"uuid:{auth_res.canonical_account_id}".encode("utf-8"),
+            )
+        else:
+            identity_mode = IDENTITY_MODE_SHARED
+            account_key = shared_key
+        bound_canonical: str | None = None
+        if existing is not None:
+            if existing.identity_mode == IDENTITY_MODE_CANONICAL and existing.account_hold_key:
+                bound_canonical = existing.account_hold_key
+            elif existing.state != _STATE_READY and prev_hist is not None and prev_hist["identity_mode"] == IDENTITY_MODE_CANONICAL:
+                bound_canonical = prev_hist["account_hold_key"]
+        if bound_canonical is not None and identity_mode == IDENTITY_MODE_CANONICAL and bound_canonical != account_key:
+            raise ClaudeProfileError(
+                "different_account_reconnect_refused",
+                f"Label '{label}' is already bound to a different Claude account; run `oc-sandbox claude disconnect {label}` first.",
+            )
+        return identity_mode, account_key
+
+    @staticmethod
+    def _carry_over_prior_keys(
+        *,
+        hold_store: OrdinaryHoldStore,
+        rolling_dir: Path,
+        shared_key: str,
+        all_records: list[LoadedProfileRecord],
+        history: Mapping[str, Mapping[str, str]],
+        account_key: str,
+        identity_mode: str,
+    ) -> None:
+        if identity_mode == IDENTITY_MODE_CANONICAL:
+            sources: list[str] = [shared_key]
+        else:
+            sources = [r.account_hold_key for r in all_records if r.account_hold_key]
+            sources.extend(entry["account_hold_key"] for entry in history.values())
+        for src_key in dict.fromkeys(sources):
+            if src_key != account_key:
+                _carry_over_hold_and_rolling(
+                    hold_store=hold_store,
+                    rolling_root=rolling_dir,
+                    source_key=src_key,
+                    dest_key=account_key,
+                )
+
+    @staticmethod
+    def _sweep_orphan_entries(label_dir: Path, *, keep_cfg: str | None, keep_bin: str | None) -> None:
+        ldfd = os.open(label_dir, _OPEN_DIR)
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(_ENROLLING_FILE, dir_fd=ldfd)
+            for name in sorted(os.listdir(ldfd)):
+                if (name.startswith("cfg-") and name != keep_cfg) or (name.startswith("bin-") and name != keep_bin):
+                    _unlink_tree_fd_relative(ldfd, name)
+        finally:
+            os.close(ldfd)
+
+    @staticmethod
+    def _rollback_failed_enrollment(
+        label_dir: Path, cfg_name: str, bin_name: str, *, had_existing: bool,
+    ) -> None:
+        ldfd = os.open(label_dir, _OPEN_DIR)
+        try:
+            _unlink_tree_fd_relative(ldfd, cfg_name)
+            _unlink_tree_fd_relative(ldfd, bin_name)
+            with suppress(FileNotFoundError):
+                os.unlink(_ENROLLING_FILE, dir_fd=ldfd)
+            if not had_existing:
+                with suppress(FileNotFoundError):
+                    os.unlink(_PROFILE_FILE, dir_fd=ldfd)
+        finally:
+            os.close(ldfd)
+        if not had_existing:
+            with suppress(OSError):
+                label_dir.rmdir()
+
+    @staticmethod
+    def _verify_auth_and_models(bin_dir: Path, tree_sha: str, auth_res: AuthStatusResult) -> tuple[str, ...]:
+        pin = ClaudeBinaryPin(
+            sdk_version=PINNED_SDK_VERSION,
+            claude_version=auth_res.claude_version,
+            tree_sha256=tree_sha,
+            entrypoint_relpath=auth_res.entrypoint_relpath,
+        )
+        try:
+            verify_pinned_installation(
+                bin_dir, pin,
+                observed_sdk_version=PINNED_SDK_VERSION,
+                observed_claude_version=auth_res.claude_version,
+            )
+        except T2cRefusal as ref:
+            raise ClaudeProfileError(ref.code, f"Copied Claude binary pin failed verification ({ref.code}).") from None
+        models = tuple(m for m in auth_res.models if m in APPROVED_CLAUDE_MODELS)
+        if not models:
+            raise ClaudeProfileError("no_approved_models", "No approved Claude models available.")
+        return models
+
+    def _prepare_label_dir_for_connect(self, profiles_dir: Path, label: str, *, uid: int) -> tuple[Path, LoadedProfileRecord | None]:
+        label_dir = profiles_dir / label
+        if not label_dir.exists():
+            label_dir.mkdir(mode=0o700)
+            return label_dir, None
+        existing = _parse_profile_record(label, label_dir, uid=uid)
+        self._assert_disconnect_allowed(label, label_dir, existing, action="connect")
+        return label_dir, existing
+
+    @staticmethod
+    def _is_profile_committed(label_dir: Path, label: str, cfg_name: str, *, uid: int) -> bool:
+        rec = _parse_profile_record(label, label_dir, uid=uid)
+        return rec.state == _STATE_READY and rec.config_dir.name == cfg_name
+
+    def _rollback_uncommitted(
+        self,
+        *,
+        label_dir: Path,
+        state_dir: Path,
+        cfg_name: str,
+        bin_name: str,
+        had_existing: bool,
+        history_written: bool,
+        orig_history: Mapping[str, Mapping[str, str]],
+    ) -> None:
+        if history_written:
+            with suppress(OSError):
+                _save_history(state_dir, orig_history)
+        self._rollback_failed_enrollment(label_dir, cfg_name, bin_name, had_existing=had_existing)
+
+    def _stage_and_commit_connect(
+        self,
+        *,
+        storage: _ConnectStorageContext,
+        target: _ConnectStagingTarget,
+        auth_runner: Callable[[Path, Path], AuthStatusResult],
+    ) -> tuple[str, tuple[str, ...]]:
+        cfg_dir = target.label_dir / target.cfg_name
+        bin_dir = target.label_dir / target.bin_name
+        tree_sha = copy_install_root_immutable(
+            storage.install_root, bin_dir, sandbox_root=self._sandbox_root, uid=storage.uid,
+        )
+        journal_file = (
+            _ENROLLING_FILE
+            if (target.existing is not None and target.existing.state == _STATE_READY)
+            else _PROFILE_FILE
+        )
+        _atomic_write_json(target.label_dir, journal_file, {
+            "state": _STATE_ENROLLING,
+            "account_hold_key": storage.shared_key,
+            "identity_mode": IDENTITY_MODE_SHARED,
+            "cfg_dir": target.cfg_name,
+            "bin_dir": target.bin_name,
+            "tree_sha256": tree_sha,
+            "entrypoint_relpath": "claude",
+            "claude_version": "0.0.0",
+            "models": list(APPROVED_CLAUDE_MODELS),
+        })
+        auth_res = auth_runner(bin_dir, cfg_dir)
+        models = self._verify_auth_and_models(bin_dir, tree_sha, auth_res)
+        prev_hist = target.history.get(target.label)
+        identity_mode, account_key = self._resolve_connect_identity(
+            label=target.label, auth_res=auth_res, scope_key=storage.scope_key,
+            shared_key=storage.shared_key, existing=target.existing, prev_hist=prev_hist,
+        )
+        all_records = _scan_profile_records(storage.profiles_dir, uid=storage.uid)
+        self._carry_over_prior_keys(
+            hold_store=storage.hold_store, rolling_dir=storage.rolling_dir,
+            shared_key=storage.shared_key, all_records=all_records, history=target.history,
+            account_key=account_key, identity_mode=identity_mode,
+        )
+        target.history[target.label] = {"account_hold_key": account_key, "identity_mode": identity_mode}
+        _save_history(storage.state_dir, target.history)
+        target.history_written_flag[0] = True
+        _atomic_write_json(target.label_dir, _PROFILE_FILE, {
+            "state": _STATE_READY,
+            "account_hold_key": account_key,
+            "identity_mode": identity_mode,
+            "cfg_dir": target.cfg_name,
+            "bin_dir": target.bin_name,
+            "tree_sha256": tree_sha,
+            "entrypoint_relpath": auth_res.entrypoint_relpath,
+            "claude_version": auth_res.claude_version,
+            "models": list(models),
+        })
+        return identity_mode, models
+
+    def _sweep_post_commit(self, label_dir: Path, label: str, cfg_name: str, bin_name: str, out) -> None:
+        try:
+            self._sweep_orphan_entries(label_dir, keep_cfg=cfg_name, keep_bin=bin_name)
+        except OSError as exc:
+            out.write(f"Warning: deferred cleanup of old Claude folders for '{label}' ({exc}).\n")
+
+    def _check_connect_preconditions(
+        self,
+        label: str,
+        *,
+        allow_closed_live_route_for_testing: bool = False,
+    ) -> None:
+        allow = self._allow_closed_live_route_for_testing or allow_closed_live_route_for_testing is True
+        if not is_live_route_open(allow_closed_live_route_for_testing=allow):
+            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+        if not is_valid_instance_label(label):
+            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+        s0 = check_stage0_authorization(self._config_root, sandbox_root=self._sandbox_root)
+        if not s0.authorized:
+            raise ClaudeProfileError(
+                "stage0_unauthorized",
+                "Claude is closed behind Stage 0 authorization; no live sign-in or enrollment is permitted.",
+            )
+
+    def connect(
+        self,
+        label: str,
+        *,
+        install_root: Path,
+        auth_runner: Callable[[Path, Path], AuthStatusResult],
+        stream=None,
+        allow_closed_live_route_for_testing: bool = False,
+    ) -> LoadedProfileRecord:
+        """Enroll or re-verify a Claude label behind Stage 0 using a 3-state journal and immutable bin copy."""
+        self._check_connect_preconditions(
+            label, allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+        )
+        uid = os.getuid()
+        state_dir = _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
+        profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
+        rolling_dir = _ensure_private_dir(self.rolling_root, sandbox_root=self._sandbox_root, uid=uid)
+        hold_store = self._make_hold_store()
+        scope_key = hold_store.load_or_create_scope_key()
+        shared_key = derive_keyed_account_key("claude", scope_key, SHARED_UNVERIFIED_ACCOUNT_SEED)
+
+        out = sys.stdout if stream is None else stream
+        with _registration_lock(profiles_dir, uid=uid):
+            history = _load_history(state_dir, uid=uid)
+            orig_history = dict(history)
+            label_dir, existing = self._prepare_label_dir_for_connect(profiles_dir, label, uid=uid)
+            if existing is not None:
+                self._sweep_orphan_entries(
+                    label_dir,
+                    keep_cfg=existing.config_dir.name if existing.state == _STATE_READY else None,
+                    keep_bin=existing.install_root.name if existing.state == _STATE_READY else None,
+                )
+            cfg_name = f"cfg-{secrets.token_hex(8)}"
+            bin_name = f"bin-{secrets.token_hex(8)}"
+            (label_dir / cfg_name).mkdir(mode=0o700)
+            history_written = [False]
+            try:
+                self._stage_and_commit_connect(
+                    storage=_ConnectStorageContext(
+                        profiles_dir=profiles_dir, state_dir=state_dir, rolling_dir=rolling_dir,
+                        install_root=install_root, hold_store=hold_store, scope_key=scope_key,
+                        shared_key=shared_key, uid=uid,
+                    ),
+                    target=_ConnectStagingTarget(
+                        label=label, label_dir=label_dir, cfg_name=cfg_name, bin_name=bin_name,
+                        existing=existing, history=history, history_written_flag=history_written,
+                    ),
+                    auth_runner=auth_runner,
+                )
+            except OSError as exc:
+                if self._is_profile_committed(label_dir, label, cfg_name, uid=uid):
+                    out.write(f"Warning: profile '{label}' committed, but post-rename sync failed ({exc}).\n")
+                else:
+                    self._rollback_uncommitted(
+                        label_dir=label_dir, state_dir=state_dir, cfg_name=cfg_name, bin_name=bin_name,
+                        had_existing=existing is not None, history_written=history_written[0], orig_history=orig_history,
+                    )
+                    raise
+            except BaseException:
+                if not self._is_profile_committed(label_dir, label, cfg_name, uid=uid):
+                    self._rollback_uncommitted(
+                        label_dir=label_dir, state_dir=state_dir, cfg_name=cfg_name, bin_name=bin_name,
+                        had_existing=existing is not None, history_written=history_written[0], orig_history=orig_history,
+                    )
+                raise
+            self._sweep_post_commit(label_dir, label, cfg_name, bin_name, out)
+
+        committed = _parse_profile_record(label, label_dir, uid=uid)
+        out.write(f"Claude profile '{label}' connected (identity={committed.identity_mode}, models={','.join(committed.models)}).\n")
+        return committed
+
+    @staticmethod
+    def _format_hold_suffix(hold_store: OrdinaryHoldStore | None, account_key: str) -> tuple[str, bool]:
+        if hold_store is None:
+            return "", False
+        try:
+            insp = hold_store.inspect_account(account_key)
+        except OrdinaryHoldLockBusyError:
+            return " [hold-lock-busy]", False
+        if not insp.held:
+            return "", False
+        damaged = insp.digest == "corrupt" or insp.reason in _DAMAGED_HOLD_REASONS
+        return f" [HELD: {insp.reason}]", damaged
+
+    def status(self, *, stream=None) -> int:
+        """Print redacted status for all Claude labels (works without Stage 0; returns 1 on damaged state)."""
+        out = sys.stdout if stream is None else stream
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            out.write(f"{CLAUDE_UNAVAILABLE_MESSAGE}\n")
+        s0 = check_stage0_authorization(self._config_root, sandbox_root=self._sandbox_root)
+        out.write(f"Claude Stage 0 authorization: {'enabled' if s0.authorized else 'closed'}\n")
+        records = self.load_records()
+        if not records:
+            out.write("No Claude profiles registered.\n")
+            return 0
+        hold_store = self._make_hold_store() if self.holds_root.is_dir() else None
+        has_damage = False
+        for rec in records:
+            if rec.state != _STATE_READY:
+                has_damage = True
+                out.write(f"- {rec.label}: DAMAGED ({rec.state}: {rec.damaged_reason or 'incomplete registration'})\n")
+                continue
+            held_suffix, hold_damaged = self._format_hold_suffix(hold_store, rec.account_hold_key)
+            if hold_damaged:
+                has_damage = True
+            id_note = "shared-fallback-key (unverified account ID)" if rec.identity_mode == IDENTITY_MODE_SHARED else "verified-account-id"
+            out.write(
+                f"- {rec.label}: ready | identity={id_note} | version={rec.observed_claude_version} "
+                f"| models={','.join(rec.models)}{held_suffix}\n"
+            )
+        return 1 if has_damage else 0
+
+    @staticmethod
+    def _prepare_recovery_plan(hold_store: OrdinaryHoldStore, account_key: str, co_affected: tuple[str, ...]):
+        try:
+            return hold_store.prepare_recovery(account_key, affected_labels=co_affected)
+        except (OrdinaryHoldError, T2cRefusal) as exc:
+            raise ClaudeProfileError("recovery_failed", str(exc)) from None
+
+    @staticmethod
+    def _execute_recovery_phase2(
+        hold_store: OrdinaryHoldStore,
+        plan,
+        rolling_ledger: DurableRollingLedger | None,
+        *,
+        account_key: str,
+    ) -> None:
+        try:
+            if plan is not None:
+                hold_store.execute_recovery(plan)
+            if rolling_ledger is not None:
+                _reconcile_reservations_under_recovery_fence(hold_store, rolling_ledger, account_key=account_key)
+        except (OrdinaryHoldError, T2cRefusal) as exc:
+            raise ClaudeProfileError("recovery_failed", str(exc)) from None
+
+    def recover_hold(
+        self,
+        label: str,
+        *,
+        confirm_fn: Callable[[str], bool] = _default_attended_prompt,
+        stream=None,
+    ) -> int:
+        """Two-phase TOCTOU-safe attended hold recovery (works without Stage 0; 0 prompt if unheld)."""
+        if not is_valid_instance_label(label):
+            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+        out = sys.stdout if stream is None else stream
+        records = self.load_records()
+        target = next((r for r in records if r.label == label), None)
+        if target is None or target.state != _STATE_READY:
+            raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
+        account_key = target.account_hold_key
+        if _has_live_slot_for_account(self.holds_root, account_key):
+            raise ClaudeProfileError("live_slot_active", f"Cannot recover hold for '{label}' while a live Claude slot is active.")
+        co_affected = tuple(sorted(r.label for r in records if r.state == _STATE_READY and r.account_hold_key == account_key))
+        hold_store = self._make_hold_store()
+        rolling_dir = self.rolling_root / account_key
+        rolling_ledger = DurableRollingLedger(rolling_dir) if rolling_dir.is_dir() else None
+        plan = self._prepare_recovery_plan(hold_store, account_key, co_affected)
+        has_orphans = rolling_ledger is not None and rolling_ledger.has_reservations()
+        if plan is None and not has_orphans:
+            out.write(f"Claude profile '{label}' has no active hold.\n")
+            return 0
+        summary = (
+            f"Claude hold recovery for '{label}'\n"
+            f"  Co-affected labels: {', '.join(co_affected)}\n"
+            f"  Reason: {plan.reason if plan is not None else 'orphan_reservations'}\n"
+            f"Clear this hold? [y/N] "
+        )
+        if not confirm_fn(summary):
+            out.write("Recovery cancelled.\n")
+            return 1
+        self._execute_recovery_phase2(hold_store, plan, rolling_ledger, account_key=account_key)
+        out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
+        return 0
+
+    def _assert_disconnect_allowed(
+        self, label: str, label_dir: Path, rec: LoadedProfileRecord, *, action: str = "disconnect",
+    ) -> None:
+        if rec.state == _STATE_READY and rec.account_hold_key:
+            if _has_live_slot_for_account(self.holds_root, rec.account_hold_key):
+                raise ClaudeProfileError("live_slot_active", f"Cannot {action} '{label}' while a live Claude slot is active.")
+        elif _has_any_live_claude_slot(self.holds_root):
+            raise ClaudeProfileError(
+                "live_slot_active",
+                f"Profile '{label}' is not ready; refusing {action} while any Claude live slot is active.",
+            )
+        for child in sorted(label_dir.iterdir()):
+            if not child.name.startswith("cfg-"):
+                continue
+            if child.is_symlink():
+                raise ClaudeProfileError("untrusted_cfg_dir", f"Refusing symlinked credential directory '{child.name}'.")
+            if child.is_dir() and _is_refresh_lock_busy(child):
+                raise ClaudeProfileError("refresh_lock_busy", f"Cannot {action} '{label}' while an OAuth refresh is in progress.")
+
+    @staticmethod
+    def _wipe_label_dir_credentials_first(label_dir: Path) -> None:
+        ldfd = os.open(label_dir, _OPEN_DIR)
+        try:
+            entries = sorted(os.listdir(ldfd))
+            for prefix in ("cfg-", "bin-"):
+                for name in entries:
+                    if name.startswith(prefix):
+                        _unlink_tree_fd_relative(ldfd, name)
+            for name in sorted(os.listdir(ldfd)):
+                _unlink_tree_fd_relative(ldfd, name)
+        finally:
+            os.close(ldfd)
+
+    def disconnect(self, label: str, *, stream=None) -> int:
+        """Delete credentials first via O_NOFOLLOW (works without Stage 0 and on damaged profiles); keep holds/rolling."""
+        if not is_valid_instance_label(label):
+            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+        uid = os.getuid()
+        out = sys.stdout if stream is None else stream
+        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
+        if not self.profiles_root.is_dir():
+            raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+        with _registration_lock(self.profiles_root, uid=uid):
+            label_dir = self.profiles_root / label
+            if not label_dir.exists() or label_dir.is_symlink():
+                raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
+            rec = _parse_profile_record(label, label_dir, uid=uid)
+            self._assert_disconnect_allowed(label, label_dir, rec)
+            if rec.state == _STATE_READY:
+                _atomic_write_json(label_dir, _PROFILE_FILE, {
+                    "state": _STATE_DISCONNECTING,
+                    "account_hold_key": rec.account_hold_key,
+                    "identity_mode": rec.identity_mode,
+                    "cfg_dir": rec.config_dir.name,
+                    "bin_dir": rec.install_root.name,
+                    "tree_sha256": rec.binary_pin.tree_sha256,
+                    "entrypoint_relpath": rec.binary_pin.entrypoint_relpath,
+                    "claude_version": rec.observed_claude_version,
+                    "models": list(rec.models),
+                })
+            self._wipe_label_dir_credentials_first(label_dir)
+            pdfd = os.open(self.profiles_root, _OPEN_DIR)
+            try:
+                os.rmdir(label, dir_fd=pdfd)
+            finally:
+                os.close(pdfd)
+        out.write(f"Disconnected Claude profile '{label}'. {_DISCONNECT_REVOCATION_NOTE}\n")
+        return 0

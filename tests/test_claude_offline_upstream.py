@@ -551,9 +551,10 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
     def test_egress_allowlist_strict_host_sni_and_shared_env_validator(self):
         from oc_claude import t2c_egress, t2c_launch
 
-        self.assertEqual(t2c_egress.ANTHROPIC_ALLOWED_HOSTS, frozenset({"api.anthropic.com"}))
+        self.assertEqual(t2c_egress.ANTHROPIC_ALLOWED_HOSTS, frozenset({"api.anthropic.com", "platform.claude.com"}))
         self.assertEqual(str(t2c_egress.validate_egress_target("api.anthropic.com", 443, "160.79.104.10")), "160.79.104.10")
         self.assertEqual(str(t2c_egress.validate_egress_target("API.ANTHROPIC.COM.", 443, "160.79.104.10")), "160.79.104.10")
+        self.assertEqual(str(t2c_egress.validate_egress_target("platform.claude.com", 443, "160.79.104.10")), "160.79.104.10")
 
         for args in (
             (123, 443, "160.79.104.10"),
@@ -565,7 +566,7 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
             ("api.anthropic.com..", 443, "160.79.104.10"),
             (".api.anthropic.com", 443, "160.79.104.10"),
             ("claude.ai", 443, "160.79.104.10"),
-            ("platform.claude.com", 443, "160.79.104.10"),
+            ("console.anthropic.com", 443, "160.79.104.10"),
             ("evil.example", 443, "160.79.104.10"),
             ("api.anthropic.com", 80, "160.79.104.10"),
             ("api.anthropic.com", 443, "not-an-ip"),
@@ -1664,24 +1665,32 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         holder_argv=(str(exe), "--output-format", "stream-json"),
                         holder_env={"PATH": str(inst_dir), "LANG": "C.UTF-8", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384"},
                         derived_cwd="/sandbox/app", private_root=base / f"priv-{idx}",
+                        allow_closed_live_route_for_testing=True,
                     )
-                    self.assertIsNotNone(sp.namespace_plan)
-                    mock_popen.assert_called_once()
-                    # systemd-run --user gets fixed uid/passwd host-bus env regardless of os.environ
-                    popen_env = mock_popen.call_args.kwargs.get("env")
-                    self.assertEqual(popen_env, expected_bus_env)
-                    self.assertNotIn("UNRELATED_SECRET", popen_env)
-                    self.assertNotIn("CLAUDE_CONFIG_DIR", popen_env)
-                    argv_list = list(sp.namespace_plan.argv)
-                    setenv_pairs = {argv_list[i + 1]: argv_list[i + 2] for i, a in enumerate(argv_list) if a == "--setenv"}
-                    self.assertEqual(setenv_pairs["CLAUDE_CONFIG_DIR"], "/run/oc-claude-cfg")
-                    self.assertEqual(setenv_pairs["HOME"], "/run/oc-holder-scratch/home")
-                    self.assertEqual(setenv_pairs["XDG_RUNTIME_DIR"], "/run/oc-holder-scratch/runtime")
-                    self.assertEqual(setenv_pairs["TMPDIR"], "/tmp")
-                    self.assertIn("/run/oc-claude-bin", setenv_pairs["PATH"].split(":"))
-                    self.assertEqual(setenv_pairs["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
-                    self.assertNotIn(str(inst_dir), setenv_pairs["PATH"])
-                    self.assertNotIn(str(cfg_acct), setenv_pairs["CLAUDE_CONFIG_DIR"])
+                    try:
+                        self.assertIsNotNone(sp.namespace_plan)
+                        self.assertIsNotNone(sp.on_turn_state)
+                        self.assertIsNotNone(sp.consume_egress_refusal)
+                        self.assertIsNotNone(sp.close_control)
+                        mock_popen.assert_called_once()
+                        # systemd-run --user gets fixed uid/passwd host-bus env regardless of os.environ
+                        popen_env = mock_popen.call_args.kwargs.get("env")
+                        self.assertEqual(popen_env, expected_bus_env)
+                        self.assertNotIn("UNRELATED_SECRET", popen_env)
+                        self.assertNotIn("CLAUDE_CONFIG_DIR", popen_env)
+                        argv_list = list(sp.namespace_plan.argv)
+                        setenv_pairs = {argv_list[i + 1]: argv_list[i + 2] for i, a in enumerate(argv_list) if a == "--setenv"}
+                        self.assertEqual(setenv_pairs["CLAUDE_CONFIG_DIR"], "/run/oc-claude-cfg")
+                        self.assertEqual(setenv_pairs["HOME"], "/run/oc-holder-scratch/home")
+                        self.assertEqual(setenv_pairs["XDG_RUNTIME_DIR"], "/run/oc-holder-scratch/runtime")
+                        self.assertEqual(setenv_pairs["TMPDIR"], "/tmp")
+                        self.assertIn("/run/oc-claude-bin", setenv_pairs["PATH"].split(":"))
+                        self.assertEqual(setenv_pairs["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+                        self.assertNotIn(str(inst_dir), setenv_pairs["PATH"])
+                        self.assertNotIn(str(cfg_acct), setenv_pairs["CLAUDE_CONFIG_DIR"])
+                    finally:
+                        if sp.close_control is not None:
+                            sp.close_control()
 
             # Real oc-sandbox `env -i` line: child Python gets usable bus address for systemd-run stand-in (hermetic rt_base)
             repo_root = Path(__file__).resolve().parent.parent
@@ -1712,12 +1721,15 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         "    return object()",
                         "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
                         "     patch.object(t2c_session_adapter.subprocess, 'Popen', side_effect=_fake_popen):",
-                        "    t2c_session_adapter._default_namespace_runner(",
+                        "    sp = t2c_session_adapter._default_namespace_runner(",
                         "        snapshot=snap, entrypoint=inst / 'claude',",
                         "        holder_argv=(str(inst / 'claude'), '--output-format', 'stream-json'),",
                         "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8'},",
                         "        derived_cwd='/sandbox', private_root=priv,",
+                        "        allow_closed_live_route_for_testing=True,",
                         "    )",
+                        "    if sp.close_control is not None:",
+                        "        sp.close_control()",
                         "print(json.dumps(cap['env']))",
                     )),
                     str(repo_root), str(inst_dir), str(cfg_acct), str(base / "priv-envi"), str(rt_base),
@@ -1735,11 +1747,13 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
             )
             # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
             ad_no_bridge = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=_load,
+                allow_closed_live_route_for_testing=True,
             )
             self.assertFalse(ad.is_qualified("api_key", "sandbox"))
             self.assertFalse(ad.is_qualified("subscription", "sandbox"))
@@ -1771,6 +1785,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_bad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": bad_snap},
+                allow_closed_live_route_for_testing=True,
             )
             self.assertEqual(ad_bad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
 
@@ -1781,6 +1796,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_mis = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": mismatch_snap},
+                allow_closed_live_route_for_testing=True,
             )
             pf_mis = ad_mis.preflight_instance(spec_work)
             self.assertEqual(pf_mis.readiness, ReadinessState.NEEDS_VERIFY)
@@ -1792,10 +1808,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             (op_claude / ".credentials.json").write_text("{}", encoding="ascii")
             (home_dir / ".claude.json").write_text("{}", encoding="ascii")
             self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.READY)
-            # regression: without egress bridge (runner_factory=None), preflight reports NEEDS_VERIFY
-            pf_nobridge = ad_no_bridge.preflight_instance(spec_work)
-            self.assertEqual(pf_nobridge.readiness, ReadinessState.NEEDS_VERIFY)
-            self.assertIn("not yet enabled", pf_nobridge.route_policy)
+            # With the egress bridge attached as default runner, preflight is READY once Stage 0 is enabled
+            pf_bridged = ad_no_bridge.preflight_instance(spec_work)
+            self.assertEqual(pf_bridged.readiness, ReadinessState.READY)
 
             mounted_home = base / "mounted-home"
             (mounted_home / ".claude").mkdir(parents=True, mode=0o700)
@@ -1804,6 +1819,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(mounted_home,),
                 profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
             )
             pf_mounted = ad_mounted.preflight_instance(spec_work)
             self.assertEqual(pf_mounted.readiness, ReadinessState.NEEDS_VERIFY)
@@ -1815,6 +1831,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(clean_mounted,),
                 profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
             )
             self.assertEqual(ad_clean_mounted.preflight_instance(spec_work).readiness, ReadinessState.READY)
             (clean_mounted / "a" / ".claude").mkdir(mode=0o700)
@@ -2014,6 +2031,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_noscan = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap}, runner_factory=stub_runner, scan_credentials=False,
+                allow_closed_live_route_for_testing=True,
             )
             with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold", "digest": "d" * 64, "recoverable": True})()):
                 self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.HELD)
@@ -2030,6 +2048,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
+                allow_closed_live_route_for_testing=True,
             )
             ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
             pf_live = ad_live.preflight_instance(spec_work)
@@ -2584,13 +2603,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             kill_child=lambda: None,
             write_sandbox=lambda _: None,
         )
+        from oc_claude import t2c_namespace as _t2c_ns
         with tempfile.TemporaryDirectory() as rt_td:
             rt_base = Path(rt_td)
             rt_base.chmod(0o700)
             rt_uid_dir = rt_base / str(os.getuid())
             rt_uid_dir.mkdir(mode=0o700)
             with patch.dict(os.environ, {}, clear=True):
-                bus_env = t2c_session_adapter.systemd_user_bus_env(runtime_base=rt_base)
+                bus_env = _t2c_ns.systemd_user_bus_env(runtime_base=rt_base)
                 self.assertEqual(bus_env["XDG_RUNTIME_DIR"], str(rt_uid_dir))
                 self.assertEqual(bus_env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt_uid_dir}/bus")
         # Mixed frame: raw_line has workspace example AND decoded frame has \u0073-escaped unknown credential -> Rule #1 wins!
@@ -3270,6 +3290,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_dir, sandbox_root=sbox, state_root=state_dir,
                 profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
+                allow_closed_live_route_for_testing=True,
             )
             stop_event = threading.Event()
             coordinator = session_broker._SessionSlotCoordinator(stop_event)
@@ -3617,6 +3638,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
+                allow_closed_live_route_for_testing=True,
             )
             adapter.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=1)
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")

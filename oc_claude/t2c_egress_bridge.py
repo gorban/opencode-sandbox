@@ -1,0 +1,1103 @@
+"""Per-host isolated NS_GET_USERNS TLS egress bridge & systemd-run/bwrap starter for Claude T2c."""
+
+from __future__ import annotations
+
+import array
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+import ctypes
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oc_egress.config import EgressPolicy, IPAddress
+from oc_egress.control_ipc import get_peer_cred, read_control_line, validate_nonce_hex
+from oc_egress.host_view import HostViewBackend, LinuxNetlinkHostView
+from oc_egress.policy import filter_dns_answers
+from oc_egress.relay import ActiveStreamRegistry, default_dns_resolver
+from oc_egress.tls_inspect import TLS_CONTENT_TYPE_HANDSHAKE, connect_pinned_ip, read_and_validate_client_hello
+from oc_providers.contracts import ProviderIntegrityError
+
+from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
+from oc_claude.t2c_egress import (
+    ANTHROPIC_ALLOWED_PORT,
+    ANTHROPIC_HOST_LOOPBACK_MAP,
+    validate_client_hello_for_anthropic,
+    validate_egress_target,
+)
+from oc_claude.t2c_launch import T2cRefusal
+from oc_claude.t2c_namespace import (
+    DEFAULT_RUNTIME_MAX_SEC,
+    T2cNamespacePlan,
+    make_unit_stopper,
+    prepare_t2c_namespace,
+    systemd_user_bus_env,
+)
+
+
+MAX_CONCURRENT_CONNS = 16
+CLIENT_HELLO_MAX_BYTES = 16_384
+CLIENT_HELLO_TIMEOUT_S = 5.0
+DEFAULT_IDLE_BYTE_LIMIT = 64 * 1024 * 1024
+DEFAULT_IDLE_AGE_LIMIT_S = 1800.0
+DEFAULT_IDLE_SILENCE_TIMEOUT_S = 1860.0
+INFO_FD_MAX_BYTES = 4096
+INFO_FD_TIMEOUT_S = 5.0
+HELPER_WAIT_TIMEOUT_S = 5.0
+SPEC_MAX_BYTES = 64 * 1024
+CONTROL_SOCK_NAME = "control.sock"
+LAUNCH_SPEC_NAME = "launch-spec.json"
+HOST_LOOPBACK_BINDINGS: tuple[tuple[str, str, int], ...] = tuple(
+    (host, ip, ANTHROPIC_ALLOWED_PORT) for host, ip in sorted(ANTHROPIC_HOST_LOOPBACK_MAP.items())
+)
+NS_GET_USERNS = 0xB701
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWNET = 0x40000000
+_MSG_CMSG_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0x40000000)
+_SPLICE_POLL_S = 0.05
+_SPLICE_BUF_HIGH_WATER = 256 * 1024
+_DIR_HOST = "host"
+_MSG_BRIDGE = "egress_bridge"
+_REFUSAL_UPSTREAM = "upstream"
+_TYPE_AUTH = "auth"
+_TYPE_AUTH_OK = "auth_ok"
+_TYPE_TURN_BEGIN = "turn_begin"
+_TYPE_TURN_END = "turn_end"
+_TYPE_REVOKE = "revoke"
+_TYPE_EGRESS_REFUSED = "egress_refused"
+_KEY_TYPE = "type"
+_KEY_NONCE = "nonce"
+
+
+class EgressBridgeError(RuntimeError):
+    """Fail-closed starter, control-channel, or namespace injection error."""
+
+
+def extract_client_hello_handshake(raw_records: bytes) -> bytes:
+    """Extract concatenated TLS handshake bytes (0x01...) from raw TLS records for validator parity."""
+    if type(raw_records) is not bytes or len(raw_records) < 5:
+        raise ValueError("invalid_tls_records")
+    offset = 0
+    fragments: list[bytes] = []
+    while offset < len(raw_records):
+        if offset + 5 > len(raw_records):
+            raise ValueError("truncated_tls_record_header")
+        rec_type = raw_records[offset]
+        rec_len = struct.unpack_from("!H", raw_records, offset + 3)[0]
+        if rec_type != TLS_CONTENT_TYPE_HANDSHAKE or rec_len == 0 or offset + 5 + rec_len > len(raw_records):
+            raise ValueError("invalid_tls_record")
+        fragments.append(raw_records[offset + 5 : offset + 5 + rec_len])
+        offset += 5 + rec_len
+    return b"".join(fragments)
+
+
+def _authorize_egress_ip(hostname: str, resolved_ip: str, handshake_payload: bytes) -> tuple[str, str]:
+    """Enforce validate_egress_target + validate_client_hello_for_anthropic (parity with adapter)."""
+    try:
+        ip = validate_egress_target(hostname, ANTHROPIC_ALLOWED_PORT, resolved_ip)
+        sni = validate_client_hello_for_anthropic(handshake_payload, expected_host=hostname)
+    except T2cRefusal as ref:
+        raise ProviderIntegrityError(f"claude_egress_{ref.code}", f"Claude outbound connection refused ({ref.code}).") from None
+    return sni, str(ip)
+
+
+def _send_json_line(sock: socket.socket, payload: Mapping[str, object]) -> None:
+    raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    sock.sendall(raw)
+
+
+def _parse_json_line(raw_line: bytes) -> dict[str, object]:
+    obj = json.loads(raw_line.decode("ascii"))
+    if type(obj) is not dict:
+        raise ValueError("non_object_control_frame")
+    return obj
+
+
+def _verify_peer_uid(sock: socket.socket, expected_uid: int) -> None:
+    _pid, uid, _gid = get_peer_cred(sock)
+    if uid != expected_uid:
+        raise PermissionError(f"unexpected peer uid {uid}")
+
+
+def _write_private_spec(path: Path, payload: Mapping[str, object]) -> str:
+    raw = (json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_verified_launch_spec(spec_path: Path, expected_sha256: str) -> dict[str, object]:
+    """Open 0600 launch spec with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC and verify owner, nlink==1, mode, and SHA-256."""
+    if not isinstance(spec_path, Path) or not spec_path.is_absolute():
+        raise EgressBridgeError("launch_spec_path_not_absolute")
+    try:
+        fd = os.open(spec_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise EgressBridgeError("launch_spec_unreadable") from None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size > SPEC_MAX_BYTES
+        ):
+            raise EgressBridgeError("launch_spec_untrusted")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > SPEC_MAX_BYTES:
+                raise EgressBridgeError("launch_spec_too_large")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    digest = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(digest, expected_sha256):
+        raise EgressBridgeError("launch_spec_digest_mismatch")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise EgressBridgeError("launch_spec_invalid_json") from None
+    if type(parsed) is not dict or not {"bwrap_argv", "control_sock", "control_nonce"}.issubset(parsed):
+        raise EgressBridgeError("launch_spec_invalid_shape")
+    return parsed
+
+
+def _drain_nonblocking_send(sock: socket.socket, buf: bytearray) -> tuple[bool, int]:
+    try:
+        sent = sock.send(buf)
+    except BlockingIOError:
+        return True, 0
+    except OSError:
+        buf.clear()
+        return False, 0
+    del buf[:sent]
+    return True, sent
+
+
+def _drain_nonblocking_recv(sock: socket.socket, out_buf: bytearray) -> tuple[bool, int]:
+    try:
+        chunk = sock.recv(65_536)
+    except BlockingIOError:
+        return True, 0
+    except OSError:
+        return False, 0
+    if not chunk:
+        return False, 0
+    out_buf.extend(chunk)
+    return True, len(chunk)
+
+
+@dataclass(slots=True)
+class _SpliceState:
+    to_upstream: bytearray
+    to_client: bytearray
+    c_open: bool = True
+    u_open: bool = True
+    c_wr_shut: bool = False
+    u_wr_shut: bool = False
+    total_bytes: int = 0
+    started_at: float = 0.0
+    last_activity_at: float = 0.0
+
+
+def _maybe_half_close(sock: socket.socket, *, peer_open: bool, out_buf: bytearray, already_shut: bool) -> bool:
+    if not peer_open and not out_buf and not already_shut:
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_WR)
+        return True
+    return already_shut
+
+
+class ClaudeEgressBridge:
+    """Host-side per-host isolated TLS bridge enforcing allowlist, SNI parity, host-view FIB, and idle-only limits."""
+
+    def __init__(
+        self,
+        *,
+        host_view: HostViewBackend | None = None,
+        dns_resolver: Callable[[str, int], list[IPAddress]] = default_dns_resolver,
+        dial_fn: Callable[[IPAddress, int, float], socket.socket | None] = connect_pinned_ip,
+        on_egress_refusal: Callable[[str, str], None] | None = None,
+        idle_byte_limit: int = DEFAULT_IDLE_BYTE_LIMIT,
+        idle_age_limit_s: float = DEFAULT_IDLE_AGE_LIMIT_S,
+        idle_silence_timeout_s: float = DEFAULT_IDLE_SILENCE_TIMEOUT_S,
+        client_hello_timeout_s: float = CLIENT_HELLO_TIMEOUT_S,
+        connect_timeout_s: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+        authorize_fn: Callable[[str, str, bytes], tuple[str, str]] = _authorize_egress_ip,
+        filter_dns_fn: Callable[..., tuple[list[IPAddress], str | None]] = filter_dns_answers,
+    ) -> None:
+        self._owns_host_view = host_view is None
+        self._host_view: HostViewBackend = LinuxNetlinkHostView() if host_view is None else host_view
+        self._dns_resolver = dns_resolver
+        self._dial_fn = dial_fn
+        self._on_egress_refusal = on_egress_refusal
+        self._idle_byte_limit = idle_byte_limit
+        self._idle_age_limit_s = idle_age_limit_s
+        self._idle_silence_timeout_s = idle_silence_timeout_s
+        self._client_hello_timeout_s = client_hello_timeout_s
+        self._connect_timeout_s = connect_timeout_s
+        self._clock = clock
+        self._authorize_fn = authorize_fn
+        self._filter_dns_fn = filter_dns_fn
+        self._policy = EgressPolicy(mode="none")
+        self._registry = ActiveStreamRegistry()
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+        self._stop = threading.Event()
+        self._turn_lock = threading.Lock()
+        self._active_turns = 0
+        self._accept_threads: list[threading.Thread] = []
+        self._conn_threads_lock = threading.Lock()
+        self._conn_threads: set[threading.Thread] = set()
+        self._listeners: list[socket.socket] = []
+
+    def begin_turn(self) -> None:
+        with self._turn_lock:
+            self._active_turns += 1
+
+    def end_turn(self) -> None:
+        with self._turn_lock:
+            if self._active_turns > 0:
+                self._active_turns -= 1
+
+    def is_turn_active(self) -> bool:
+        with self._turn_lock:
+            return self._active_turns > 0
+
+    def _record_refusal(self, host: str, reason: str) -> None:
+        if self._on_egress_refusal is not None:
+            with suppress(Exception):
+                self._on_egress_refusal(host, reason)
+
+    def start_listeners(self, listener_pairs: Sequence[tuple[str, socket.socket]]) -> None:
+        for expected_host, sock in listener_pairs:
+            sock.settimeout(0.1)
+            self._listeners.append(sock)
+            thread = threading.Thread(
+                target=self._accept_loop,
+                args=(expected_host, sock),
+                name=f"oc-claude-egress-{expected_host}",
+                daemon=True,
+            )
+            self._accept_threads.append(thread)
+            thread.start()
+
+    def revoke_all(self) -> None:
+        self._stop.set()
+        self._registry.revoke_all()
+
+    def close(self) -> None:
+        self.revoke_all()
+        for thread in self._accept_threads:
+            thread.join(timeout=2.0)
+        for sock in self._listeners:
+            with suppress(OSError):
+                sock.close()
+        self._listeners.clear()
+        with self._conn_threads_lock:
+            workers = list(self._conn_threads)
+        for worker in workers:
+            worker.join(timeout=2.0)
+        if self._owns_host_view:
+            with suppress(OSError):
+                self._host_view.close()
+
+    def _accept_loop(self, expected_host: str, listener: socket.socket) -> None:
+        while not self._stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if self._stop.is_set() or not self._slots.acquire(blocking=False):
+                with suppress(OSError):
+                    client.close()
+                continue
+            worker = threading.Thread(
+                target=self._handle_connection_guarded,
+                args=(client, expected_host),
+                name=f"oc-claude-conn-{expected_host}",
+                daemon=True,
+            )
+            with self._conn_threads_lock:
+                self._conn_threads.add(worker)
+            worker.start()
+
+    def _handle_connection_guarded(self, client: socket.socket, expected_host: str) -> None:
+        try:
+            self.handle_connection(client, expected_host)
+        finally:
+            self._slots.release()
+            with self._conn_threads_lock:
+                self._conn_threads.discard(threading.current_thread())
+
+    def _resolve_and_filter_ips(self, expected_host: str) -> tuple[list[IPAddress], str | None]:
+        try:
+            raw_ips = self._dns_resolver(expected_host, ANTHROPIC_ALLOWED_PORT)
+        except OSError:
+            return [], "dns_resolve_failed"
+        try:
+            snapshot = self._host_view.capture_snapshot()
+        except OSError:
+            return [], "host_view_unavailable"
+        return self._filter_dns_fn(
+            raw_ips, snapshot, self._host_view, self._policy, expected_host, ANTHROPIC_ALLOWED_PORT,
+        )
+
+    def _connect_first_verified_ip(
+        self, expected_host: str, verified_ips: Sequence[IPAddress], handshake_payload: bytes,
+    ) -> tuple[socket.socket | None, IPAddress | None, str | None]:
+        last_reason = "upstream_connect_failed"
+        for ip in verified_ips:
+            if self._stop.is_set():
+                return None, None, "revoked"
+            try:
+                self._authorize_fn(expected_host, str(ip), handshake_payload)
+            except ProviderIntegrityError as exc:
+                last_reason = exc.code
+                continue
+            upstream = self._dial_fn(ip, ANTHROPIC_ALLOWED_PORT, self._connect_timeout_s)
+            if upstream is not None:
+                return upstream, ip, None
+        return None, None, last_reason
+
+    def _forward_and_splice(
+        self,
+        client: socket.socket,
+        upstream: socket.socket,
+        *,
+        expected_host: str,
+        pinned_ip: IPAddress,
+        raw_records: bytes,
+    ) -> None:
+        self._registry.register(upstream, pinned_ip=pinned_ip, hostname=expected_host, port=ANTHROPIC_ALLOWED_PORT)
+        try:
+            if self._stop.is_set():
+                return
+            try:
+                upstream.settimeout(self._connect_timeout_s)
+                upstream.sendall(raw_records)
+            except OSError:
+                self._record_refusal(expected_host, "upstream_send_failed")
+                return
+            self._splice_bidirectional(client, upstream, initial_bytes=len(raw_records))
+        finally:
+            self._registry.unregister_and_close(upstream)
+
+    def handle_connection(self, client: socket.socket, expected_host: str) -> None:
+        """Validate ClientHello SNI, filter host DNS/FIB, fail over verified IPs, and splice with idle-only limits."""
+        self._registry.register(client, pinned_ip=None, hostname=expected_host, port=ANTHROPIC_ALLOWED_PORT)
+        try:
+            if self._stop.is_set():
+                return
+            raw_records, ch_err = read_and_validate_client_hello(
+                client, expected_host=expected_host, max_bytes=CLIENT_HELLO_MAX_BYTES, timeout_s=self._client_hello_timeout_s,
+            )
+            if self._stop.is_set():
+                return
+            if ch_err is not None or raw_records is None:
+                self._record_refusal(expected_host, ch_err or "client_hello_failed")
+                return
+            handshake_payload = extract_client_hello_handshake(raw_records)
+            verified_ips, dns_err = self._resolve_and_filter_ips(expected_host)
+            if self._stop.is_set():
+                return
+            if dns_err is not None or not verified_ips:
+                self._record_refusal(expected_host, dns_err or "dns_no_answers")
+                return
+            upstream, pinned_ip, conn_err = self._connect_first_verified_ip(expected_host, verified_ips, handshake_payload)
+            if upstream is None:
+                if not self._stop.is_set():
+                    self._record_refusal(expected_host, conn_err or "upstream_connect_failed")
+                return
+            self._forward_and_splice(
+                client, upstream, expected_host=expected_host, pinned_ip=pinned_ip, raw_records=raw_records,
+            )
+        finally:
+            self._registry.unregister_and_close(client)
+
+    def _should_idle_close(self, state: _SpliceState, now: float) -> bool:
+        if self.is_turn_active():
+            return False
+        if state.total_bytes >= self._idle_byte_limit or (now - state.started_at) >= self._idle_age_limit_s:
+            return True
+        return not state.to_upstream and not state.to_client and (now - state.last_activity_at) >= self._idle_silence_timeout_s
+
+    @staticmethod
+    def _splice_active(state: _SpliceState) -> bool:
+        return state.c_open or state.u_open or bool(state.to_upstream) or bool(state.to_client)
+
+    @staticmethod
+    def _build_splice_poll_lists(
+        client: socket.socket, upstream: socket.socket, state: _SpliceState,
+    ) -> tuple[list[socket.socket], list[socket.socket]]:
+        rlist: list[socket.socket] = []
+        if state.c_open and len(state.to_upstream) < _SPLICE_BUF_HIGH_WATER:
+            rlist.append(client)
+        if state.u_open and len(state.to_client) < _SPLICE_BUF_HIGH_WATER:
+            rlist.append(upstream)
+        wlist: list[socket.socket] = []
+        if state.to_upstream:
+            wlist.append(upstream)
+        if state.to_client:
+            wlist.append(client)
+        return rlist, wlist
+
+    def _splice_bidirectional(
+        self, client: socket.socket, upstream: socket.socket, *, initial_bytes: int,
+    ) -> None:
+        client.setblocking(False)
+        upstream.setblocking(False)
+        now0 = self._clock()
+        state = _SpliceState(
+            to_upstream=bytearray(), to_client=bytearray(),
+            total_bytes=initial_bytes, started_at=now0, last_activity_at=now0,
+        )
+        while not self._stop.is_set() and self._splice_active(state):
+            state.u_wr_shut = _maybe_half_close(upstream, peer_open=state.c_open, out_buf=state.to_upstream, already_shut=state.u_wr_shut)
+            state.c_wr_shut = _maybe_half_close(client, peer_open=state.u_open, out_buf=state.to_client, already_shut=state.c_wr_shut)
+            rlist, wlist = self._build_splice_poll_lists(client, upstream, state)
+            try:
+                r_ready, w_ready, _ = select.select(rlist, wlist, [], _SPLICE_POLL_S)
+            except (OSError, ValueError):
+                break
+            now = self._clock()
+            if self._should_idle_close(state, now):
+                break
+            if not r_ready and not w_ready:
+                continue
+            moved = self._step_splice_io(client, upstream, state, r_ready, w_ready)
+            if moved > 0:
+                state.total_bytes += moved
+                state.last_activity_at = now
+                if self._should_idle_close(state, now):
+                    break
+
+    @staticmethod
+    def _flush_splice_write(
+        sock: socket.socket, buf: bytearray, w_ready: Sequence[socket.socket], state: _SpliceState,
+    ) -> int:
+        if sock not in w_ready or not buf:
+            return 0
+        ok, sent = _drain_nonblocking_send(sock, buf)
+        if not ok:
+            state.c_open = False
+            state.u_open = False
+        return sent
+
+    @staticmethod
+    def _pull_splice_read(
+        sock: socket.socket, buf: bytearray, r_ready: Sequence[socket.socket], is_open: bool,
+    ) -> tuple[bool, int]:
+        if sock not in r_ready or not is_open:
+            return is_open, 0
+        return _drain_nonblocking_recv(sock, buf)
+
+    @classmethod
+    def _step_splice_io(
+        cls,
+        client: socket.socket,
+        upstream: socket.socket,
+        state: _SpliceState,
+        r_ready: Sequence[socket.socket],
+        w_ready: Sequence[socket.socket],
+    ) -> int:
+        moved = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state)
+        moved += cls._flush_splice_write(client, state.to_client, w_ready, state)
+        state.c_open, n_c = cls._pull_splice_read(client, state.to_upstream, r_ready, state.c_open)
+        state.u_open, n_u = cls._pull_splice_read(upstream, state.to_client, r_ready, state.u_open)
+        return moved + n_c + n_u
+
+
+class BrokerControlServer:
+    """Broker-side 0600 control.sock server (mutual SO_PEERCRED + 256-bit nonce, single connection)."""
+
+    def __init__(self, sock_path: Path, nonce: str, *, expected_uid: int | None = None) -> None:
+        self.sock_path = Path(sock_path)
+        self._nonce = validate_nonce_hex(nonce)
+        self._expected_uid = os.getuid() if expected_uid is None else expected_uid
+        self._stop = threading.Event()
+        self._connected = threading.Event()
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._srv: socket.socket | None = None
+        self._conn: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._refusals: list[tuple[str, str]] = []
+        self._pending_cmds: list[dict[str, object]] = []
+
+    def start(self) -> None:
+        if self.sock_path.is_symlink():
+            raise EgressBridgeError("control_sock_symlink")
+        try:
+            pfd = os.open(self.sock_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            raise EgressBridgeError("control_sock_parent_untrusted") from None
+        try:
+            pinfo = os.fstat(pfd)
+            if not stat.S_ISDIR(pinfo.st_mode) or pinfo.st_uid != self._expected_uid or (pinfo.st_mode & 0o077):
+                raise EgressBridgeError("control_sock_parent_untrusted")
+        finally:
+            os.close(pfd)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(1)
+        srv.settimeout(0.1)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._serve_single, args=(srv,), name="oc-claude-ctl-srv", daemon=True)
+        self._thread.start()
+
+    def _serve_single(self, srv: socket.socket) -> None:
+        conn: socket.socket | None = None
+        while not self._stop.is_set() and conn is None:
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+        if conn is None:
+            return
+        with conn:
+            try:
+                _verify_peer_uid(conn, self._expected_uid)
+                buf = bytearray()
+                raw = read_control_line(conn, buf, timeout_s=5.0)
+                if raw is None:
+                    return
+                frame = _parse_json_line(raw)
+                if frame.get(_KEY_TYPE) != _TYPE_AUTH or not hmac.compare_digest(str(frame.get(_KEY_NONCE, "")), self._nonce):
+                    return
+                _send_json_line(conn, {_KEY_TYPE: _TYPE_AUTH_OK, _KEY_NONCE: self._nonce})
+                with self._send_lock:
+                    self._conn = conn
+                    for cmd in self._pending_cmds:
+                        _send_json_line(conn, cmd)
+                    self._pending_cmds.clear()
+                self._connected.set()
+                self._read_events(conn, buf)
+            except (OSError, ValueError):
+                pass
+            finally:
+                with self._send_lock:
+                    if self._conn is conn:
+                        self._conn = None
+
+    def _read_events(self, conn: socket.socket, buf: bytearray) -> None:
+        while not self._stop.is_set():
+            try:
+                raw = read_control_line(conn, buf, timeout_s=0.1)
+            except TimeoutError:
+                continue
+            except (OSError, ValueError):
+                return
+            if raw is None:
+                return
+            frame = _parse_json_line(raw)
+            if frame.get(_KEY_TYPE) == _TYPE_EGRESS_REFUSED:
+                host = str(frame.get("host", ""))
+                reason = str(frame.get("reason", "egress_refused"))
+                with self._lock:
+                    self._refusals.append((host, reason))
+
+    def _send_command(self, cmd: dict[str, object]) -> None:
+        with self._send_lock:
+            if self._conn is None:
+                self._pending_cmds.append(cmd)
+                return
+            with suppress(OSError):
+                _send_json_line(self._conn, cmd)
+
+    def notify_turn_state(self, active: bool) -> None:
+        self._send_command({_KEY_TYPE: _TYPE_TURN_BEGIN if active else _TYPE_TURN_END})
+
+    def send_revoke(self) -> None:
+        self._send_command({_KEY_TYPE: _TYPE_REVOKE})
+
+    def consume_egress_refusal(self) -> tuple[str, str] | None:
+        with self._lock:
+            return self._refusals.pop(0) if self._refusals else None
+
+    def close(self) -> None:
+        self._stop.set()
+        conn = self._conn
+        if conn is not None:
+            with suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if self._srv is not None:
+            with suppress(OSError):
+                self._srv.close()
+        with suppress(OSError):
+            self.sock_path.unlink()
+
+
+class StarterControlClient:
+    """Starter-side mutual-auth client to broker control.sock; EOF triggers immediate revoke_all + exit."""
+
+    def __init__(
+        self,
+        sock_path: Path,
+        nonce: str,
+        *,
+        on_turn_state: Callable[[bool], None],
+        on_revoke: Callable[[], None],
+        expected_uid: int | None = None,
+    ) -> None:
+        self._sock_path = Path(sock_path)
+        self._nonce = validate_nonce_hex(nonce)
+        self._on_turn_state = on_turn_state
+        self._on_revoke = on_revoke
+        self._expected_uid = os.getuid() if expected_uid is None else expected_uid
+        self._stop = threading.Event()
+        self._send_lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(5.0)
+            sock.connect(str(self._sock_path))
+            _verify_peer_uid(sock, self._expected_uid)
+            _send_json_line(sock, {_KEY_TYPE: _TYPE_AUTH, _KEY_NONCE: self._nonce})
+            buf = bytearray()
+            raw = read_control_line(sock, buf, timeout_s=5.0)
+            if raw is None:
+                raise EgressBridgeError("control_auth_eof")
+            reply = _parse_json_line(raw)
+            if reply.get(_KEY_TYPE) != _TYPE_AUTH_OK or not hmac.compare_digest(str(reply.get(_KEY_NONCE, "")), self._nonce):
+                raise EgressBridgeError("control_auth_failed")
+        except BaseException:
+            sock.close()
+            raise
+        self._sock = sock
+        self._thread = threading.Thread(target=self._read_loop, args=(sock, buf), name="oc-claude-ctl-cli", daemon=True)
+        self._thread.start()
+
+    def _read_loop(self, sock: socket.socket, buf: bytearray) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    raw = read_control_line(sock, buf, timeout_s=0.1)
+                except TimeoutError:
+                    continue
+                if raw is None:
+                    if not self._stop.is_set():
+                        self._on_revoke()
+                    return
+                frame = _parse_json_line(raw)
+                ftype = frame.get(_KEY_TYPE)
+                if ftype == _TYPE_TURN_BEGIN:
+                    self._on_turn_state(True)
+                elif ftype == _TYPE_TURN_END:
+                    self._on_turn_state(False)
+                elif ftype == _TYPE_REVOKE:
+                    self._on_revoke()
+                    return
+        except (OSError, ValueError):
+            if not self._stop.is_set():
+                self._on_revoke()
+
+    def report_egress_refusal(self, host: str, reason: str) -> None:
+        with self._send_lock:
+            if self._sock is not None and not self._stop.is_set():
+                with suppress(OSError):
+                    _send_json_line(self._sock, {_KEY_TYPE: _TYPE_EGRESS_REFUSED, "host": host, "reason": reason})
+
+    def close(self) -> None:
+        self._stop.set()
+        sock = self._sock
+        if sock is not None:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if sock is not None:
+            with suppress(OSError):
+                sock.close()
+
+
+def _read_bwrap_info_fd(info_r: int, *, timeout_s: float = INFO_FD_TIMEOUT_S) -> int:
+    deadline = time.monotonic() + timeout_s
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise EgressBridgeError("bwrap_info_fd_timeout")
+        ready, _, _ = select.select([info_r], [], [], rem)
+        if not ready:
+            raise EgressBridgeError("bwrap_info_fd_timeout")
+        chunk = os.read(info_r, INFO_FD_MAX_BYTES - total + 1)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > INFO_FD_MAX_BYTES:
+            raise EgressBridgeError("bwrap_info_fd_too_large")
+        chunks.append(chunk)
+    try:
+        info = json.loads(b"".join(chunks).decode("utf-8"))
+    except ValueError:
+        raise EgressBridgeError("bwrap_info_fd_invalid_json") from None
+    child_pid = info.get("child-pid") if type(info) is dict else None
+    if type(child_pid) is not int or child_pid <= 1:
+        raise EgressBridgeError("bwrap_invalid_child_pid")
+    return child_pid
+
+
+_NETNS_BIND_HELPER = """
+import array, ctypes, json, os, socket, sys
+net_fd, ctl_fd = int(sys.argv[1]), int(sys.argv[2])
+bindings = json.loads(sys.argv[3])
+max_conns = int(sys.argv[4])
+libc = ctypes.CDLL(None, use_errno=True)
+userns_fd = libc.ioctl(net_fd, ctypes.c_ulong(0xB701))
+if userns_fd < 0:
+    raise SystemExit(3)
+os.setns(userns_fd, 0x10000000)
+os.setns(net_fd, 0x40000000)
+os.close(userns_fd)
+socks = []
+for _host, ip, port in bindings:
+    fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    if fam == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((ip, int(port)))
+    s.listen(max_conns)
+    socks.append(s)
+with socket.socket(fileno=ctl_fd) as sp_c:
+    sp_c.sendmsg([b"OK"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [s.fileno() for s in socks]))])
+"""
+
+
+def _bind_listeners_in_child_netns(
+    net_fd: int,
+    bindings: Sequence[tuple[str, str, int]] = HOST_LOOPBACK_BINDINGS,
+    *,
+    helper_timeout_s: float = HELPER_WAIT_TIMEOUT_S,
+) -> list[tuple[str, socket.socket]]:
+    """Spawn a clean single-threaded helper via Popen(close_fds=True); enter userns+netns via NS_GET_USERNS and pass FDs."""
+    sp_parent, sp_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        proc = subprocess.Popen(
+            [
+                "/usr/bin/python3", "-IB", "-c", _NETNS_BIND_HELPER,
+                str(net_fd), str(sp_child.fileno()),
+                json.dumps([[h, ip, p] for h, ip, p in bindings]),
+                str(MAX_CONCURRENT_CONNS),
+            ],
+            close_fds=True,
+            pass_fds=(net_fd, sp_child.fileno()),
+        )
+    except BaseException:
+        sp_parent.close()
+        sp_child.close()
+        raise
+    sp_child.close()
+    try:
+        fds = _recv_helper_listener_fds(sp_parent, expected_count=len(bindings), timeout_s=helper_timeout_s)
+        _wait_helper_proc_bounded(proc, timeout_s=helper_timeout_s)
+    except BaseException:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2.0)
+        raise
+    finally:
+        sp_parent.close()
+    return [(host, socket.socket(fileno=fd)) for (host, _ip, _port), fd in zip(bindings, fds)]
+
+
+def _wait_helper_proc_bounded(proc: subprocess.Popen[bytes], *, timeout_s: float) -> None:
+    try:
+        rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2.0)
+        raise EgressBridgeError("netns_helper_timeout") from None
+    if rc != 0:
+        raise EgressBridgeError("netns_helper_nonzero_exit")
+
+
+def _recv_helper_listener_fds(
+    sp_parent: socket.socket, *, expected_count: int, timeout_s: float,
+) -> list[int]:
+    sp_parent.settimeout(timeout_s)
+    cmsg_space = socket.CMSG_SPACE(expected_count * array.array("i").itemsize)
+    try:
+        msg, ancdata, _flags, _addr = sp_parent.recvmsg(64, cmsg_space, _MSG_CMSG_CLOEXEC)
+    except OSError:
+        raise EgressBridgeError("netns_helper_recv_failed") from None
+    fds: list[int] = []
+    for level, ctype, data in ancdata:
+        if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+            arr = array.array("i")
+            arr.frombytes(data[: len(data) - (len(data) % arr.itemsize)])
+            for fd in arr:
+                os.set_inheritable(fd, False)
+                fds.append(fd)
+    if msg != b"OK" or len(fds) != expected_count:
+        for fd in fds:
+            with suppress(OSError):
+                os.close(fd)
+        raise EgressBridgeError("netns_helper_bind_failed")
+    return fds
+
+
+def _kill_and_reap_bwrap_before_unblock(bwrap_proc: subprocess.Popen[bytes], block_w: int) -> None:
+    """Defense against bwrap --block-fd EOF release: SIGKILL + reap bwrap BEFORE closing block_w."""
+    with suppress(OSError):
+        bwrap_proc.kill()
+    with suppress(subprocess.TimeoutExpired, OSError):
+        bwrap_proc.wait(timeout=5.0)
+    with suppress(OSError):
+        os.close(block_w)
+
+
+def _inject_bwrap_control_fds(bwrap_argv: Sequence[str], *, info_w: int, block_r: int) -> list[str]:
+    if not bwrap_argv or bwrap_argv[0] != "/usr/bin/bwrap":
+        raise EgressBridgeError("invalid_bwrap_argv")
+    return [bwrap_argv[0], "--info-fd", str(info_w), "--block-fd", str(block_r), *bwrap_argv[1:]]
+
+
+def _open_verified_child_netns(child_pid: int, bwrap_proc: subprocess.Popen[bytes]) -> int:
+    try:
+        proc_stat = os.stat(f"/proc/{child_pid}")
+    except OSError:
+        raise EgressBridgeError("bwrap_child_proc_missing") from None
+    if proc_stat.st_uid != os.getuid():
+        raise EgressBridgeError("bwrap_child_uid_mismatch")
+    try:
+        net_fd = os.open(f"/proc/{child_pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        raise EgressBridgeError("bwrap_netns_open_failed") from None
+    try:
+        if os.fstat(net_fd).st_ino == os.stat("/proc/self/ns/net").st_ino:
+            raise EgressBridgeError("bwrap_netns_not_isolated")
+        if bwrap_proc.poll() is not None:
+            raise EgressBridgeError("bwrap_exited_before_bind")
+    except BaseException:
+        os.close(net_fd)
+        raise
+    return net_fd
+
+
+def run_starter_session(
+    *,
+    bwrap_argv: Sequence[str],
+    control_sock: Path,
+    control_nonce: str,
+    bridge_factory: Callable[..., ClaudeEgressBridge] = ClaudeEgressBridge,
+    bind_fn: Callable[[int], list[tuple[str, socket.socket]]] = _bind_listeners_in_child_netns,
+) -> int:
+    """Spawn bwrap with --info-fd/--block-fd, inject per-host :443 listeners, wire control.sock, and run."""
+    info_r, info_w = os.pipe()
+    block_r, block_w = os.pipe()
+    os.set_inheritable(info_r, False)
+    os.set_inheritable(block_w, False)
+    full_argv = _inject_bwrap_control_fds(bwrap_argv, info_w=info_w, block_r=block_r)
+    try:
+        bwrap_proc = subprocess.Popen(full_argv, close_fds=True, pass_fds=(info_w, block_r))
+    except BaseException:
+        for fd in (info_r, info_w, block_r, block_w):
+            with suppress(OSError):
+                os.close(fd)
+        raise
+    os.close(info_w)
+    os.close(block_r)
+
+    released = False
+    listeners: list[tuple[str, socket.socket]] = []
+    bridge: ClaudeEgressBridge | None = None
+    control: StarterControlClient | None = None
+    try:
+        child_pid = _read_bwrap_info_fd(info_r)
+        os.close(info_r)
+        info_r = -1
+        net_fd = _open_verified_child_netns(child_pid, bwrap_proc)
+        try:
+            listeners = bind_fn(net_fd)
+        finally:
+            os.close(net_fd)
+        if bwrap_proc.poll() is not None:
+            raise EgressBridgeError("bwrap_exited_after_bind")
+
+        def _on_revoke() -> None:
+            bridge.revoke_all()
+            with suppress(OSError):
+                bwrap_proc.kill()
+
+        control = StarterControlClient(
+            control_sock,
+            control_nonce,
+            on_turn_state=lambda active: bridge.begin_turn() if active else bridge.end_turn(),
+            on_revoke=_on_revoke,
+        )
+        bridge = bridge_factory(on_egress_refusal=control.report_egress_refusal)
+        control.connect()
+        bridge.start_listeners(listeners)
+        listeners = []
+        os.write(block_w, b"1")
+        os.close(block_w)
+        released = True
+        return bwrap_proc.wait()
+    finally:
+        if not released:
+            _kill_and_reap_bwrap_before_unblock(bwrap_proc, block_w)
+        if info_r >= 0:
+            with suppress(OSError):
+                os.close(info_r)
+        for _h, sock in listeners:
+            with suppress(OSError):
+                sock.close()
+        if control is not None:
+            control.close()
+        if bridge is not None:
+            bridge.close()
+
+
+def _split_systemd_and_bwrap(plan_argv: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    try:
+        sep = plan_argv.index("--")
+    except ValueError:
+        raise EgressBridgeError("missing_systemd_separator") from None
+    return tuple(plan_argv[: sep + 1]), tuple(plan_argv[sep + 1 :])
+
+
+def build_bridged_unit_launch(
+    ns_root: Path,
+    *,
+    plan: T2cNamespacePlan,
+    starter_script: Path | None = None,
+) -> tuple[tuple[str, ...], Path, str, Path, str]:
+    """Write 0600 launch spec inside 0700 ns_root and return systemd-run argv invoking the starter."""
+    systemd_prefix, bwrap_argv = _split_systemd_and_bwrap(plan.argv)
+    control_sock = ns_root / CONTROL_SOCK_NAME
+    control_nonce = secrets.token_hex(32)
+    spec_path = ns_root / LAUNCH_SPEC_NAME
+    spec_sha256 = _write_private_spec(
+        spec_path,
+        {
+            "bwrap_argv": list(bwrap_argv),
+            "control_sock": str(control_sock),
+            "control_nonce": control_nonce,
+        },
+    )
+    script = Path(__file__).resolve() if starter_script is None else Path(starter_script)
+    unit_argv = (*systemd_prefix, "/usr/bin/python3", "-IB", str(script), str(spec_path), spec_sha256)
+    return unit_argv, spec_path, spec_sha256, control_sock, control_nonce
+
+
+def start_bridged_unit_process(
+    *,
+    ns_root: Path,
+    pinned_tree_root: Path,
+    pinned_tree_sha256: str,
+    entrypoint_relpath: str,
+    claude_config_dir: Path,
+    derived_workspace_path: str,
+    holder_argv: Sequence[str],
+    holder_env: Mapping[str, str],
+    passwd_home: str,
+    runtime_max_sec: int = DEFAULT_RUNTIME_MAX_SEC,
+    popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+    allow_closed_live_route_for_testing: bool = False,
+) -> tuple[subprocess.Popen[bytes], T2cNamespacePlan, BrokerControlServer, Callable[[], None]]:
+    """Prepare egress-bridged namespace, start BrokerControlServer, and launch systemd-run starter."""
+    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
+        raise EgressBridgeError(CLAUDE_UNAVAILABLE_MESSAGE)
+    ns_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    plan = prepare_t2c_namespace(
+        ns_root,
+        pinned_tree_root=pinned_tree_root,
+        pinned_tree_sha256=pinned_tree_sha256,
+        entrypoint_relpath=entrypoint_relpath,
+        claude_config_dir=claude_config_dir,
+        derived_workspace_path=derived_workspace_path,
+        holder_argv=holder_argv,
+        holder_env=holder_env,
+        passwd_home=passwd_home,
+        runtime_max_sec=runtime_max_sec,
+        egress_bridge_required=True,
+    )
+    unit_argv, _spec_path, _spec_sha256, control_sock, control_nonce = build_bridged_unit_launch(ns_root, plan=plan)
+    control_srv = BrokerControlServer(control_sock, control_nonce)
+    control_srv.start()
+    try:
+        proc = popen_fn(
+            unit_argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=systemd_user_bus_env(),
+        )
+    except BaseException:
+        control_srv.close()
+        raise
+    unit_stopper = make_unit_stopper(plan.unit)
+
+    def _kill() -> None:
+        control_srv.send_revoke()
+        control_srv.close()
+        unit_stopper()
+
+    return proc, plan, control_srv, _kill
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) != 2:
+        sys.stderr.write("usage: t2c_egress_bridge <spec_path> <spec_sha256>\n")
+        return 2
+    try:
+        spec = load_verified_launch_spec(Path(args[0]), args[1])
+        return run_starter_session(
+            bwrap_argv=spec["bwrap_argv"],  # type: ignore[arg-type]
+            control_sock=Path(str(spec["control_sock"])),
+            control_nonce=str(spec["control_nonce"]),
+        )
+    except (EgressBridgeError, OSError, ValueError) as exc:
+        sys.stderr.write(f"oc-claude egress bridge error: {exc}\n")
+        return 126
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

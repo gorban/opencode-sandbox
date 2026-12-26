@@ -402,6 +402,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: dict(signed_in),
                 runner_factory=_fake_runner_factory,
+                allow_closed_live_route_for_testing=True,
             )
             oa_adapter = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
             gg_adapter = _StubHttpProviderAdapter("google", "main", ("gemini-2.5-pro",))

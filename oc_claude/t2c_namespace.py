@@ -55,14 +55,47 @@ _PASSWD_HOME_FORBIDDEN_MOUNTS: tuple[str, ...] = (
 # non-setuid binary under rootless same-UID; RLIMIT_CORE=0, namespaces, seccomp, and SELinux
 # MCS survive execve()), and execs the verified pinned entrypoint.
 _PRE_EXEC_TRAMPOLINE = """
-import ctypes, hashlib, hmac, os, resource, stat, sys
+import ctypes, hashlib, hmac, os, resource, socket, stat, struct, sys
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 try:
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
 except OSError:
     pass
-root, expected, rel_entry, target_exe = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+argv = sys.argv[1:]
+req_bridge = False
+if argv and argv[0] == "--require-egress-bridge":
+    req_bridge = True
+    argv = argv[1:]
+if len(argv) < 4:
+    raise SystemExit(126)
+root, expected, rel_entry, target_exe = argv[0], argv[1], argv[2], argv[3]
+if req_bridge:
+    def _listen_addrs(path):
+        addrs = set()
+        with open(path, "r", encoding="ascii") as fh:
+            for line in fh.read().splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 4 and cols[3].upper() == "0A":
+                    addrs.add(cols[1].upper())
+        return addrs
+    expected_tcp = {f"{struct.unpack('=I', socket.inet_aton(ip))[0]:08X}:01BB" for ip in ("127.0.0.1", "127.0.0.2")}
+    if _listen_addrs("/proc/net/tcp") != expected_tcp:
+        raise SystemExit(126)
+    if os.path.exists("/proc/net/tcp6") and _listen_addrs("/proc/net/tcp6"):
+        raise SystemExit(126)
+    with open("/proc/self/status", "r", encoding="ascii") as fh:
+        cap_eff = next((l.split(":", 1)[1].strip() for l in fh if l.startswith("CapEff:")), "")
+    if cap_eff != "0000000000000000":
+        raise SystemExit(126)
+    with open("/proc/net/dev", "r", encoding="ascii") as fh:
+        ifaces = {l.split(":", 1)[0].strip() for l in fh.read().splitlines()[2:] if ":" in l}
+    if ifaces != {"lo"}:
+        raise SystemExit(126)
+    with open("/proc/self/net/route", "r", encoding="ascii") as fh:
+        routes = [l for l in fh.read().splitlines()[1:] if l.strip()]
+    if routes:
+        raise SystemExit(126)
 if not rel_entry or rel_entry.startswith("/") or any(s in ("", ".", "..") for s in rel_entry.split("/")):
     raise SystemExit(126)
 recs = []
@@ -123,7 +156,7 @@ real_root = os.path.realpath(root)
 expected_exe = os.path.join(real_root, rel_entry)
 if os.path.realpath(target_exe) != expected_exe or target_exe != os.path.join(root, rel_entry):
     raise SystemExit(126)
-os.execv(target_exe, sys.argv[4:])
+os.execv(target_exe, argv[3:])
 """
 
 _HOLDER_INTERNAL_MOUNTS: tuple[str, ...] = (
@@ -202,8 +235,27 @@ def _write_private_file(path: Path, text: str) -> None:
         os.close(fd)
 
 
+def _stage_public_ca_mounts(system_ca_paths: Sequence[Path] = (
+    Path("/etc/ssl/certs/ca-certificates.crt"),
+    Path("/etc/pki/tls/certs/ca-bundle.crt"),
+)) -> tuple[str, ...]:
+    """Return read-only bwrap mounts for the public system root CA bundle when present (never custom/MITM CA)."""
+    for candidate in system_ca_paths:
+        try:
+            resolved = candidate.resolve(strict=True)
+            info = resolved.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not (info.st_mode & 0o022):
+            return (
+                "--ro-bind", str(resolved), "/etc/ssl/certs/ca-certificates.crt",
+                "--ro-bind", str(resolved), "/etc/pki/tls/certs/ca-bundle.crt",
+            )
+    return ()
+
+
 def _stage_namespace_dirs(
-    runtime_root: Path, *, uid: int, gid: int, passwd_home: str,
+    runtime_root: Path, *, uid: int, gid: int, passwd_home: str, egress_bridge_required: bool = False,
 ) -> tuple[Path, Path, Path, Path]:
     etc_dir = runtime_root / "etc"
     managed_dir = runtime_root / "managed-settings"
@@ -219,6 +271,17 @@ def _stage_namespace_dirs(
     )
     _write_private_file(etc_dir / "group", f"root:x:0:\nholder:x:{gid}:\n")
     _write_private_file(etc_dir / "machine-id", secrets.token_hex(16) + "\n")
+    (etc_dir / "claude-code").mkdir(mode=0o700)
+    if egress_bridge_required:
+        _write_private_file(
+            etc_dir / "hosts",
+            "127.0.0.1 api.anthropic.com\n127.0.0.2 platform.claude.com\n",
+        )
+        _write_private_file(etc_dir / "nsswitch.conf", "hosts: files\n")
+        for rel_parent, fname in (("ssl/certs", "ca-certificates.crt"), ("pki/tls/certs", "ca-bundle.crt")):
+            pdir = etc_dir / rel_parent
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            _write_private_file(pdir / fname, "")
     _write_private_file(
         managed_dir / "managed-settings.json",
         json.dumps(managed_settings_payload(), ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n",
@@ -303,6 +366,7 @@ def prepare_t2c_namespace(
     runtime_max_sec: int = DEFAULT_RUNTIME_MAX_SEC,
     unit: str | None = None,
     seccomp_fd: int | None = None,
+    egress_bridge_required: bool = False,
 ) -> T2cNamespacePlan:
     """Build the exact rootless systemd-run --user + bwrap command for one Claude T2c child."""
     uid, gid = os.getuid(), os.getgid()
@@ -320,10 +384,13 @@ def prepare_t2c_namespace(
         raise T2cRefusal("invalid_namespace_unit", direction=_DIR_HOST, message_type=_MSG_NS, field="unit", refusal_class="upstream")
     etc_dir, managed_dir, empty_dir, scratch_dir = _stage_namespace_dirs(
         runtime_root, uid=uid, gid=gid, passwd_home=passwd_home,
+        egress_bridge_required=egress_bridge_required,
     )
     description = f"oc-sandbox claude-t2c {secrets.token_hex(8)}"
     setenv_args = tuple(arg for key, val in sorted(holder_env.items()) for arg in ("--setenv", key, val))
     seccomp_args = ("--seccomp", str(seccomp_fd)) if seccomp_fd is not None else ()
+    ca_args = _stage_public_ca_mounts() if egress_bridge_required else ()
+    trampoline_flags = ("--require-egress-bridge",) if egress_bridge_required else ()
     argv = (
         "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
         f"--unit={chosen_unit}", f"--description={description}",
@@ -345,6 +412,7 @@ def prepare_t2c_namespace(
         "--dev", "/dev",
         "--bind", str(scratch_dir / "tmp"), _TMP_MOUNT,
         "--ro-bind", str(etc_dir), "/etc",
+        *ca_args,
         "--ro-bind", str(managed_dir), _MANAGED_SETTINGS_MOUNT,
         "--ro-bind", str(pinned_tree_root), _BIN_MOUNT,
         "--bind", str(claude_config_dir), _CFG_MOUNT,
@@ -356,6 +424,7 @@ def prepare_t2c_namespace(
         "--chdir", derived_workspace_path,
         "--",
         _PYTHON, "-IBS", "-c", _PRE_EXEC_TRAMPOLINE,
+        *trampoline_flags,
         _BIN_MOUNT, pinned_tree_sha256, entrypoint_relpath,
         *holder_argv,
     )

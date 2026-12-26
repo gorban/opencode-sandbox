@@ -1325,8 +1325,11 @@ class PrivateClaudeTextTests(unittest.TestCase):
             )
         with self.assertRaises(AssertionError):
             self._assert_session_oc_claude_registration(session_src + "\n# oc_claude\n")
-        for name in ("oc-sandbox", "oc-orchestrate.py"):
-            self.assertNotIn("oc_claude", (root / name).read_text(encoding="utf-8"))
+        self.assertNotIn("oc_claude", (root / "oc-orchestrate.py").read_text(encoding="utf-8"))
+        launcher_text = (root / "oc-sandbox").read_text(encoding="utf-8")
+        for private_mod in ("fixture", "text_turn", "native_text", "session_adapter"):
+            self.assertNotIn(f"oc_claude/{private_mod}", launcher_text)
+            self.assertNotIn(f"oc_claude.{private_mod}", launcher_text)
 
     def test_interruption_at_delivery_commit_boundary(self):
         for timing in ("before", "after"):

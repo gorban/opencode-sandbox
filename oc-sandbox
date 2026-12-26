@@ -69,6 +69,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
        ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
+       ${0##*/} claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}
        ${0##*/} orchestrate [--synthetic-check]
        ${0##*/} orchestrate --synthetic-check --provider claude
 
@@ -247,6 +248,38 @@ if [[ ${1:-} == google ]]; then
   cd -- "$SCRIPT_DIR"
   shift
   exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$google_host" "$@"
+fi
+
+if [[ ${1:-} == claude ]]; then
+  case $#:${2:-} in
+    2:status) ;;
+    3:disconnect|3:recover-hold)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      ;;
+    5:connect)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ ${4:-} == --install-root && -n ${5:-} && ${5:-} == /* && "/${5}/" != *"/../"* && "/${5}/" != *"/./"* ]] ||
+        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}"
+      ;;
+    *) die "usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}" ;;
+  esac
+  claude_pkg=$SCRIPT_DIR/oc_claude
+  [[ -d $claude_pkg && ! -L $claude_pkg ]] || die "refusing an unsafe Claude package path"
+  read -r claude_owner claude_mode < <(/usr/bin/stat -c '%u %a' -- "$claude_pkg") ||
+    die "cannot verify Claude package ownership"
+  (( (claude_owner == EUID || claude_owner == 0) && !(8#$claude_mode & 022) )) ||
+    die "refusing unprotected Claude package directory"
+  helper=$claude_pkg/cli_entry.py
+  verify_openai_helper "$helper"
+  claude_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then claude_host=distrobox; fi
+  cd -- "$SCRIPT_DIR"
+  shift
+  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$claude_host" "$@"
 fi
 
 if [[ ${1:-} == orchestrate ]]; then

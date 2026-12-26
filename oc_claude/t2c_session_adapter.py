@@ -35,8 +35,9 @@ from oc_providers.contracts import (
     format_model_name,
     is_valid_instance_label,
 )
-from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldRecord, OrdinaryHoldStore
+from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore
 
+from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open, require_live_route_open
 from .t2c_accounting import (
     ClaudeCallAccountant,
     DEFAULT_5H_TOKEN_CAP,
@@ -57,7 +58,9 @@ from .t2c_egress import (
     validate_client_hello_for_anthropic,
     validate_egress_target,
 )
+from .t2c_egress_bridge import start_bridged_unit_process
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
+from .t2c_profiles import ClaudeProfileError, ClaudeProfileManager, _STATE_READY
 from .t2c_launch import (
     DEFAULT_RESERVED_OUTPUT_TOKENS,
     PINNED_SDK_VERSION,
@@ -73,7 +76,6 @@ from .t2c_namespace import (
     _SCRATCH_MOUNT,
     make_unit_stopper,
     prepare_t2c_namespace,
-    systemd_user_bus_env,
 )
 from .t2c_pin import ClaudeBinaryPin, verify_pinned_installation
 from .t2c_preflight import check_stage0_authorization, scan_competing_credentials
@@ -175,11 +177,14 @@ class ClaudeAgentMounts:
 
 @dataclass(frozen=True, slots=True)
 class SpawnedClaudeProcess:
-    """Spawned child process plus mandatory host kill/stop callback."""
+    """Spawned child process plus mandatory host kill/stop and control-channel callbacks."""
 
     proc: subprocess.Popen[bytes]
     kill_fn: Callable[[], None]
     namespace_plan: object = None
+    on_turn_state: Callable[[bool], None] | None = None
+    consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None
+    close_control: Callable[[], None] | None = None
 
 
 def authorize_claude_egress_connection(
@@ -195,10 +200,10 @@ def authorize_claude_egress_connection(
         sni = validate_client_hello_for_anthropic(client_hello, expected_host=hostname)
     except T2cRefusal as ref:
         if ref.code == "disallowed_egress_host":
-            allowed = ", ".join(sorted(ANTHROPIC_ALLOWED_HOSTS))
+            allowed = ", ".join(f"{host}:443" for host in sorted(ANTHROPIC_ALLOWED_HOSTS))
             raise ProviderIntegrityError(
                 "claude_egress_host_refused",
-                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed}:443 is permitted under Stage 0.",
+                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed} is permitted under Stage 0.",
             ) from None
         raise ProviderIntegrityError(
             "claude_egress_refused",
@@ -454,13 +459,15 @@ def _default_namespace_runner(
     holder_env: Mapping[str, str],
     derived_cwd: str,
     private_root: Path,
+    allow_closed_live_route_for_testing: bool = False,
 ) -> SpawnedClaudeProcess:
+    require_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing)
     ns_root = private_root / "ns"
-    ns_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     ns_argv = (f"{_BIN_MOUNT}/{snapshot.binary_pin.entrypoint_relpath}", *holder_argv[1:])
     ns_env = _build_namespace_holder_env(snapshot, holder_env)
-    plan = prepare_t2c_namespace(
-        ns_root,
+    del entrypoint
+    proc, plan, control_srv, kill_fn = start_bridged_unit_process(
+        ns_root=ns_root,
         pinned_tree_root=snapshot.install_root,
         pinned_tree_sha256=snapshot.binary_pin.tree_sha256,
         entrypoint_relpath=snapshot.binary_pin.entrypoint_relpath,
@@ -469,18 +476,17 @@ def _default_namespace_runner(
         holder_argv=ns_argv,
         holder_env=ns_env,
         passwd_home=str(_account_home()),
+        popen_fn=subprocess.Popen,
+        allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
     )
-    del entrypoint
-    # Pass fixed uid/passwd user-bus env to systemd-run --user (never os.environ, never holder_env);
-    # bwrap --clearenv --setenv inside plan.argv strictly isolates the child environment.
-    proc = subprocess.Popen(
-        plan.argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=systemd_user_bus_env(),
+    return SpawnedClaudeProcess(
+        proc=proc,
+        kill_fn=kill_fn,
+        namespace_plan=plan,
+        on_turn_state=control_srv.notify_turn_state,
+        consume_egress_refusal=control_srv.consume_egress_refusal,
+        close_control=control_srv.close,
     )
-    return SpawnedClaudeProcess(proc=proc, kill_fn=make_unit_stopper(plan.unit), namespace_plan=plan)
 
 
 @dataclass(frozen=True, slots=True)
@@ -914,16 +920,6 @@ class ClaudeT2cBroker:
             entered_pending[0] = True
             self.close_new_admissions()
 
-        holder = ClaudeT2cHolder(
-            cfg,
-            strike_tracker=self._strikes,
-            on_turn_claim=_claim_turn if accountant is not None else None,
-            on_mid_dispatch_recheck=_recheck_mid if accountant is not None else None,
-            on_turn_settle=_settle_turn if accountant is not None else None,
-            on_credential_leak=_on_cred_leak,
-            on_verdict_pending=_on_pending,
-        )
-        holder_ref.append(holder)
         spawned = self._runner_factory(
             snapshot=self._snapshot,
             entrypoint=entrypoint,
@@ -932,6 +928,18 @@ class ClaudeT2cBroker:
             derived_cwd=self._derived_cwd,
             private_root=private_root,
         )
+        holder = ClaudeT2cHolder(
+            cfg,
+            strike_tracker=self._strikes,
+            on_turn_claim=_claim_turn if accountant is not None else None,
+            on_mid_dispatch_recheck=_recheck_mid if accountant is not None else None,
+            on_turn_settle=_settle_turn if accountant is not None else None,
+            on_credential_leak=_on_cred_leak,
+            on_verdict_pending=_on_pending,
+            on_turn_state=spawned.on_turn_state,
+            consume_egress_refusal=spawned.consume_egress_refusal,
+        )
+        holder_ref.append(holder)
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
         bridge_stop = threading.Event()
@@ -952,6 +960,9 @@ class ClaudeT2cBroker:
             )
             retired = outcome.route_retired
         finally:
+            if spawned.close_control is not None:
+                with suppress(OSError):
+                    spawned.close_control()
             with suppress(OSError):
                 os.close(out_w)
             t_out.join(timeout=self._close_join_timeout_s)
@@ -986,18 +997,22 @@ class ClaudeT2cSessionAdapter:
         profile_loader: Callable[[], dict[str, ClaudeProfileSnapshot]] | None = None,
         runner_factory: Callable[..., SpawnedClaudeProcess] | None = None,
         scan_credentials: bool = True,
+        allow_closed_live_route_for_testing: bool = False,
     ) -> None:
         self._config_root = Path(config_root) if config_root is not None else None
         self._sandbox_root = Path(sandbox_root) if sandbox_root is not None else None
         self._state_root = Path(state_root) if state_root is not None else None
         self._home_dir = Path(home_dir) if home_dir is not None else None
         self._mounted_homes = tuple(Path(p) for p in mounted_homes)
-        self._profile_loader = profile_loader or _default_claude_profile_loader
+        self._profile_loader = profile_loader
         self._runner_factory = runner_factory
         self._scan_credentials = scan_credentials
+        self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
         self._derived_cwd = "/sandbox"
         self._multi_instance = False
         self._foreign_labels: dict[str, str] = {}
+        self._damaged_labels: dict[str, str] = {}
+        self._store_load_error: str = ""
 
     def configure_launch_context(
         self,
@@ -1025,15 +1040,42 @@ class ClaudeT2cSessionAdapter:
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            return False
         if auth_mode != "subscription" or placement != "sandbox":
             return False
         _home, cfg, sbox, _state = self._resolved_roots()
         return check_stage0_authorization(cfg, sandbox_root=sbox).authorized
 
     def _safe_load_profiles(self) -> dict[str, ClaudeProfileSnapshot]:
+        self._store_load_error = ""
         if not self.is_qualified("subscription", "sandbox"):
             return {}
-        return dict(self._profile_loader())
+        self._damaged_labels = {}
+        if self._profile_loader is not None:
+            return dict(self._profile_loader())
+        home, cfg, sbox, state = self._resolved_roots()
+        mgr = ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state)
+        try:
+            records = mgr.load_records()
+        except (ClaudeProfileError, OSError) as exc:
+            self._store_load_error = str(exc) or "untrusted Claude state directory"
+            return {}
+        out: dict[str, ClaudeProfileSnapshot] = {}
+        for rec in records:
+            if rec.state != _STATE_READY:
+                self._damaged_labels[rec.label] = rec.damaged_reason or rec.state
+                continue
+            out[rec.label] = ClaudeProfileSnapshot(
+                label=rec.label,
+                account_hold_key=rec.account_hold_key,
+                install_root=rec.install_root,
+                binary_pin=rec.binary_pin,
+                observed_claude_version=rec.observed_claude_version,
+                models=rec.models,
+                config_dir=rec.config_dir,
+            )
+        return out
 
     def active_label(self) -> str | None:
         labels = sorted(self._safe_load_profiles())
@@ -1056,7 +1098,7 @@ class ClaudeT2cSessionAdapter:
         store = self._make_hold_store()
         try:
             insp = store.inspect_account(account_key)
-        except OrdinaryHoldLockBusyError:
+        except OrdinaryHoldError:
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
         if not insp.held:
             return None
@@ -1088,9 +1130,28 @@ class ClaudeT2cSessionAdapter:
         return None
 
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.UNQUALIFIED,
+                route_policy=CLAUDE_UNAVAILABLE_MESSAGE,
+            )
         if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, "sandbox"):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
-        snap = self._safe_load_profiles().get(instance.label)
+        profiles = self._safe_load_profiles()
+        if self._store_load_error:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=f"Claude state unavailable ({self._store_load_error})",
+            )
+        if instance.label in self._damaged_labels:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=f"Claude profile damaged ({self._damaged_labels[instance.label]}); disconnect and reconnect",
+            )
+        snap = profiles.get(instance.label)
         if snap is None:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
         if not snap.models or not _is_valid_account_key(snap.account_hold_key):
@@ -1114,12 +1175,6 @@ class ClaudeT2cSessionAdapter:
         held = self._inspect_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
-        if self._runner_factory is None:
-            return InstancePreflight(
-                spec=instance,
-                readiness=ReadinessState.NEEDS_VERIFY,
-                route_policy="Claude egress bridge and profile CLI are not yet enabled; row is not ready for launch.",
-            )
         cap_5h = instance.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
         cap_7d = instance.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
         return InstancePreflight(
@@ -1172,6 +1227,8 @@ class ClaudeT2cSessionAdapter:
         discovery_only: bool = False,
     ):
         del acknowledged_exposure_digest
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            raise ProviderIntegrityError("route_unqualified", CLAUDE_UNAVAILABLE_MESSAGE)
         if preflight.readiness is ReadinessState.UNQUALIFIED:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not qualified.")
         snap = preflight.handle

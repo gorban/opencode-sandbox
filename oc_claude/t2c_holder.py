@@ -52,6 +52,7 @@ DEFAULT_CHILD_WAIT_TIMEOUT_S = 2.0
 DEFAULT_OUT_BUF_HIGH_WATER = 1 * 1024 * 1024
 MAX_PRIORITY_NEXT_PER_TOOL_STEP = 8
 CHILD_EXITED_MESSAGE = "Claude stopped unexpectedly. Please send your message again."
+UNKNOWN_SERVICE_ERROR_MESSAGE = "Claude could not reach a needed service."
 TURN_WALL_TIMEOUT_MESSAGE = "Claude turn timed out; please send your message again."
 WRITE_STALL_MESSAGE = "Claude stopped responding while processing your message; please retry."
 TOOL_CALL_EXPIRED_MESSAGE = "Claude tool call timed out; please send your message again."
@@ -66,6 +67,11 @@ _ERROR_CATEGORY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("credit balance", "rate_limit", "rate limit", "usage limit", "quota", "billing"), _ERR_MSG_LIMIT),
     (("overloaded", "service_unavailable", "capacity"), _ERR_MSG_OVERLOADED),
     (("model_not_found", "model not available", "not_found_error", "unknown model"), _ERR_MSG_MODEL),
+    (("eai_again", "eai_noname", "enotfound", "getaddrinfo", "name or service not known", "could not resolve host"), UNKNOWN_SERVICE_ERROR_MESSAGE),
+)
+_DNS_FAILURE_TOKENS: tuple[str, ...] = (
+    "eai_again", "eai_noname", "enotfound", "getaddrinfo",
+    "name or service not known", "temporary failure in name resolution", "could not resolve host",
 )
 
 _DIR_S2H = "sandbox_to_holder"
@@ -326,6 +332,8 @@ class ClaudeT2cHolder:
         on_turn_settle: Callable[[Mapping[str, object], bool], None] | None = None,
         on_credential_leak: Callable[[T2cRefusal], None] | None = None,
         on_verdict_pending: Callable[[], None] | None = None,
+        on_turn_state: Callable[[bool], None] | None = None,
+        consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None,
         token_canaries: Sequence[str] = (),
     ) -> None:
         self._cfg = config
@@ -344,6 +352,8 @@ class ClaudeT2cHolder:
         self._on_turn_settle = on_turn_settle
         self._on_credential_leak = on_credential_leak
         self._on_verdict_pending = on_verdict_pending
+        self._on_turn_state = on_turn_state
+        self._consume_egress_refusal = consume_egress_refusal
 
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
@@ -469,6 +479,12 @@ class ClaudeT2cHolder:
             return False
         raise T2cRefusal("user_while_turn_active", direction=_DIR_S2H, message_type=_TYPE_USER)
 
+    def _set_turn_claim_open(self, active: bool) -> None:
+        if self._turn_claim_open != active:
+            self._turn_claim_open = active
+            if self._on_turn_state is not None:
+                self._on_turn_state(active)
+
     def _handle_sandbox_user(
         self, frame: Mapping[str, object], *, now: float,
         write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
@@ -497,7 +513,7 @@ class ClaudeT2cHolder:
         self._seen_assistant_msg_ids.clear()
         if self._on_turn_claim is not None:
             self._on_turn_claim("user")
-        self._turn_claim_open = True
+        self._set_turn_claim_open(True)
         self._token_tripwire.record_sandbox_tree(clean)
         write_child(encode_t2c_line(clean))
         return True
@@ -520,7 +536,7 @@ class ClaudeT2cHolder:
         if correlated.triggers_upstream:
             if self._on_mid_dispatch_recheck is not None:
                 self._on_mid_dispatch_recheck("mid_dispatch_reply")
-            self._turn_claim_open = True
+            self._set_turn_claim_open(True)
         self._token_tripwire.record_sandbox_tree(correlated.canonical_frame)
         write_child(encode_t2c_line(correlated.canonical_frame))
         return True
@@ -982,7 +998,7 @@ class ClaudeT2cHolder:
             usage = clean.get("usage")
             has_usage = isinstance(usage, dict) and "input_tokens" in usage and "output_tokens" in usage
             if self._turn_claim_open:
-                self._turn_claim_open = False
+                self._set_turn_claim_open(False)
                 if self._on_turn_settle is not None:
                     self._on_turn_settle(clean, has_usage)
             self._outcome.turns_settled += 1
@@ -993,7 +1009,7 @@ class ClaudeT2cHolder:
     def _settle_result_frame(self, clean: Mapping[str, object], *, now: float) -> bool:
         is_interrupt_result = self._interrupt_in_flight or clean.get("stop_reason") == "interrupted"
         self._interrupt_in_flight = False
-        self._turn_claim_open = False
+        self._set_turn_claim_open(False)
         self._tool_step_window = False
         self._tool_step_next_count = 0
         self._correlator.cancel_all_in_flight(now=now)
@@ -1017,7 +1033,7 @@ class ClaudeT2cHolder:
 
     def _settle_open_claim_unknown(self) -> None:
         if self._turn_claim_open:
-            self._turn_claim_open = False
+            self._set_turn_claim_open(False)
             if self._on_turn_settle is not None:
                 self._on_turn_settle({}, False)
 
@@ -1028,7 +1044,7 @@ class ClaudeT2cHolder:
             kill_child()
         finally:
             if self._turn_claim_open:
-                self._turn_claim_open = False
+                self._set_turn_claim_open(False)
                 if self._on_turn_settle is not None:
                     self._on_turn_settle({}, True)
             self._outcome.exit_reason = "sandbox_echoed_token_shape"
@@ -1343,6 +1359,18 @@ class ClaudeT2cHolder:
     def _mark_child_exited(self, io: _LoopIO, now: float) -> None:
         io.stop_reason = "child_exited"
         self._outcome.exit_reason = "child_exited"
+        refusal = self._consume_egress_refusal() if self._consume_egress_refusal is not None else None
+        if refusal is not None:
+            host, reason = refusal
+            io.enqueue_sandbox(
+                _typed_error_frame("claude_egress_refused", f"Claude outbound connection to '{host}' was refused ({reason})."),
+                now,
+            )
+            return
+        stderr_lower = self._stderr.snapshot().decode("utf-8", errors="replace").lower()
+        if any(tok in stderr_lower for tok in _DNS_FAILURE_TOKENS):
+            io.enqueue_sandbox(_typed_error_frame("unknown_service_unreachable", UNKNOWN_SERVICE_ERROR_MESSAGE), now)
+            return
         io.enqueue_sandbox(_typed_error_frame("child_exited", CHILD_EXITED_MESSAGE), now)
 
     def _bounded_flush_sandbox(

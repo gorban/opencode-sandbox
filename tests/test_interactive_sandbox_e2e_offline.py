@@ -1874,7 +1874,14 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
 
             claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
             claude_pf = claude_adapter.preflight_instance(claude_spec)
-            self.assertEqual(claude_pf, InstancePreflight(spec=claude_spec, readiness=ReadinessState.UNQUALIFIED))
+            self.assertEqual(
+                claude_pf,
+                InstancePreflight(
+                    spec=claude_spec,
+                    readiness=ReadinessState.UNQUALIFIED,
+                    route_policy="Claude is not available yet: sign-in and required protections are still missing.",
+                ),
+            )
 
             with self.assertRaises(ProviderIntegrityError) as cfg_err:
                 claude_adapter.provider_config_entry(claude_pf, port=8402, worker_token="tok-unused")
@@ -2088,7 +2095,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, "Expected rc=2 refusal for `claude connect work`")
             self.assertEqual(
                 proc.stderr.strip(),
-                "oc-sandbox: unexpected argument: claude",
+                "oc-sandbox: usage: oc-sandbox claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}",
             )
             # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
             # and refuses the mismatched scratch HOME before any host tool or network step.

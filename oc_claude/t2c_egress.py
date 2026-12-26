@@ -17,8 +17,19 @@ from .t2c_namespace import validate_holder_env_for_bwrap
 from .t2c_protocol import HolderPrivatePaths, PrivatePathTripwire, validate_stream_or_result_frame
 
 
-# Starting Stage 0 I8 allowlist per AUTHORIZATION.md:452, 848 (fail-closed until first live run reconciles OAuth/profile endpoints).
-ANTHROPIC_ALLOWED_HOSTS = frozenset({"api.anthropic.com"})
+# Documented Anthropic endpoints (https://code.claude.com/docs/en/network-config):
+# api.anthropic.com (API) and platform.claude.com (OAuth token exchange/refresh/revocation).
+# claude.ai, claude.com, console.anthropic.com, telemetry, and CAPTCHA hosts remain strictly forbidden.
+_HOST_API_ANTHROPIC = "api.anthropic.com"
+_HOST_PLATFORM_CLAUDE = "platform.claude.com"
+ANTHROPIC_ALLOWED_HOSTS = frozenset({_HOST_API_ANTHROPIC, _HOST_PLATFORM_CLAUDE})
+ANTHROPIC_HOST_LOOPBACK_MAP: Mapping[str, str] = {
+    _HOST_API_ANTHROPIC: "127.0.0.1",
+    _HOST_PLATFORM_CLAUDE: "127.0.0.2",
+}
+LOOPBACK_TO_ANTHROPIC_HOST: Mapping[str, str] = {
+    ip: host for host, ip in ANTHROPIC_HOST_LOOPBACK_MAP.items()
+}
 ANTHROPIC_ALLOWED_PORT = 443
 USER_MEDIA_UNSUPPORTED_MESSAGE = (
     "Images and PDFs are not supported with Claude yet. Please send a text-only message."

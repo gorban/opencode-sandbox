@@ -51,6 +51,7 @@ _MSG_ACCT = "accounting"
 _REFUSAL_LIMIT = "limit"
 _REFUSAL_UPSTREAM = "upstream"
 _LEDGER_FILENAME = "rolling-ledger.json"
+_ORIGINS_FILENAME = "rolling-origins.json"
 _LEDGER_LOCK_NAME = "rolling-ledger.lock"
 _MAX_LEDGER_BYTES = 1 * 1024 * 1024
 _READ_CHUNK = 65_536
@@ -327,6 +328,70 @@ class DurableRollingLedger:
             raise T2cRefusal("rolling_7d_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, field=detail, refusal_class=_REFUSAL_LIMIT)
         return used_5h, used_7d, res_total
 
+    def _has_origins_file(self) -> bool:
+        try:
+            os.lstat(self._dir / _ORIGINS_FILENAME)
+            return True
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _parse_origin_entries(items: object, now: int) -> list[list[int]]:
+        if not isinstance(items, list) or type(items) is not list:
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        cleaned: list[list[int]] = []
+        for item in items:
+            if type(item) is not list or len(item) != 2 or _strict_nonneg_int(item[0]) is None or _strict_nonneg_int(item[1]) is None:
+                raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            if now - item[0] < ROLLING_7D_WINDOW_S and item[1] > 0:
+                cleaned.append([item[0], item[1]])
+        return cleaned
+
+    def _parse_origins_bytes(self, raw: bytes, now: int) -> dict[str, list[list[int]]]:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+        if not isinstance(obj, dict):
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        out: dict[str, list[list[int]]] = {}
+        for orig_id, items in obj.items():
+            if type(orig_id) is not str or not orig_id:
+                raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            cleaned = self._parse_origin_entries(items, now)
+            if cleaned:
+                out[orig_id] = cleaned
+        return out
+
+    def _read_origins_locked(self, uid: int, now: int, fallback_pruned: list[list[int]]) -> dict[str, list[list[int]]]:
+        path = self._dir / _ORIGINS_FILENAME
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return {self._dir.name: [list(e) for e in fallback_pruned if e[1] > 0]}
+        except OSError:
+            raise T2cRefusal("untrusted_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > _MAX_LEDGER_BYTES:
+                raise T2cRefusal("untrusted_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            raw = _read_bounded_fd(fd, _MAX_LEDGER_BYTES)
+        finally:
+            os.close(fd)
+        return self._parse_origins_bytes(raw, now)
+
+    def _write_origins_locked(self, origins: Mapping[str, list[list[int]]]) -> None:
+        _atomic_write_json(self._dir, _ORIGINS_FILENAME, {k: v for k, v in origins.items() if v})
+
+    def _record_origin_deltas_if_tracked(self, now: int, pruned: list[list[int]], additions: list[tuple[int, int]]) -> None:
+        if not self._has_origins_file():
+            return
+        origins = self._read_origins_locked(os.getuid(), now, pruned)
+        own = origins.setdefault(self._dir.name, [])
+        for ts, tokens in additions:
+            _coalesce_bucket(own, ts, tokens)
+        self._write_origins_locked(origins)
+
     def _persist(self, now: int, pruned: list[list[int]], reserved: Mapping[str, list[int]]) -> None:
         _atomic_write_json(self._dir, _LEDGER_FILENAME, {"last_unix_ts": now, "entries": pruned, "reserved": dict(reserved)})
 
@@ -373,6 +438,7 @@ class DurableRollingLedger:
         def _settle(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
             reserved.pop(claim_id, None)
             _coalesce_bucket(pruned, now, charged_tokens)
+            self._record_origin_deltas_if_tracked(now, pruned, [(now, charged_tokens)])
             self._persist(now, pruned, reserved)
             used_5h, used_7d, res_total = self._totals(now, pruned, reserved)
             return used_5h + res_total, used_7d + res_total
@@ -395,9 +461,11 @@ class DurableRollingLedger:
         """Convert unresolved reservations into settled worst-case usage at their ORIGINAL timestamps (one atomic write)."""
         def _clear(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
             if reserved:
-                for orig_ts, units in reserved.values():
+                additions = [(orig_ts, units) for orig_ts, units in reserved.values()]
+                for orig_ts, units in additions:
                     _coalesce_bucket(pruned, orig_ts, units)
                 pruned = [e for e in pruned if now - e[0] < ROLLING_7D_WINDOW_S]
+                self._record_origin_deltas_if_tracked(now, pruned, additions)
                 count = len(reserved)
                 reserved.clear()
                 _atomic_write_json(
@@ -408,6 +476,72 @@ class DurableRollingLedger:
             return used_5h, used_7d
 
         return self._run_locked(_clear)
+
+    def export_origins_state(self) -> tuple[dict[str, list[list[int]]], dict[str, list[int]]]:
+        """Return a snapshot of unexpired per-origin 7d buckets and active reservations under lock."""
+        captured: list[tuple[dict[str, list[list[int]]], dict[str, list[int]]]] = []
+
+        def _snap(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
+            origins = self._read_origins_locked(os.getuid(), now, pruned)
+            captured.append(({k: [list(e) for e in v] for k, v in origins.items()}, {k: list(v) for k, v in reserved.items()}))
+            used_5h, used_7d, res_total = self._totals(now, pruned, reserved)
+            return used_5h + res_total, used_7d + res_total
+
+        self._run_locked(_snap, allow_small_backstep=True)
+        return captured[0]
+
+    @staticmethod
+    def _merge_buckets(
+        now: int, pruned: list[list[int]], src_entries: list[list[int]],
+    ) -> list[list[int]]:
+        buckets: dict[int, int] = {}
+        for ts, units in pruned:
+            buckets[ts] = buckets.get(ts, 0) + units
+        src_buckets: dict[int, int] = {}
+        for ts, units in src_entries:
+            if now - ts < ROLLING_7D_WINDOW_S and units > 0:
+                b_ts = min(ts, now)
+                src_buckets[b_ts] = src_buckets.get(b_ts, 0) + units
+        for b_ts, units in src_buckets.items():
+            if units > buckets.get(b_ts, 0):
+                buckets[b_ts] = units
+        return [[b_ts, units] for b_ts, units in sorted(buckets.items())]
+
+    @staticmethod
+    def _sum_origin_buckets(origins: Mapping[str, list[list[int]]]) -> list[list[int]]:
+        totals: dict[int, int] = {}
+        for entries in origins.values():
+            for ts, units in entries:
+                totals[ts] = totals.get(ts, 0) + units
+        return [[ts, units] for ts, units in sorted(totals.items())]
+
+    def merge_from(self, source: "DurableRollingLedger") -> tuple[int, int]:
+        """Carry over unexpired 5h/7d buckets and reservations via an exact per-origin G-Counter join.
+
+        Distinct origin ledgers running in the same 1-minute bucket sum cleanly without losing usage,
+        while repeated merges and round-trips (A -> B -> A) remain strictly idempotent.
+        """
+        if source._dir == self._dir:
+            return self.check_headroom(0)
+        src_origins, src_reserved = source.export_origins_state()
+        if not any(src_origins.values()) and not src_reserved:
+            return self.check_headroom(0)
+
+        def _merge(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
+            dst_origins = self._read_origins_locked(os.getuid(), now, pruned)
+            for orig_id, orig_entries in src_origins.items():
+                if orig_entries:
+                    dst_origins[orig_id] = self._merge_buckets(now, dst_origins.get(orig_id, []), orig_entries)
+            merged = self._sum_origin_buckets(dst_origins)
+            for claim_id, (ts, units) in src_reserved.items():
+                if claim_id not in reserved and units > 0:
+                    reserved[claim_id] = [min(ts, now), units]
+            self._write_origins_locked(dst_origins)
+            self._persist(now, merged, reserved)
+            used_5h, used_7d, res_total = self._totals(now, merged, reserved)
+            return used_5h + res_total, used_7d + res_total
+
+        return self._run_locked(_merge, allow_small_backstep=True)
 
     def record_tokens(self, tokens: int) -> tuple[int, int]:
         """Persist settled token usage to the durable rolling ledger and return (used_5h, used_7d)."""
