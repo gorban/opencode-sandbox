@@ -736,7 +736,11 @@ def _validate_modalities(values: object) -> None:
 
 
 def _validate_reasoning_capability(slug: str, reasoning: object) -> None:
-    if type(reasoning) is not dict or set(reasoning) != {"supported", "effort"}:
+    if (
+        not isinstance(reasoning, dict)
+        or type(reasoning) is not dict
+        or set(reasoning) != {"supported", "effort"}
+    ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning capability for '{slug}'.")
     if type(reasoning["supported"]) is not bool:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning support flag for '{slug}'.")
@@ -753,7 +757,8 @@ def _validate_reasoning_capability(slug: str, reasoning: object) -> None:
 
 def _validate_model_variants(slug: str, variants: object) -> None:
     if (
-        type(variants) is not list
+        not isinstance(variants, list)
+        or type(variants) is not list
         or not variants
         or len(variants) > len(VALID_REASONING_EFFORTS)
     ):
