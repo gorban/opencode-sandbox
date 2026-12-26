@@ -47,7 +47,6 @@ from oc_providers.contracts import (
     RELAY_PORT_MIN,
     RelayMountPaths,
     SlotHandle,
-    UiMode,
 )
 from oc_providers.launch_limits import (
     BudgetExceededError,
@@ -3179,7 +3178,7 @@ def _poll_agent_exit(child: subprocess.Popen, stop_event: threading.Event) -> in
 
 
 def _launch_agent_tty(
-    agent_id: str, stop_event: threading.Event, *, ui_mode: UiMode,
+    agent_id: str, stop_event: threading.Event, *,
     container_selector: tuple[str, ...] | None = None, attach_evidence=None,
 ) -> int:
     uid = os.getuid()
@@ -3203,13 +3202,13 @@ def _launch_agent_tty(
         host_env.update(attach_evidence.variables)
     selector = container_selector if container_selector is not None else (agent_id,)
     options = () if attach_evidence is None else attach_evidence.options
-    # Podman's default detach sequence buffers the Ctrl-P used by Mini's Commands palette.
-    detach_options = ("--detach-keys=",) if ui_mode == "mini" else ()
+    # Podman's default Ctrl-P, Ctrl-Q detach sequence buffers Ctrl-P (OpenCode's Commands palette
+    # and dialog/autocomplete navigation in both Full and Mini) and lets Ctrl-P Ctrl-Q detach early.
     cmd = [
         HOST_SPAWN, "--env=", "/usr/bin/env", "-i",
         *(f"{k}={v}" for k, v in host_env.items()),
         "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null",
-        *options, "start", "-ai", *detach_options, *selector,
+        *options, "start", "-ai", "--detach-keys=", *selector,
     ]
     if stop_event.is_set():
         raise ConnectionError("connection_retired")
@@ -4680,7 +4679,7 @@ def _release_session_creation_guard(coordinator, stop_event, cleanup_state):
             raise ConnectionError("connection_retired")
 
 
-def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, *, ui_mode: UiMode):
+def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover):
     proof_options = cleanup_state.get("proof_options")
     if stop_event.is_set() or not coordinator.any_active():
         raise ConnectionError("connection_retired")
@@ -4689,7 +4688,7 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
         return proof_options.agent_runner(agent_id, stop_event, cutover.arm_turn_route)
     try:
         if cleanup_state.get("prepared_pod") is None:
-            return _launch_agent_tty(agent_id, stop_event, ui_mode=ui_mode)
+            return _launch_agent_tty(agent_id, stop_event)
         receipt = coordinator.verified_receipt(agent_id)
         if receipt is None:
             raise RuntimeError("Prepared worker has no verified launch receipt")
@@ -4697,7 +4696,7 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
             _verify_prepared_create(receipt)
             _release_session_creation_guard(coordinator, stop_event, cleanup_state)
             return _launch_agent_tty(
-                agent_id, stop_event, ui_mode=ui_mode, container_selector=receipt.selector, attach_evidence=evidence,
+                agent_id, stop_event, container_selector=receipt.selector, attach_evidence=evidence,
             )
     except _AgentTransportUnverified as error:
         coordinator._record_error(error)
@@ -4820,7 +4819,7 @@ def _run_multi_slot_session(
             **_claude_mount_kwargs(claude_mounts),
         )
 
-        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
+        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover)
     finally:
         if prepared_route is not None:
             prepared_route.retire()
@@ -4997,6 +4996,89 @@ def _qualify_session(terminal: StreamTerminal) -> int:
     return 0
 
 
+def _existing_workspace_prefix(sandbox_dir: Path, cwd: str) -> str:
+    """Return the existing prefix of cwd under sandbox_dir, preserving any symlink or error component."""
+    existing_parts: list[str] = []
+    cur = sandbox_dir
+    for part in cwd.split("/"):
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            break
+        except OSError:
+            existing_parts.append(part)
+            break
+        existing_parts.append(part)
+        if not stat.S_ISDIR(st.st_mode):
+            break
+        cur = nxt
+    return "/".join(existing_parts)
+
+
+def _configure_claude_preflight_context_for_intent(active_adapters: dict, intent: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+
+    sandbox_dir = Path(intent["sandbox"])
+    cwd = intent["cwd"]
+    if intent.get("workspace_mode") == "automatic":
+        prefix = _existing_workspace_prefix(sandbox_dir, cwd)
+        derived_cwd = derive_host_workspace_path(prefix) if prefix else "/sandbox"
+    else:
+        derived_cwd = derive_host_workspace_path(cwd)
+    configure(derived_cwd=derived_cwd, mounted_homes=(sandbox_dir,))
+
+
+def _configure_claude_preflight_context(active_adapters: dict, spec: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+    from oc_claude.t2c_preflight import scan_podman_volume_competing_credentials
+
+    derived_cwd = derive_host_workspace_path(spec["cwd"])
+    sandbox_dir = Path(spec["sandbox"])
+    home_vol = spec["home_vol"]
+    relay_image = spec["relay_image"]
+    selinux_level = spec["level"]
+
+    def _scan_home_vol() -> tuple[str, ...]:
+        return scan_podman_volume_competing_credentials(
+            home_vol,
+            relay_image=relay_image,
+            run_podman=podman,
+            selinux_level=selinux_level,
+        )
+
+    configure(
+        derived_cwd=derived_cwd,
+        mounted_homes=(sandbox_dir,),
+        home_vol_scanner=_scan_home_vol,
+    )
+
+
+def _verify_local_claude_workstation_preflight(plan, spec: dict) -> None:
+    if not any(item.spec.kind == "claude" for item in plan.admitted):
+        return
+    from oc_claude.t2c_preflight import (
+        WorkstationClaudePreflightError,
+        claude_unit_paths_for_plan,
+        verify_workstation_claude_preflight,
+    )
+
+    script_dir = Path(__file__).resolve().parent.parent
+    paths = claude_unit_paths_for_plan(plan, script_dir=script_dir)
+    try:
+        verify_workstation_claude_preflight(paths, sandbox_root=Path(spec["sandbox"]))
+    except WorkstationClaudePreflightError as exc:
+        raise LaunchRefusedError(exc.code, f"{exc.detail}. Next step: {exc.hint}.") from None
+
+
 def run_interactive_session(
     spec: dict,
     terminal: StreamTerminal,
@@ -5015,6 +5097,7 @@ def run_interactive_session(
     try:
         config, live_config_digest = _load_session_config(config_dir, proof_options)
         active_adapters, resolved_lock_dir = _resolve_adapters_and_lock_dir(adapters, lock_dir, proof_options)
+        _configure_claude_preflight_context(active_adapters, spec)
         plan = _resolve_session_plan(
             spec,
             config,
@@ -5023,6 +5106,7 @@ def run_interactive_session(
             proof_options,
             live_config_digest=live_config_digest,
         )
+        _verify_local_claude_workstation_preflight(plan, spec)
     except Exception as error:
         return _report_session_error(terminal, error)
 

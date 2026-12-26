@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 import json
 import os
@@ -12,8 +12,10 @@ import re
 import secrets
 import selectors
 import socket
+import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -35,8 +37,9 @@ from oc_providers.contracts import (
     format_model_name,
     is_valid_instance_label,
 )
-from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldRecord, OrdinaryHoldStore
+from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore
 
+from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open, require_live_route_open
 from .t2c_accounting import (
     ClaudeCallAccountant,
     DEFAULT_5H_TOKEN_CAP,
@@ -49,6 +52,7 @@ from .t2c_accounting import (
     format_hold_message,
     format_spawn_busy_message,
     reconcile_orphaned_reservations,
+    resolve_claude_max_live_spawns,
 )
 from .t2c_correlator import JobStrikeTracker
 from .t2c_egress import (
@@ -57,7 +61,21 @@ from .t2c_egress import (
     validate_client_hello_for_anthropic,
     validate_egress_target,
 )
+from .t2c_connect import probe_confined_auth_status_signed_out
+from .t2c_egress_bridge import start_bridged_unit_process
+from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
+from .t2c_profiles import (
+    BillingAttestation,
+    ClaudeProfileError,
+    ClaudeProfileManager,
+    _STATE_READY,
+    format_billing_refusal_message,
+    format_signed_out_message,
+    read_profile_signed_out_reason,
+    record_profile_signed_out,
+    verify_billing_attestation,
+)
 from .t2c_launch import (
     DEFAULT_RESERVED_OUTPUT_TOKENS,
     PINNED_SDK_VERSION,
@@ -68,22 +86,48 @@ from .t2c_launch import (
     validate_launch_inputs,
 )
 from .t2c_namespace import (
+    T2cNamespacePlan,
     _BIN_MOUNT,
     _CFG_MOUNT,
+    _OPEN_DIR,
     _SCRATCH_MOUNT,
+    check_profile_run_open_marker,
+    classify_post_run_anomalies,
+    cleanup_stale_oauth_refresh_lock,
+    create_profile_run_open_marker,
     make_unit_stopper,
     prepare_t2c_namespace,
-    systemd_user_bus_env,
+    profile_refresh_lock_filename,
+    remove_profile_run_open_marker,
+    scan_post_run_state,
+    shared_config_refresh_lock,
 )
-from .t2c_pin import ClaudeBinaryPin, verify_pinned_installation
-from .t2c_preflight import check_stage0_authorization, scan_competing_credentials
-from .t2c_protocol import HolderPrivatePaths, _has_random_path_segment, encode_t2c_line
+from .t2c_pin import (
+    ClaudeBinaryPin,
+    probe_pinned_claude_version,
+    read_observed_feature_flags,
+    verify_pinned_installation,
+)
+from .t2c_preflight import scan_competing_credentials
+from .t2c_protocol import (
+    MAX_INITIALIZE_BYTES,
+    HolderPrivatePaths,
+    _has_random_path_segment,
+    decode_t2c_line,
+    encode_control_error_response,
+    encode_error_result_line,
+    is_valid_request_id,
+)
 from .t2c_relay import MAX_FRAME_BYTES, PROOF_PREFIX, PROOF_SIZE
 from .t2c_shim import MAX_OPEN_PAYLOAD_BYTES
 
 
 CLAUDE_AGENT_PROVIDER_ID = "claude-agent"
+_SANDBOX_DIR = "/sandbox"
+_SANDBOX_PREFIX = f"{_SANDBOX_DIR}/"
 HANDSHAKE_TIMEOUT_S = 5.0
+PRE_INIT_READ_TIMEOUT_S = 0.5
+PRE_INIT_ABORT_DRAIN_S = 0.02
 _FRAME_HDR = struct.Struct("!I")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _CLAUDE_MODEL_LIMITS: dict[str, tuple[int, int]] = {
@@ -97,6 +141,11 @@ _SHIM_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_shim.py")
 _RELAY_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_relay.py")
 _ERR_INVALID_SLOT = "claude_slot_invalid"
 _ERR_PIN_MISMATCH = "claude_pin_mismatch"
+_PROBE_HOLD_FINDING_KIND: dict[str, str] = {
+    "post_run_state_anomaly": "post_run_scan_error",
+    "signin_reap_unconfirmed": "holder_termination_unconfirmed",
+    "run_marker_remove_failed": "holder_termination_unconfirmed",
+}
 
 
 def claude_model_limits(slug: str) -> tuple[int, int]:
@@ -162,6 +211,7 @@ class ClaudeProfileSnapshot:
     models: tuple[str, ...]
     config_dir: Path
     generation: str = "gen1"
+    billing_attestation: BillingAttestation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,11 +225,14 @@ class ClaudeAgentMounts:
 
 @dataclass(frozen=True, slots=True)
 class SpawnedClaudeProcess:
-    """Spawned child process plus mandatory host kill/stop callback."""
+    """Spawned child process plus mandatory host kill/stop and control-channel callbacks."""
 
     proc: subprocess.Popen[bytes]
     kill_fn: Callable[[], None]
     namespace_plan: object = None
+    on_turn_state: Callable[[bool], None] | None = None
+    consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None
+    close_control: Callable[[], None] | None = None
 
 
 def authorize_claude_egress_connection(
@@ -195,10 +248,10 @@ def authorize_claude_egress_connection(
         sni = validate_client_hello_for_anthropic(client_hello, expected_host=hostname)
     except T2cRefusal as ref:
         if ref.code == "disallowed_egress_host":
-            allowed = ", ".join(sorted(ANTHROPIC_ALLOWED_HOSTS))
+            allowed = ", ".join(f"{host}:443" for host in sorted(ANTHROPIC_ALLOWED_HOSTS))
             raise ProviderIntegrityError(
                 "claude_egress_host_refused",
-                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed}:443 is permitted under Stage 0.",
+                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed} is permitted.",
             ) from None
         raise ProviderIntegrityError(
             "claude_egress_refused",
@@ -252,6 +305,30 @@ def _write_private_file(path: Path, data: bytes, *, mode: int) -> None:
         os.close(parent_fd)
 
 
+def build_claude_routes_payload(
+    *,
+    plan,
+    slot_ports: Mapping[str, int],
+    slot_tokens: Mapping[str, str],
+) -> dict[str, object] | None:
+    """Build the routes.json payload mapping opaque Claude model IDs to loopback port + worker_token."""
+    models_map: dict[str, dict[str, object]] = {}
+    default_route: dict[str, object] | None = None
+    for item in plan.admitted:
+        if item.spec.kind != "claude":
+            continue
+        sid = item.spec.scoped_id
+        route_entry: dict[str, object] = {"port": slot_ports[sid], "worker_token": slot_tokens[sid]}
+        if default_route is None or sid == plan.initial_provider_id:
+            default_route = route_entry
+        for slug in item.models:
+            opaque_id = claude_opaque_model_id(sid, slug, slot_tokens[sid])
+            models_map[opaque_id] = route_entry
+    if not models_map:
+        return None
+    return {"models": models_map, "default_route": default_route}
+
+
 def prepare_claude_agent_mounts(
     root: Path,
     *,
@@ -272,20 +349,9 @@ def prepare_claude_agent_mounts(
             shim_bytes = shim_source.read_bytes()
             _write_private_file_at(claude_fd, "shim", shim_bytes, mode=0o500)
 
-            models_map: dict[str, dict[str, object]] = {}
-            default_route: dict[str, object] | None = None
-            for item in plan.admitted:
-                if item.spec.kind != "claude":
-                    continue
-                sid = item.spec.scoped_id
-                route_entry: dict[str, object] = {"port": slot_ports[sid], "worker_token": slot_tokens[sid]}
-                if default_route is None or sid == plan.initial_provider_id:
-                    default_route = route_entry
-                for slug in item.models:
-                    opaque_id = claude_opaque_model_id(sid, slug, slot_tokens[sid])
-                    models_map[opaque_id] = route_entry
+            routes_obj = build_claude_routes_payload(plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
             routes_payload = json.dumps(
-                {"models": models_map, "default_route": default_route},
+                routes_obj if routes_obj is not None else {"models": {}, "default_route": None},
                 ensure_ascii=True, sort_keys=True, separators=(",", ":"),
             ).encode("ascii") + b"\n"
             _write_private_file_at(claude_fd, "routes.json", routes_payload, mode=0o400)
@@ -346,15 +412,98 @@ def _send_framed_line_nb(sock: socket.socket, line: bytes, *, stop_event: thread
     return not view
 
 
-def _synthetic_error_line(code: str, message: str, *, session_id: str = "") -> bytes:
-    return encode_t2c_line({
-        "type": "result",
-        "subtype": "error_during_execution",
-        "is_error": True,
-        "result": message,
-        "errors": [code],
-        "session_id": session_id,
-    })
+def _synthetic_error_line(message: str, *, session_id: str = "") -> bytes:
+    return encode_error_result_line(message, session_id=session_id)
+
+
+def _read_one_pre_init_chunk(
+    sock: socket.socket,
+    sel: selectors.BaseSelector,
+    max_bytes: int,
+    *,
+    rem: float,
+    aborted: bool,
+) -> bytes:
+    if not sel.select(0.0 if aborted else min(0.02, rem)):
+        if aborted:
+            raise TimeoutError("pre_init_timeout")
+        return b""
+    try:
+        chunk = sock.recv(max_bytes)
+    except BlockingIOError:
+        return b""
+    if not chunk:
+        raise EOFError("pre_init_eof")
+    return chunk
+
+
+def _read_exact_pre_init(
+    sock: socket.socket, length: int, *, deadline: float, stop_event: threading.Event | None,
+) -> bytes:
+    buf = bytearray()
+    prev_timeout = sock.gettimeout()
+    abort_deadline: float | None = None
+    sock.setblocking(False)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            while len(buf) < length:
+                now = time.monotonic()
+                aborted = stop_event is not None and stop_event.is_set()
+                if aborted and abort_deadline is None:
+                    abort_deadline = min(deadline, now + PRE_INIT_ABORT_DRAIN_S)
+                eff_deadline = abort_deadline if abort_deadline is not None else deadline
+                rem = eff_deadline - now
+                if rem <= 0:
+                    raise TimeoutError("pre_init_timeout")
+                buf.extend(_read_one_pre_init_chunk(sock, sel, length - len(buf), rem=rem, aborted=aborted))
+    finally:
+        sock.settimeout(prev_timeout)
+    return bytes(buf)
+
+
+def _try_read_pending_init_request_id(
+    sock: socket.socket,
+    *,
+    timeout_s: float = PRE_INIT_READ_TIMEOUT_S,
+    stop_event: threading.Event | None = None,
+) -> str | None:
+    """Bounded read for a waiting sandbox `initialize` request_id; returns None on timeout/EOF/invalid frame."""
+    deadline = time.monotonic() + timeout_s
+    try:
+        hdr = _read_exact_pre_init(sock, 4, deadline=deadline, stop_event=stop_event)
+        flen = _FRAME_HDR.unpack(hdr)[0]
+        if flen == 0 or flen > MAX_INITIALIZE_BYTES:
+            return None
+        payload = _read_exact_pre_init(sock, flen, deadline=deadline, stop_event=stop_event)
+        frame = decode_t2c_line(payload, max_bytes=MAX_INITIALIZE_BYTES)
+    except (OSError, EOFError, T2cRefusal):
+        return None
+    req = frame.get("request")
+    if frame.get("type") != "control_request" or type(req) is not dict or req.get("subtype") != "initialize":
+        return None
+    rid = frame.get("request_id")
+    return rid if is_valid_request_id(rid) else None
+
+
+def _format_authenticated_refusal_message(ref: T2cRefusal) -> str:
+    if ref.code == "disallowed_ambient_env_var":
+        return str(ref)
+    return f"Claude launch refused ({ref.code}); inspect launch arguments or start a fresh `oc-sandbox` launch."
+
+
+def _send_pre_init_refusal(
+    sock: socket.socket,
+    message: str,
+    *,
+    timeout_s: float = PRE_INIT_READ_TIMEOUT_S,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Answer a waiting pre-initialize request (if present) with `message`, then emit the error `result` line."""
+    rid = _try_read_pending_init_request_id(sock, timeout_s=timeout_s, stop_event=stop_event)
+    if rid is not None:
+        _send_framed_line(sock, encode_control_error_response(rid, message))
+    _send_framed_line(sock, _synthetic_error_line(message))
 
 
 def _pump_uds_to_pipe(conn: socket.socket, pipe_wfd: int, *, stop_event: threading.Event) -> None:
@@ -454,13 +603,15 @@ def _default_namespace_runner(
     holder_env: Mapping[str, str],
     derived_cwd: str,
     private_root: Path,
+    allow_closed_live_route_for_testing: bool = False,
 ) -> SpawnedClaudeProcess:
+    require_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing)
     ns_root = private_root / "ns"
-    ns_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     ns_argv = (f"{_BIN_MOUNT}/{snapshot.binary_pin.entrypoint_relpath}", *holder_argv[1:])
     ns_env = _build_namespace_holder_env(snapshot, holder_env)
-    plan = prepare_t2c_namespace(
-        ns_root,
+    del entrypoint
+    proc, plan, control_srv, kill_fn = start_bridged_unit_process(
+        ns_root=ns_root,
         pinned_tree_root=snapshot.install_root,
         pinned_tree_sha256=snapshot.binary_pin.tree_sha256,
         entrypoint_relpath=snapshot.binary_pin.entrypoint_relpath,
@@ -469,26 +620,25 @@ def _default_namespace_runner(
         holder_argv=ns_argv,
         holder_env=ns_env,
         passwd_home=str(_account_home()),
+        popen_fn=subprocess.Popen,
+        allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
     )
-    del entrypoint
-    # Pass fixed uid/passwd user-bus env to systemd-run --user (never os.environ, never holder_env);
-    # bwrap --clearenv --setenv inside plan.argv strictly isolates the child environment.
-    proc = subprocess.Popen(
-        plan.argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=systemd_user_bus_env(),
+    return SpawnedClaudeProcess(
+        proc=proc,
+        kill_fn=kill_fn,
+        namespace_plan=plan,
+        on_turn_state=control_srv.notify_turn_state,
+        consume_egress_refusal=control_srv.consume_egress_refusal,
+        close_control=control_srv.close,
     )
-    return SpawnedClaudeProcess(proc=proc, kill_fn=make_unit_stopper(plan.unit), namespace_plan=plan)
 
 
 @dataclass(frozen=True, slots=True)
 class ClaudeBrokerOptions:
     """Optional settings of one ClaudeT2cBroker; every default is the behaviour without the setting."""
 
-    derived_cwd: str = "/sandbox"
-    exit_after_normal_result: bool = False
+    derived_cwd: str = _SANDBOX_DIR
+    exit_after_normal_result: bool = True
     foreign_model_labels: Mapping[str, str] | None = None
     on_revoke: Callable[[], None] | None = None
     runner_factory: Callable[..., SpawnedClaudeProcess] | None = None
@@ -498,6 +648,79 @@ class ClaudeBrokerOptions:
     host_home: Path | None = None
     handshake_timeout_s: float = HANDSHAKE_TIMEOUT_S
     close_join_timeout_s: float = 15.0
+    profile_dir: Path | None = None
+    sandbox_root: Path | None = None
+    wall_clock: Callable[[], float] | None = None
+    monotonic_clock: Callable[[], float] | None = None
+    auth_status_signed_out_fn: Callable[[], bool] | None = None
+    refresh_lock_timeout_s: float = 30.0
+    version_probe_fn: Callable[[Path, ClaudeBinaryPin], tuple[str, str]] | None = None
+    feature_flags_fn: Callable[[Path], Mapping[str, object]] | None = None
+    locks_dir: Path | None = None
+
+
+def _resolve_profile_locks_dir(*, locks_dir: Path | None, profile_dir: Path) -> Path:
+    if locks_dir is not None:
+        return Path(locks_dir)
+    if profile_dir.parent.name == "profiles":
+        return profile_dir.parent.parent / "locks"
+    return profile_dir.parent / "locks"
+
+
+def _unlink_tree_fd_relative(parent_fd: int, name: str) -> None:
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        if (stat.S_IMODE(st.st_mode) & 0o700) != 0o700:
+            os.chmod(name, 0o700, dir_fd=parent_fd)
+        dfd = os.open(name, _OPEN_DIR, dir_fd=parent_fd)
+        try:
+            for child in sorted(os.listdir(dfd)):
+                _unlink_tree_fd_relative(dfd, child)
+        finally:
+            os.close(dfd)
+        os.rmdir(name, dir_fd=parent_fd)
+        return
+    os.unlink(name, dir_fd=parent_fd)
+
+
+def _remove_private_dir_tree(target: Path) -> bool:
+    """Remove a private directory tree via fd-relative O_NOFOLLOW chmod+unlink; return True iff gone."""
+    try:
+        pfd = os.open(target.parent, _OPEN_DIR)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        _unlink_tree_fd_relative(pfd, target.name)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(pfd)
+
+
+def _cleanup_holder_scratch(
+    private_root: Path,
+    plan: T2cNamespacePlan | None,
+    *,
+    pending_cleanup: list[Path] | None = None,
+    err_stream=None,
+) -> bool:
+    """Remove per-spawn scratch (including MCP logs) and private_root without swallowing errors."""
+    targets = [plan.scratch_dir, private_root] if plan is not None else [private_root]
+    out = sys.stderr if err_stream is None else err_stream
+    all_clean = True
+    for target in targets:
+        if not _remove_private_dir_tree(target):
+            all_clean = False
+            out.write(f"oc-claude: holder scratch cleanup incomplete for '{target}'; will retry on next start.\n")
+            if pending_cleanup is not None and target not in pending_cleanup:
+                pending_cleanup.append(target)
+    return all_clean
 
 
 class ClaudeT2cBroker:
@@ -538,30 +761,106 @@ class ClaudeT2cBroker:
         self._stopped = threading.Event()
         self._revoked = threading.Event()
         self._admissions_closed = threading.Event()
-        self._spawn_limiter = opts.spawn_limiter or SpawnRateLimiter(
-            is_aborted=lambda: (
-                self._stopped.is_set()
-                or self._revoked.is_set()
-                or self._admissions_closed.is_set()
-                or not self._lease_active()
-            ),
-        )
+        self._wait_abort_event = threading.Event()
+        self._refresh_lock_timeout_s = opts.refresh_lock_timeout_s
+        self._version_probe_fn = opts.version_probe_fn or probe_pinned_claude_version
+        self._feature_flags_fn = opts.feature_flags_fn or read_observed_feature_flags
+        self._spawn_limiter = self._build_spawn_limiter(opts, request_budget)
         self._work_root = opts.work_root if opts.work_root is not None else self.socket_path.parent
         self._host_home = Path(opts.host_home) if opts.host_home is not None else _account_home()
         self._handshake_timeout_s = opts.handshake_timeout_s
         self._close_join_timeout_s = opts.close_join_timeout_s
+        self._profile_dir = Path(opts.profile_dir) if opts.profile_dir is not None else self._snapshot.config_dir.parent
+        self._locks_dir = _resolve_profile_locks_dir(locks_dir=opts.locks_dir, profile_dir=self._profile_dir)
+        self._sandbox_root = Path(opts.sandbox_root) if opts.sandbox_root is not None else (self._host_home / "opencode-sandbox")
+        self._wall_clock = opts.wall_clock if opts.wall_clock is not None else time.time
+        self._monotonic_clock = opts.monotonic_clock if opts.monotonic_clock is not None else time.monotonic
 
         self._launch_id = secrets.token_hex(16)
         self._strikes = JobStrikeTracker()
         self._lock = threading.Lock()
         self._clients: set[socket.socket] = set()
         self._threads: list[threading.Thread] = []
+        self._pending_cleanup_paths: list[Path] = []
         self._server: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._live_lock = None
         self._slot_live_id: str = ""
         self._job_call_counter = SharedJobCallCounter()
         self._acct_lock = threading.Lock()
+        self._email_exemption = LaunchEmailExemptionState()
+        self._email_inactive_noticed = False
+        self._auth_status_signed_out_fn = opts.auth_status_signed_out_fn
+
+    def _emit_email_filter_inactive_once(self) -> None:
+        with self._lock:
+            if self._email_inactive_noticed:
+                return
+            self._email_inactive_noticed = True
+        with suppress(OSError):
+            sys.stderr.write(f"{ACCOUNT_EMAIL_INACTIVE_NOTICE}\n")
+
+    def _run_signed_out_probe(self, trigger: str, *, model: str, out_w: int) -> str | None:
+        if self._auth_status_signed_out_fn is None:
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+        try:
+            return "auth_status_logged_out" if self._auth_status_signed_out_fn() else None
+        except ClaudeProfileError as exc:
+            finding_kind = _PROBE_HOLD_FINDING_KIND.get(exc.code)
+            if finding_kind is not None:
+                self._latch_post_run_hold(
+                    model,
+                    out_w=out_w,
+                    finding_kind=finding_kind,
+                    message=(
+                        f"Claude auth status confinement check failed ({exc.code}); "
+                        f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                    ),
+                )
+                return None
+            if exc.code == "claude_egress_refused":
+                self.revoke()
+                return None
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+        except Exception:
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+
+    def _record_signed_out_after_holder(self, trigger: str | None, *, model: str, out_w: int) -> None:
+        if trigger is None or self._stopped.is_set() or self._revoked.is_set():
+            return
+        reason = self._run_signed_out_probe(trigger, model=model, out_w=out_w)
+        if reason is not None:
+            with suppress(ClaudeProfileError, OSError):
+                record_profile_signed_out(
+                    self._profile_dir,
+                    label=self._snapshot.label,
+                    cfg_dir_name=self._snapshot.config_dir.name,
+                    reason=reason,
+                    sandbox_root=self._sandbox_root,
+                    now_unix=int(self._wall_clock()),
+                )
+
+    def _is_wait_aborted(self) -> bool:
+        return (
+            self._stopped.is_set()
+            or self._revoked.is_set()
+            or self._admissions_closed.is_set()
+            or not self._lease_active()
+        )
+
+    def _build_spawn_limiter(self, opts: ClaudeBrokerOptions, request_budget) -> SpawnRateLimiter:
+        effective_max_live = resolve_claude_max_live_spawns(request_budget)
+        if opts.spawn_limiter is not None:
+            if opts.spawn_limiter.max_live > effective_max_live:
+                raise ValueError(
+                    f"spawn_limiter.max_live ({opts.spawn_limiter.max_live}) exceeds effective limit ({effective_max_live})"
+                )
+            return opts.spawn_limiter
+        return SpawnRateLimiter(
+            max_live=effective_max_live,
+            max_wait_s=opts.refresh_lock_timeout_s,
+            is_aborted=self._is_wait_aborted,
+        )
 
     def start(self) -> None:
         """Acquire exclusive live slot lock, reconcile orphan reservations, and bind UDS (0600)."""
@@ -605,16 +904,22 @@ class ClaudeT2cBroker:
     def close_new_admissions(self) -> None:
         """Block new spawns/streams while a verdict is pending without tearing down active peers."""
         self._admissions_closed.set()
+        self._wait_abort_event.set()
+        self._spawn_limiter.wake_waiters()
 
     def revoke(self) -> None:
         if not self._revoked.is_set():
             self._revoked.set()
+            self._wait_abort_event.set()
+            self._spawn_limiter.wake_waiters()
             on_revoke = getattr(self, "_on_revoke", None)
             if on_revoke is not None:
                 on_revoke()
 
     def close(self) -> None:
         self._stopped.set()
+        self._wait_abort_event.set()
+        self._spawn_limiter.wake_waiters()
         deadline = time.monotonic() + self._close_join_timeout_s
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -691,13 +996,21 @@ class ClaudeT2cBroker:
             raise T2cRefusal("invalid_worker_token", direction="sandbox_to_holder", message_type="handshake")
         return payload
 
+    def _reply_pre_init_refusal(self, conn: socket.socket, message: str) -> None:
+        _send_pre_init_refusal(conn, message, stop_event=self._wait_abort_event)
+
     def _serve_client(self, conn: socket.socket) -> None:
+        authenticated = False
         try:
             open_req = self._authenticate_handshake(conn)
+            authenticated = True
             self._handle_authenticated_stream(conn, open_req)
         except T2cRefusal as ref:
             with suppress(OSError):
-                _send_framed_line(conn, _synthetic_error_line(ref.code, str(ref)))
+                if authenticated:
+                    self._reply_pre_init_refusal(conn, _format_authenticated_refusal_message(ref))
+                else:
+                    _send_framed_line(conn, _synthetic_error_line(str(ref)))
         except (OSError, EOFError):
             pass
         finally:
@@ -705,6 +1018,30 @@ class ClaudeT2cBroker:
                 self._clients.discard(conn)
             with suppress(OSError):
                 conn.close()
+
+    def _check_billing_attestation(self, *, deadline_monotonic: float | None = None) -> tuple[BillingAttestation, float]:
+        now_mono = self._monotonic_clock()
+        if deadline_monotonic is not None and now_mono >= deadline_monotonic:
+            raise T2cRefusal(
+                "billing_attestation_expired",
+                direction="host",
+                message_type="billing",
+                refusal_class="upstream",
+            )
+        now_wall = int(self._wall_clock())
+        att = verify_billing_attestation(
+            self._profile_dir,
+            label=self._snapshot.label,
+            account_hold_key=self._snapshot.account_hold_key,
+            sandbox_root=self._sandbox_root,
+            now_unix=now_wall,
+        )
+        eff_deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else now_mono + max(0.0, float(att.expires_at_unix - now_wall))
+        )
+        return att, eff_deadline
 
     def _pre_spawn_refusal(self) -> tuple[str, str] | None:
         if self._strikes.route_retired:
@@ -719,25 +1056,47 @@ class ClaudeT2cBroker:
             )
         insp = self._hold_store.inspect_account(self._snapshot.account_hold_key)
         if insp.held:
-            return (insp.reason, format_hold_message(self._snapshot.label, insp.reason))
+            kind = getattr(getattr(insp, "record", None), "finding_kind", None)
+            return (insp.reason, format_hold_message(self._snapshot.label, insp.reason, finding_kind=kind))
+        if read_profile_signed_out_reason(
+            self._profile_dir,
+            label=self._snapshot.label,
+            cfg_dir_name=self._snapshot.config_dir.name,
+            sandbox_root=self._sandbox_root,
+        ) is not None:
+            return ("profile_signed_out", format_signed_out_message(self._snapshot.label))
+        try:
+            self._check_billing_attestation()
+        except T2cRefusal as ref:
+            return (ref.code, format_billing_refusal_message(self._snapshot.label, ref.code))
         return None
 
-    def _latch_credential_leak_hold(self, model: str) -> None:
-        """Revoke and latch in-memory FIRST, then persist durable ambiguous_send_hold (survives discovery slot / disk full / busy lock)."""
+    def _latch_durable_slot_hold(self, model: str, *, reason: str, finding_kind: str | None = None) -> bool:
+        """Revoke and latch in-memory FIRST, then persist durable ordinary hold; return True iff persisted."""
         self.revoke()
         if self._request_budget is not None:
-            self._request_budget.latch_hold("ambiguous_send_hold", account_key=self._snapshot.account_hold_key)
+            self._request_budget.latch_hold(reason, account_key=self._snapshot.account_hold_key)
         slot_id = getattr(self, "_slot_live_id", "") or (
             self._live_lock.slot_live_id if self._live_lock is not None else ""
         )
         if not slot_id:
-            return
+            return False
         c_win, m_out = claude_model_limits(model)
         op_id = secrets.token_hex(16)
+        record_reason = (
+            reason
+            if reason in ("overage_hold", "telemetry_missing_hold", "post_run_state_anomaly", "previous_run_not_finished")
+            else "ambiguous_send_hold"
+        )
+        settlement_outcome = (
+            record_reason
+            if record_reason in ("overage_hold", "telemetry_missing_hold", "post_run_state_anomaly", "previous_run_not_finished")
+            else "uncertain_charged"
+        )
         record = OrdinaryHoldRecord(
             provider="claude",
             account_key=self._snapshot.account_hold_key,
-            reason="ambiguous_send_hold",
+            reason=record_reason,
             created_at_unix=int(time.time()),
             launch_id=self._launch_id,
             slot_live_id=slot_id,
@@ -749,31 +1108,215 @@ class ClaudeT2cBroker:
             observed_input=None,
             observed_output=None,
             consecutive_missing_usage=0,
+            finding_kind=finding_kind,
         )
-        with suppress(OSError, OrdinaryHoldError):
+        try:
             self._hold_store.settle_pending_send(
                 self._snapshot.account_hold_key,
                 operation_id=op_id,
-                settlement_outcome="uncertain_charged",
+                settlement_outcome=settlement_outcome,
                 hold_on_ambiguity=True,
                 hold_record=record,
             )
+            return True
+        except (OSError, OrdinaryHoldError):
+            return False
+
+    def _latch_credential_leak_hold(self, model: str) -> bool:
+        return self._latch_durable_slot_hold(model, reason="ambiguous_send_hold")
+
+    @staticmethod
+    def _ensure_holder_reaped(spawned: SpawnedClaudeProcess) -> bool:
+        """Ensure holder process/unit is stopped, reaped, and stdio pipes closed; return True iff confirmed."""
+        try:
+            if spawned.proc.poll() is None or spawned.namespace_plan is not None:
+                spawned.kill_fn()
+            if spawned.proc.poll() is None:
+                spawned.proc.wait(timeout=5.0)
+            return spawned.proc.poll() is not None
+        except Exception:
+            return False
+        finally:
+            for attr in ("stdin", "stdout", "stderr"):
+                pipe = getattr(spawned.proc, attr, None)
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+
+    def _latch_post_run_hold(
+        self,
+        model: str,
+        *,
+        out_w: int,
+        message: str,
+        finding_kind: str,
+    ) -> bool:
+        persisted = self._latch_durable_slot_hold(model, reason="post_run_state_anomaly", finding_kind=finding_kind)
+        emitted_msg = (
+            message
+            if persisted
+            else (
+                f"Claude safety hold could not be written for '{self._snapshot.label}' "
+                f"({finding_kind}; host hold folder may not be writable); unfinished-run marker remains in place."
+            )
+        )
+        with suppress(OSError):
+            os.write(out_w, _synthetic_error_line(emitted_msg))
+        return persisted
+
+    def _finalize_holder_post_run(
+        self,
+        spawned: SpawnedClaudeProcess,
+        *,
+        out_w: int,
+        model: str,
+        leak_unpersisted: bool = False,
+    ) -> bool:
+        """Finalize holder reap + sentinel scan + durable hold; return True iff safe to remove .run-open marker."""
+        if not self._ensure_holder_reaped(spawned):
+            return self._latch_post_run_hold(
+                model,
+                out_w=out_w,
+                finding_kind="holder_termination_unconfirmed",
+                message=(
+                    f"Claude holder termination could not be confirmed (holder_termination_unconfirmed); "
+                    f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                ),
+            )
+        plan = spawned.namespace_plan
+        if plan is None:
+            if self._runner_factory is not _default_namespace_runner:
+                return not leak_unpersisted
+            anomalies: tuple[str, ...] = ("missing_namespace_plan",)
+        else:
+            try:
+                scan = scan_post_run_state(
+                    workspace_dir=plan.workspace_dir,
+                    scratch_dir=plan.scratch_dir,
+                    config_dir=self._snapshot.config_dir,
+                    allow_known_inbox_socket=True,
+                )
+                anomalies = scan.anomalies
+            except (OSError, T2cRefusal):
+                anomalies = ("post_run_scan_error",)
+        if anomalies:
+            kinds = classify_post_run_anomalies(anomalies)
+            return self._latch_post_run_hold(
+                model,
+                out_w=out_w,
+                finding_kind=kinds[0],
+                message=(
+                    f"Claude post-run sentinel scan detected an unexpected workspace or scratch artifact "
+                    f"({', '.join(kinds)}); run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                ),
+            )
+        return not leak_unpersisted
+
+    def _retry_pending_scratch_cleanup(self) -> None:
+        if not self._pending_cleanup_paths:
+            return
+        remaining: list[Path] = []
+        for path in self._pending_cleanup_paths:
+            if not _remove_private_dir_tree(path):
+                remaining.append(path)
+        self._pending_cleanup_paths[:] = remaining
+
+    def _verify_installation_for_spawn(self, launch_sdk_version: str) -> Path:
+        live_version, tree_digest = self._version_probe_fn(self._snapshot.install_root, self._snapshot.binary_pin)
+        live_flags = self._feature_flags_fn(self._snapshot.config_dir)
+        return verify_pinned_installation(
+            self._snapshot.install_root,
+            self._snapshot.binary_pin,
+            observed_sdk_version=launch_sdk_version,
+            observed_claude_version=live_version,
+            observed_feature_flags=live_flags,
+            precomputed_tree_digest=tree_digest,
+        )
+
+    def _format_lock_refusal(self, code: str) -> str:
+        if code in (
+            "claude_profile_busy",
+            "spawn_queue_full",
+            "spawn_queue_timeout",
+            "spawn_hourly_cap_reached",
+            "spawn_job_cap_reached",
+            "spawn_aborted",
+        ):
+            return format_spawn_busy_message(
+                code,
+                max_live=self._spawn_limiter.max_live,
+                max_waiters=self._spawn_limiter.max_waiters,
+                max_wait_s=self._spawn_limiter.max_wait_s,
+            )
+        return f"Claude profile lock refused ({code}); inspect profile custody before retrying."
+
+    def _check_previous_run_marker(self, conn: socket.socket, initial_real: str) -> bool:
+        """Check for leftover .run-open marker under profile lock; return True iff blocked."""
+        try:
+            has_marker = check_profile_run_open_marker(self._locks_dir, self._snapshot.label)
+        except T2cRefusal as ref:
+            msg = f"Claude unfinished-run marker check failed ({ref.code}); inspect host state custody before retrying."
+            self._reply_pre_init_refusal(conn, msg)
+            return True
+        if not has_marker:
+            return False
+        persisted = self._latch_durable_slot_hold(initial_real, reason="previous_run_not_finished")
+        if persisted:
+            msg = (
+                f"Previous Claude run for '{self._snapshot.label}' did not finish cleanly; "
+                f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+            )
+        else:
+            msg = (
+                f"Previous Claude run for '{self._snapshot.label}' did not finish cleanly and host hold storage "
+                f"is not writable; unfinished-run marker remains in place."
+            )
+        self._reply_pre_init_refusal(conn, msg)
+        return True
+
+    def _run_under_profile_lock(
+        self, conn: socket.socket, launch, launch_sdk_version: str, initial_opaque: str, initial_real: str,
+    ) -> None:
+        self._retry_pending_scratch_cleanup()
+        if self._check_previous_run_marker(conn, initial_real):
+            return
+        refused = self._pre_spawn_refusal()
+        if refused is not None:
+            self._reply_pre_init_refusal(conn, refused[1])
+            return
+        try:
+            entrypoint = self._verify_installation_for_spawn(launch_sdk_version)
+        except T2cRefusal as ref:
+            msg = f"Claude binary pin mismatch ({ref.code}); update or re-verify the pinned installation before launching."
+            self._reply_pre_init_refusal(conn, msg)
+            return
+        try:
+            cleanup_stale_oauth_refresh_lock(self._snapshot.config_dir)
+        except T2cRefusal as ref:
+            msg = (
+                f"Claude stale OAuth refresh lock refused ({ref.code}) for '{self._snapshot.label}'; "
+                f"run `oc-sandbox claude connect {self._snapshot.label}` to re-enroll a clean profile folder."
+            )
+            self._reply_pre_init_refusal(conn, msg)
+            return
+        try:
+            self._run_holder_session(conn, entrypoint, launch, initial_opaque, initial_real)
+        except T2cRefusal as ref:
+            if ref.code.startswith("billing_attestation_"):
+                msg = format_billing_refusal_message(self._snapshot.label, ref.code)
+            elif ref.code == "run_marker_write_failed":
+                msg = (
+                    f"Claude could not create the pre-run safety marker for '{self._snapshot.label}' "
+                    f"(host state folder may not be writable); refusing launch."
+                )
+            else:
+                msg = f"Claude holder launch refused ({ref.code}); inspect host confinement before retrying."
+            self._reply_pre_init_refusal(conn, msg)
 
     def _handle_authenticated_stream(self, conn: socket.socket, open_req: Mapping[str, object]) -> None:
         refused = self._pre_spawn_refusal()
         if refused is not None:
-            _send_framed_line(conn, _synthetic_error_line(refused[0], refused[1]))
-            return
-        try:
-            entrypoint = verify_pinned_installation(
-                self._snapshot.install_root,
-                self._snapshot.binary_pin,
-                observed_sdk_version=PINNED_SDK_VERSION,
-                observed_claude_version=self._snapshot.observed_claude_version,
-            )
-        except T2cRefusal as ref:
-            msg = f"Claude binary pin mismatch ({ref.code}); update or re-verify the pinned installation before launching."
-            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            self._reply_pre_init_refusal(conn, refused[1])
             return
         launch = validate_launch_inputs(
             open_req["argv"],  # type: ignore[arg-type]
@@ -782,15 +1325,34 @@ class ClaudeT2cBroker:
             expected_derived_cwd=self._derived_cwd,
             allowed_opaque_models=self._allowed_opaque,
         )
+        launch_sdk_version = str(open_req["env"]["CLAUDE_AGENT_SDK_VERSION"])  # type: ignore[index]
         initial_opaque = launch.opaque_model_id or next(iter(self._allowed_opaque))
         initial_real = launch.real_model_slug or self._allowed_opaque[initial_opaque]
+        wait_deadline = self._monotonic_clock() + max(0.0, self._refresh_lock_timeout_s)
         try:
-            self._spawn_limiter.acquire()
+            self._spawn_limiter.acquire(deadline_monotonic=wait_deadline, is_aborted=self._is_wait_aborted)
         except T2cRefusal as ref:
-            _send_framed_line(conn, _synthetic_error_line(ref.code, format_spawn_busy_message(ref.code)))
+            self._reply_pre_init_refusal(conn, self._format_lock_refusal(ref.code))
             return
         try:
-            self._run_holder_session(conn, entrypoint, launch, initial_opaque, initial_real)
+            try:
+                lock_cm = shared_config_refresh_lock(
+                    self._locks_dir,
+                    lock_filename=profile_refresh_lock_filename(self._snapshot.label),
+                    deadline_monotonic=wait_deadline,
+                    clock=self._monotonic_clock,
+                    is_aborted=self._is_wait_aborted,
+                    abort_event=self._wait_abort_event,
+                    create_dir=True,
+                )
+                lock_cm.__enter__()
+            except T2cRefusal as ref:
+                self._reply_pre_init_refusal(conn, self._format_lock_refusal(ref.code))
+                return
+            try:
+                self._run_under_profile_lock(conn, launch, launch_sdk_version, initial_opaque, initial_real)
+            finally:
+                lock_cm.__exit__(None, None, None)
         finally:
             self._spawn_limiter.release()
 
@@ -824,35 +1386,29 @@ class ClaudeT2cBroker:
             host_home=str(self._host_home),
         )
 
-    def _run_holder_session(
-        self, conn: socket.socket, entrypoint: Path, launch, initial_opaque: str, initial_real: str,
-    ) -> None:
-        holder_sid = str(uuid.uuid4())
-        session_alias = launch.session_alias or str(uuid.uuid4())
-        ctx_window, model_max_out = claude_model_limits(initial_real)
-        del ctx_window
-        private_root = self._work_root / f"spawn-{secrets.token_hex(8)}"
-        for sub in ("home", "tmp", "run", "managed-settings", "empty-cwd"):
-            (private_root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
-        holder_argv = build_holder_argv(launch, executable_path=str(entrypoint), holder_session_id=holder_sid)
-        holder_env = build_holder_env(
-            pinned_bin_dir=str(entrypoint.parent),
-            claude_config_dir=str(self._snapshot.config_dir),
-            home_dir=str(private_root / "home"),
-            tmp_dir=str(private_root / "tmp"),
-            runtime_dir=str(private_root / "run"),
-            max_output_tokens=launch.max_output_tokens,
-            model_max_output=model_max_out,
-        )
-        assert_holder_env_no_proxy_or_override(holder_env)
-        accountant = self._make_accountant()
-        holder_ref: list[ClaudeT2cHolder] = []
-
+    def _build_turn_callbacks(
+        self,
+        *,
+        accountant: ClaudeCallAccountant | None,
+        billing_deadline_mono: float,
+        holder_ref: list[ClaudeT2cHolder],
+        initial_real: str,
+        max_output_tokens: int | None,
+        leak_unpersisted: list[bool],
+    ) -> tuple[
+        Callable[[str], None],
+        Callable[[str], None],
+        Callable[[Mapping[str, object], bool], None] | None,
+        Callable[[T2cRefusal], None],
+        Callable[[], str],
+    ]:
         def _active_model() -> str:
             return holder_ref[0].active_real_model if holder_ref else initial_real
 
         def _claim_turn(_kind: str) -> None:
-            assert accountant is not None
+            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+            if accountant is None:
+                return
             model = _active_model()
             c_win, m_out = claude_model_limits(model)
             with self._acct_lock:
@@ -860,13 +1416,15 @@ class ClaudeT2cBroker:
                 accountant.claim_next_call(
                     model=model,
                     context_window=c_win,
-                    requested_max_output=launch.max_output_tokens,
+                    requested_max_output=max_output_tokens,
                     model_max_output=m_out,
                     is_mid_dispatch=False,
                 )
 
         def _recheck_mid(_kind: str) -> None:
-            assert accountant is not None
+            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+            if accountant is None:
+                return
             model = _active_model()
             c_win, m_out = claude_model_limits(model)
             step_usage = holder_ref[0].consume_step_usage() if holder_ref else None
@@ -875,7 +1433,7 @@ class ClaudeT2cBroker:
                 accountant.claim_next_call(
                     model=model,
                     context_window=c_win,
-                    requested_max_output=launch.max_output_tokens,
+                    requested_max_output=max_output_tokens,
                     model_max_output=m_out,
                     is_mid_dispatch=True,
                 )
@@ -883,93 +1441,232 @@ class ClaudeT2cBroker:
         def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
             assert accountant is not None
             last_step = holder_ref[0].consume_step_usage() if holder_ref else None
+            policy_stop = frame.get("_policy_stop") is True
             with self._acct_lock:
                 accountant.settle_turn_result(
                     usage_pair=extract_claude_usage_pair(frame),
                     last_step_usage=last_step,
                     upstream_completed=completed,
+                    policy_stop=policy_stop,
                 )
 
         def _on_cred_leak(_ref: T2cRefusal) -> None:
             with self._acct_lock:
-                self._latch_credential_leak_hold(_active_model())
+                if not self._latch_credential_leak_hold(_active_model()):
+                    leak_unpersisted[0] = True
 
-        cfg = HolderConfig(
-            holder_session_id=holder_sid,
-            session_alias=session_alias,
-            initial_opaque_model=initial_opaque,
-            initial_real_model=initial_real,
-            allowed_opaque_models=self._allowed_opaque,
-            projected_models=self._projected_models,
-            pinned_claude_version=self._snapshot.binary_pin.claude_version,
-            derived_cwd=self._derived_cwd,
-            tools_enabled=self._tools_enabled,
-            exit_after_normal_result=self._exit_after_normal_result,
-            foreign_model_labels=self._foreign_labels,
-            private_paths=self._build_holder_private_paths(private_root),
-        )
-        entered_pending = [False]
+        return _claim_turn, _recheck_mid, (_settle_turn if accountant is not None else None), _on_cred_leak, _active_model
 
-        def _on_pending() -> None:
-            entered_pending[0] = True
-            self.close_new_admissions()
-
-        holder = ClaudeT2cHolder(
-            cfg,
-            strike_tracker=self._strikes,
-            on_turn_claim=_claim_turn if accountant is not None else None,
-            on_mid_dispatch_recheck=_recheck_mid if accountant is not None else None,
-            on_turn_settle=_settle_turn if accountant is not None else None,
-            on_credential_leak=_on_cred_leak,
-            on_verdict_pending=_on_pending,
-        )
-        holder_ref.append(holder)
-        spawned = self._runner_factory(
-            snapshot=self._snapshot,
-            entrypoint=entrypoint,
-            holder_argv=holder_argv,
-            holder_env=holder_env,
-            derived_cwd=self._derived_cwd,
-            private_root=private_root,
-        )
-        in_r, in_w = os.pipe()
-        out_r, out_w = os.pipe()
-        bridge_stop = threading.Event()
-        conn_read = conn.dup()
-        conn_write = conn.dup()
-        t_in = threading.Thread(target=_pump_uds_to_pipe, args=(conn_read, in_w), kwargs={"stop_event": bridge_stop}, daemon=True)
-        t_out = threading.Thread(target=_pump_pipe_to_uds, args=(out_r, conn_write), kwargs={"stop_event": bridge_stop}, daemon=True)
-        t_in.start()
-        t_out.start()
-        retired = False
+    @staticmethod
+    def _open_holder_io_channels(conn: socket.socket) -> tuple[int, int, int, int, socket.socket, socket.socket]:
+        """Allocate pipes and duplicated sockets BEFORE spawning any child; close all on error."""
+        in_r = in_w = out_r = out_w = -1
+        conn_read: socket.socket | None = None
+        conn_write: socket.socket | None = None
         try:
-            outcome = holder.run_subprocess_session(
-                spawned.proc,
-                sandbox_rfd=in_r,
-                sandbox_wfd=out_w,
-                namespace_plan=spawned.namespace_plan,
-                kill_fn=spawned.kill_fn,
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            conn_read = conn.dup()
+            conn_write = conn.dup()
+            return in_r, in_w, out_r, out_w, conn_read, conn_write
+        except BaseException:
+            for fd in (in_r, in_w, out_r, out_w):
+                if fd >= 0:
+                    with suppress(OSError):
+                        os.close(fd)
+            for sock in (conn_read, conn_write):
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.close()
+            raise
+
+    def _spawn_with_run_marker(
+        self,
+        *,
+        entrypoint: Path,
+        holder_argv: Sequence[str],
+        holder_env: Mapping[str, str],
+        private_root: Path,
+        marker_state: list[bool],
+    ) -> SpawnedClaudeProcess:
+        """Create .run-open before spawn; mark ordinary pre-spawn Exception (never BaseException) safe to remove."""
+        create_profile_run_open_marker(
+            self._locks_dir, self._snapshot.label, launch_id=self._launch_id, wall_clock=self._wall_clock,
+        )
+        marker_state[0] = True
+        try:
+            return self._runner_factory(
+                snapshot=self._snapshot,
+                entrypoint=entrypoint,
+                holder_argv=holder_argv,
+                holder_env=holder_env,
+                derived_cwd=self._derived_cwd,
+                private_root=private_root,
             )
-            retired = outcome.route_retired
+        except Exception:
+            marker_state[1] = True
+            raise
+
+    def _run_holder_session(
+        self,
+        conn: socket.socket,
+        entrypoint: Path,
+        launch,
+        initial_opaque: str,
+        initial_real: str,
+    ) -> None:
+        holder_sid = str(uuid.uuid4())
+        session_alias = launch.session_alias or str(uuid.uuid4())
+        ctx_window, model_max_out = claude_model_limits(initial_real)
+        del ctx_window
+        private_root = self._work_root / f"spawn-{secrets.token_hex(8)}"
+        for sub in ("home", "tmp", "run", "managed-settings", "empty-cwd"):
+            (private_root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+        spawned: SpawnedClaudeProcess | None = None
+        try:
+            holder_argv = build_holder_argv(launch, executable_path=str(entrypoint), holder_session_id=holder_sid)
+            holder_env = build_holder_env(
+                pinned_bin_dir=str(entrypoint.parent),
+                claude_config_dir=str(self._snapshot.config_dir),
+                home_dir=str(private_root / "home"),
+                tmp_dir=str(private_root / "tmp"),
+                runtime_dir=str(private_root / "run"),
+                max_output_tokens=launch.max_output_tokens,
+                model_max_output=model_max_out,
+            )
+            assert_holder_env_no_proxy_or_override(holder_env)
+            accountant = self._make_accountant()
+            _, billing_deadline_mono = self._check_billing_attestation()
+            holder_ref: list[ClaudeT2cHolder] = []
+            leak_unpersisted = [False]
+            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb = self._build_turn_callbacks(
+                accountant=accountant,
+                billing_deadline_mono=billing_deadline_mono,
+                holder_ref=holder_ref,
+                initial_real=initial_real,
+                max_output_tokens=launch.max_output_tokens,
+                leak_unpersisted=leak_unpersisted,
+            )
+            cfg = HolderConfig(
+                holder_session_id=holder_sid,
+                session_alias=session_alias,
+                initial_opaque_model=initial_opaque,
+                initial_real_model=initial_real,
+                allowed_opaque_models=self._allowed_opaque,
+                projected_models=self._projected_models,
+                pinned_claude_version=self._snapshot.binary_pin.claude_version,
+                derived_cwd=self._derived_cwd,
+                tools_enabled=self._tools_enabled,
+                exit_after_normal_result=self._exit_after_normal_result,
+                foreign_model_labels=self._foreign_labels,
+                private_paths=self._build_holder_private_paths(private_root),
+                email_exemption=self._email_exemption,
+                on_email_filter_inactive=self._emit_email_filter_inactive_once,
+                profile_label=self._snapshot.label,
+            )
+            entered_pending = [False]
+
+            def _on_pending() -> None:
+                entered_pending[0] = True
+                self.close_new_admissions()
+
+            in_r, in_w, out_r, out_w, conn_read, conn_write = self._open_holder_io_channels(conn)
+            bridge_stop = threading.Event()
+            t_in = threading.Thread(target=_pump_uds_to_pipe, args=(conn_read, in_w), kwargs={"stop_event": bridge_stop}, daemon=True)
+            t_out = threading.Thread(target=_pump_pipe_to_uds, args=(out_r, conn_write), kwargs={"stop_event": bridge_stop}, daemon=True)
+            in_started = False
+            out_started = False
+            retired = False
+            signed_out_trigger: str | None = None
+            marker_state = [False, False]
+            try:
+                spawned = self._spawn_with_run_marker(
+                    entrypoint=entrypoint,
+                    holder_argv=holder_argv,
+                    holder_env=holder_env,
+                    private_root=private_root,
+                    marker_state=marker_state,
+                )
+                holder = ClaudeT2cHolder(
+                    cfg,
+                    strike_tracker=self._strikes,
+                    on_turn_claim=claim_cb,
+                    on_mid_dispatch_recheck=recheck_cb,
+                    on_turn_settle=settle_cb,
+                    on_credential_leak=cred_leak_cb,
+                    on_verdict_pending=_on_pending,
+                    on_turn_state=spawned.on_turn_state,
+                    consume_egress_refusal=spawned.consume_egress_refusal,
+                    # Intentionally empty in production: the supervisor never opens .credentials.json;
+                    # TokenShapeTripwire runs on documented Anthropic prefixes and generic token shapes,
+                    # while token_canaries is reserved for synthetic offline test values.
+                    token_canaries=(),
+                )
+                holder_ref.append(holder)
+                t_in.start()
+                in_started = True
+                t_out.start()
+                out_started = True
+                outcome = holder.run_subprocess_session(
+                    spawned.proc,
+                    sandbox_rfd=in_r,
+                    sandbox_wfd=out_w,
+                    namespace_plan=spawned.namespace_plan,
+                    kill_fn=spawned.kill_fn,
+                )
+                retired = outcome.route_retired
+                signed_out_trigger = outcome.signed_out_trigger
+            finally:
+                can_remove_marker = marker_state[1]
+                if spawned is not None:
+                    can_remove_marker = self._finalize_holder_post_run(
+                        spawned,
+                        out_w=out_w,
+                        model=active_model_cb(),
+                        leak_unpersisted=leak_unpersisted[0],
+                    )
+                    if spawned.close_control is not None:
+                        with suppress(OSError):
+                            spawned.close_control()
+                if marker_state[0] and can_remove_marker:
+                    remove_profile_run_open_marker(self._locks_dir, self._snapshot.label)
+                    self._record_signed_out_after_holder(signed_out_trigger, model=active_model_cb(), out_w=out_w)
+                with suppress(OSError):
+                    os.close(out_w)
+                if out_started:
+                    t_out.join(timeout=self._close_join_timeout_s)
+                else:
+                    with suppress(OSError):
+                        os.close(out_r)
+                    with suppress(OSError):
+                        conn_write.close()
+                if retired or entered_pending[0]:
+                    self.revoke()
+                bridge_stop.set()
+                with suppress(OSError):
+                    os.close(in_r)
+                if in_started:
+                    t_in.join(timeout=2.0)
+                else:
+                    with suppress(OSError):
+                        os.close(in_w)
+                    with suppress(OSError):
+                        conn_read.close()
         finally:
-            with suppress(OSError):
-                os.close(out_w)
-            t_out.join(timeout=self._close_join_timeout_s)
-            if retired or entered_pending[0]:
-                self.revoke()
-            bridge_stop.set()
-            with suppress(OSError):
-                os.close(in_r)
-            t_in.join(timeout=2.0)
+            _cleanup_holder_scratch(
+                private_root,
+                spawned.namespace_plan if spawned is not None else None,
+                pending_cleanup=getattr(self, "_pending_cleanup_paths", None),
+            )
 
 
 def _default_claude_profile_loader() -> dict[str, ClaudeProfileSnapshot]:
-    """Offline Stage 0 default loader: zero host filesystem probes unless Stage 0 is enabled."""
+    """Offline default loader: zero host filesystem probes while live Claude is closed."""
     return {}
 
 
 class ClaudeT2cSessionAdapter:
-    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on, Stage 0 gated)."""
+    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on, closed-route gated)."""
 
     kind: ProviderId = "claude"
     requires_prepared_grant: bool = False
@@ -986,18 +1683,61 @@ class ClaudeT2cSessionAdapter:
         profile_loader: Callable[[], dict[str, ClaudeProfileSnapshot]] | None = None,
         runner_factory: Callable[..., SpawnedClaudeProcess] | None = None,
         scan_credentials: bool = True,
+        placement: str = "sandbox",
+        allow_closed_live_route_for_testing: bool = False,
+        version_probe_fn: Callable[[Path, ClaudeBinaryPin], tuple[str, str]] | None = None,
+        feature_flags_fn: Callable[[Path], Mapping[str, object]] | None = None,
     ) -> None:
+        if placement not in ("sandbox", "remote"):
+            raise ValueError("invalid_claude_placement")
         self._config_root = Path(config_root) if config_root is not None else None
         self._sandbox_root = Path(sandbox_root) if sandbox_root is not None else None
         self._state_root = Path(state_root) if state_root is not None else None
         self._home_dir = Path(home_dir) if home_dir is not None else None
         self._mounted_homes = tuple(Path(p) for p in mounted_homes)
-        self._profile_loader = profile_loader or _default_claude_profile_loader
+        self._home_vol_scanner: Callable[[], tuple[str, ...]] | None = None
+        self._profile_loader = profile_loader
         self._runner_factory = runner_factory
         self._scan_credentials = scan_credentials
-        self._derived_cwd = "/sandbox"
+        self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
+        self._version_probe_fn = version_probe_fn
+        self._feature_flags_fn = feature_flags_fn
+        self._placement = placement
+        self._derived_cwd = _SANDBOX_DIR
         self._multi_instance = False
         self._foreign_labels: dict[str, str] = {}
+        self._damaged_labels: dict[str, str] = {}
+        self._store_load_error: str = ""
+        self._auth_status_probe_fn = probe_confined_auth_status_signed_out
+
+    def for_remote_placement(self) -> "ClaudeT2cSessionAdapter":
+        """Return a remote-placement adapter sharing roots/loaders without scanning unmounted local homes."""
+        return ClaudeT2cSessionAdapter(
+            config_root=self._config_root,
+            sandbox_root=self._sandbox_root,
+            state_root=self._state_root,
+            home_dir=self._home_dir,
+            mounted_homes=(),
+            profile_loader=self._profile_loader,
+            runner_factory=self._runner_factory,
+            scan_credentials=False,
+            placement="remote",
+            allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
+            version_probe_fn=self._version_probe_fn,
+            feature_flags_fn=self._feature_flags_fn,
+        )
+
+    def configure_preflight_context(
+        self,
+        *,
+        derived_cwd: str,
+        mounted_homes: Sequence[Path],
+        home_vol_scanner: Callable[[], tuple[str, ...]] | None = None,
+    ) -> None:
+        """Bind host-derived cwd, mounted sandbox homes, and home_vol scanner before preflight."""
+        self._derived_cwd = derived_cwd
+        self._mounted_homes = tuple(Path(p) for p in mounted_homes)
+        self._home_vol_scanner = home_vol_scanner
 
     def configure_launch_context(
         self,
@@ -1025,15 +1765,39 @@ class ClaudeT2cSessionAdapter:
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
-        if auth_mode != "subscription" or placement != "sandbox":
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
             return False
-        _home, cfg, sbox, _state = self._resolved_roots()
-        return check_stage0_authorization(cfg, sandbox_root=sbox).authorized
+        return auth_mode == "subscription" and placement in ("sandbox", "remote")
 
     def _safe_load_profiles(self) -> dict[str, ClaudeProfileSnapshot]:
-        if not self.is_qualified("subscription", "sandbox"):
+        self._store_load_error = ""
+        if not self.is_qualified("subscription", self._placement):
             return {}
-        return dict(self._profile_loader())
+        self._damaged_labels = {}
+        if self._profile_loader is not None:
+            return dict(self._profile_loader())
+        home, cfg, sbox, state = self._resolved_roots()
+        mgr = ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state)
+        try:
+            records = mgr.load_records()
+        except (ClaudeProfileError, OSError) as exc:
+            self._store_load_error = str(exc) or "untrusted Claude state directory"
+            return {}
+        out: dict[str, ClaudeProfileSnapshot] = {}
+        for rec in records:
+            if rec.state != _STATE_READY:
+                self._damaged_labels[rec.label] = rec.damaged_reason or rec.state
+                continue
+            out[rec.label] = ClaudeProfileSnapshot(
+                label=rec.label,
+                account_hold_key=rec.account_hold_key,
+                install_root=rec.install_root,
+                binary_pin=rec.binary_pin,
+                observed_claude_version=rec.observed_claude_version,
+                models=rec.models,
+                config_dir=rec.config_dir,
+            )
+        return out
 
     def active_label(self) -> str | None:
         labels = sorted(self._safe_load_profiles())
@@ -1056,11 +1820,12 @@ class ClaudeT2cSessionAdapter:
         store = self._make_hold_store()
         try:
             insp = store.inspect_account(account_key)
-        except OrdinaryHoldLockBusyError:
+        except OrdinaryHoldError:
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
         if not insp.held:
             return None
         recovery_cmd = f"oc-sandbox claude recover-hold {instance.label}" if insp.recoverable else ""
+        kind = getattr(getattr(insp, "record", None), "finding_kind", None)
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.HELD,
@@ -1069,14 +1834,29 @@ class ClaudeT2cSessionAdapter:
                 reason=insp.reason,
                 digest=insp.digest,
                 recovery_command=recovery_cmd,
-                detail=format_hold_message(instance.label, insp.reason),
+                detail=format_hold_message(instance.label, insp.reason, finding_kind=kind),
             ),
         )
 
     def _scan_mounted_homes(self, instance: ProviderInstanceSpec) -> InstancePreflight | None:
         if not self._scan_credentials:
             return None
-        rel_cwd = self._derived_cwd[len("/sandbox/"):] if self._derived_cwd.startswith("/sandbox/") else ""
+        if not self._mounted_homes:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="competing Claude credentials check refused (empty_mounted_homes)",
+            )
+        if self._derived_cwd == _SANDBOX_DIR:
+            rel_cwd = ""
+        elif self._derived_cwd.startswith(_SANDBOX_PREFIX):
+            rel_cwd = self._derived_cwd[len(_SANDBOX_PREFIX):]
+        else:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="competing Claude credentials check refused (invalid_derived_cwd)",
+            )
         for mounted_home in self._mounted_homes:
             hits = scan_competing_credentials(home_dir=mounted_home, rel_cwd=rel_cwd)
             if hits:
@@ -1085,22 +1865,108 @@ class ClaudeT2cSessionAdapter:
                     readiness=ReadinessState.NEEDS_VERIFY,
                     route_policy=f"competing Claude credentials detected ({hits[0]})",
                 )
+        if self._home_vol_scanner is not None:
+            try:
+                vol_hits = tuple(self._home_vol_scanner())
+            except Exception:
+                vol_hits = ("untrusted_cred_candidate:home_vol_scan_failed",)
+            if vol_hits:
+                return InstancePreflight(
+                    spec=instance,
+                    readiness=ReadinessState.NEEDS_VERIFY,
+                    route_policy=f"competing Claude credentials detected ({vol_hits[0]})",
+                )
         return None
 
+    def _inspect_billing_attestation(
+        self, instance: ProviderInstanceSpec, snap: ClaudeProfileSnapshot,
+    ) -> tuple[BillingAttestation | None, InstancePreflight | None]:
+        _home, _cfg, sbox, state = self._resolved_roots()
+        profile_dir = state / "profiles" / instance.label
+        try:
+            att = verify_billing_attestation(
+                profile_dir,
+                label=instance.label,
+                account_hold_key=snap.account_hold_key,
+                sandbox_root=sbox,
+            )
+        except T2cRefusal as ref:
+            return None, InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=format_billing_refusal_message(instance.label, ref.code),
+            )
+        return att, None
+
+    @staticmethod
+    def _format_ready_route_policy(instance: ProviderInstanceSpec, att: BillingAttestation) -> str:
+        cap_5h = instance.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
+        cap_7d = instance.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
+        now_wall = int(time.time())
+        billing_note = f"extra_usage={att.mode}, expires={att.expiry_iso_date()}"
+        if att.needs_renewal_reminder(now_wall):
+            billing_note += "; renew soon (<3d left)"
+        elif att.extra_usage_enabled:
+            billing_note += "; PAID OVERAGE ENABLED"
+        return (
+            f"subscription T2c (tools={instance.tools}; 5h={cap_5h:,}, 7d={cap_7d:,}; "
+            f"concurrency=1 (serialized for single-use token safety); {billing_note}; text-only)"
+        )
+
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-        if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, "sandbox"):
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.UNQUALIFIED,
+                route_policy=CLAUDE_UNAVAILABLE_MESSAGE,
+            )
+        if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, self._placement):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
-        snap = self._safe_load_profiles().get(instance.label)
+        profiles = self._safe_load_profiles()
+        if self._store_load_error:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=f"Claude state unavailable ({self._store_load_error})",
+            )
+        if instance.label in self._damaged_labels:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=(
+                    f"Claude profile damaged ({self._damaged_labels[instance.label]}); "
+                    f"run `oc-sandbox claude disconnect {instance.label}` before reconnecting."
+                ),
+            )
+        snap = profiles.get(instance.label)
         if snap is None:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
         if not snap.models or not _is_valid_account_key(snap.account_hold_key):
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy="invalid claude snapshot")
+        _home, _cfg, _sbox, _state = self._resolved_roots()
+        if read_profile_signed_out_reason(
+            _state / "profiles" / snap.label,
+            label=snap.label,
+            cfg_dir_name=snap.config_dir.name,
+            sandbox_root=_sbox,
+        ) is not None:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.DISCONNECTED,
+                route_policy=format_signed_out_message(instance.label),
+            )
         try:
+            probe_fn = self._version_probe_fn or probe_pinned_claude_version
+            flags_fn = self._feature_flags_fn or read_observed_feature_flags
+            live_version, tree_digest = probe_fn(snap.install_root, snap.binary_pin)
+            live_flags = flags_fn(snap.config_dir)
             verify_pinned_installation(
                 snap.install_root,
                 snap.binary_pin,
                 observed_sdk_version=PINNED_SDK_VERSION,
-                observed_claude_version=snap.observed_claude_version,
+                observed_claude_version=live_version,
+                observed_feature_flags=live_flags,
+                precomputed_tree_digest=tree_digest,
             )
         except T2cRefusal as ref:
             return InstancePreflight(
@@ -1114,20 +1980,16 @@ class ClaudeT2cSessionAdapter:
         held = self._inspect_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
-        if self._runner_factory is None:
-            return InstancePreflight(
-                spec=instance,
-                readiness=ReadinessState.NEEDS_VERIFY,
-                route_policy="Claude egress bridge and profile CLI are not yet enabled; row is not ready for launch.",
-            )
-        cap_5h = instance.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
-        cap_7d = instance.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
+        att, billing_refused = self._inspect_billing_attestation(instance, snap)
+        if billing_refused is not None:
+            return billing_refused
+        assert att is not None
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,
             models=snap.models,
-            route_policy=f"subscription T2c (tools={instance.tools}; 5h={cap_5h:,}, 7d={cap_7d:,}; text-only)",
-            handle=snap,
+            route_policy=self._format_ready_route_policy(instance, att),
+            handle=replace(snap, billing_attestation=att),
         )
 
     def provider_config_entry(
@@ -1172,6 +2034,8 @@ class ClaudeT2cSessionAdapter:
         discovery_only: bool = False,
     ):
         del acknowledged_exposure_digest
+        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
+            raise ProviderIntegrityError("route_unqualified", CLAUDE_UNAVAILABLE_MESSAGE)
         if preflight.readiness is ReadinessState.UNQUALIFIED:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not qualified.")
         snap = preflight.handle
@@ -1182,7 +2046,8 @@ class ClaudeT2cSessionAdapter:
         hold_store = self._make_hold_store()
         insp = hold_store.inspect_account(snap.account_hold_key)
         if insp.held:
-            raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason))
+            kind = getattr(getattr(insp, "record", None), "finding_kind", None)
+            raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason, finding_kind=kind))
         bind = getattr(request_budget, "bind_account_key", None)
         if callable(bind):
             bind(snap.account_hold_key)
@@ -1219,13 +2084,26 @@ class ClaudeT2cSessionAdapter:
             tools_enabled=preflight.spec.tools == "on",
             options=ClaudeBrokerOptions(
                 derived_cwd=self._derived_cwd,
-                exit_after_normal_result=self._multi_instance,
+                exit_after_normal_result=True,
                 foreign_model_labels={k: v for k, v in self._foreign_labels.items() if k not in allowed_opaque},
                 on_revoke=lambda: on_revoke(slot_index),
                 runner_factory=self._runner_factory,
                 lease_active=job.lease.active,
                 work_root=slot_root,
                 host_home=_home,
+                profile_dir=state / "profiles" / snap.label,
+                locks_dir=state / "locks",
+                sandbox_root=_sbox,
+                version_probe_fn=self._version_probe_fn,
+                feature_flags_fn=self._feature_flags_fn,
+                auth_status_signed_out_fn=lambda: self._auth_status_probe_fn(
+                    label=snap.label,
+                    bin_dir=snap.install_root,
+                    cfg_dir=snap.config_dir,
+                    state_root=state,
+                    sandbox_root=_sbox,
+                    allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
+                ),
             ),
         )
         broker.start()

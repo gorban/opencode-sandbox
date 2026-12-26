@@ -2274,7 +2274,8 @@ LIFE_REPO=$(mktemp -d /tmp/oc-life-sec.XXXXXX) || exit 2
 cp "$SCRIPT" "$LIFE_REPO/oc-sandbox"
 chmod +x "$LIFE_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$LIFE_REPO/"
-mkdir -p "$LIFE_REPO/tools"
+mkdir -p "$LIFE_REPO/tools" "$LIFE_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$LIFE_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$LIFE_REPO/tools/"
 write_dns_stub "$LIFE_REPO/tools"
 python3 -B - "$LIFE_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
@@ -2368,7 +2369,8 @@ sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISP
   "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
 chmod +x "$MANAGED_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
-mkdir -p "$MANAGED_REPO/tools"
+mkdir -p "$MANAGED_REPO/tools" "$MANAGED_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$MANAGED_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$MANAGED_REPO/tools/"
 write_dns_stub "$MANAGED_REPO/tools"
 python3 -B - "$MANAGED_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
@@ -2811,6 +2813,119 @@ check "-d -a: our build untagged and removed"   sh -c "grep -qx 'podman untag $A
 check "-d -a: foreign image on our tag kept"    ! grep -q "$B" <(grep -E 'untag|rmi' "$T/stub.log")
 check "-d -a: never removes images by force or by tag" ! grep -qE 'rmi -f|rmi .*oc-(agent|chromium)|image prune' "$T/stub.log"
 
+echo "remote CLI flag validation and early dispatch"
+remote_out=$(pathrun -- --remote -d -a)
+check "--remote refuses -d -a" grep -q -- '--remote does not support -d -a' <<<"$remote_out"
+check "--remote -d -a never touches local podman" ! grep -q '^podman ' "$T/stub.log"
+remote_out=$(pathrun -- --remote -d)
+check "--remote -d requires -i NAME" grep -q -- '--remote -d requires -i NAME' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --mini)
+check "--remote refuses --mini" grep -q -- '--remote does not support --mini' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -p)
+check "--remote refuses -p" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -D)
+check "--remote refuses -D" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -P 3000)
+check "--remote refuses -P" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -W repo)
+check "--remote refuses -W" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -n)
+check "--remote refuses -n" grep -q -- '--remote does not support -n, -k, -K or -r' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -y)
+check "--remote refuses -y without --build-images" grep -q -- '--remote only supports -y with --build-images' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --preflight -l)
+check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, --build-images, -l, -x, -d, pull-patch or pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --preflight --provider openai)
+check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --provider claude/work)
+check "--remote refuses --provider claude when live route closed" bash -c 'grep -q "Claude is not available yet: sign-in and required protections are still missing." <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+stage0_home=$T/stage0-remote-home
+mkdir -p "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
+chmod 700 "$stage0_home" "$stage0_home/.config" "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
+printf 'authorized = true\nremote_authorized = true\n' > "$stage0_home/.config/oc-sandbox/claude-stage0.toml"
+chmod 600 "$stage0_home/.config/oc-sandbox/claude-stage0.toml"
+remote_local_only=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
+  "$SCRIPT" --remote --provider claude/work 2>&1 || true)
+check "--remote refuses --provider claude even when claude-stage0.toml enables both flags" bash -c 'grep -q "Claude is not available yet: sign-in and required protections are still missing." <<<"$1"' _ "$remote_local_only"
+stage0_broken=$T/stage0-broken-script
+mkdir -p "$stage0_broken/oc_claude"
+cp "$SCRIPT" "$stage0_broken/oc-sandbox"
+chmod 755 "$stage0_broken/oc-sandbox"
+: > "$stage0_broken/oc_claude/__init__.py"
+printf 'raise RuntimeError("boom")\n' > "$stage0_broken/oc_claude/live_route.py"
+remote_broken=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
+  "$stage0_broken/oc-sandbox" --remote --provider claude/work 2>&1 || true)
+check "--remote distinguishes broken live-route check from closed refusal" bash -c 'grep -q "availability check failed" <<<"$1" && ! grep -q "Claude is not available yet" <<<"$1" && ! grep -q "RuntimeError" <<<"$1"' _ "$remote_broken"
+check "run_remote_mode uses env -i without forwarding XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS" bash -c '
+  body=$(sed -n "/^run_remote_mode()/,/^}\$/p" "$1")
+  grep -q "/usr/bin/env -i " <<<"$body" && ! grep -qE "XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS" <<<"$body"
+' _ "$SCRIPT"
+remote_out=$(pathrun -- --remote --preflight -C app)
+check "--remote --preflight refuses -C" grep -q -- '-C only applies when launching a remote instance' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -C ../escape)
+check "--remote -C rejects path traversal" grep -q -- "must be a plain relative path" <<<"$remote_out"
+remote_out=$(pathrun -- --purge-workspace -d)
+check "--purge-workspace requires --remote and -d" grep -q -- '--purge-workspace requires --remote and -d' <<<"$remote_out"
+remote_out=$(pathrun -- --preflight)
+check "--preflight requires --remote" grep -q -- '--preflight requires --remote' <<<"$remote_out"
+remote_out=$(pathrun -- --push-workspace app)
+check "--push-workspace requires --remote" grep -q -- '--push-workspace requires --remote' <<<"$remote_out"
+remote_out=$(pathrun -- --dest /tmp/out)
+check "--dest requires --remote pull-files" grep -q -- '--dest requires --remote pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --compress)
+check "--compress requires --remote pull-files" grep -q -- '--compress requires --remote pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=)
+check "--remote= requires a profile name" grep -q -- '--remote= needs a profile name' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=../bad)
+check "--remote= rejects traversal profile names" grep -q -- 'invalid --remote profile name' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --remote=work)
+check "--remote refuses duplicate specification" grep -q -- '--remote may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace app --push-workspace other)
+check "--remote refuses duplicate --push-workspace" grep -q -- '--push-workspace may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace ../escape)
+check "--remote --push-workspace rejects relative traversal" grep -q -- 'must be a plain relative path' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace app -l)
+check "--remote refuses --push-workspace with -l" grep -q -- '--push-workspace only applies when launching a remote instance' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch --provider openai)
+check "--remote pull-patch refuses --provider" grep -q -- '--provider cannot be combined with pull-patch' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch --dest /tmp/out)
+check "--remote pull-patch refuses --dest" grep -q -- '--dest requires --remote pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 -C app pull-patch)
+check "--remote pull-patch refuses -C" grep -q -- '-C only applies when launching a remote instance' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-files)
+check "--remote pull-files requires --dest" grep -q -- 'pull-files requires --dest NEW_DIR' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-files --dest /tmp/a --dest /tmp/b)
+check "--remote pull-files refuses duplicate --dest" grep -q -- '--dest may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch extra)
+check "--remote pull-patch refuses trailing positional args" grep -q -- 'unexpected argument: extra' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=work --preflight)
+check "--remote fails closed without falling back to local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work --push-workspace app -C sub)
+check "--remote --push-workspace -C dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work -i dev1 pull-patch)
+check "--remote pull-patch dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work -i dev1 pull-files --dest /tmp/oc-nonexistent-dest --compress)
+check "--remote pull-files dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+# Relative --dest resolves against caller physical cwd (never $SCRIPT_DIR), preserving '..' for Python refusal
+R_DEST_REPO=$(mktemp -d /tmp/oc-rdest-repo.XXXXXX) || exit 2
+R_DEST_CALLER=$(mktemp -d /tmp/oc-rdest-caller.XXXXXX) || exit 2
+mkdir -p "$T/rdest-home/opencode-sandbox"
+chmod 700 "$R_DEST_REPO" "$R_DEST_CALLER" "$T/rdest-home" "$T/rdest-home/opencode-sandbox"
+cp "$SCRIPT" "$R_DEST_REPO/oc-sandbox"
+chmod +x "$R_DEST_REPO/oc-sandbox"
+cat > "$R_DEST_REPO/oc-openai-session.py" <<'PY'
+import json, os, sys
+raw = os.read(3, 65536).decode("utf-8").strip()
+os.write(4, b"ok\n")
+print("INTENT_PULL_DEST=" + str(json.loads(raw).get("pull_dest")))
+PY
+chmod 600 "$R_DEST_REPO/oc-openai-session.py"
+rel_dest_out=$(cd "$R_DEST_CALLER" && env -u CONTAINER_ID HOME="$T/rdest-home" PATH=/usr/bin:/bin "$R_DEST_REPO/oc-sandbox" --remote -i dev1 pull-files --dest my-out 2>&1 </dev/null || true)
+check "--remote pull-files resolves relative --dest against caller cwd" test "$rel_dest_out" = "INTENT_PULL_DEST=$R_DEST_CALLER/my-out"
+dotdot_dest_out=$(cd "$R_DEST_CALLER" && env -u CONTAINER_ID HOME="$T/rdest-home" PATH=/usr/bin:/bin "$R_DEST_REPO/oc-sandbox" --remote -i dev1 pull-files --dest ../escape 2>&1 </dev/null || true)
+check "--remote pull-files keeps '..' in relative --dest for Python refusal" test "$dotdot_dest_out" = "INTENT_PULL_DEST=$R_DEST_CALLER/../escape"
+rm -rf "$R_DEST_REPO" "$R_DEST_CALLER"
+
 echo "sandbox tree, worktrees and relabelling (in containers)"
 if [[ -n ${OC_TEST_NO_PODMAN:-} ]]; then echo "  skip  (OC_TEST_NO_PODMAN)"; else
   if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null; then H=(distrobox-host-exec); else H=(); fi
@@ -2972,8 +3087,17 @@ sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-1
 cp "$SCRIPT" "$NET_REPO/oc-sandbox"
 chmod +x "$NET_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$NET_REPO/"
-mkdir -p "$NET_REPO/tools"
+mkdir -p "$NET_REPO/tools" "$NET_REPO/oc_remote"
 write_dns_stub "$NET_REPO/tools"
+ln -s "$NET_HOME/opencode-sandbox/templates.py" "$NET_REPO/oc_remote/templates.py"
+: > "$NET_HOME/opencode-sandbox/templates.py"
+tpl_sandbox_rc=0
+tpl_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/net-lifecycle" \
+  "$NET_REPO/oc-sandbox" -n -K -i tplbad 2>&1 </dev/null) || tpl_sandbox_rc=$?
+check "sandbox-linked oc_remote/templates.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe oc_remote/templates.py" <<<"$2"' _ "$tpl_sandbox_rc" "$tpl_sandbox_out"
+rm -f "$NET_REPO/oc_remote/templates.py" "$NET_HOME/opencode-sandbox/templates.py"
+cp "$REPO/oc_remote/templates.py" "$NET_REPO/oc_remote/"
 ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
 : > "$NET_HOME/opencode-sandbox/oc_net.py"
 net_sandbox_rc=0
@@ -3541,7 +3665,8 @@ sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-1
 cp "$SCRIPT" "$DNS_REPO/oc-sandbox"
 chmod +x "$DNS_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$DNS_REPO/"
-mkdir -p "$DNS_REPO/tools"
+mkdir -p "$DNS_REPO/tools" "$DNS_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$DNS_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$DNS_REPO/tools/"
 : > "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py"
 ln -s "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py" "$DNS_REPO/tools/oc_dns.py"
@@ -3589,6 +3714,31 @@ check "real oc_dns.py installs 0755 ~/.local/bin/oc-dns" test "$(stat -c %a "$re
 check "real oc_dns.py installs hardened oc-dns.socket" grep -q 'SocketMode=0600' "$real_dns_h/.config/systemd/user/oc-dns.socket"
 check "real oc_dns.py installs hardened oc-dns.service without [Install]" \
   sh -c "grep -q 'TimeoutStopSec=5' '$real_dns_h/.config/systemd/user/oc-dns.service' && ! grep -q '^\[Install\]' '$real_dns_h/.config/systemd/user/oc-dns.service'"
+
+# 5. Google CLI allowlist for disconnect --local-only and cleanup [--local-only]
+G_CLI_REPO=$(mktemp -d /tmp/oc-google-cli-sec.XXXXXX) || exit 2
+mkdir -p "$G_CLI_REPO/oc_google" "$T/gcli-home"
+chmod 700 "$G_CLI_REPO" "$G_CLI_REPO/oc_google" "$T/gcli-home"
+cp "$SCRIPT" "$G_CLI_REPO/oc-sandbox"
+chmod +x "$G_CLI_REPO/oc-sandbox"
+cat > "$G_CLI_REPO/oc_google/cli_entry.py" <<'PY'
+import sys
+print("DISPATCH:" + "|".join(sys.argv[1:]))
+PY
+chmod 600 "$G_CLI_REPO/oc_google/cli_entry.py"
+g_run() {
+  env -u CONTAINER_ID HOME="$T/gcli-home" PATH=/usr/bin:/bin "$G_CLI_REPO/oc-sandbox" "$@" 2>&1 </dev/null
+}
+check "google disconnect LABEL --local-only allowed" test "$(g_run google disconnect personal --local-only)" = "DISPATCH:local|disconnect|personal|--local-only"
+check "google cleanup allowed" test "$(g_run google cleanup)" = "DISPATCH:local|cleanup"
+check "google cleanup --local-only allowed" test "$(g_run google cleanup --local-only)" = "DISPATCH:local|cleanup|--local-only"
+for bad_g in "connect personal --local-only" "status --local-only" "recover-hold personal --local-only" "disconnect personal --force" "cleanup --force" "cleanup personal"; do
+  g_rc=0
+  # shellcheck disable=SC2086
+  g_out=$(g_run google $bad_g) || g_rc=$?
+  check "google CLI rejects: $bad_g" test "$g_rc" -eq 2
+done
+rm -rf "$G_CLI_REPO"
 
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

@@ -125,6 +125,7 @@ class ReplyCorrelator:
         self._active: dict[str, PendingRequest] = {}
         self._consumed: set[str] = set()
         self._tombstones: dict[str, CancelledTombstone] = {}
+        self._interrupt_cancelled_tool_rpc_ids: dict[tuple[type, int | str], float] = {}
         self._expired_long: dict[str, float] = {}
         self._sandbox_requests: dict[str, str] = {}
         self._init_predicate_passed = False
@@ -149,6 +150,7 @@ class ReplyCorrelator:
         self._active.clear()
         self._consumed.clear()
         self._tombstones.clear()
+        self._interrupt_cancelled_tool_rpc_ids.clear()
         self._expired_long.clear()
         self._sandbox_requests.clear()
         self._init_predicate_passed = False
@@ -250,6 +252,8 @@ class ReplyCorrelator:
                 subtype=method,
                 refusal_class="upstream",
             )
+        if method == _KEY_TOOLS_CALL:
+            self._interrupt_cancelled_tool_rpc_ids.pop((type(jsonrpc_id), jsonrpc_id), None)
         timeout_s = self._tool_entry_timeout_s if method == _KEY_TOOLS_CALL else self._entry_timeout_s
         self._store_active(PendingRequest(
             request_id=request_id,
@@ -328,6 +332,15 @@ class ReplyCorrelator:
         for entry in cancelled:
             self._active.pop(entry.request_id)
             self._record_tombstone(entry, now=now)
+            if entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL and entry.jsonrpc_id is not None:
+                self._record_interrupt_cancelled_tool_rpc_id(entry.jsonrpc_id, expiry=min(entry.deadline, now + LATE_REPLY_GRACE_S))
+
+    def _record_interrupt_cancelled_tool_rpc_id(self, jsonrpc_id: int | str, *, expiry: float) -> None:
+        key = (type(jsonrpc_id), jsonrpc_id)
+        if key not in self._interrupt_cancelled_tool_rpc_ids and len(self._interrupt_cancelled_tool_rpc_ids) >= MAX_CANCELLED_TOMBSTONES:
+            oldest_key = min(self._interrupt_cancelled_tool_rpc_ids, key=self._interrupt_cancelled_tool_rpc_ids.__getitem__)
+            self._interrupt_cancelled_tool_rpc_ids.pop(oldest_key)
+        self._interrupt_cancelled_tool_rpc_ids[key] = expiry
 
     def _cancel_tools_call_by_jsonrpc_id(self, target_id: int | str | None, *, now: float) -> None:
         matches = (
@@ -338,16 +351,19 @@ class ReplyCorrelator:
             and entry.jsonrpc_id == target_id
         )
         found = next(matches, None)
-        if found is None:
-            raise T2cRefusal(
-                "cancel_unmatched_tools_call",
-                direction=_DIR_H2S,
-                message_type="control_request",
-                subtype=_KEY_NOTIF_CANCEL,
-                refusal_class="upstream",
-            )
-        self._active.pop(found.request_id)
-        self._record_tombstone(found, now=now)
+        if found is not None:
+            self._active.pop(found.request_id)
+            self._record_tombstone(found, now=now)
+            return
+        if target_id is not None and self._interrupt_cancelled_tool_rpc_ids.pop((type(target_id), target_id), None) is not None:
+            return
+        raise T2cRefusal(
+            "cancel_unmatched_tools_call",
+            direction=_DIR_H2S,
+            message_type="control_request",
+            subtype=_KEY_NOTIF_CANCEL,
+            refusal_class="upstream",
+        )
 
     def _record_tombstone(self, entry: PendingRequest, *, now: float) -> None:
         if len(self._tombstones) >= MAX_CANCELLED_TOMBSTONES:
@@ -362,6 +378,8 @@ class ReplyCorrelator:
         )
 
     def _evict_expired(self, now: float) -> None:
+        for rpc_key in [k for k, exp in self._interrupt_cancelled_tool_rpc_ids.items() if now > exp]:
+            self._interrupt_cancelled_tool_rpc_ids.pop(rpc_key)
         for req_id in [k for k, v in self._active.items() if now > v.deadline]:
             entry = self._active.pop(req_id)
             if entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL:

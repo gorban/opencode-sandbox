@@ -57,6 +57,7 @@ def preflight():
         'tools/oc_net.py',
         'tools/oc_dns.py',
         'tools/oc_dns_route.py',
+        'oc_remote/templates.py',
     ):
         if not (REPO / name).is_file():
             die('missing required source: ' + name)
@@ -127,7 +128,7 @@ def check_receipt(path, receipt):
 
 
 def prepare(base, runtime_base, pol, wayland):
-    for dirname in ('bin', 'home', 'home/opencode-sandbox', 'store', 'source', 'source/tests', 'source/tools'):
+    for dirname in ('bin', 'home', 'home/opencode-sandbox', 'store', 'source', 'source/tests', 'source/tools', 'source/oc_remote'):
         (base / dirname).mkdir(mode=0o700)
     for dirname in ('xdg', 'runroot', 'tmp'):
         (runtime_base / dirname).mkdir(mode=0o700)
@@ -141,7 +142,7 @@ def prepare(base, runtime_base, pol, wayland):
             shutil.copy2(f, source / f.name)
             if hashlib.sha256(f.read_bytes()).digest() != hashlib.sha256((source / f.name).read_bytes()).digest():
                 die('runtime copy changed during preparation: ' + f.name)
-    for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py'):
+    for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py', 'oc_remote/templates.py'):
         src_file = REPO / rel
         dst_file = source / rel
         shutil.copy2(src_file, dst_file)

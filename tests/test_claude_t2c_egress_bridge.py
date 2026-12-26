@@ -1,14 +1,2754 @@
-"""Placeholder coverage registration suite for Claude egress bridge tests."""
+"""Offline tests and real-host bwrap/systemd-run TLS proofs for Claude T2c egress bridge.
+
+Strictly offline: uses fake `claude` and fake local TLS 1.3 responders only.
+Zero live Claude logins, zero real credentials, zero external network traffic.
+"""
 
 from __future__ import annotations
 
+import array
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
+
+from oc_claude import t2c_egress, t2c_egress_bridge, t2c_holder, t2c_launch, t2c_namespace, t2c_pin
+from oc_egress.config import HostSnapshot, RouteLookupResult
+from oc_egress.tls_inspect import TLS_CONTENT_TYPE_HANDSHAKE
 
 
-class ClaudeT2cEgressBridgeRegistrationTests(unittest.TestCase):
-    def test_suite_registered(self) -> None:
-        self.assertEqual(__name__, "test_claude_t2c_egress_bridge")
+def _make_client_hello_handshake(sni: str) -> bytes:
+    host = sni.encode("ascii")
+    sni_entry = b"\x00" + struct.pack("!H", len(host)) + host
+    sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
+    ext = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
+    body = (
+        b"\x03\x03" + (b"\x22" * 32) + b"\x00"
+        + struct.pack("!H", 2) + b"\x13\x01"
+        + b"\x01\x00"
+        + struct.pack("!H", len(ext)) + ext
+    )
+    return b"\x01" + len(body).to_bytes(3, "big") + body
 
+
+def _wrap_tls_records(handshake: bytes, *, chunk_size: int = 16384) -> bytes:
+    out = bytearray()
+    for i in range(0, len(handshake), chunk_size):
+        frag = handshake[i : i + chunk_size]
+        out.extend(bytes([TLS_CONTENT_TYPE_HANDSHAKE]) + b"\x03\x01" + struct.pack("!H", len(frag)) + frag)
+    return bytes(out)
+
+
+class _FakeHostView:
+    def __init__(self, *, valid_route: bool = True, fail_snapshot: bool = False) -> None:
+        self._valid_route = valid_route
+        self._fail_snapshot = fail_snapshot
+        self.closed = False
+        self._ref4 = RouteLookupResult(family=4, rtype="UNICAST", scope=0, table=254, dst_len=0, gateway="203.0.113.1", oif=2)
+
+    def capture_snapshot(self) -> HostSnapshot:
+        if self._fail_snapshot:
+            raise OSError("netlink unavailable")
+        return HostSnapshot(
+            captured_at=time.monotonic(),
+            host_ips=frozenset({ipaddress.ip_address("198.51.100.10")}),
+            host_and_onlink_prefixes=(ipaddress.ip_network("192.0.2.0/24"),),
+            ipv6_only_nat64=False,
+            network_specific_pref64s=(),
+            ref_v4_low=self._ref4,
+            ref_v4_high=self._ref4,
+            ref_v6_low=None,
+            ref_v6_high=None,
+        )
+
+    def check_route(self, ip):
+        if not self._valid_route:
+            return RouteLookupResult(family=4, rtype="UNICAST", scope=0, table=99, dst_len=24, gateway="10.0.0.1", oif=9)
+        return self._ref4
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _generate_local_tls_cert(tmpdir: Path) -> tuple[Path, Path]:
+    cert = tmpdir / "fake-anthropic.crt"
+    key = tmpdir / "fake-anthropic.key"
+    cfg = tmpdir / "openssl.cnf"
+    cfg.write_text(
+        "[req]\n"
+        "distinguished_name=dn\n"
+        "x509_extensions=v3_req\n"
+        "prompt=no\n"
+        "[dn]\n"
+        "CN=api.anthropic.com\n"
+        "[v3_req]\n"
+        "subjectAltName=DNS:api.anthropic.com,DNS:platform.claude.com\n",
+        encoding="ascii",
+    )
+    subprocess.run(
+        [
+            "/usr/bin/openssl" if os.path.isfile("/usr/bin/openssl") else "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384",
+            "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "1", "-config", str(cfg),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+class _FakeLocalTlsResponder:
+    """Strictly local loopback TLS 1.3 responder echoing received SNI + payload bytes."""
+
+    def __init__(self, cert: Path, key: Path) -> None:
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self._ctx.load_cert_chain(str(cert), str(key))
+        self.observed_snis: list[str] = []
+        self._lock = threading.Lock()
+        self._ctx.sni_callback = self._on_sni
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self.port = self._srv.getsockname()[1]
+        self._srv.listen(16)
+        self._srv.settimeout(0.1)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._workers: list[threading.Thread] = []
+
+    def _on_sni(self, ssl_sock, server_name, _ctx):
+        with self._lock:
+            self.observed_snis.append(server_name or "")
+        ssl_sock._recorded_sni = server_name or ""
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            w = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+            self._workers.append(w)
+            w.start()
+
+    def _serve(self, raw_conn: socket.socket) -> None:
+        with raw_conn:
+            raw_conn.settimeout(5.0)
+            try:
+                with self._ctx.wrap_socket(raw_conn, server_side=True) as tls:
+                    tls.settimeout(5.0)
+                    sni = getattr(tls, "_recorded_sni", "")
+                    while True:
+                        data = tls.recv(4096)
+                        if not data:
+                            break
+                        tls.sendall(f"OK:{sni}:".encode("ascii") + data)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._srv.close()
+        for w in self._workers:
+            w.join(timeout=2.0)
+
+
+class TestClaudeT2cEgressBridge(unittest.TestCase):
+    def test_real_host_bwrap_tls_isolation_trampoline_and_block_fd_eof_proofs(self):
+        """Real-host bwrap + NS_GET_USERNS + TLS 1.3 proof for api.anthropic.com & platform.claude.com,
+        cross-host SNI refusal, unknown host DNS error, block-fd EOF SIGKILL, missing :443, and tcp6 gate."""
+        bwrap_bin = shutil.which("bwrap")
+        openssl_bin = "/usr/bin/openssl" if os.path.isfile("/usr/bin/openssl") else shutil.which("openssl")
+        if bwrap_bin is None or openssl_bin is None:
+            self.skipTest("requires host bwrap and openssl (in-process tests cover 100% of t2c_egress_bridge)")
+        probe_ssl = subprocess.run([openssl_bin, "version"], capture_output=True, check=False)
+        if probe_ssl.returncode != 0:
+            self.skipTest("host openssl is not runnable (in-process tests cover 100% of t2c_egress_bridge)")
+        probe_ns = subprocess.run(
+            [bwrap_bin, "--unshare-all", "--unshare-user", "--ro-bind", "/", "/", "/bin/true"],
+            capture_output=True,
+            check=False,
+        )
+        if probe_ns.returncode != 0:
+            self.skipTest("host lacks unprivileged user namespaces for bwrap (in-process tests cover 100% of t2c_egress_bridge)")
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            root = Path(td)
+            root.chmod(0o700)
+            cert, key = _generate_local_tls_cert(root)
+            responder = _FakeLocalTlsResponder(cert, key)
+            responder.start()
+            try:
+                inst = root / "inst"
+                cfg_dir = root / "cfg"
+                ns_root = root / "ns"
+                for d in (inst, cfg_dir, ns_root):
+                    d.mkdir(mode=0o700)
+                # Copy local self-signed cert inside inst (read-only pinned tree) ONLY for this offline test's fake claude!
+                shutil.copy2(cert, inst / "test-ca.crt")
+                fake_claude = inst / "claude"
+                fake_claude.write_text(
+                    "#!/usr/bin/python3\n"
+                    "import json, os, socket, ssl, sys\n"
+                    "ca = os.path.join(os.path.dirname(__file__), 'test-ca.crt')\n"
+                    "out = {}\n"
+                    "for host, ip in (('api.anthropic.com', '127.0.0.1'), ('platform.claude.com', '127.0.0.2')):\n"
+                    "    resolved = socket.gethostbyname(host)\n"
+                    "    assert resolved == ip, (host, resolved, ip)\n"
+                    "    ctx = ssl.create_default_context(cafile=ca)\n"
+                    "    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n"
+                    "    with socket.create_connection((host, 443), timeout=5.0) as s:\n"
+                    "        with ctx.wrap_socket(s, server_hostname=host) as tls:\n"
+                    "            tls.sendall(b'hello-' + host.encode('ascii'))\n"
+                    "            out[host] = tls.recv(4096).decode('ascii')\n"
+                    "# Cross-host SNI on wrong listener IP -> must be rejected by bridge!\n"
+                    "for bad_ip, bad_sni, key_name in (\n"
+                    "    ('127.0.0.1', 'platform.claude.com', 'cross_1'),\n"
+                    "    ('127.0.0.2', 'api.anthropic.com', 'cross_2'),\n"
+                    "    ('127.0.0.1', 'claude.ai', 'disallowed'),\n"
+                    "):\n"
+                    "    ctx = ssl.create_default_context(cafile=ca)\n"
+                    "    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n"
+                    "    try:\n"
+                    "        with socket.create_connection((bad_ip, 443), timeout=3.0) as s:\n"
+                    "            with ctx.wrap_socket(s, server_hostname=bad_sni) as tls:\n"
+                    "                tls.sendall(b'bad')\n"
+                    "                out[key_name] = 'UNEXPECTED_OK'\n"
+                    "    except OSError:\n"
+                    "        out[key_name] = 'REJECTED'\n"
+                    "# Unknown host inside bwrap -> DNS fails immediately (no resolv.conf)!\n"
+                    "try:\n"
+                    "    socket.gethostbyname('unknown.invalid')\n"
+                    "    out['unknown_dns'] = 'UNEXPECTED_OK'\n"
+                    "except OSError as exc:\n"
+                    "    out['unknown_dns'] = f'DNS_FAIL:{exc}'\n"
+                    "print(json.dumps(out, sort_keys=True), flush=True)\n",
+                    encoding="ascii",
+                )
+                fake_claude.chmod(0o700)
+                digest = t2c_pin.compute_tree_digest(inst)
+
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=inst,
+                    pinned_tree_sha256=digest,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg_dir,
+                    derived_workspace_path="/sandbox/app",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "HOME": "/run/oc-holder-scratch/home"},
+                    passwd_home="/home/synthetic-holder",
+                    egress_bridge_required=True,
+                )
+                self.assertTrue((plan.etc_dir / "hosts").exists())
+                self.assertTrue((plan.etc_dir / "nsswitch.conf").exists())
+                self.assertFalse((plan.etc_dir / "resolv.conf").exists())
+                _systemd_prefix, bwrap_argv = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+
+                ctl_sock = ns_root / "control.sock"
+                ctl_nonce = secrets.token_hex(32)
+                ctl_srv = t2c_egress_bridge.BrokerControlServer(ctl_sock, ctl_nonce)
+                ctl_srv.start()
+                dial_count = [0]
+
+                def _dial_local(_ip, _port, timeout_s):
+                    dial_count[0] += 1
+                    return socket.create_connection(("127.0.0.1", responder.port), timeout=timeout_s)
+
+                def _bridge_factory(*, on_egress_refusal):
+                    return t2c_egress_bridge.ClaudeEgressBridge(
+                        host_view=_FakeHostView(),
+                        dns_resolver=lambda _h, _p: [ipaddress.ip_address("160.79.104.10")],
+                        dial_fn=_dial_local,
+                        on_egress_refusal=on_egress_refusal,
+                    )
+
+                # Capture stdout of bwrap child via pipe redirection
+                cap_r, cap_w = os.pipe()
+                saved_stdout = os.dup(1)
+                try:
+                    os.dup2(cap_w, 1)
+                    os.close(cap_w)
+                    rc = t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=bwrap_argv,
+                        control_sock=ctl_sock,
+                        control_nonce=ctl_nonce,
+                        bridge_factory=_bridge_factory,
+                    )
+                finally:
+                    os.dup2(saved_stdout, 1)
+                    os.close(saved_stdout)
+                raw_out = os.read(cap_r, 65_536)
+                os.close(cap_r)
+                self.assertEqual(rc, 0)
+                parsed = json.loads(raw_out.decode("ascii"))
+                self.assertEqual(parsed["api.anthropic.com"], "OK:api.anthropic.com:hello-api.anthropic.com")
+                self.assertEqual(parsed["platform.claude.com"], "OK:platform.claude.com:hello-platform.claude.com")
+                self.assertEqual(parsed["cross_1"], "REJECTED")
+                self.assertEqual(parsed["cross_2"], "REJECTED")
+                self.assertEqual(parsed["disallowed"], "REJECTED")
+                self.assertTrue(parsed["unknown_dns"].startswith("DNS_FAIL:"))
+                # ONLY the 2 valid hosts were dialed upstream; cross-host & disallowed SNIs dialed 0 bytes!
+                self.assertEqual(dial_count[0], 2)
+                self.assertEqual(sorted(responder.observed_snis), ["api.anthropic.com", "platform.claude.com"])
+                # Control channel received the 3 egress refusals from the starter!
+                refusals = []
+                deadline = time.monotonic() + 2.0
+                while len(refusals) < 3 and time.monotonic() < deadline:
+                    item = ctl_srv.consume_egress_refusal()
+                    if item is None:
+                        time.sleep(0.01)
+                    else:
+                        refusals.append(item)
+                self.assertEqual(len(refusals), 3)
+                ctl_srv.close()
+
+                # (2) bwrap --block-fd EOF defense: error before release MUST SIGKILL + reap bwrap BEFORE closing block_w!
+                marker = root / "cfg" / "must-not-exist"
+                inst_m = root / "inst_m"
+                ns_m = root / "ns_m"
+                inst_m.mkdir(mode=0o700)
+                ns_m.mkdir(mode=0o700)
+                ex_m = inst_m / "claude"
+                ex_m.write_text("#!/usr/bin/python3\nopen('/run/oc-claude-cfg/must-not-exist', 'w').write('RAN')\n", encoding="ascii")
+                ex_m.chmod(0o700)
+                plan_m = t2c_namespace.prepare_t2c_namespace(
+                    ns_m, pinned_tree_root=inst_m, pinned_tree_sha256=t2c_pin.compute_tree_digest(inst_m),
+                    entrypoint_relpath="claude", claude_config_dir=cfg_dir,
+                    derived_workspace_path="/sandbox/app", holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "HOME": "/run/oc-holder-scratch/home"},
+                    passwd_home="/home/synthetic-holder", egress_bridge_required=True,
+                )
+                _, bwrap_m = t2c_egress_bridge._split_systemd_and_bwrap(plan_m.argv)
+                with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=bwrap_m,
+                        control_sock=ns_m / "control.sock",
+                        control_nonce=secrets.token_hex(32),
+                        bind_fn=lambda _nfd: (_ for _ in ()).throw(t2c_egress_bridge.EgressBridgeError("injected_bind_fail")),
+                    )
+                self.assertFalse(marker.exists())
+
+                # (3) Trampoline rejects missing :443 listener (only 127.0.0.1:443 bound, 127.0.0.2:443 missing -> exit 126!)
+                ns_miss = root / "ns_miss"
+                ns_miss.mkdir(mode=0o700)
+                plan_miss = t2c_namespace.prepare_t2c_namespace(
+                    ns_miss, pinned_tree_root=inst_m, pinned_tree_sha256=t2c_pin.compute_tree_digest(inst_m),
+                    entrypoint_relpath="claude", claude_config_dir=cfg_dir,
+                    derived_workspace_path="/sandbox/app", holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "HOME": "/run/oc-holder-scratch/home"},
+                    passwd_home="/home/synthetic-holder", egress_bridge_required=True,
+                )
+                _, bwrap_miss = t2c_egress_bridge._split_systemd_and_bwrap(plan_miss.argv)
+                ctl_miss = t2c_egress_bridge.BrokerControlServer(ns_miss / "control.sock", ctl_nonce)
+                ctl_miss.start()
+                try:
+                    rc_miss = t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=bwrap_miss,
+                        control_sock=ns_miss / "control.sock",
+                        control_nonce=ctl_nonce,
+                        bridge_factory=_bridge_factory,
+                        bind_fn=lambda nfd: t2c_egress_bridge._bind_listeners_in_child_netns(
+                            nfd, bindings=(("api.anthropic.com", "127.0.0.1", 443),),
+                        ),
+                    )
+                    self.assertEqual(rc_miss, 126)
+                    self.assertFalse(marker.exists())
+                finally:
+                    ctl_miss.close()
+
+                # (4) Gate 2 Check #3: Trampoline rejects unexpected IPv6 listener in /proc/net/tcp6 -> exit 126!
+                def _bind_with_extra_tcp6(net_fd: int) -> list[tuple[str, socket.socket]]:
+                    return t2c_egress_bridge._bind_listeners_in_child_netns(
+                        net_fd,
+                        bindings=(*t2c_egress_bridge.HOST_LOOPBACK_BINDINGS, ("extra-v6", "::1", 8443)),
+                    )
+
+                ns_v6 = root / "ns_v6"
+                ns_v6.mkdir(mode=0o700)
+                plan_v6 = t2c_namespace.prepare_t2c_namespace(
+                    ns_v6, pinned_tree_root=inst_m, pinned_tree_sha256=t2c_pin.compute_tree_digest(inst_m),
+                    entrypoint_relpath="claude", claude_config_dir=cfg_dir,
+                    derived_workspace_path="/sandbox/app", holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "HOME": "/run/oc-holder-scratch/home"},
+                    passwd_home="/home/synthetic-holder", egress_bridge_required=True,
+                )
+                _, bwrap_v6 = t2c_egress_bridge._split_systemd_and_bwrap(plan_v6.argv)
+                ctl_v6 = t2c_egress_bridge.BrokerControlServer(ns_v6 / "control.sock", ctl_nonce)
+                ctl_v6.start()
+                try:
+                    rc_v6 = t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=bwrap_v6,
+                        control_sock=ns_v6 / "control.sock",
+                        control_nonce=ctl_nonce,
+                        bridge_factory=_bridge_factory,
+                        bind_fn=_bind_with_extra_tcp6,
+                    )
+                    self.assertEqual(rc_v6, 126)
+                    self.assertFalse(marker.exists())
+                finally:
+                    ctl_v6.close()
+            finally:
+                responder.close()
+
+    def test_gate2_check1_idle_only_limits_turn_begin_end_revoke_and_multi_ip_failover(self):
+        """Active-turn-aware quiet close (>byte/age limits stay open during active turn, close when quiet),
+        <1s revoke teardown, multi-IP failover without re-resolution, and fail-when-removed proofs."""
+        ch_ok = _wrap_tls_records(_make_client_hello_handshake("api.anthropic.com"), chunk_size=32)
+
+        # 1. Active-turn-aware idle-only byte/age limits + quiet close after turn_end
+        now_box = [100.0]
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.bind(("127.0.0.1", 0))
+        up_srv.listen(4)
+        up_port = up_srv.getsockname()[1]
+
+        def _echo_up():
+            up_srv.settimeout(5.0)
+            try:
+                conn, _ = up_srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5.0)
+                while True:
+                    try:
+                        data = conn.recv(65_536)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    conn.sendall(data)
+
+        up_t = threading.Thread(target=_echo_up, daemon=True)
+        up_t.start()
+        bridge = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: [ipaddress.ip_address("160.79.104.10")],
+            dial_fn=lambda _ip, _p, t: socket.create_connection(("127.0.0.1", up_port), timeout=t),
+            idle_byte_limit=1024,
+            idle_age_limit_s=10.0,
+            idle_silence_timeout_s=20.0,
+            clock=lambda: now_box[0],
+        )
+        c_end, s_end = socket.socketpair()
+        c_end.settimeout(5.0)
+        s_end.settimeout(5.0)
+        bridge.begin_turn()
+        ht = threading.Thread(target=bridge.handle_connection, args=(s_end, "api.anthropic.com"), daemon=True)
+        ht.start()
+        try:
+            c_end.sendall(ch_ok)
+            self.assertEqual(c_end.recv(len(ch_ok)), ch_ok)
+            # Send > idle_byte_limit (2048 > 1024) AND advance clock past idle_age_limit_s (15s > 10s) WHILE turn active!
+            payload = b"X" * 2048
+            c_end.sendall(payload)
+            got = b""
+            while len(got) < len(payload):
+                got += c_end.recv(4096)
+            self.assertEqual(got, payload)
+            now_box[0] = 125.0
+            time.sleep(0.15)
+            # Still alive because turn is active! Send a second chunk on the SAME kept-alive connection!
+            c_end.sendall(b"still-open")
+            self.assertEqual(c_end.recv(64), b"still-open")
+            # Now end turn -> connection closes cleanly when quiet in both directions!
+            bridge.end_turn()
+            self.assertEqual(c_end.recv(64), b"")
+            ht.join(timeout=2.0)
+            self.assertFalse(ht.is_alive())
+        finally:
+            c_end.close()
+            up_srv.close()
+            up_t.join(timeout=2.0)
+            bridge.close()
+
+        # 2. Immediate <1s revocation during active turn
+        up_srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv2.bind(("127.0.0.1", 0))
+        up_srv2.listen(4)
+        up_port2 = up_srv2.getsockname()[1]
+        up_hold = threading.Event()
+
+        def _hold_up():
+            up_srv2.settimeout(5.0)
+            try:
+                conn, _ = up_srv2.accept()
+            except OSError:
+                return
+            with conn:
+                up_hold.wait(timeout=5.0)
+
+        up_t2 = threading.Thread(target=_hold_up, daemon=True)
+        up_t2.start()
+        bridge2 = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: [ipaddress.ip_address("160.79.104.10")],
+            dial_fn=lambda _ip, _p, t: socket.create_connection(("127.0.0.1", up_port2), timeout=t),
+        )
+        c2, s2 = socket.socketpair()
+        c2.settimeout(2.0)
+        bridge2.begin_turn()
+        ht2 = threading.Thread(target=bridge2.handle_connection, args=(s2, "api.anthropic.com"), daemon=True)
+        ht2.start()
+        try:
+            c2.sendall(ch_ok)
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            bridge2.revoke_all()
+            ht2.join(timeout=1.0)
+            self.assertFalse(ht2.is_alive())
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            up_hold.set()
+            c2.close()
+            up_srv2.close()
+            up_t2.join(timeout=2.0)
+            bridge2.close()
+
+        # 3. Multi-IP failover without re-resolution (first verified IP fails -> second verified IP succeeds, dns_calls == 1)
+        up_srv3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv3.bind(("127.0.0.1", 0))
+        up_srv3.listen(4)
+        up_port3 = up_srv3.getsockname()[1]
+        up_t3 = threading.Thread(
+            target=lambda: (up_srv3.settimeout(5.0), up_srv3.accept()[0].close()),
+            daemon=True,
+        )
+        up_t3.start()
+        dns_calls = [0]
+        dial_ips: list[str] = []
+
+        def _dns_multi(_h, _p):
+            dns_calls[0] += 1
+            return [ipaddress.ip_address("160.79.104.10"), ipaddress.ip_address("160.79.104.11")]
+
+        def _dial_second(ip, _port, timeout_s):
+            dial_ips.append(str(ip))
+            if str(ip) == "160.79.104.10":
+                return None
+            return socket.create_connection(("127.0.0.1", up_port3), timeout=timeout_s)
+
+        bridge3 = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(), dns_resolver=_dns_multi, dial_fn=_dial_second,
+        )
+        c3, s3 = socket.socketpair()
+        c3.settimeout(5.0)
+        ht3 = threading.Thread(target=bridge3.handle_connection, args=(s3, "api.anthropic.com"), daemon=True)
+        ht3.start()
+        c3.sendall(ch_ok)
+        self.assertEqual(c3.recv(16), b"")
+        c3.close()
+        ht3.join(timeout=2.0)
+        up_srv3.close()
+        up_t3.join(timeout=2.0)
+        bridge3.close()
+        self.assertEqual(dns_calls[0], 1)
+        self.assertEqual(dial_ips, ["160.79.104.10", "160.79.104.11"])
+
+        # 4. Fail-when-removed proofs: validate_egress_target, validate_client_hello_for_anthropic, filter_dns_answers
+        refs: list[tuple[str, str]] = []
+        b_fail = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: [ipaddress.ip_address("127.0.0.1")],
+            dial_fn=lambda _ip, _p, _t: (_ for _ in ()).throw(AssertionError("must not dial")),
+            on_egress_refusal=lambda h, r: refs.append((h, r)),
+        )
+        cf1, sf1 = socket.socketpair()
+        cf1.sendall(ch_ok)
+        b_fail.handle_connection(sf1, "api.anthropic.com")
+        cf1.close()
+        self.assertEqual(refs[-1], ("api.anthropic.com", "non_overridable_block"))
+        # Bypassing filter_dns_answers still hits validate_egress_target inside _authorize_egress_ip!
+        b_fail2 = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: [ipaddress.ip_address("127.0.0.1")],
+            filter_dns_fn=lambda ips, *_a, **_kw: (ips, None),
+            dial_fn=lambda _ip, _p, _t: (_ for _ in ()).throw(AssertionError("must not dial")),
+            on_egress_refusal=lambda h, r: refs.append((h, r)),
+        )
+        cf2, sf2 = socket.socketpair()
+        cf2.sendall(ch_ok)
+        b_fail2.handle_connection(sf2, "api.anthropic.com")
+        cf2.close()
+        self.assertIn("disallowed_egress_ip_range", refs[-1][1])
+        # Bypassing validate_egress_target still checks validate_client_hello_for_anthropic
+        with patch.object(t2c_egress_bridge, "validate_client_hello_for_anthropic", side_effect=t2c_launch.T2cRefusal("sni_host_mismatch")):
+            b_fail3 = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(),
+                dns_resolver=lambda _h, _p: [ipaddress.ip_address("160.79.104.10")],
+                dial_fn=lambda _ip, _p, _t: (_ for _ in ()).throw(AssertionError("must not dial")),
+                on_egress_refusal=lambda h, r: refs.append((h, r)),
+            )
+            cf3, sf3 = socket.socketpair()
+            cf3.sendall(ch_ok)
+            b_fail3.handle_connection(sf3, "api.anthropic.com")
+            cf3.close()
+            self.assertIn("sni_host_mismatch", refs[-1][1])
+        # Bytes that are no ClientHello are refused and reported before any name lookup or connection
+        b_fail4 = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: (_ for _ in ()).throw(AssertionError("must not resolve")),
+            dial_fn=lambda _ip, _p, _t: (_ for _ in ()).throw(AssertionError("must not dial")),
+            on_egress_refusal=lambda h, r: refs.append((h, r)),
+        )
+        cf4, sf4 = socket.socketpair()
+        cf4.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        reported = len(refs)
+        b_fail4.handle_connection(sf4, "api.anthropic.com")
+        cf4.close()
+        self.assertEqual([h for h, _ in refs[reported:]], ["api.anthropic.com"])
+        b_fail.close(); b_fail2.close(); b_fail3.close(); b_fail4.close()
+
+    def test_egress_bridge_control_spec_holder_and_unit_edge_branches(self):
+        """Complete unit & branch coverage for t2c_egress_bridge, t2c_namespace CA mounts, and t2c_holder egress/DNS errors."""
+        # extract_client_hello_handshake edge cases
+        hs = _make_client_hello_handshake("api.anthropic.com")
+        recs = _wrap_tls_records(hs, chunk_size=16)
+        self.assertEqual(t2c_egress_bridge.extract_client_hello_handshake(recs), hs)
+        for bad in (b"123", b"\x16\x03\x01\x00\x05abc", b"\x17\x03\x01\x00\x01a", b"\x16\x03\x01\x00\x00", recs + b"\x16\x03"):
+            with self.assertRaises(ValueError):
+                t2c_egress_bridge.extract_client_hello_handshake(bad)
+        with self.assertRaises(ValueError):
+            t2c_egress_bridge._parse_json_line(b"[]\n")
+
+        # load_verified_launch_spec edge cases
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(Path("relative.json"), "0" * 64, allowed_root=base)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(
+                    base / "missing" / t2c_egress_bridge.LAUNCH_SPEC_NAME, "0" * 64, allowed_root=base,
+                )
+            spec_dir = base / "ok"
+            spec_dir.mkdir(mode=0o700)
+            spec_p = spec_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            digest = t2c_egress_bridge._write_private_spec(spec_p, {"bwrap_argv": ["/usr/bin/bwrap"], "control_sock": "/x", "control_nonce": "0" * 64})
+            self.assertEqual(t2c_egress_bridge.load_verified_launch_spec(spec_p, digest, allowed_root=base)["control_sock"], "/x")
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(spec_p, "f" * 64, allowed_root=base)
+            spec_p.chmod(0o644)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(spec_p, digest, allowed_root=base)
+            bad_j_dir = base / "bad-j"
+            bad_j_dir.mkdir(mode=0o700)
+            bad_j = bad_j_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            bad_j.write_bytes(b"{bad")
+            bad_j.chmod(0o600)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(bad_j, hashlib.sha256(b"{bad").hexdigest(), allowed_root=base)
+            bad_s_dir = base / "bad-s"
+            bad_s_dir.mkdir(mode=0o700)
+            bad_s = bad_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            bad_s.write_bytes(b'{"a":1}')
+            bad_s.chmod(0o600)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(bad_s, hashlib.sha256(b'{"a":1}').hexdigest(), allowed_root=base)
+            big_s_dir = base / "big-s"
+            big_s_dir.mkdir(mode=0o700)
+            big_s = big_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            big_s.write_bytes(b"a" * (t2c_egress_bridge.SPEC_MAX_BYTES + 1))
+            big_s.chmod(0o600)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.load_verified_launch_spec(big_s, "0" * 64, allowed_root=base)
+            # Trigger total > SPEC_MAX_BYTES during read loop via patched fstat
+            small_s_dir = base / "small-s"
+            small_s_dir.mkdir(mode=0o700)
+            small_s = small_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            small_s.write_bytes(b"a" * 100)
+            small_s.chmod(0o600)
+            with patch.object(t2c_egress_bridge, "SPEC_MAX_BYTES", 10), patch.object(
+                os, "fstat", return_value=type("ST", (), {"st_mode": 0o100600, "st_uid": os.getuid(), "st_nlink": 1, "st_size": 5})()
+            ):
+                with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                    t2c_egress_bridge.load_verified_launch_spec(small_s, "0" * 64, allowed_root=base)
+
+            # Control server + client full lifecycle: queued commands, turn_begin/end, egress_refused, revoke, EOF, bad auth, symlink
+            sym_ctl = base / "sym.sock"
+            sym_ctl.symlink_to(base / "nowhere")
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge.BrokerControlServer(sym_ctl, secrets.token_hex(32)).start()
+
+            nonce = secrets.token_hex(32)
+            ctl_p = base / "ctl.sock"
+            srv = t2c_egress_bridge.BrokerControlServer(ctl_p, nonce)
+            srv.notify_turn_state(True)  # queued before client connects!
+            srv.start()
+            turns: list[bool] = []
+            revoked = threading.Event()
+            cli = t2c_egress_bridge.StarterControlClient(
+                ctl_p, nonce, on_turn_state=turns.append, on_revoke=revoked.set,
+            )
+            cli.connect()
+            srv.notify_turn_state(False)
+            cli.report_egress_refusal("claude.ai", "sni_mismatch")
+            deadline = time.monotonic() + 2.0
+            while (len(turns) < 2 or srv.consume_egress_refusal() is None) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(turns, [True, False])
+            srv.send_revoke()
+            self.assertTrue(revoked.wait(timeout=2.0))
+            cli.close()
+            srv.close()
+
+            # Broker closing control.sock (EOF) triggers immediate starter on_revoke!
+            ctl_eof = base / "ctl-eof.sock"
+            srv2 = t2c_egress_bridge.BrokerControlServer(ctl_eof, nonce)
+            srv2.start()
+            rev_eof = threading.Event()
+            cli2 = t2c_egress_bridge.StarterControlClient(ctl_eof, nonce, on_turn_state=lambda _b: None, on_revoke=rev_eof.set)
+            cli2.connect()
+            srv2.close()
+            self.assertTrue(rev_eof.wait(timeout=2.0))
+            cli2.close()
+
+            # Peer UID mismatch + bad nonce auth rejection
+            s_u1, s_u2 = socket.socketpair()
+            try:
+                with self.assertRaises(PermissionError):
+                    t2c_egress_bridge._verify_peer_uid(s_u1, os.getuid() + 99999)
+            finally:
+                s_u1.close(); s_u2.close()
+            ctl_bad = base / "ctl-bad.sock"
+            srv3 = t2c_egress_bridge.BrokerControlServer(ctl_bad, nonce)
+            srv3.start()
+            cli_bad = t2c_egress_bridge.StarterControlClient(ctl_bad, secrets.token_hex(32), on_turn_state=lambda _b: None, on_revoke=lambda: None)
+            with self.assertRaises((OSError, t2c_egress_bridge.EgressBridgeError, ValueError)):
+                cli_bad.connect()
+            srv3.close()
+
+            # _read_bwrap_info_fd error branches + _inject_bwrap_control_fds + _split_systemd_and_bwrap
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge._inject_bwrap_control_fds(["/bin/false"], info_w=3, block_r=4)
+            with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                t2c_egress_bridge._split_systemd_and_bwrap(["/usr/bin/systemd-run"])
+            r_to, w_to = os.pipe()
+            try:
+                with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                    t2c_egress_bridge._read_bwrap_info_fd(r_to, timeout_s=0.02)
+            finally:
+                os.close(r_to); os.close(w_to)
+            for payload in (b"{bad", b'{"child-pid": 1}', b"x" * (t2c_egress_bridge.INFO_FD_MAX_BYTES + 10)):
+                ri, wi = os.pipe()
+                os.write(wi, payload)
+                os.close(wi)
+                try:
+                    with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
+                        t2c_egress_bridge._read_bwrap_info_fd(ri, timeout_s=1.0)
+                finally:
+                    os.close(ri)
+
+            # _drain_nonblocking_send/recv + _should_idle_close + bridge DNS/host_view/send/accept error paths
+            class _BlkSock:
+                def send(self, _b): raise BlockingIOError
+                def recv(self, _n): raise BlockingIOError
+            class _ErrSock:
+                def send(self, _b): raise OSError
+                def recv(self, _n): raise OSError
+            self.assertEqual(t2c_egress_bridge._drain_nonblocking_send(_BlkSock(), bytearray(b"a")), (True, 0))
+            self.assertEqual(t2c_egress_bridge._drain_nonblocking_send(_ErrSock(), bytearray(b"a")), (False, 0))
+            self.assertEqual(t2c_egress_bridge._drain_nonblocking_recv(_BlkSock(), bytearray()), (True, 0))
+            self.assertEqual(t2c_egress_bridge._drain_nonblocking_recv(_ErrSock(), bytearray()), (False, 0))
+
+            b_err = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(fail_snapshot=True),
+                dns_resolver=lambda _h, _p: (_ for _ in ()).throw(OSError("dns")),
+            )
+            self.assertEqual(b_err._resolve_and_filter_ips("api.anthropic.com"), ([], "dns_resolve_failed"))
+            b_err._dns_resolver = lambda _h, _p: [ipaddress.ip_address("160.79.104.10")]
+            self.assertEqual(b_err._resolve_and_filter_ips("api.anthropic.com"), ([], "host_view_unavailable"))
+            # _should_idle_close silence branch + end_turn zero floor
+            b_err.end_turn()
+            st = t2c_egress_bridge._SpliceState(to_upstream=bytearray(), to_client=bytearray(), started_at=0.0, last_activity_at=0.0)
+            self.assertFalse(b_err._should_idle_close(st, now=1.0))
+            self.assertTrue(b_err._should_idle_close(st, now=t2c_egress_bridge.DEFAULT_IDLE_AGE_LIMIT_S + 1.0))
+            b_err._idle_age_limit_s = 1e9
+            self.assertTrue(b_err._should_idle_close(st, now=t2c_egress_bridge.DEFAULT_IDLE_SILENCE_TIMEOUT_S + 1.0))
+            # Stopped bridge exits handle_connection immediately
+            b_err.revoke_all()
+            cs, ss = socket.socketpair()
+            b_err.handle_connection(ss, "api.anthropic.com")
+            cs.close()
+            b_err.close()
+
+            # _stage_public_ca_mounts fails closed when no system CA exists under trusted dirs
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_no_ca:
+                t2c_namespace._stage_public_ca_mounts(
+                    (Path("/etc/ssl/certs/nonexistent-ca-bundle-xyz.crt"),),
+                    run_host_root=base / "no-run-host",
+                )
+            self.assertEqual(ctx_no_ca.exception.code, "missing_public_ca_bundle")
+
+            # t2c_holder unknown service DNS error + egress refusal error + on_turn_state callback
+            t_events: list[bool] = []
+            cfg_h = t2c_holder.HolderConfig(
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+                session_alias="22222222-2222-4222-8222-222222222222",
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), pinned_claude_version="2.1.257", derived_cwd="/sandbox",
+                tools_enabled=False, exit_after_normal_result=False,
+            )
+            h_dns = t2c_holder.ClaudeT2cHolder(
+                cfg_h, on_turn_state=t_events.append, consume_egress_refusal=lambda: None,
+            )
+            h_dns._stderr.append(b"Error: getaddrinfo ENOTFOUND unknown.invalid\n")
+            io_d = t2c_holder._LoopIO(-1, -1, -1, -1, -1, 0.0, 0.0)
+            h_dns._mark_child_exited(io_d, 1.0)
+            self.assertIn(t2c_holder.UNKNOWN_SERVICE_ERROR_MESSAGE.encode("ascii"), bytes(io_d.to_sandbox))
+            self.assertEqual(
+                t2c_holder.classify_claude_error_message({"result": "getaddrinfo EAI_AGAIN foo"}),
+                t2c_holder.UNKNOWN_SERVICE_ERROR_MESSAGE,
+            )
+            h_ref = t2c_holder.ClaudeT2cHolder(
+                cfg_h, consume_egress_refusal=lambda: ("claude.ai", "sni_mismatch"),
+            )
+            io_r = t2c_holder._LoopIO(-1, -1, -1, -1, -1, 0.0, 0.0)
+            h_ref._mark_child_exited(io_r, 1.0)
+            self.assertIn(b"claude_egress_refused", bytes(io_r.to_sandbox))
+            self.assertIn(b"claude.ai", bytes(io_r.to_sandbox))
+
+            # main() CLI usage & error exit codes
+            err_io = io.StringIO()
+            with patch.object(sys, "stderr", err_io):
+                self.assertEqual(t2c_egress_bridge.main([]), 2)
+                self.assertEqual(t2c_egress_bridge.main([str(base / "nope"), "0" * 64]), 126)
+
+    def test_real_systemd_run_user_bridged_unit_smoke_and_stop(self) -> None:
+        """Real-host systemd-run --user + bwrap + NS_GET_USERNS starter proof + clean kill_fn stop."""
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not Path("/usr/bin/systemd-run").exists() or not Path("/usr/bin/bwrap").exists() or not (xdg and (Path(xdg) / "bus").exists()):
+            self.skipTest("systemd-run --user bus or bwrap unavailable")
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-", dir=t2c_egress_bridge.DEFAULT_LAUNCH_SPEC_ROOT) as td:
+            base = Path(td)
+            base.chmod(0o700)
+            install_root = base / "bin"
+            install_root.mkdir(mode=0o700)
+            claude_bin = install_root / "claude"
+            claude_bin.write_text(
+                "#!/usr/bin/python3\n"
+                "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "cfg = os.environ['CLAUDE_CONFIG_DIR']\n"
+                "os.mkdir(os.path.join(cfg, 'backups'))\n"
+                "open(os.path.join(cfg, 'backups', '.claude.json.backup.1'), 'w').write('{}')\n"
+                "open(os.path.join(cfg, '.claude.json'), 'w').write('{}')\n"
+                "open(os.path.join(cfg, '.oauth_refresh.lock'), 'w').write('1')\n"
+                "sys.stdout.write('READY\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            claude_bin.chmod(0o500)
+            install_root.chmod(0o500)
+            tree_sha = t2c_pin.compute_tree_digest(install_root)
+            cfg_dir = base / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            ns_root = base / "ns"
+            ns_env = t2c_launch.build_holder_env(
+                pinned_bin_dir=t2c_namespace._BIN_MOUNT,
+                claude_config_dir=t2c_namespace._CFG_MOUNT,
+                home_dir=f"{t2c_namespace._SCRATCH_MOUNT}/home",
+                tmp_dir="/tmp",
+                runtime_dir=f"{t2c_namespace._SCRATCH_MOUNT}/runtime",
+                max_output_tokens=4096,
+                model_max_output=4096,
+            )
+            launch_in = t2c_launch.LaunchInputs(
+                opaque_model_id="oc-claude-0000000000000001",
+                real_model_slug="claude-sonnet-4-6",
+                effort=None,
+                max_output_tokens=4096,
+                session_alias=None,
+                derived_cwd="/sandbox",
+                include_partial_messages=False,
+                no_session_persistence_requested=True,
+                ignored_env_names=(),
+            )
+            valid_holder_argv = t2c_launch.build_holder_argv(
+                launch_in,
+                executable_path=f"{t2c_namespace._BIN_MOUNT}/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            import pwd as _pwd
+            proc, plan, ctl, kill_fn = t2c_egress_bridge.start_bridged_unit_process(
+                ns_root=ns_root,
+                pinned_tree_root=install_root,
+                pinned_tree_sha256=tree_sha,
+                entrypoint_relpath="claude",
+                claude_config_dir=cfg_dir,
+                derived_workspace_path="/sandbox",
+                holder_argv=valid_holder_argv,
+                holder_env=ns_env,
+                passwd_home=_pwd.getpwuid(os.getuid()).pw_dir,
+                runtime_max_sec=30,
+                allow_closed_live_route_for_testing=True,
+            )
+            self.assertIn("--property=UMask=0077", plan.argv)
+            try:
+                assert proc.stdout is not None
+                line = proc.stdout.readline()
+                self.assertEqual(line.strip(), b"READY", f"stderr={proc.stderr.read() if proc.stderr else b''!r}")
+                self.assertTrue(ctl._connected.wait(timeout=2.0))
+                ctl.notify_turn_state(True)
+                ctl.notify_turn_state(False)
+            finally:
+                try:
+                    kill_fn()
+                finally:
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    for s in (proc.stdin, proc.stdout, proc.stderr):
+                        if s is not None:
+                            s.close()
+                    install_root.chmod(0o700)
+                    claude_bin.chmod(0o700)
+            import stat as _stat
+            self.assertEqual(_stat.S_IMODE((cfg_dir / "backups").lstat().st_mode), 0o700)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / "backups" / ".claude.json.backup.1").lstat().st_mode), 0o600)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / ".claude.json").lstat().st_mode), 0o600)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / ".oauth_refresh.lock").lstat().st_mode), 0o600)
+            real_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg_dir,
+            )
+            self.assertEqual(real_scan.anomalies, ())
+
+    def test_egress_bridge_complete_branch_and_error_coverage(self) -> None:
+        """Exhaustive error-path & edge-branch coverage for t2c_egress_bridge, holder on_turn_state, namespace CA, and broker close_control."""
+        import runpy
+        from types import SimpleNamespace
+        from oc_claude import t2c_session_adapter
+
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+
+            # 1. Fixed systemd_user_bus_env under empty & hostile os.environ (ignores caller env)
+            import pwd as _pwd
+            import re as _re
+            real_uid = os.getuid()
+            real_pw_home = _pwd.getpwuid(real_uid).pw_dir
+            self.assertEqual(t2c_namespace._USER_RUNTIME_BASE, Path("/run/user"))
+            rt_base = base / "rt-user"
+            rt_base.mkdir(mode=0o700)
+            rt_uid_dir = rt_base / str(real_uid)
+            rt_uid_dir.mkdir(mode=0o700)
+            expected_bus = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": real_pw_home,
+                "LANG": "C.UTF-8",
+                "XDG_RUNTIME_DIR": str(rt_uid_dir),
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt_uid_dir}/bus",
+            }
+            for env_in in (
+                {},
+                {
+                    "HOME": "/tmp/evil-home",
+                    "XDG_RUNTIME_DIR": "/tmp/evil-xdg",
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/evil/bus",
+                },
+            ):
+                with patch.dict(os.environ, env_in, clear=True):
+                    self.assertEqual(t2c_egress_bridge.systemd_user_bus_env(runtime_base=rt_base), expected_bus)
+
+            # Real oc-sandbox `env -i` line: start_bridged_unit_process and kill_fn both pass fixed bus env (hermetic rt_base)
+            repo_root = Path(__file__).resolve().parent.parent
+            launcher_text = (repo_root / "oc-sandbox").read_text(encoding="utf-8")
+            self.assertIsNotNone(
+                _re.search(r'exec /usr/bin/env -i HOME="\$HOME" TERM="\$\{TERM:-xterm-256color\}" PATH=/usr/bin:/bin', launcher_text)
+            )
+            env_i_bin = base / "envi-bin"
+            env_i_bin.mkdir(mode=0o700)
+            (env_i_bin / "claude").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            (env_i_bin / "claude").chmod(0o500)
+            env_i_cfg = base / "envi-cfg"
+            env_i_cfg.mkdir(mode=0o700)
+            env_i_res = subprocess.run(
+                [
+                    "/usr/bin/env", "-i",
+                    f"HOME={real_pw_home}", "TERM=xterm-256color", "PATH=/usr/bin:/bin",
+                    sys.executable, "-IB", "-c",
+                    "\n".join((
+                        "import json, pathlib, subprocess, sys",
+                        "from unittest.mock import patch",
+                        "sys.path.insert(0, sys.argv[1])",
+                        "from oc_claude import t2c_egress_bridge, t2c_namespace, t2c_pin",
+                        "assert t2c_namespace._USER_RUNTIME_BASE == pathlib.Path('/run/user')",
+                        "inst = pathlib.Path(sys.argv[2]); cfg = pathlib.Path(sys.argv[3]); ns = pathlib.Path(sys.argv[4])",
+                        "rt_base = pathlib.Path(sys.argv[6])",
+                        "sha = t2c_pin.compute_tree_digest(inst)",
+                        "seen = []",
+                        "def _popen(argv, **kw):",
+                        "    seen.append(('start', kw.get('env')))",
+                        "    return object()",
+                        "states = iter([b'active\\n', b'inactive\\n'])",
+                        "def _run(argv, **kw):",
+                        "    seen.append((argv[2], kw.get('env')))",
+                        "    return subprocess.CompletedProcess(argv, 0, stdout=(next(states) if 'show' in argv else b''), stderr=b'')",
+                        "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
+                        "     patch.object(t2c_namespace, '_verify_early_bwrap_binary', return_value=None), \\",
+                        "     patch.object(t2c_egress_bridge, 'make_unit_stopper', side_effect=lambda u: t2c_namespace.make_unit_stopper(u, run_fn=_run)):",
+                        "    _p, _pl, _ctl, kill_fn = t2c_egress_bridge.start_bridged_unit_process(",
+                        "        ns_root=ns, pinned_tree_root=inst, pinned_tree_sha256=sha,",
+                        "        entrypoint_relpath='claude', claude_config_dir=cfg,",
+                        "        derived_workspace_path='/sandbox', holder_argv=('/run/oc-claude-bin/claude',),",
+                        "        holder_env={'PATH': '/run/oc-claude-bin'}, passwd_home=sys.argv[5],",
+                        "        popen_fn=_popen, allow_closed_live_route_for_testing=True,",
+                        "    )",
+                        "    kill_fn()",
+                        "print(json.dumps(seen))",
+                    )),
+                    str(repo_root), str(env_i_bin), str(env_i_cfg), str(base / "envi-ns"), real_pw_home, str(rt_base),
+                ],
+                capture_output=True, text=True, timeout=10.0, check=True,
+            )
+            env_i_seen = json.loads(env_i_res.stdout)
+            self.assertEqual([op for op, _ in env_i_seen], ["start", "stop", "show", "kill", "show"])
+            for _op, env_arg in env_i_seen:
+                self.assertEqual(env_arg, expected_bus)
+
+            # 2. _stage_public_ca_mounts fails closed on non-root/untrusted path
+            non_root_ca = base / "nonroot-ca.crt"
+            non_root_ca.write_text("dummy", encoding="utf-8")
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_nr_ca:
+                t2c_namespace._stage_public_ca_mounts((non_root_ca,), run_host_root=base / "no-run-host")
+            self.assertEqual(ctx_nr_ca.exception.code, "untrusted_public_ca_bundle")
+
+            # 3. t2c_holder._set_turn_claim_open triggers on_turn_state callback (line 486)
+            t_events: list[bool] = []
+            cfg_h = t2c_holder.HolderConfig(
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+                session_alias="22222222-2222-4222-8222-222222222222",
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), pinned_claude_version="2.1.257", derived_cwd="/sandbox",
+                tools_enabled=False, exit_after_normal_result=False,
+            )
+            h_cb = t2c_holder.ClaudeT2cHolder(cfg_h, on_turn_state=t_events.append)
+            h_cb._set_turn_claim_open(True)
+            h_cb._set_turn_claim_open(True)  # idempotent
+            h_cb._set_turn_claim_open(False)
+            self.assertEqual(t_events, [True, False])
+
+            # 4. Broker _run_holder_session calls spawned.close_control() (t2c_session_adapter lines 865-867)
+            close_called: list[int] = []
+            launch_br = t2c_launch.LaunchInputs(
+                opaque_model_id="oc-claude-0000000000000001",
+                real_model_slug="claude-sonnet-4-6",
+                effort=None,
+                max_output_tokens=4096,
+                session_alias=None,
+                derived_cwd="/sandbox",
+                include_partial_messages=False,
+                no_session_persistence_requested=True,
+                ignored_env_names=(),
+            )
+            br_bin = base / "br-bin"
+            br_bin.mkdir(mode=0o700)
+            br_ep = br_bin / "claude"
+            br_ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            br_ep.chmod(0o500)
+            br_cfg = base / "br-cfg"
+            br_cfg.mkdir(mode=0o700)
+
+            class _FakeHolder:
+                def __init__(self, *a, **kw):
+                    self.active_real_model = "claude-sonnet-4-6"
+                def run_subprocess_session(self, *a, **kw):
+                    return SimpleNamespace(route_retired=False, signed_out_trigger=None)
+
+            c_sock, s_sock = socket.socketpair()
+            try:
+                fake_broker = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
+                fake_broker._work_root = base / "br-work"
+                fake_broker._work_root.mkdir(mode=0o700)
+                fake_broker._locks_dir = base / "br-locks"
+                fake_broker._locks_dir.mkdir(mode=0o700)
+                fake_broker._launch_id = "test-launch"
+                fake_broker._wall_clock = lambda: 1_700_000_000.0
+                fake_broker._snapshot = SimpleNamespace(
+                    label="personal",
+                    config_dir=br_cfg,
+                    binary_pin=SimpleNamespace(claude_version="2.1.257"),
+                    models=("claude-sonnet-4-6",),
+                )
+                fake_broker._derived_cwd = "/sandbox"
+                fake_broker._tools_enabled = False
+                fake_broker._allowed_opaque = {"oc-claude-0000000000000001": "claude-sonnet-4-6"}
+                fake_broker._projected_models = ()
+                fake_broker._strikes = None
+                fake_broker._exit_after_normal_result = False
+                fake_broker._foreign_labels = ()
+                fake_broker._build_holder_private_paths = lambda _p: ()
+                fake_broker._close_join_timeout_s = 0.5
+                fake_broker._make_accountant = lambda: None
+                fake_broker._check_billing_attestation = lambda **kw: (None, float("inf"))
+                fake_broker._email_exemption = t2c_egress.LaunchEmailExemptionState()
+                fake_broker._email_inactive_noticed = False
+                fake_broker._auth_status_signed_out_fn = None
+                fake_broker._stopped = threading.Event()
+                fake_broker._revoked = threading.Event()
+                fake_broker.revoke = lambda: None
+                fake_broker._runner_factory = lambda **kw: t2c_session_adapter.SpawnedClaudeProcess(
+                    proc=SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, stdin=None, stdout=None, stderr=None),
+                    kill_fn=lambda: None,
+                    close_control=lambda: close_called.append(1),
+                )
+                s_sock.close()
+                with patch.object(t2c_session_adapter, "ClaudeT2cHolder", _FakeHolder):
+                    fake_broker._run_holder_session(
+                        c_sock, br_ep, launch_br, "oc-claude-0000000000000001", "claude-sonnet-4-6",
+                    )
+                self.assertEqual(close_called, [1])
+            finally:
+                c_sock.close()
+
+            # 5. ClaudeEgressBridge: owns_host_view close, on_egress_refusal=None, accept OSError/slot-exhausted,
+            # upstream sendall OSError, select OSError, _step_splice_io send failure on both sides
+            class _FakeHV:
+                def __init__(self):
+                    self.closed = False
+                def close(self):
+                    self.closed = True
+
+            with patch.object(t2c_egress_bridge, "LinuxNetlinkHostView", _FakeHV):
+                b_own = t2c_egress_bridge.ClaudeEgressBridge()
+                b_own._record_refusal("api.anthropic.com", "none_cb")
+                b_own.close()
+                self.assertTrue(b_own._host_view.closed)
+
+            # _accept_loop: slot exhausted + OSError exit
+            b_acc = t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView())
+            for _ in range(t2c_egress_bridge.MAX_CONCURRENT_CONNS):
+                b_acc._slots.acquire(blocking=False)
+            c_drop, s_drop = socket.socketpair()
+
+            class _FakeListener:
+                def __init__(self):
+                    self.calls = 0
+                def accept(self):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return s_drop, None
+                    raise OSError("closed")
+
+            b_acc._accept_loop("api.anthropic.com", _FakeListener())
+            c_drop.close()
+            for _ in range(t2c_egress_bridge.MAX_CONCURRENT_CONNS):
+                b_acc._slots.release()
+            b_acc.close()
+
+            # upstream.sendall OSError -> upstream_send_failed
+            refs: list[tuple[str, str]] = []
+            def _broken_dial(_ip, _port, _to):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.close()
+                return s
+            b_send = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(),
+                dns_resolver=lambda h, p: [ipaddress.ip_address("93.184.216.34")],
+                dial_fn=_broken_dial,
+                on_egress_refusal=lambda h, r: refs.append((h, r)),
+            )
+            c_ch, s_ch = socket.socketpair()
+            c_ch.sendall(_wrap_tls_records(_make_client_hello_handshake("api.anthropic.com")))
+            b_send.handle_connection(s_ch, "api.anthropic.com")
+            c_ch.close()
+            b_send.close()
+            self.assertEqual(refs, [("api.anthropic.com", "upstream_send_failed")])
+
+            # _splice_bidirectional select raising OSError & _step_splice_io send errors
+            b_sp = t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView())
+            ca, cb = socket.socketpair()
+            ua, ub = socket.socketpair()
+            with patch.object(t2c_egress_bridge.select, "select", side_effect=OSError("bad fd")):
+                b_sp._splice_bidirectional(ca, ua, initial_bytes=1)
+            ca.close(); cb.close(); ua.close(); ub.close()
+            dead_u = socket.socket(socket.AF_INET, socket.SOCK_STREAM); dead_u.close()
+            dead_c = socket.socket(socket.AF_INET, socket.SOCK_STREAM); dead_c.close()
+            st_u = t2c_egress_bridge._SpliceState(to_upstream=bytearray(b"x"), to_client=bytearray())
+            b_sp._step_splice_io(dead_c, dead_u, st_u, [], [dead_u])
+            self.assertFalse(st_u.u_open)
+            st_c = t2c_egress_bridge._SpliceState(to_upstream=bytearray(), to_client=bytearray(b"y"))
+            b_sp._step_splice_io(dead_c, dead_u, st_c, [], [dead_c])
+            self.assertFalse(st_c.c_open)
+            b_sp.close()
+
+            # 6. BrokerControlServer error branches: close before start, accept OSError, EOF before auth,
+            # invalid JSON on auth, unknown event type, bad frame in _read_events
+            nonce = secrets.token_hex(32)
+            srv_unstarted = t2c_egress_bridge.BrokerControlServer(base / "never.sock", nonce)
+            srv_unstarted.close()
+
+            # accept OSError
+            srv_ae = t2c_egress_bridge.BrokerControlServer(base / "ae.sock", nonce)
+            class _ErrSrv:
+                def accept(self):
+                    raise OSError("boom")
+            srv_ae._serve_single(_ErrSrv())
+
+            # EOF before auth
+            sp_eof = base / "eof.sock"
+            srv_eof = t2c_egress_bridge.BrokerControlServer(sp_eof, nonce)
+            srv_eof.start()
+            s_tmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_tmp.connect(str(sp_eof))
+            s_tmp.close()
+            srv_eof._thread.join(timeout=2.0)
+            srv_eof.close()
+
+            # Invalid JSON on auth
+            sp_badj = base / "badj.sock"
+            srv_badj = t2c_egress_bridge.BrokerControlServer(sp_badj, nonce)
+            srv_badj.start()
+            s_tmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_tmp.connect(str(sp_badj))
+            s_tmp.sendall(b"not-json\n")
+            s_tmp.close()
+            srv_badj._thread.join(timeout=2.0)
+            srv_badj.close()
+
+            # _read_events: unknown event type + OSError/ValueError + stop exit
+            sp_ev = base / "ev.sock"
+            srv_ev = t2c_egress_bridge.BrokerControlServer(sp_ev, nonce)
+            c_ev, s_ev = socket.socketpair()
+            c_ev.sendall(b'{"type":"unknown_evt"}\n')
+            c_ev.sendall(b"x" * 100_000)  # triggers ValueError in read_control_line (line too long)
+            c_ev.close()
+            srv_ev._read_events(s_ev, bytearray())
+            s_ev.close()
+            srv_ev._stop.set()
+            c_ev2, s_ev2 = socket.socketpair()
+            srv_ev._read_events(s_ev2, bytearray())
+            c_ev2.close(); s_ev2.close()
+
+            # 7. StarterControlClient error branches: close before connect, report_egress_refusal when closed,
+            # wrong auth_ok nonce, _read_loop unknown frame + bad JSON + OSError + stop exit
+            rev_hits: list[int] = []
+            cli_u = t2c_egress_bridge.StarterControlClient(
+                base / "none.sock", nonce, on_turn_state=lambda _: None, on_revoke=lambda: rev_hits.append(1),
+            )
+            cli_u.report_egress_refusal("api.anthropic.com", "closed")
+            cli_u.close()
+
+            sp_badn = base / "badn.sock"
+            srv_raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_raw.bind(str(sp_badn))
+            srv_raw.listen(1)
+            def _wrong_nonce_srv():
+                conn, _ = srv_raw.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b'{"type":"auth_ok","nonce":"' + b"0" * 64 + b'"}\n')
+            t_wn = threading.Thread(target=_wrong_nonce_srv, daemon=True)
+            t_wn.start()
+            cli_bn = t2c_egress_bridge.StarterControlClient(
+                sp_badn, nonce, on_turn_state=lambda _: None, on_revoke=lambda: None,
+            )
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "control_auth_failed"):
+                cli_bn.connect()
+            t_wn.join(timeout=2.0)
+            srv_raw.close()
+
+            # _read_loop: unknown type + invalid JSON triggers revoke; read_control_line OSError triggers revoke; stop exits cleanly
+            for payload in (b'{"type":"noop"}\nnot-json\n', None):
+                rev_hits.clear()
+                cli_rl = t2c_egress_bridge.StarterControlClient(
+                    base / "none.sock", nonce, on_turn_state=lambda _: None, on_revoke=lambda: rev_hits.append(1),
+                )
+                c1, c2 = socket.socketpair()
+                if payload is not None:
+                    c1.sendall(payload)
+                    c1.close()
+                    cli_rl._read_loop(c2, bytearray())
+                    c2.close()
+                else:
+                    c2.close()
+                    cli_rl._read_loop(c2, bytearray())
+                    c1.close()
+                self.assertEqual(rev_hits, [1])
+            cli_st = t2c_egress_bridge.StarterControlClient(
+                base / "none.sock", nonce, on_turn_state=lambda _: None, on_revoke=lambda: rev_hits.append(9),
+            )
+            cli_st._stop.set()
+            c1, c2 = socket.socketpair()
+            cli_st._read_loop(c2, bytearray())
+            c1.close(); c2.close()
+            # _read_loop OSError when _stop is set mid-read does NOT call on_revoke
+            rev_hits.clear()
+            cli_st2 = t2c_egress_bridge.StarterControlClient(
+                base / "none.sock", nonce, on_turn_state=lambda _: None, on_revoke=lambda: rev_hits.append(9),
+            )
+            def _stop_and_err(*_a, **_kw):
+                cli_st2._stop.set()
+                raise OSError("closed during read")
+            with patch.object(t2c_egress_bridge, "read_control_line", side_effect=_stop_and_err):
+                c1, c2 = socket.socketpair()
+                cli_st2._read_loop(c2, bytearray())
+                c1.close(); c2.close()
+            self.assertEqual(rev_hits, [])
+
+            # 8. _read_bwrap_info_fd zero timeout (line 716)
+            r0, w0 = os.pipe()
+            try:
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_info_fd_timeout"):
+                    t2c_egress_bridge._read_bwrap_info_fd(r0, timeout_s=0.0)
+            finally:
+                os.close(r0); os.close(w0)
+
+            # 9. _bind_listeners_in_child_netns Popen error & recv error; _wait_helper_proc_bounded timeout/nonzero;
+            # _recv_helper_listener_fds OSError, non-SCM_RIGHTS ancdata, and partial FDs closed
+            r_net, w_net = os.pipe()
+            try:
+                with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=OSError("no exec")):
+                    with self.assertRaises(OSError):
+                        t2c_egress_bridge._bind_listeners_in_child_netns(r_net)
+                fake_hp = SimpleNamespace(kill=lambda: None, wait=lambda timeout=None: 0)
+                with (
+                    patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=fake_hp),
+                    patch.object(t2c_egress_bridge, "_recv_helper_listener_fds", side_effect=t2c_egress_bridge.EgressBridgeError("fail")),
+                ):
+                    with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "fail"):
+                        t2c_egress_bridge._bind_listeners_in_child_netns(r_net)
+            finally:
+                os.close(r_net); os.close(w_net)
+
+            class _SlowProc:
+                def __init__(self):
+                    self.killed = False
+                def wait(self, timeout=None):
+                    if not self.killed:
+                        raise subprocess.TimeoutExpired("h", timeout or 1)
+                    return -9
+                def kill(self):
+                    self.killed = True
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "netns_helper_timeout"):
+                t2c_egress_bridge._wait_helper_proc_bounded(_SlowProc(), timeout_s=0.01)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "netns_helper_nonzero_exit"):
+                t2c_egress_bridge._wait_helper_proc_bounded(SimpleNamespace(wait=lambda timeout=None: 3), timeout_s=1.0)
+
+            class _FakeSockErr:
+                def settimeout(self, _t):
+                    pass
+                def recvmsg(self, *a):
+                    raise OSError("recv boom")
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "netns_helper_recv_failed"):
+                t2c_egress_bridge._recv_helper_listener_fds(_FakeSockErr(), expected_count=2, timeout_s=1.0)
+
+            pr_fd, pw_fd = os.pipe()
+            os.close(pw_fd)
+            import array as _arr
+            class _FakeSockPartial:
+                def settimeout(self, _t):
+                    pass
+                def recvmsg(self, *a):
+                    return b"NO", [(socket.SOL_SOCKET, 999999, b""), (socket.SOL_SOCKET, socket.SCM_RIGHTS, _arr.array("i", [pr_fd]).tobytes())], 0, None
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "netns_helper_bind_failed"):
+                t2c_egress_bridge._recv_helper_listener_fds(_FakeSockPartial(), expected_count=2, timeout_s=1.0)
+
+            # 10. _open_verified_child_netns all 5 error paths
+            live_p = SimpleNamespace(poll=lambda: None)
+            exited_p = SimpleNamespace(poll=lambda: 1)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_child_proc_missing"):
+                t2c_egress_bridge._open_verified_child_netns(999999999, live_p)
+            with patch.object(t2c_egress_bridge.os, "stat", return_value=SimpleNamespace(st_uid=os.getuid() + 1)):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_child_uid_mismatch"):
+                    t2c_egress_bridge._open_verified_child_netns(os.getpid(), live_p)
+            with patch.object(t2c_egress_bridge.os, "open", side_effect=OSError("eperm")):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_netns_open_failed"):
+                    t2c_egress_bridge._open_verified_child_netns(os.getpid(), live_p)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_netns_not_isolated"):
+                t2c_egress_bridge._open_verified_child_netns(os.getpid(), live_p)
+            real_stat = os.stat
+            def _diff_ino_stat(path, *a, **kw):
+                st = real_stat(path, *a, **kw)
+                if path == "/proc/self/ns/net":
+                    return SimpleNamespace(st_ino=st.st_ino + 1)
+                return st
+            with patch.object(t2c_egress_bridge.os, "stat", side_effect=_diff_ino_stat):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_exited_before_bind"):
+                    t2c_egress_bridge._open_verified_child_netns(os.getpid(), exited_p)
+
+            # 11. run_starter_session: Popen failure, bwrap_exited_after_bind, control.connect failure (cleans up listeners),
+            # and _on_revoke triggered via control.sock (using a real prepare_t2c_namespace bwrap_argv!)
+            st_ns = base / "st-ns"
+            st_cfg = base / "st-cfg"
+            st_tree = base / "st-tree"
+            st_ns.mkdir(mode=0o700)
+            st_cfg.mkdir(mode=0o700)
+            st_tree.mkdir(mode=0o755)
+            st_exe = st_tree / "claude"
+            st_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            st_exe.chmod(0o755)
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                st_plan = t2c_namespace.prepare_t2c_namespace(
+                    st_ns,
+                    pinned_tree_root=st_tree,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(st_tree),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=st_cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                    passwd_home="/home/synthetic-holder",
+                    egress_bridge_required=True,
+                )
+            _, valid_st_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(st_plan.argv)
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=OSError("no bwrap")),
+            ):
+                with self.assertRaises(OSError):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=base / "c.sock",
+                        control_nonce=nonce,
+                    )
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 1, kill=lambda: None, wait=lambda timeout=None: 1)),
+                patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", side_effect=t2c_egress_bridge.EgressBridgeError("bwrap_info_fd_timeout")),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_info_fd_timeout"):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=base / "c.sock",
+                        control_nonce=nonce,
+                    )
+            fake_bw_dead = SimpleNamespace(poll=lambda: 1, kill=lambda: None, wait=lambda timeout=None: 1)
+            nr, nw = os.pipe()
+            os.close(nw)
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=fake_bw_dead),
+                patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_exited_after_bind"):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=base / "c.sock",
+                        control_nonce=nonce,
+                        bind_fn=lambda _fd: [],
+                    )
+            ls_a, ls_b = socket.socketpair()
+            nr2, nw2 = os.pipe()
+            os.close(nw2)
+            fake_bw_alive = SimpleNamespace(poll=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=fake_bw_alive),
+                patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr2),
+            ):
+                with self.assertRaises(OSError):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=base / "missing-ctl.sock",
+                        control_nonce=nonce,
+                        bind_fn=lambda _fd: [("api.anthropic.com", ls_a)],
+                    )
+            ls_b.close()
+
+            # _on_revoke inside run_starter_session
+            sp_rev = base / "rev.sock"
+            srv_rev = t2c_egress_bridge.BrokerControlServer(sp_rev, nonce)
+            srv_rev.start()
+            rev_killed = threading.Event()
+            class _RevBwrap:
+                def poll(self):
+                    return None
+                def kill(self):
+                    rev_killed.set()
+                def wait(self, timeout=None):
+                    rev_killed.wait(timeout=2.0)
+                    return -9
+            nr3, nw3 = os.pipe()
+            os.close(nw3)
+            def _send_rev_soon():
+                srv_rev._connected.wait(timeout=2.0)
+                srv_rev.send_revoke()
+            held_fds: list[int] = []
+            def _rev_popen(argv, **kw):
+                for fd in kw.get("pass_fds", ()):
+                    held_fds.append(os.dup(fd))
+                return _RevBwrap()
+            t_sr = threading.Thread(target=_send_rev_soon, daemon=True)
+            t_sr.start()
+            try:
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_rev_popen),
+                    patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                    patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr3),
+                ):
+                    rc_rev = t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=sp_rev,
+                        control_nonce=nonce,
+                        bridge_factory=lambda **kw: t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView(), **kw),
+                        bind_fn=lambda _fd: [],
+                    )
+            finally:
+                for fd in held_fds:
+                    os.close(fd)
+                t_sr.join(timeout=2.0)
+                srv_rev.close()
+            self.assertEqual(rc_rev, -9)
+            self.assertTrue(rev_killed.is_set())
+
+            # 12. start_bridged_unit_process success + _kill() AND Popen failure closes control_srv
+            install_r = base / "ib"
+            install_r.mkdir(mode=0o700)
+            (install_r / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
+            (install_r / "claude").chmod(0o500)
+            install_r.chmod(0o500)
+            cfg_r = base / "ic"
+            cfg_r.mkdir(mode=0o700)
+            valid_holder_argv_r = t2c_launch.build_holder_argv(
+                launch_br,
+                executable_path=f"{t2c_namespace._BIN_MOUNT}/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            env_r = t2c_launch.build_holder_env(
+                pinned_bin_dir=t2c_namespace._BIN_MOUNT, claude_config_dir=t2c_namespace._CFG_MOUNT,
+                home_dir=f"{t2c_namespace._SCRATCH_MOUNT}/home", tmp_dir="/tmp", runtime_dir=f"{t2c_namespace._SCRATCH_MOUNT}/runtime",
+                max_output_tokens=4096, model_max_output=4096,
+            )
+            stopped_units: list[str] = []
+            with (
+                patch.object(t2c_namespace, "_USER_RUNTIME_BASE", rt_base),
+                patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
+            ):
+                with patch.object(t2c_egress_bridge, "make_unit_stopper", side_effect=lambda u: lambda: stopped_units.append(u)):
+                    p_ok, pl_ok, ctl_ok, k_ok = t2c_egress_bridge.start_bridged_unit_process(
+                        ns_root=base / "ins-ok",
+                        pinned_tree_root=install_r,
+                        pinned_tree_sha256=t2c_pin.compute_tree_digest(install_r),
+                        entrypoint_relpath="claude",
+                        claude_config_dir=cfg_r,
+                        derived_workspace_path="/sandbox",
+                        holder_argv=valid_holder_argv_r,
+                        holder_env=env_r,
+                        passwd_home="/home/tester",
+                        popen_fn=lambda *a, **kw: SimpleNamespace(poll=lambda: 0),
+                        allow_closed_live_route_for_testing=True,
+                    )
+                    k_ok()
+                    self.assertEqual(stopped_units, [pl_ok.unit])
+                with self.assertRaises(OSError):
+                    t2c_egress_bridge.start_bridged_unit_process(
+                        ns_root=base / "ins",
+                        pinned_tree_root=install_r,
+                        pinned_tree_sha256=t2c_pin.compute_tree_digest(install_r),
+                        entrypoint_relpath="claude",
+                        claude_config_dir=cfg_r,
+                        derived_workspace_path="/sandbox",
+                        holder_argv=valid_holder_argv_r,
+                        holder_env=env_r,
+                        passwd_home="/home/tester",
+                        popen_fn=lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn fail")),
+                        allow_closed_live_route_for_testing=True,
+                    )
+            install_r.chmod(0o700)
+            (install_r / "claude").chmod(0o700)
+
+            # 13. main() success path + __main__ / __package__ == "" path via runpy
+            spec_ok_dir = base / "ok-spec"
+            spec_ok_dir.mkdir(mode=0o700)
+            spec_ok = spec_ok_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            sha_ok = t2c_egress_bridge._write_private_spec(
+                spec_ok, {"bwrap_argv": list(valid_st_bwrap), "control_sock": str(base / "x"), "control_nonce": nonce},
+            )
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0),
+            ):
+                self.assertEqual(t2c_egress_bridge.main([str(spec_ok), sha_ok], allowed_root=base), 0)
+            with patch.object(sys, "argv", ["t2c_egress_bridge.py"]), patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_ex:
+                    runpy.run_path(str(Path(t2c_egress_bridge.__file__)), run_name="__main__")
+                self.assertEqual(cm_ex.exception.code, 2)
+
+            # 14. Queued turn_begin strictly precedes concurrent turn_end under _send_lock
+            for i in range(25):
+                sp_ord = base / f"ord-{i}.sock"
+                srv_ord = t2c_egress_bridge.BrokerControlServer(sp_ord, nonce)
+                srv_ord.start()
+                srv_ord.notify_turn_state(True)
+                ev_ord: list[bool] = []
+                def _send_end(s=srv_ord):
+                    s._connected.wait(timeout=2.0)
+                    s.notify_turn_state(False)
+                t_end = threading.Thread(target=_send_end, daemon=True)
+                t_end.start()
+                cli_ord = t2c_egress_bridge.StarterControlClient(
+                    sp_ord, nonce, on_turn_state=ev_ord.append, on_revoke=lambda: None,
+                )
+                cli_ord.connect()
+                t_end.join(timeout=2.0)
+                dl_ord = time.monotonic() + 2.0
+                while len(ev_ord) < 2 and time.monotonic() < dl_ord:
+                    time.sleep(0.002)
+                cli_ord.close()
+                srv_ord.close()
+                self.assertEqual(ev_ord, [True, False])
+
+            # 15. _conn_threads prunes finished workers & close() joins active worker
+            b_prune = t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView())
+            lst_p = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lst_p.bind(("127.0.0.1", 0))
+            lst_p.listen(4)
+            port_p = lst_p.getsockname()[1]
+            b_prune.start_listeners([("api.anthropic.com", lst_p)])
+            try:
+                for _ in range(3):
+                    with socket.create_connection(("127.0.0.1", port_p), timeout=2.0) as sc:
+                        sc.sendall(b"not-tls")
+                dl_p = time.monotonic() + 2.0
+                while len(b_prune._conn_threads) > 0 and time.monotonic() < dl_p:
+                    time.sleep(0.01)
+                self.assertEqual(len(b_prune._conn_threads), 0)
+                # Slowloris client open during revoke_all()/close() -> interrupted in < 1s & joined cleanly
+                slow_c = socket.create_connection(("127.0.0.1", port_p), timeout=2.0)
+                try:
+                    dl_w = time.monotonic() + 2.0
+                    while len(b_prune._conn_threads) == 0 and time.monotonic() < dl_w:
+                        time.sleep(0.005)
+                    t0 = time.monotonic()
+                    b_prune.close()
+                    self.assertLess(time.monotonic() - t0, 1.0)
+                finally:
+                    slow_c.close()
+            finally:
+                b_prune.close()
+
+            # 16. BrokerControlServer.start() never mutates umask & rejects untrusted/missing parent dir
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "control_sock_parent_untrusted"):
+                t2c_egress_bridge.BrokerControlServer(base / "no-parent" / "c.sock", nonce).start()
+            bad_p = base / "bad-parent"
+            bad_p.mkdir(mode=0o700)
+            os.chmod(bad_p, 0o755)
+            try:
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "control_sock_parent_untrusted"):
+                    t2c_egress_bridge.BrokerControlServer(bad_p / "c.sock", nonce).start()
+            finally:
+                os.chmod(bad_p, 0o700)
+            ok_p = base / "ok-parent"
+            ok_p.mkdir(mode=0o700)
+            old_u = os.umask(0o022)
+            try:
+                srv_u = t2c_egress_bridge.BrokerControlServer(ok_p / "c.sock", nonce)
+                srv_u.start()
+                cur_u = os.umask(0o022)
+                srv_u.close()
+                self.assertEqual(cur_u, 0o022)
+            finally:
+                os.umask(old_u)
+
+            # 17. Continuous non-turn traffic still hits idle byte cap mid-stream!
+            b_cont = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(), idle_byte_limit=200, idle_age_limit_s=60.0, idle_silence_timeout_s=60.0,
+            )
+            cc1, cc2 = socket.socketpair()
+            uu1, uu2 = socket.socketpair()
+            t_sp = threading.Thread(target=b_cont._splice_bidirectional, args=(cc2, uu1), kwargs={"initial_bytes": 0}, daemon=True)
+            t_sp.start()
+            cc1.sendall(b"A" * 500)
+            t_sp.join(timeout=2.0)
+            self.assertFalse(t_sp.is_alive())
+            cc1.close(); cc2.close(); uu1.close(); uu2.close()
+            b_cont.close()
+
+            # 18. revoke_all() during DNS / before dial / right after connect dials/sends 0 upstream bytes!
+            dials: list[int] = []
+            def _revoking_dns(_h, _p):
+                b_rdns.revoke_all()
+                return [ipaddress.ip_address("93.184.216.34")]
+            b_rdns = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(),
+                dns_resolver=_revoking_dns,
+                dial_fn=lambda ip, port, to: dials.append(1) or None,
+            )
+            rc1, rc2 = socket.socketpair()
+            rc1.sendall(_wrap_tls_records(_make_client_hello_handshake("api.anthropic.com")))
+            b_rdns.handle_connection(rc2, "api.anthropic.com")
+            rc1.close()
+            b_rdns.close()
+            self.assertEqual(dials, [])
+
+            # Revoke inside _connect_first_verified_ip loop
+            b_rc2 = t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView())
+            b_rc2.revoke_all()
+            self.assertEqual(
+                b_rc2._connect_first_verified_ip("api.anthropic.com", [ipaddress.ip_address("93.184.216.34")], b""),
+                (None, None, "revoked"),
+            )
+            b_rc2.close()
+
+            # Revoke racing right after dial (before upstream.sendall) sends 0 bytes upstream
+            u_rx_a, u_rx_b = socket.socketpair()
+            def _revoking_dial(_ip, _port, _to):
+                b_rdial.revoke_all()
+                return u_rx_a
+            b_rdial = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(),
+                dns_resolver=lambda h, p: [ipaddress.ip_address("93.184.216.34")],
+                dial_fn=_revoking_dial,
+            )
+            rc3, rc4 = socket.socketpair()
+            rc3.sendall(_wrap_tls_records(_make_client_hello_handshake("api.anthropic.com")))
+            b_rdial.handle_connection(rc4, "api.anthropic.com")
+            rc3.close()
+            u_rx_b.settimeout(0.2)
+            self.assertEqual(u_rx_b.recv(64), b"")
+            u_rx_b.close()
+            b_rdial.close()
+
+            # Revoke returning None from dial_fn suppresses refusal recording (branch 434->436) & close() joins live worker (line 323)
+            refs_rev: list[tuple[str, str]] = []
+            def _revoking_none_dial(_ip, _port, _to):
+                b_rnone.revoke_all()
+                return None
+            b_rnone = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=_FakeHostView(),
+                dns_resolver=lambda h, p: [ipaddress.ip_address("93.184.216.34")],
+                dial_fn=_revoking_none_dial,
+                on_egress_refusal=lambda h, r: refs_rev.append((h, r)),
+            )
+            rc5, rc6 = socket.socketpair()
+            rc5.sendall(_wrap_tls_records(_make_client_hello_handshake("api.anthropic.com")))
+            b_rnone.handle_connection(rc6, "api.anthropic.com")
+            rc5.close()
+            self.assertEqual(refs_rev, [])
+            done_ev = threading.Event()
+            t_join = threading.Thread(target=lambda: done_ev.wait(timeout=0.05), daemon=True)
+            t_join.start()
+            b_rnone._conn_threads.add(t_join)
+            b_rnone.close()
+            self.assertFalse(t_join.is_alive())
+
+
+    def test_in_process_egress_bridge_full_coverage_without_bwrap(self):
+        import array, contextlib
+        from oc_claude import t2c_egress_bridge as eb
+
+        # 1. [459->461]: _build_splice_poll_lists when client side closed or buffer at high-water
+        s1, s2 = socket.socketpair()
+        try:
+            st = eb._SpliceState(to_upstream=bytearray(), to_client=bytearray(), c_open=False, u_open=True)
+            rlist, wlist = eb.ClaudeEgressBridge._build_splice_poll_lists(s1, s2, st)
+            self.assertEqual(rlist, [s2])
+            self.assertEqual(wlist, [])
+        finally:
+            s1.close()
+            s2.close()
+
+        # 2. Line 616: BrokerControlServer._read_events TimeoutError -> continue then EOF
+        srv = eb.BrokerControlServer(Path("/dev/null"), "a" * 64)
+        s1, s2 = socket.socketpair()
+        calls = [0]
+        def _fake_read_ctrl_srv(_conn, _buf, *, timeout_s):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise TimeoutError
+            return None
+        try:
+            with patch.object(eb, "read_control_line", side_effect=_fake_read_ctrl_srv):
+                srv._read_events(s1, bytearray())
+            self.assertEqual(calls[0], 2)
+        finally:
+            s1.close()
+            s2.close()
+
+        # 3. Line 710: BridgeControlClient._read_loop TimeoutError -> continue then EOF
+        revoked = [False]
+        cli = eb.StarterControlClient(
+            Path("/dev/null"), "a" * 64,
+            on_turn_state=lambda _v: None,
+            on_revoke=lambda: revoked.__setitem__(0, True),
+        )
+        s1, s2 = socket.socketpair()
+        cli_calls = [0]
+        def _fake_read_ctrl_cli(_conn, _buf, *, timeout_s):
+            cli_calls[0] += 1
+            if cli_calls[0] == 1:
+                raise TimeoutError
+            return None
+        try:
+            with patch.object(eb, "read_control_line", side_effect=_fake_read_ctrl_cli):
+                cli._read_loop(s1, bytearray())
+            self.assertEqual(cli_calls[0], 2)
+            self.assertTrue(revoked[0])
+        finally:
+            s1.close()
+            s2.close()
+
+        # 4. Line 772: _read_bwrap_child_pid valid child-pid
+        rfd, wfd = os.pipe()
+        try:
+            os.write(wfd, b'{"child-pid": 4242}')
+            os.close(wfd)
+            wfd = -1
+            self.assertEqual(eb._read_bwrap_info_fd(rfd, timeout_s=1.0), 4242)
+        finally:
+            os.close(rfd)
+            if wfd >= 0:
+                os.close(wfd)
+
+        # 5. Lines 828, 837, 849->exit, 875: _bind_listeners_in_child_netns + _recv_helper_listener_fds + _wait_helper_proc_bounded
+        sp_parent, sp_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        l1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        l2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            fd_arr = array.array("i", [l1.fileno(), l2.fileno()])
+            sp_child.sendmsg([b"OK"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fd_arr)])
+            class _OkProc:
+                def wait(self, timeout=None):
+                    return 0
+                def kill(self):
+                    pass
+            with patch.object(socket, "socketpair", return_value=(sp_parent, sp_child)),                  patch.object(subprocess, "Popen", return_value=_OkProc()):
+                bound = eb._bind_listeners_in_child_netns(
+                    99,
+                    bindings=(("api.anthropic.com", "127.0.0.1", 443), ("platform.claude.com", "127.0.0.2", 443)),
+                    helper_timeout_s=2.0,
+                )
+            self.assertEqual([h for h, _s in bound], ["api.anthropic.com", "platform.claude.com"])
+            for _h, sock in bound:
+                sock.close()
+        finally:
+            l1.close()
+            l2.close()
+            with contextlib.suppress(OSError):
+                sp_parent.close()
+            with contextlib.suppress(OSError):
+                sp_child.close()
+
+        # 6. Line 913: _open_verified_child_netns happy path
+        nr, nw = os.pipe()
+        try:
+            uid = os.getuid()
+            fake_proc_st = os.stat_result((0o40555, 1, 1, 2, uid, 0, 0, 0, 0, 0))
+            fake_self_ns = os.stat_result((0o100444, 111, 1, 1, uid, 0, 0, 0, 0, 0))
+            fake_child_ns = os.stat_result((0o100444, 222, 1, 1, uid, 0, 0, 0, 0, 0))
+            class _AliveProc:
+                def poll(self):
+                    return None
+            def _fake_stat(path, *a, **k):
+                if path == "/proc/self/ns/net":
+                    return fake_self_ns
+                return fake_proc_st
+            with patch.object(os, "stat", side_effect=_fake_stat),                  patch.object(os, "open", return_value=nr),                  patch.object(os, "fstat", return_value=fake_child_ns):
+                got_fd = eb._open_verified_child_netns(12345, _AliveProc())
+            self.assertEqual(got_fd, nr)
+        finally:
+            os.close(nr)
+            os.close(nw)
+
+    def test_deterministic_accept_timeout_stop_after_hello_and_idle_splice_close(self):
+        """Deterministically cover _accept_loop TimeoutError, stop after ClientHello, and idle splice close."""
+        import contextlib
+
+        class _DummyHostView:
+            def close(self) -> None:
+                pass
+
+        # 1. _accept_loop catches TimeoutError and continues, then breaks on OSError
+        bridge_acc = t2c_egress_bridge.ClaudeEgressBridge(host_view=_DummyHostView())
+        accept_calls = [0]
+
+        class _TimeoutThenStopListener:
+            def accept(self):
+                accept_calls[0] += 1
+                if accept_calls[0] == 1:
+                    raise TimeoutError("poll timeout")
+                raise OSError("closed")
+
+        bridge_acc._accept_loop("api.anthropic.com", _TimeoutThenStopListener())
+        self.assertEqual(accept_calls[0], 2)
+
+        # 2. handle_connection stops immediately when _stop is set during read_and_validate_client_hello
+        bridge_stop = t2c_egress_bridge.ClaudeEgressBridge(host_view=_DummyHostView())
+        c1, c2 = socket.socketpair()
+
+        def _stop_during_hello(_sock, **_kw):
+            bridge_stop._stop.set()
+            return b"\x16\x03\x01\x00\x00", None
+
+        try:
+            with patch.object(
+                t2c_egress_bridge, "read_and_validate_client_hello", side_effect=_stop_during_hello
+            ), patch.object(
+                bridge_stop, "_resolve_and_filter_ips", side_effect=AssertionError("must stop before DNS")
+            ):
+                bridge_stop.handle_connection(c1, "api.anthropic.com")
+            self.assertTrue(bridge_stop._stop.is_set())
+        finally:
+            with contextlib.suppress(OSError):
+                c1.close()
+            with contextlib.suppress(OSError):
+                c2.close()
+
+        # 3. _splice_bidirectional continues on empty select poll, then breaks once idle clock expires
+        ticks = iter([0.0, 0.5, 9999.0])
+        bridge_idle = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_DummyHostView(),
+            idle_age_limit_s=60.0,
+            idle_silence_timeout_s=10.0,
+            clock=lambda: next(ticks),
+        )
+        s_cli_a, s_cli_b = socket.socketpair()
+        s_up_a, s_up_b = socket.socketpair()
+        select_calls = [0]
+
+        def _idle_select(_r, _w, _x, _timeout):
+            select_calls[0] += 1
+            return [], [], []
+
+        try:
+            with patch.object(t2c_egress_bridge.select, "select", side_effect=_idle_select):
+                bridge_idle._splice_bidirectional(s_cli_a, s_up_a, initial_bytes=0)
+            self.assertEqual(select_calls[0], 2)
+        finally:
+            for s in (s_cli_a, s_cli_b, s_up_a, s_up_b):
+                with contextlib.suppress(OSError):
+                    s.close()
+
+    def test_r2_real_host_bwrap_trust_devbox_vs_host_and_main_enforcement(self) -> None:
+        """Authoritative real-host bwrap check in main() & run_starter_session() refuses untrusted host bwrap even after devbox early check passes."""
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="oc-r2-bw-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            ns_root = base / "ns"
+            cfg = base / "cfg"
+            tree = base / "tree"
+            ns_root.mkdir(mode=0o700)
+            cfg.mkdir(mode=0o700)
+            tree.mkdir(mode=0o755)
+            exe = tree / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            tree_sha = t2c_pin.compute_tree_digest(tree)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"], "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox", allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed, executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home", tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+
+            # 1. Start "from devbox": devbox early checks pass, spec is built cleanly,
+            #    then on real host /usr/bin/bwrap is bad (0o777, UID 65534, or writable parent) -> main() MUST refuse!
+            with (
+                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
+                patch.object(t2c_namespace, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace, "_verify_early_python_binary", return_value="/usr/bin/python3.15"),
+                patch.object(
+                    t2c_namespace, "_verify_early_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
+                patch.object(
+                    t2c_namespace, "_bwrap_readonly_root_mounts",
+                    return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib64", "/lib64"),
+                ),
+            ):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=tree,
+                    pinned_tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
+            _uargv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(ns_root, plan=plan)
+
+            spec_ino = spec_path.stat().st_ino
+            real_fstat = os.fstat
+            good_dir = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0)
+            bad_host_cases = (
+                [good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o777, st_uid=0)],
+                [good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o775, st_uid=0)],
+            )
+            for fstat_seq in bad_host_cases:
+                it = iter(fstat_seq)
+
+                def _selective_fstat(fd, _it=it):
+                    real_st = real_fstat(fd)
+                    if real_st.st_ino == spec_ino:
+                        return real_st
+                    return next(_it)
+
+                err_buf = io.StringIO()
+                with (
+                    patch.object(t2c_namespace.os, "fstat", side_effect=_selective_fstat),
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+                    patch.object(sys, "stderr", err_buf),
+                ):
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
+                self.assertEqual(rc, 126)
+                self.assertIn("untrusted_bwrap_binary", err_buf.getvalue())
+                mock_run.assert_not_called()
+
+            # 2. Tampered bwrap_argv[0] in signed spec is refused in main() BEFORE run_starter_session
+            for bad_argv in (["/tmp/evil-bwrap", "--unshare-all"], [], "not-a-list"):
+                bad_dir = base / f"bad-{secrets.token_hex(4)}"
+                bad_dir.mkdir(mode=0o700)
+                bad_spec = bad_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+                bad_sha = t2c_egress_bridge._write_private_spec(
+                    bad_spec, {"bwrap_argv": bad_argv, "control_sock": str(ctl_sock), "control_nonce": ctl_nonce},
+                )
+                err_buf2 = io.StringIO()
+                with (
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run2,
+                    patch.object(sys, "stderr", err_buf2),
+                ):
+                    rc2 = t2c_egress_bridge.main([str(bad_spec), bad_sha], allowed_root=base)
+                self.assertEqual(rc2, 126)
+                self.assertIn("invalid_bwrap_argv", err_buf2.getvalue())
+                mock_run2.assert_not_called()
+
+            # 3. Direct run_starter_session() also enforces UID-0-only host bwrap BEFORE Popen
+            _, valid_bw = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+            with (
+                patch.object(
+                    t2c_namespace.os, "fstat",
+                    side_effect=[good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                ),
+                patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
+            ):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_rs:
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_bw,
+                        control_sock=ctl_sock,
+                        control_nonce=ctl_nonce,
+                    )
+            self.assertEqual(ctx_rs.exception.code, "untrusted_bwrap_binary")
+            mock_popen.assert_not_called()
+
+    def test_verify_early_bwrap_binary_both_container_and_host_branches(self) -> None:
+        """Exercise both container (/run/host) and direct-host branches of _verify_early_bwrap_binary without relying on host environment."""
+        with tempfile.TemporaryDirectory(prefix="oc-r3-early-") as td:
+            base = Path(td)
+            fake_run_host = base / "run-host"
+            fake_run_host.mkdir(mode=0o755)
+            missing_run_host = base / "no-run-host"
+
+            with patch.object(t2c_namespace, "verify_trusted_bwrap_binary") as mock_verify:
+                t2c_namespace._verify_early_bwrap_binary(run_host_root=fake_run_host)
+            mock_verify.assert_called_once_with(
+                t2c_namespace.HOST_BWRAP_PATH,
+                root_dir=fake_run_host,
+                allow_nobody_uid=True,
+            )
+
+            with patch.object(t2c_namespace, "verify_trusted_bwrap_binary") as mock_verify:
+                t2c_namespace._verify_early_bwrap_binary(run_host_root=missing_run_host)
+            mock_verify.assert_called_once_with(
+                t2c_namespace.HOST_BWRAP_PATH,
+                root_dir="/",
+                allow_nobody_uid=False,
+            )
+
+    def test_pkg2_point9_seccomp_bpf_sealed_memfd_real_bwrap_and_point10_platform_idle(self):
+        import ctypes
+        import fcntl
+        import shutil
+        from oc_claude import t2c_launch
+
+        # 1. cBPF compilation for x86_64, aarch64, and unsupported arch refusal
+        bpf_x86 = t2c_namespace.build_t2c_holder_seccomp_bpf(machine="x86_64")
+        bpf_arm = t2c_namespace.build_t2c_holder_seccomp_bpf(machine="aarch64")
+        self.assertEqual(len(bpf_x86) % 8, 0)
+        self.assertEqual(len(bpf_arm) % 8, 0)
+        self.assertGreater(len(bpf_x86), 80)
+        self.assertGreater(len(bpf_arm), 80)
+        with self.assertRaises(t2c_launch.T2cRefusal) as arch_err:
+            t2c_namespace.build_t2c_holder_seccomp_bpf(machine="riscv64")
+        self.assertEqual(arch_err.exception.code, "unsupported_seccomp_arch")
+
+        # 2. Sealed memfd creation, offset 0, F_GET_SEALS=0x0F, and OSError fail-closed cleanup
+        mfd = t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        try:
+            self.assertEqual(os.lseek(mfd, 0, os.SEEK_CUR), 0)
+            self.assertEqual(fcntl.fcntl(mfd, 1034) & 0x0F, 0x0F)
+            self.assertEqual(os.read(mfd, len(bpf_x86) + 8), bpf_x86)
+        finally:
+            os.close(mfd)
+        with patch.object(t2c_namespace.os, "memfd_create", side_effect=OSError("no memfd")):
+            with self.assertRaises(t2c_launch.T2cRefusal) as mfd_err:
+                t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        self.assertEqual(mfd_err.exception.code, "seccomp_memfd_failed")
+        with patch.object(t2c_namespace.os, "write", side_effect=OSError("write err")):
+            with self.assertRaises(t2c_launch.T2cRefusal) as mfd_err2:
+                t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        self.assertEqual(mfd_err2.exception.code, "seccomp_memfd_failed")
+
+        # 3. _bwrap_readonly_root_mounts covers symlink lib, real dir lib, missing lib64, and ld.so.cache (with custody)
+        import stat as _st_pkg2
+        from types import SimpleNamespace as _NS_pkg2
+
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-sys-") as td:
+            sr = Path(td)
+            (sr / "lib").mkdir(mode=0o755)
+            (sr / "lib64").symlink_to("usr/lib64")
+            (sr / "etc").mkdir(mode=0o755)
+            (sr / "etc" / "ld.so.cache").write_bytes(b"cache")
+            (sr / "etc" / "ld.so.cache").chmod(0o644)
+            sr_anc = {(os.stat(a).st_dev, os.stat(a).st_ino) for a in (sr.resolve(), *sr.resolve().parents)}
+            r_fstat, r_lstat = os.fstat, os.lstat
+
+            def _sr_map(st):
+                if (st.st_dev, st.st_ino) in sr_anc:
+                    return _NS_pkg2(st_mode=_st_pkg2.S_IFDIR | 0o755, st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino)
+                return _NS_pkg2(st_mode=st.st_mode, st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino)
+
+            with (
+                patch.object(t2c_namespace.os, "fstat", side_effect=lambda fd: _sr_map(r_fstat(fd))),
+                patch.object(t2c_namespace.os, "lstat", side_effect=lambda p, dir_fd=None: _sr_map(r_lstat(p) if dir_fd is None else r_lstat(p, dir_fd=dir_fd))),
+            ):
+                m_full = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+                self.assertIn("--ro-bind", m_full)
+                self.assertIn("/lib", m_full)
+                self.assertIn("usr/lib64", m_full)
+                self.assertIn("/etc/ld.so.cache", m_full)
+                (sr / "etc" / "ld.so.cache").unlink()
+                (sr / "lib").rmdir()
+                m_min = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+                self.assertNotIn("/etc/ld.so.cache", m_min)
+                self.assertNotIn("/lib", m_min)
+                (sr / "lib").write_text("file", encoding="ascii")
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+
+        # 4. Real-entry run_starter_session passes --seccomp <sealed_memfd> in argv and pass_fds
+        captured: dict[str, object] = {}
+
+        def _cap_popen(argv, **kw):
+            captured["argv"] = list(argv)
+            captured["pass_fds"] = tuple(kw.get("pass_fds", ()))
+            idx = argv.index("--seccomp")
+            sfd = int(argv[idx + 1])
+            captured["seccomp_fd"] = sfd
+            captured["offset"] = os.lseek(sfd, 0, os.SEEK_CUR)
+            captured["seals"] = fcntl.fcntl(sfd, 1034)
+            captured["bytes"] = os.read(sfd, 65536)
+            raise RuntimeError("stop-after-capture")
+
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-sec-") as sec_td:
+            sec_base = Path(sec_td)
+            sec_base.chmod(0o700)
+            sec_ns, sec_cfg, sec_tree = sec_base / "ns", sec_base / "cfg", sec_base / "tree"
+            sec_ns.mkdir(mode=0o700)
+            sec_cfg.mkdir(mode=0o700)
+            sec_tree.mkdir(mode=0o755)
+            sec_exe = sec_tree / "claude"
+            sec_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            sec_exe.chmod(0o755)
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                sec_plan = t2c_namespace.prepare_t2c_namespace(
+                    sec_ns,
+                    pinned_tree_root=sec_tree,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(sec_tree),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=sec_cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                    passwd_home="/home/synthetic-holder",
+                    egress_bridge_required=True,
+                )
+            _, sec_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(sec_plan.argv)
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=sec_bwrap,
+                        control_sock=sec_base / "unused-ctl.sock",
+                        control_nonce="a" * 64,
+                    )
+        self.assertIn("--seccomp", captured["argv"])
+        self.assertIn(captured["seccomp_fd"], captured["pass_fds"])
+        self.assertEqual(captured["offset"], 0)
+        self.assertEqual(int(captured["seals"]) & 0x0F, 0x0F)
+        self.assertEqual(captured["bytes"], t2c_namespace.build_t2c_holder_seccomp_bpf())
+
+        # 5. Real bwrap probe verifying Seccomp: 2 and denied/allowed syscalls inside holder confinement
+        bwrap_bin = shutil.which("bwrap") or ("/usr/bin/bwrap" if os.path.exists("/usr/bin/bwrap") else None)
+        if bwrap_bin is not None:
+            probe_code = (
+                "import ctypes, errno, json, os, socket\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "status = open('/proc/self/status').read()\n"
+                "seccomp = [l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('Seccomp:')][0]\n"
+                "libc.unshare.restype = ctypes.c_int\n"
+                "ctypes.set_errno(0)\n"
+                "rc_unshare = libc.unshare(0x10000000)\n"
+                "err_unshare = ctypes.get_errno()\n"
+                "nr_keyctl = 250 if os.uname().machine == 'x86_64' else 219\n"
+                "ctypes.set_errno(0)\n"
+                "rc_keyctl = libc.syscall(nr_keyctl, 0, 0, 0, 0, 0)\n"
+                "err_keyctl = ctypes.get_errno()\n"
+                "try:\n"
+                "    socket.socketpair(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "    sp_inet_err = 0\n"
+                "except OSError as exc:\n"
+                "    sp_inet_err = exc.errno\n"
+                "a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "a.close(); b.close()\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "s.close()\n"
+                "print(json.dumps({'seccomp': seccomp, 'err_unshare': err_unshare, 'err_keyctl': err_keyctl, 'sp_inet_err': sp_inet_err}))\n"
+            )
+            sfd = t2c_namespace.create_sealed_seccomp_memfd(t2c_namespace.build_t2c_holder_seccomp_bpf())
+            try:
+                res = subprocess.run(
+                    [
+                        bwrap_bin,
+                        "--unshare-all", "--unshare-user", "--disable-userns",
+                        "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv",
+                        *t2c_namespace._bwrap_readonly_root_mounts(include_ld_cache=True),
+                        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                        "--seccomp", str(sfd),
+                        "--", "/usr/bin/python3", "-IBS", "-c", probe_code,
+                    ],
+                    pass_fds=(sfd,), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0, check=False,
+                )
+            finally:
+                os.close(sfd)
+            if res.returncode == 0:
+                import errno
+                out = json.loads(res.stdout)
+                self.assertEqual(out["seccomp"], "2")
+                self.assertEqual(out["err_unshare"], errno.EPERM)
+                self.assertEqual(out["err_keyctl"], errno.ENOSYS)
+                self.assertEqual(out["sp_inet_err"], errno.EAFNOSUPPORT)
+
+        # 6. Point 10 + P3-2: platform.claude.com closes after platform_idle_timeout_s EVEN WHEN is_turn_active() is True
+        bridge_plat = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            idle_silence_timeout_s=1860.0,
+            platform_idle_timeout_s=15.0,
+        )
+        bridge_plat.begin_turn()
+        self.assertTrue(bridge_plat.is_turn_active())
+        st_idle = t2c_egress_bridge._SpliceState(
+            to_upstream=bytearray(), to_client=bytearray(), total_bytes=100, started_at=0.0, last_activity_at=10.0,
+        )
+        self.assertFalse(bridge_plat._should_idle_close(st_idle, 24.0, expected_host="platform.claude.com"))
+        self.assertTrue(bridge_plat._should_idle_close(st_idle, 25.0, expected_host="platform.claude.com"))
+        self.assertFalse(bridge_plat._should_idle_close(st_idle, 100.0, expected_host="api.anthropic.com"))
+
+        # Cover fail-closed symlink /etc/ld.so.cache refusal in _bwrap_readonly_root_mounts (P2-2).
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-ldc-") as ldc_td:
+            fake_sys = Path(ldc_td)
+            (fake_sys / "etc").mkdir(mode=0o700)
+            (fake_sys / "etc" / "ld.so.cache").symlink_to(fake_sys / "nowhere")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace._bwrap_readonly_root_mounts(sys_root=fake_sys, include_ld_cache=True)
+
+    def test_ca_and_python3_host_custody_devbox_vs_host_and_cross_distro(self) -> None:
+        """Real-host CA + python3 custody refuses host-bad even when devbox-good, and handles cross-distro CA paths."""
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="oc-ca-eb-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            ns_root = base / "ns"
+            cfg = base / "cfg"
+            tree = base / "tree"
+            ns_root.mkdir(mode=0o700)
+            cfg.mkdir(mode=0o700)
+            tree.mkdir(mode=0o755)
+            exe = tree / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            tree_sha = t2c_pin.compute_tree_digest(tree)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"], "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox", allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed, executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home", tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+
+            # 1. Devbox early checks pass (simulated Debian devbox path /etc/ssl/certs/ca-certificates.crt)
+            with (
+                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
+                patch.object(t2c_namespace, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace, "_verify_early_python_binary", return_value="/usr/bin/python3.15"),
+                patch.object(
+                    t2c_namespace, "_verify_early_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
+                patch.object(
+                    t2c_namespace, "_bwrap_readonly_root_mounts",
+                    return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib"),
+                ),
+            ):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=tree,
+                    pinned_tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
+            _uargv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(ns_root, plan=plan)
+
+            # 2. Devbox good -> real host CA bad (UID 65534, UID 1000, writable leaf, writable parent, missing)
+            #    MUST be refused in main() (exit 126, run_starter_session NOT called) AND in run_starter_session()!
+            bad_ca_errors = (
+                t2c_launch.T2cRefusal("untrusted_public_ca_bundle", direction="host", message_type="namespace", field="public_ca_bundle"),
+                t2c_launch.T2cRefusal("missing_public_ca_bundle", direction="host", message_type="namespace", field="public_ca_bundle"),
+            )
+            for ca_err in bad_ca_errors:
+                err_buf = io.StringIO()
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+                    patch.object(sys, "stderr", err_buf),
+                ):
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
+                self.assertEqual(rc, 126)
+                self.assertIn(ca_err.code, err_buf.getvalue())
+                mock_run.assert_not_called()
+
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
+                    patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
+                ):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ca:
+                        t2c_egress_bridge.run_starter_session(
+                            bwrap_argv=t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)[1],
+                            control_sock=ctl_sock,
+                            control_nonce=ctl_nonce,
+                        )
+                self.assertEqual(ctx_ca.exception.code, ca_err.code)
+                mock_popen.assert_not_called()
+
+            # 3. End-to-end real-fstat bad-host CA check (no mock of resolve_trusted_public_ca_bundle!):
+            #    bwrap passes real host check, then host CA leaf is UID 65534 -> main() MUST exit 126!
+            spec_ino = spec_path.stat().st_ino
+            real_fstat = os.fstat
+            real_ca_ino = os.stat(t2c_namespace.resolve_trusted_public_ca_bundle()).st_ino
+
+            def _bad_host_ca_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == real_ca_ino and st.st_ino != spec_ino:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o444, st_uid=65534)
+                return st
+
+            err_ca_real = io.StringIO()
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_ca_fstat),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_real,
+                patch.object(sys, "stderr", err_ca_real),
+            ):
+                rc_real_ca = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
+            self.assertEqual(rc_real_ca, 126)
+            self.assertIn("untrusted_public_ca_bundle", err_ca_real.getvalue())
+            mock_run_real.assert_not_called()
+
+            # 4. Devbox good -> real host /usr/bin/python3 bad (real fstat returns UID 65534 on python3 target)
+            real_py_ino = os.stat(t2c_namespace.verify_trusted_python_binary()).st_ino
+
+            def _bad_host_py_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == real_py_ino and st.st_ino != spec_ino:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)
+                return st
+
+            err_py_real = io.StringIO()
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_py_fstat),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_py,
+                patch.object(sys, "stderr", err_py_real),
+            ):
+                rc_real_py = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
+            self.assertEqual(rc_real_py, 126)
+            self.assertIn("untrusted_python_binary", err_py_real.getvalue())
+            mock_run_py.assert_not_called()
+
+            # 5. Cross-distro CA rewriting (Point 2):
+            #    (a) Debian devbox spec (/etc/ssl/certs/ca-certificates.crt) on Fedora host -> rewritten to Fedora path
+            #    (b) Fedora devbox spec (/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem) on Debian host -> rewritten to Debian path
+            _, raw_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(
+                    t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                    return_value="/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                ),
+            ):
+                fed_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(raw_bwrap)
+            self.assertIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", fed_bwrap)
+            self.assertEqual(
+                fed_bwrap[fed_bwrap.index("/etc") + 1 : fed_bwrap.index("/etc") + 7],
+                (
+                    "--ro-bind", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt",
+                    "--ro-bind", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+                ),
+            )
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(
+                    t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
+            ):
+                deb_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(fed_bwrap)
+            self.assertNotIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", deb_bwrap)
+            self.assertEqual(
+                deb_bwrap[deb_bwrap.index("/etc") + 1 : deb_bwrap.index("/etc") + 7],
+                (
+                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt",
+                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                ),
+            )
+
+            # 6. Drift-proof multi-variant builder-to-host allowlist round-trip (Point 5):
+            #    Every variant prepare_t2c_namespace produces MUST pass _verify_host_bwrap_before_start!
+            variant_mounts = (
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"),
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64"),
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib"),
+            )
+            variant_envs = (h_env, {}, {"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
+            variant_cwds = ("/sandbox", "/sandbox/sub/app")
+            for v_idx, (v_ro, v_env, v_cwd) in enumerate(zip(variant_mounts, variant_envs, variant_cwds + ("/sandbox/p3",))):
+                v_ns = base / f"v-ns-{v_idx}"
+                v_ns.mkdir(mode=0o700)
+                with (
+                    patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
+                    patch.object(t2c_namespace, "_bwrap_readonly_root_mounts", return_value=v_ro),
+                ):
+                    v_plan = t2c_namespace.prepare_t2c_namespace(
+                        v_ns,
+                        pinned_tree_root=tree,
+                        pinned_tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        claude_config_dir=cfg,
+                        derived_workspace_path=v_cwd,
+                        holder_argv=h_argv,
+                        holder_env=v_env,
+                        passwd_home="/home/tester",
+                        egress_bridge_required=True,
+                    )
+                _, v_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(v_plan.argv)
+                with patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None):
+                    verified_v = t2c_egress_bridge._verify_host_bwrap_before_start(v_bwrap)
+                    self.assertEqual(verified_v[0], t2c_launch.HOST_BWRAP_PATH)
+                    # Idempotent re-verification succeeds too
+                    self.assertEqual(t2c_egress_bridge._verify_host_bwrap_before_start(verified_v), verified_v)
+
+            # 7. Closed allowlist adversarial regressions (P1-1: //etc bypass, /etc/ssl/* & /etc/pki/* subpaths,
+            #    --args FD smuggling, --overlay*, --file/--*-data/--tmpfs/--dev-bind, --setenv CA overrides,
+            #    duplicate/missing singletons, tampered mounts, and tampered trampoline tail)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "invalid_bwrap_argv"):
+                t2c_egress_bridge._verify_host_bwrap_before_start(["/usr/bin/bwrap", 123])
+
+            def _insert_before_sep(argv_seq: Sequence[str], extra: Sequence[str]) -> list[str]:
+                sep_i = argv_seq.index("--", 1)
+                return [*argv_seq[:sep_i], *extra, *argv_seq[sep_i:]]
+
+            def _replace_tok(argv_seq: Sequence[str], old: str, new: str) -> list[str]:
+                out_l = list(argv_seq)
+                out_l[out_l.index(old)] = new
+                return out_l
+
+            def _drop_slice(argv_seq: Sequence[str], tok: str, n: int) -> list[str]:
+                idx = argv_seq.index(tok)
+                return [*argv_seq[:idx], *argv_seq[idx + n :]]
+
+            etc_idx = raw_bwrap.index("/etc")
+            sep_idx = raw_bwrap.index("--", 1)
+            bad_allowlist_cases = (
+                # Missing '--' separator
+                list(raw_bwrap[:sep_idx]),
+                # POSIX '//' double-slash bypass attempts (NEVER repaired, always refused!)
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "//etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "//etc")),
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "//etc/ssl/certs")),
+                _replace_tok(raw_bwrap, "/etc", "//etc"),
+                _replace_tok(raw_bwrap, "/usr", "//usr"),
+                # Unguarded OpenSSL / system CA subpaths
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/cert.pem")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/pki/tls/cert.pem")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/certs/deadbeef.0")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")),
+                # Forbidden bwrap flags (--args, --overlay*, --file, --bind-data, --ro-bind-data, --tmpfs, --dev-bind, --seccomp)
+                _insert_before_sep(raw_bwrap, ("--args", "0")),
+                _insert_before_sep(raw_bwrap, ("--overlay", "/tmp/l", "/tmp/u", "/tmp/w", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--ro-overlay", "/tmp/l", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--tmp-overlay", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--file", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind-data", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--bind-data", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--tmpfs", "/etc/ssl")),
+                _insert_before_sep(raw_bwrap, ("--dev-bind", "/dev", "/dev")),
+                _insert_before_sep(raw_bwrap, ("--seccomp", "3")),
+                # Duplicate & missing singletons / required 1-arg flags / wrong values / truncation
+                _insert_before_sep(raw_bwrap, ("--unshare-all",)),
+                _drop_slice(raw_bwrap, "--clearenv", 1),
+                _drop_slice(raw_bwrap, "--cap-drop", 2),
+                _insert_before_sep(raw_bwrap, ("--cap-drop", "ALL")),
+                _replace_tok(raw_bwrap, "ALL", "NET_RAW"),
+                _insert_before_sep(raw_bwrap, ("--chdir",)),
+                _replace_tok(raw_bwrap, "/sandbox", "//sandbox"),
+                [*raw_bwrap[: raw_bwrap.index("--chdir") + 1], "//sandbox", *raw_bwrap[raw_bwrap.index("--chdir") + 2 :]],
+                # Truncated 2-arg flags & bad --ro-bind / --bind / --symlink
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", str(raw_bwrap[etc_idx - 1]), "/etc")),
+                _replace_tok(raw_bwrap, "/usr", "/tmp"),  # src != dst for /usr
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "/tmp")),  # duplicate writable /tmp
+                _insert_before_sep(raw_bwrap, ("--symlink", "/tmp/evil", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--symlink", "usr/bin", "/bin")),  # duplicate /bin symlink
+                # Mismatched dynamic RO empty-dir source / chdir not matching dynamic mount
+                [*raw_bwrap[: raw_bwrap.index("/sandbox") - 1], "/etc/hosts", *raw_bwrap[raw_bwrap.index("/sandbox") :]],
+                [*raw_bwrap[: raw_bwrap.index("--chdir") + 1], "/other-workspace", *raw_bwrap[raw_bwrap.index("--chdir") + 2 :]],
+                # Tampered trampoline tail after '--'
+                [*raw_bwrap[: sep_idx + 1], "/bin/sh", "-c", "id"],
+                [*raw_bwrap[: sep_idx + 5], *raw_bwrap[sep_idx + 6 :]],  # dropped --require-egress-bridge
+                [*raw_bwrap, "bad\x00arg"],
+            )
+            for bad_case in bad_allowlist_cases:
+                with self.assertRaises((t2c_egress_bridge.EgressBridgeError, t2c_launch.T2cRefusal)):
+                    t2c_egress_bridge._rewrite_bwrap_argv_with_host_ca(bad_case, "/etc/ssl/certs/ca-certificates.crt")
+
+            # Forbidden --setenv CA/proxy/loader overrides MUST be refused on the real host
+            for env_k, env_v in (
+                ("SSL_CERT_FILE", "/tmp/mitm.pem"),
+                ("SSL_CERT_DIR", "/tmp/mitm"),
+                ("NODE_EXTRA_CA_CERTS", "/tmp/mitm.pem"),
+                ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+                ("LD_PRELOAD", "/tmp/evil.so"),
+            ):
+                bad_env_argv = _insert_before_sep(raw_bwrap, ("--setenv", env_k, env_v))
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    self.assertRaises(t2c_launch.T2cRefusal) as ctx_env,
+                ):
+                    t2c_egress_bridge._verify_host_bwrap_before_start(bad_env_argv)
+                self.assertEqual(ctx_env.exception.code, "forbidden_holder_env")
+
+            # Dynamic passwd_home in position 0 vs position 1 (covers both ternary arms)
+            swapped = list(raw_bwrap)
+            i_sb = swapped.index("/sandbox")
+            i_hm = swapped.index("/home/tester")
+            swapped[i_sb], swapped[i_hm] = swapped[i_hm], swapped[i_sb]
+            swapped_res = t2c_egress_bridge._rewrite_bwrap_argv_with_host_ca(swapped, "/etc/ssl/certs/ca-certificates.crt")
+            self.assertEqual(swapped_res[0], t2c_launch.HOST_BWRAP_PATH)
+
+
+        # P3-2: Verify Linux 5.2+ mount API + kcmp/pidfd_getfd/memfd_secret/process_mrelease are in seccomp eperm tables
+        for arch_name, kcmp_nr in (("x86_64", 312), ("aarch64", 272)):
+            eperm = t2c_namespace._SECCOMP_ARCH_TABLES[arch_name]["eperm"]
+            for nr in (kcmp_nr, 428, 429, 430, 431, 432, 433, 438, 442, 447, 448):
+                self.assertIn(nr, eperm)
+
+        # P3-4: t2c_egress_bridge.main() catches T2cRefusal cleanly and exits 126
+        with patch.object(
+            t2c_egress_bridge, "load_verified_launch_spec",
+            side_effect=t2c_launch.T2cRefusal("untrusted_bwrap_binary", direction="host", message_type="namespace"),
+        ):
+            self.assertEqual(t2c_egress_bridge.main(["/tmp/spec.json", "0" * 64]), 126)
+
+    def test_launch_spec_path_confinement_and_bridged_launch_roundtrip(self) -> None:
+        """Launch spec must stay under allowed_root, reject symlink/dotdot/wrong-name, and accept real launch argv."""
+        # 1. Real launch path round-trip: build_bridged_unit_launch -> main(unit_argv[-2:]) with default root
+        with tempfile.TemporaryDirectory(
+            prefix="oc-chat-",
+            dir=str(t2c_egress_bridge.DEFAULT_LAUNCH_SPEC_ROOT),
+        ) as real_td:
+            real_base = Path(real_td)
+            real_base.chmod(0o700)
+            inst = real_base / "bin"
+            cfg = real_base / "cfg"
+            ns_root = real_base / "ns"
+            for d in (inst, cfg, ns_root):
+                d.mkdir(mode=0o700)
+            exe = inst / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o700)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"],
+                "/sandbox",
+                {
+                    **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                    "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                },
+                expected_derived_cwd="/sandbox",
+                allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed,
+                executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin",
+                claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home",
+                tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=inst,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(inst),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
+            unit_argv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(
+                ns_root, plan=plan,
+            )
+            _, real_bwrap_argv = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+            self.assertEqual(unit_argv[-2:], (str(spec_path), spec_sha))
+            with (
+                patch.dict(os.environ, {"TMPDIR": str(real_base / "ignored-env-root")}),
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_real_run,
+            ):
+                self.assertEqual(t2c_egress_bridge.main(list(unit_argv[-2:])), 0)
+            mock_real_run.assert_called_once()
+            _, kw = mock_real_run.call_args
+            self.assertEqual(kw["control_sock"], ctl_sock)
+            self.assertEqual(kw["control_nonce"], ctl_nonce)
+
+            # 2. Path confinement checks with a dedicated test allowed_root
+            allowed = real_base / "allowed"
+            outside = real_base / "outside"
+            sibling = real_base / "allowed-evil"
+            for d in (allowed, outside, sibling):
+                d.mkdir(mode=0o700)
+
+            payload = {
+                "bwrap_argv": list(real_bwrap_argv),
+                "control_sock": str(allowed / t2c_egress_bridge.CONTROL_SOCK_NAME),
+                "control_nonce": secrets.token_hex(32),
+            }
+            sub = allowed / "ns"
+            sub.mkdir(mode=0o700)
+            valid_spec = sub / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            valid_sha = t2c_egress_bridge._write_private_spec(valid_spec, payload)
+
+            # Spec outside allowed_root (separate dir, sibling prefix collision, and parent symlink escape)
+            outside_spec = outside / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            outside_sha = t2c_egress_bridge._write_private_spec(outside_spec, payload)
+            sibling_spec = sibling / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            sibling_sha = t2c_egress_bridge._write_private_spec(sibling_spec, payload)
+            escape_link = allowed / "escape"
+            escape_link.symlink_to(outside)
+            escape_spec = escape_link / t2c_egress_bridge.LAUNCH_SPEC_NAME
+
+            for bad_path, bad_sha in (
+                (outside_spec, outside_sha),
+                (sibling_spec, sibling_sha),
+                (escape_spec, outside_sha),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "launch_spec_outside_root"):
+                    t2c_egress_bridge.load_verified_launch_spec(bad_path, bad_sha, allowed_root=allowed)
+                err = io.StringIO()
+                with patch.object(sys, "stderr", err):
+                    self.assertEqual(t2c_egress_bridge.main([str(bad_path), bad_sha], allowed_root=allowed), 126)
+                self.assertIn("launch_spec_outside_root", err.getvalue())
+
+            # Symlink spec leaf inside allowed_root, ".." path segment, and wrong filename
+            sym_dir = allowed / "sym"
+            sym_dir.mkdir(mode=0o700)
+            sym_spec = sym_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            sym_spec.symlink_to(valid_spec)
+            dotdot_spec = Path(f"{allowed}/ns/../ns/{t2c_egress_bridge.LAUNCH_SPEC_NAME}")
+            wrong_name_spec = sub / "other-spec.json"
+            wrong_name_sha = t2c_egress_bridge._write_private_spec(wrong_name_spec, payload)
+
+            for bad_path, bad_sha in (
+                (sym_spec, valid_sha),
+                (dotdot_spec, valid_sha),
+                (wrong_name_spec, wrong_name_sha),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "launch_spec_path_invalid"):
+                    t2c_egress_bridge.load_verified_launch_spec(bad_path, bad_sha, allowed_root=allowed)
+                err = io.StringIO()
+                with patch.object(sys, "stderr", err):
+                    self.assertEqual(t2c_egress_bridge.main([str(bad_path), bad_sha], allowed_root=allowed), 126)
+                self.assertIn("launch_spec_path_invalid", err.getvalue())
+
+            # Custom allowed_root succeeds in main()
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+            ):
+                self.assertEqual(t2c_egress_bridge.main([str(valid_spec), valid_sha], allowed_root=allowed), 0)
+            mock_run.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

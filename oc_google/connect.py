@@ -17,19 +17,28 @@ import termios
 import time
 
 from oc_orchestrator.runtime import Failure, check_private_directory, get_host_mode, host, scratch_parent
-from oc_providers.config import _account_home, _open_trusted_dir, load_provider_config
+from oc_providers.config import _account_home, _open_trusted_dir, load_managed_provider_config_with_digest
 from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldStore
 
 from .auth_offer import CallbackDiagnostic
 from .workstation_io import terminal
-from .metadata_destination import MetadataRoute, exchange
-from .metadata_workflow import CallbackWorkflowError, MetadataRuntime, enroll_metadata, reopen_metadata
+from .metadata_destination import (
+    MetadataDestinationError, MetadataRoute, RevokeOutcome, _MetadataSetupError, exchange, exchange_revoke,
+)
+from .metadata_workflow import (
+    CallbackWorkflowError, MetadataRuntime, enroll_metadata, refresh_metadata, reopen_metadata,
+)
 from .native_artifacts import pinned_build_digest, scan_verified_builds, stage_standalone, verify_standalone_source
 from .native_namespace import BROWSER_MOUNT_TARGET, public_certificate
 from .native_service import NativeRetirementUnconfirmed, retain_cleanup_failure
+from .oauth_exchange import OAuthExchangeError, RefreshTokenBuffer
 from .registration import (
-    Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable, _absent, _DIRECTORY, _write_private,
+    AccountSessionBusy, CleanupTarget, Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable,
+    _SESSION_IN_USE_MSG, _absent, _DIRECTORY, _write_private, active_session_for_disconnect,
+    begin_account_revocation_attempt, execute_cleanup_target, google_account_session_lock, is_registration_revoked,
+    label_has_token_on_disk, record_account_revocation, restore_account_revocation, runtime_dir_lock_status,
+    scan_cleanup_targets,
 )
 from .token_diagnostic import (
     CurrentTierDetail, LoadBodyReason, OriginalProjectDetail, PostTokenDiagnostic, PostTokenStage, TokenDiagnostic,
@@ -47,6 +56,7 @@ _TIOCGDEV = 0x80045432
 _TIOCGPTN = 0x80045430
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGCONT,
             signal.SIGTTIN, signal.SIGTTOU)
+_INVALID_LABEL_MSG = "Invalid Google registration label."
 _CONSENT = (
     "Sign in to Google Antigravity using a personal account on this workstation.\n"
     "The Google grant includes these scopes:\n"
@@ -58,7 +68,10 @@ _CONSENT = (
     "    Authorizes Google coding service access.\n"
     "The offline refresh grant stays in a private workstation profile. This attempt uses "
     "only sign-in, account verification, account metadata, and model catalog requests. "
-    "It sends zero inference prompts. Open the link yourself in a browser on this "
+    "It sends zero inference prompts. If enrollment fails after Google issues a grant, "
+    "oc-sandbox will revoke the grant at Google (or ask first if another registration "
+    "shares or may share that account), which can also sign out other Antigravity "
+    "sign-ins for that Google account. Open the link yourself in a browser on this "
     "workstation and keep this terminal in the foreground.\n"
     "Continue? [y/N] "
 )
@@ -283,7 +296,32 @@ class _TerminalOwner:
             self.cancelled = True
             raise ConnectError("Google sign-in terminal write did not settle.")
 
-    def confirm_prompt(self, prompt_text: str) -> bool:
+    def _settle_confirm_line(self, answer: bytes, *, cancel_on_decline: bool) -> bool | None:
+        if answer in (b"y", b"Y") and self.authorized():
+            return True
+        if not cancel_on_decline and self.authorized():
+            return False
+        return None
+
+    def _read_confirm_answer(self, deadline: float, *, cancel_on_decline: bool) -> bool:
+        answer = b""
+        while len(answer) < 4 and self._ready(select.POLLIN, deadline):
+            try:
+                byte = os.read(self.fd, 1)
+            except OSError:
+                break
+            if byte in (b"\n", b"\r"):
+                settled = self._settle_confirm_line(answer, cancel_on_decline=cancel_on_decline)
+                if settled is not None:
+                    return settled
+                break
+            if not byte:
+                break
+            answer += byte
+        self.cancelled = True
+        return False
+
+    def confirm_prompt(self, prompt_text: str, *, cancel_on_decline: bool = True) -> bool:
         if not self.authorized():
             return False
         try:
@@ -292,22 +330,7 @@ class _TerminalOwner:
             self.cancelled = True
             return False
         self.write_once(prompt_text)
-        deadline = time.monotonic() + 45
-        answer = b""
-        while len(answer) < 4 and self._ready(select.POLLIN, deadline):
-            try:
-                byte = os.read(self.fd, 1)
-            except OSError:
-                break
-            if byte in (b"\n", b"\r"):
-                if answer in (b"y", b"Y") and self.authorized():
-                    return True
-                break
-            if not byte:
-                break
-            answer += byte
-        self.cancelled = True
-        return False
+        return self._read_confirm_answer(time.monotonic() + 45, cancel_on_decline=cancel_on_decline)
 
     def consent(self, label):
         return self.confirm_prompt(f"Google registration {label}\n{_CONSENT}")
@@ -592,11 +615,186 @@ def _prepare_runtime(custody, source):
     return MetadataRuntime(root, build, cert, key, custody)
 
 
-def _connect_metadata_for(label):
+def _write_operator_note(owner, text: str) -> None:
+    import sys
+
+    try:
+        if owner.authorized():
+            owner.write_once(text)
+            return
+    except (OSError, ConnectError):
+        pass
+    with suppress(OSError):
+        sys.stderr.write(text)
+
+
+def _label_conflicts_with_rollback(other: str, account_hold_key: str | None) -> bool:
+    if account_hold_key is None:
+        return True
+    try:
+        other_st = RegistrationJournal(other).status()
+    except (RegistrationUnavailable, OSError):
+        return True
+    return other_st is None or other_st.account_hold_key in (None, account_hold_key)
+
+
+def _rollback_conflict_labels(label: str, account_hold_key: str | None) -> tuple[str, ...]:
+    try:
+        inventory = RegistrationJournal.list_labels()
+    except (RegistrationUnavailable, OSError):
+        return ("unknown",)
+    conflicts = [
+        other for other in inventory.valid
+        if other != label and _label_conflicts_with_rollback(other, account_hold_key)
+    ]
+    for resumed in inventory.resumable_disconnects:
+        if resumed != label and resumed not in conflicts:
+            conflicts.append(resumed)
+    if inventory.unsafe_positions:
+        conflicts.append("unknown")
+    return tuple(sorted(conflicts))
+
+
+def _unrevoked_enrollment_guidance(owner, label: str) -> None:
+    if label_has_token_on_disk(label):
+        _write_operator_note(
+            owner,
+            f"Grant may still be valid at Google; retry revocation with: oc-sandbox google disconnect {label} "
+            "(or revoke in Google account settings and run --local-only)\n",
+        )
+        return
+    _write_operator_note(
+        owner,
+        "Grant may still be valid at Google; revoke access in your Google account settings "
+        f"(remove any local stub with: oc-sandbox google disconnect {label} --local-only)\n",
+    )
+
+
+def _cleanup_rolled_back_enrollment(owner, label: str, runtime_parent, error: BaseException) -> None:
+    if needs_custody_inspection(error):
+        _write_operator_note(
+            owner,
+            "Revoked the Google grant after enrollment failure; retained local custody evidence for inspection.\n",
+        )
+        return
+    try:
+        journal = RegistrationJournal(label)
+        with journal.prepare_disconnect(check_unit_inactive=_check_unit_inactive, runtime_parent=runtime_parent) as plan:
+            plan.execute()
+        _write_operator_note(
+            owner,
+            f"Revoked the Google grant after enrollment failure and removed incomplete registration {label}.\n",
+        )
+    except (RegistrationUnavailable, ConnectError, OSError):
+        _write_operator_note(
+            owner,
+            f"Revoked the Google grant after enrollment failure; remove remaining local files with: "
+            f"oc-sandbox google disconnect {label} --local-only\n",
+        )
+
+
+def _safe_restore_revocation(account_key: str | None, prior, expected_attempt) -> None:
+    if account_key is None or expected_attempt is None:
+        return
+    with suppress(RegistrationUnavailable, OSError):
+        restore_account_revocation(account_key, prior, expected_attempt=expected_attempt)
+
+
+def _rollback_failed_enrollment(
+    owner,
+    label: str,
+    grant_buf: RefreshTokenBuffer,
+    error: BaseException,
+    *,
+    runtime_parent,
+    revoke_fn,
+) -> None:
+    bound_key = None
+    generation = None
+    with suppress(RegistrationUnavailable, RegistrationBusy, OSError):
+        st = RegistrationJournal(label).status()
+        if st is not None:
+            bound_key = st.account_hold_key
+            generation = st.generation
+    conflicts = _rollback_conflict_labels(label, bound_key)
+    if conflicts:
+        prompt = (
+            f"Other Google registration(s) ({', '.join(conflicts)}) share or may share this account; "
+            "revoking the grant at Google may sign them out too. Revoke at Google now? [y/N] "
+        )
+        try:
+            should_revoke = owner.confirm_prompt(prompt)
+        except (ConnectError, OSError, KeyboardInterrupt):
+            should_revoke = False
+        if not should_revoke:
+            _unrevoked_enrollment_guidance(owner, label)
+            return
+    extra_gens = (generation,) if generation else ()
+    prior_marker = None
+    attempt_marker = None
+    if bound_key is not None:
+        with suppress(RegistrationUnavailable, OSError):
+            prior_marker, attempt_marker = begin_account_revocation_attempt(
+                bound_key, trigger_label=label, extra_generations=extra_gens,
+            )
+    try:
+        with _interruptible_revoke():
+            outcome = revoke_fn(grant_buf.form_body(), deadline=time.monotonic() + 10.0)
+    except (_MetadataSetupError, OAuthExchangeError):
+        _safe_restore_revocation(bound_key, prior_marker, attempt_marker)
+        _unrevoked_enrollment_guidance(owner, label)
+        return
+    except (MetadataDestinationError, KeyboardInterrupt):
+        _unrevoked_enrollment_guidance(owner, label)
+        return
+    if bound_key is not None:
+        if outcome is RevokeOutcome.ACCEPTED:
+            with suppress(RegistrationUnavailable, OSError):
+                record_account_revocation(bound_key, state="revoked", trigger_label=label, extra_generations=extra_gens)
+        else:
+            _safe_restore_revocation(bound_key, prior_marker, attempt_marker)
+    _cleanup_rolled_back_enrollment(owner, label, runtime_parent, error)
+
+
+def _handle_connect_failure(
+    owner,
+    label: str,
+    error: BaseException,
+    token_diagnostic,
+    post_diagnostic,
+    captured: RefreshTokenBuffer | None,
+    *,
+    runtime_parent,
+    revoke_fn,
+) -> None:
+    if isinstance(error, (OSError, ValueError, RuntimeError)):
+        try:
+            _write_enrollment_detail(owner, error, token_diagnostic, post_diagnostic)
+        finally:
+            post_diagnostic.clear()
+    else:
+        post_diagnostic.clear()
+    if captured is not None:
+        try:
+            _rollback_failed_enrollment(
+                owner, label, captured, error, runtime_parent=runtime_parent, revoke_fn=revoke_fn,
+            )
+        finally:
+            captured.clear()
+
+
+def _clear_grant_slot(holder: list[RefreshTokenBuffer | None]) -> None:
+    buf = holder[0]
+    holder[0] = None
+    if buf is not None:
+        buf.clear()
+
+
+def _connect_metadata_for(label, *, _revoke=None):
     """Complete attended metadata enrollment and return only private catalog data."""
     if not is_valid_instance_label(label):
-        raise ConnectError("Invalid Google registration label.")
-    config = load_provider_config()
+        raise ConnectError(_INVALID_LABEL_MSG)
+    config, _ = load_managed_provider_config_with_digest()
     spec = config.get("google", label) if config is not None else None
     if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
         raise ConnectError(
@@ -606,10 +804,18 @@ def _connect_metadata_for(label):
             f'  auth_mode = "subscription"'
         )
     parent = scratch_parent()
+    revoke_fn = _revoke if _revoke is not None else exchange_revoke
     with _attended_owner() as owner:
         _preflight(parent)
         token_diagnostic = TokenDiagnostic()
         post_diagnostic = PostTokenDiagnostic()
+        grant_holder: list[RefreshTokenBuffer | None] = [None]
+
+        def capture_grant(raw_refresh: bytes) -> None:
+            _clear_grant_slot(grant_holder)
+            with suppress(OAuthExchangeError):
+                grant_holder[0] = RefreshTokenBuffer(raw_refresh)
+
         try:
             with ExitStack() as initial_root, ExitStack() as cold_root:
                 with _artifacts() as source:
@@ -621,19 +827,25 @@ def _connect_metadata_for(label):
                 journal = RegistrationJournal(label)
                 enrollment = enroll_metadata(journal, initial, disclose_offer=owner.offer, destination=exchange,
                                              authorized=owner.authorized, fence=owner.fence,
-                                             diagnostic=token_diagnostic, post_diagnostic=post_diagnostic)
+                                             diagnostic=token_diagnostic, post_diagnostic=post_diagnostic,
+                                             on_grant_issued=capture_grant)
                 initial_root.close()
                 with owner.fence:
                     owner.deadline = min(owner.deadline, time.monotonic() + 18)
                 catalog = reopen_metadata(journal, enrollment, cold, runtime_scope=cold_root.pop_all(),
                                           destination=exchange, authorized=owner.authorized, fence=owner.fence,
                                           post_diagnostic=post_diagnostic)
-        except (OSError, ValueError, RuntimeError) as error:
-            try:
-                _write_enrollment_detail(owner, error, token_diagnostic, post_diagnostic)
-            finally:
-                post_diagnostic.clear()
+                _clear_grant_slot(grant_holder)
+        except BaseException as error:
+            captured = grant_holder[0]
+            grant_holder[0] = None
+            _handle_connect_failure(
+                owner, label, error, token_diagnostic, post_diagnostic, captured,
+                runtime_parent=parent, revoke_fn=revoke_fn,
+            )
             raise
+        finally:
+            _clear_grant_slot(grant_holder)
         with owner.fence:
             owner.write_once(f"Verified Google registration {label} for workstation metadata.\n")
     return catalog
@@ -642,6 +854,155 @@ def _connect_metadata_for(label):
 def connect_for(label):
     """Run the exact public command only on an attended workstation."""
     _connect_metadata_for(label)
+    return 0
+
+
+def _format_refresh_prompt(label: str, current_models: tuple[str, ...]) -> str:
+    models_text = ", ".join(current_models) if current_models else "none"
+    return (
+        f"Refresh Google model catalog for registration: {label}\n"
+        f"  Current stored models: {models_text}\n"
+        "  Metadata-only endpoints: OAuth token refresh, userinfo, loadCodeAssist, fetchAvailableModels.\n"
+        "  Zero browser OAuth sign-in, zero prompts, zero model inference.\n"
+        f"Refresh model catalog for Google registration {label}? [y/N] "
+    )
+
+
+def _check_refresh_account_not_held(label: str, account_hold_key: str) -> None:
+    try:
+        insp = _make_google_hold_store().inspect_account(account_hold_key)
+    except OrdinaryHoldError as exc:
+        raise ConnectError(
+            f"Google account hold state for '{label}' is busy or unavailable ({exc})."
+        ) from None
+    if insp.held:
+        raise ConnectError(
+            f"Google account for '{label}' is held ({insp.reason}); "
+            f"recover the hold before refreshing: oc-sandbox google recover-hold {label}"
+        )
+
+
+def _check_refresh_not_revoked(label: str, st) -> None:
+    marker = is_registration_revoked(st.account_hold_key, st.generation, st.record_mtime_ns)
+    if marker is not None:
+        raise ConnectError(
+            f"Google registration '{label}' was revoked at Google (via {marker.trigger_label}). "
+            f"Run: oc-sandbox google disconnect {label} --local-only && oc-sandbox google connect {label}"
+        )
+
+
+def _validate_refresh_preflight(label: str):
+    if not is_valid_instance_label(label):
+        raise ConnectError(_INVALID_LABEL_MSG)
+    config, _ = load_managed_provider_config_with_digest()
+    spec = config.get("google", label) if config is not None else None
+    if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
+        raise ConnectError(
+            f"Enable the Google subscription registration without a CLI override in ~/.config/oc-sandbox/providers.toml:\n"
+            f"  [providers.google.{label}]\n"
+            f"  enabled = true\n"
+            f'  auth_mode = "subscription"'
+        )
+    journal = RegistrationJournal(label)
+    st = journal.status()
+    if st is None:
+        raise ConnectError(f"Google registration '{label}' is not connected. Run: oc-sandbox google connect {label}")
+    if st.phase is not Phase.COLD_RETIREMENT_OBSERVED:
+        raise ConnectError(
+            f"Google registration '{label}' is incomplete (phase: {st.phase.value}). "
+            f"Run: oc-sandbox google disconnect {label}"
+        )
+    if not st.account_hold_key:
+        raise ConnectError(
+            f"Google registration '{label}' is missing its shared account hold key. "
+            f"Run: oc-sandbox google disconnect {label} && oc-sandbox google connect {label}"
+        )
+    expected_digest = pinned_build_digest()
+    if st.build_digest != expected_digest:
+        raise ConnectError(
+            f"Google registration '{label}' build digest does not match pinned artifacts. "
+            f"Run: oc-sandbox google disconnect {label} && oc-sandbox google connect {label}"
+        )
+    _check_refresh_not_revoked(label, st)
+    _check_refresh_account_not_held(label, st.account_hold_key)
+    return journal, st, expected_digest
+
+
+def _reverify_refresh_under_lock(label: str, journal: RegistrationJournal, st, expected_digest: str):
+    locked_st = journal.status()
+    if (
+        locked_st is None
+        or locked_st.phase is not Phase.COLD_RETIREMENT_OBSERVED
+        or locked_st.registration_id != st.registration_id
+        or locked_st.generation != st.generation
+        or locked_st.account_hold_key != st.account_hold_key
+        or locked_st.build_digest != expected_digest
+    ):
+        raise ConnectError(f"Google registration '{label}' changed before catalog refresh; retry refresh.")
+    _check_refresh_not_revoked(label, locked_st)
+    _check_refresh_account_not_held(label, st.account_hold_key)
+    return journal.read_historical_catalog(
+        expected_build_digest=expected_digest, deadline=time.monotonic() + 2.0
+    )
+
+
+def _run_locked_refresh(label: str, owner, parent, journal, st, current_catalog):
+    post_diagnostic = PostTokenDiagnostic()
+    token_diagnostic = TokenDiagnostic()
+    try:
+        with ExitStack() as cold_root:
+            with _artifacts() as source:
+                verify_standalone_source(source)
+                if not owner.confirm_prompt(_format_refresh_prompt(label, current_catalog.models)):
+                    raise ConnectError("Google catalog refresh cancelled.")
+                cold = _prepare_runtime(
+                    cold_root.enter_context(_private_runtime(parent, label, True, owner)), source
+                )
+            with owner.fence:
+                owner.deadline = min(owner.deadline, time.monotonic() + 18)
+            return refresh_metadata(
+                journal,
+                cold,
+                runtime_scope=cold_root.pop_all(),
+                destination=exchange,
+                authorized=owner.authorized,
+                fence=owner.fence,
+                post_diagnostic=post_diagnostic,
+                expected_account_hold_key=st.account_hold_key,
+                expected_generation=st.generation,
+                expected_registration_id=st.registration_id,
+            )
+    except (OSError, ValueError, RuntimeError) as error:
+        try:
+            _write_enrollment_detail(owner, error, token_diagnostic, post_diagnostic)
+        finally:
+            post_diagnostic.clear()
+        raise
+
+
+def _refresh_metadata_for(label: str):
+    """Run attended metadata-only catalog refresh for an existing terminal Google registration."""
+    journal, st, expected_digest = _validate_refresh_preflight(label)
+    parent = scratch_parent()
+    with _attended_owner() as owner:
+        _preflight(parent)
+        try:
+            with google_account_session_lock(st.account_hold_key, shared=False):
+                current_catalog = _reverify_refresh_under_lock(label, journal, st, expected_digest)
+                catalog = _run_locked_refresh(label, owner, parent, journal, st, current_catalog)
+        except AccountSessionBusy as exc:
+            raise ConnectError(str(exc)) from None
+        with owner.fence:
+            count = len(catalog.models) if catalog is not None else 0
+            owner.write_once(
+                f"Refreshed Google registration {label} model catalog ({count} eligible Gemini model(s)).\n"
+            )
+    return catalog
+
+
+def refresh_for(label: str) -> int:
+    """Run attended metadata-only model catalog refresh for an existing Google registration."""
+    _refresh_metadata_for(label)
     return 0
 
 
@@ -667,11 +1028,14 @@ def _scan_runtime_leftovers(parent):
         is_retire = bool(_RUNTIME_RETIRE_RE.fullmatch(name))
         if not (is_retire or _RUNTIME_DIR_RE.fullmatch(name)):
             continue
+        lock_status = "unused" if is_retire else runtime_dir_lock_status(parent, name)
+        if lock_status == "in_use":
+            continue
         try:
             info = (parent / name).lstat()
         except OSError:
             continue
-        found.append((name, max(0.0, now - info.st_mtime), is_retire))
+        found.append((name, max(0.0, now - info.st_mtime), lock_status == "unverifiable"))
     return tuple(found)
 
 
@@ -706,12 +1070,35 @@ def _inspect_status_hold(st) -> tuple[str, str] | None:
     return "inspection", f"{st.label}: held ({insp.reason}; inspect permissions on {store.root})"
 
 
+def _inspect_status_revocation(st) -> tuple[str, str] | None:
+    try:
+        marker = is_registration_revoked(st.account_hold_key, st.generation, st.record_mtime_ns)
+    except RegistrationUnavailable:
+        return "inspection", f"{st.label}: needs inspection"
+    if marker is None:
+        return None
+    if marker.state == "revoked":
+        return (
+            "inspection",
+            f"{st.label}: sign in again (account OAuth access was revoked via {marker.trigger_label}; "
+            f"run: oc-sandbox google disconnect {st.label} --local-only && oc-sandbox google connect {st.label})",
+        )
+    return (
+        "inspection",
+        f"{st.label}: may need sign in again (revocation was attempted via {marker.trigger_label}; "
+        f"run: oc-sandbox google disconnect {st.label} --local-only && oc-sandbox google connect {st.label})",
+    )
+
+
 def _format_ready_line(journal: RegistrationJournal, st, expected_digest: str) -> tuple[str, str]:
     if st.build_digest != expected_digest:
         return "mismatch", f"{st.label}: artifact_mismatch"
     hold_status = _inspect_status_hold(st)
     if hold_status is not None:
         return hold_status
+    revoked_status = _inspect_status_revocation(st)
+    if revoked_status is not None:
+        return revoked_status
     try:
         catalog = journal.read_historical_catalog(
             expected_build_digest=expected_digest, deadline=time.monotonic() + 2.0
@@ -720,7 +1107,13 @@ def _format_ready_line(journal: RegistrationJournal, st, expected_digest: str) -
         return "inspection", f"{st.label}: needs inspection"
     safe_models = [m for m in catalog.models if is_valid_model_slug(m)]
     models_text = ", ".join(safe_models) if safe_models else "none"
-    return "ready", f"{st.label}: ready ({st.phase.value}; models: {models_text})"
+    notes: list[str] = []
+    if catalog.version == 2:
+        notes.append(f"legacy 1-model receipt; run 'oc-sandbox google refresh {st.label}' to discover all models")
+    if catalog.truncated:
+        notes.append("truncated to 64 models")
+    suffix = f" ({'; '.join(notes)})" if notes else ""
+    return "ready", f"{st.label}: ready ({st.phase.value}; models: {models_text}{suffix})"
 
 
 def _classify_label(label: str, expected_digest: str):
@@ -768,11 +1161,13 @@ def _render_status_warnings(out, orphan_report, runtime_leftovers, rt_parent, bu
         wrote = True
     if runtime_leftovers:
         note = " (a busy sign-in may own a live folder)" if busy_labels else ""
-        for name, age, _ in runtime_leftovers:
-            out.write(
-                f"Runtime directory in {rt_parent}: {name} (age {_format_age(age)}; "
-                f"may hold a staged login copy){note}\n"
+        for name, age, unverifiable in runtime_leftovers:
+            tail = (
+                "cannot confirm that it is unused; inspect session.lock permissions)"
+                if unverifiable
+                else f"may hold a staged login copy){note}"
             )
+            out.write(f"Runtime directory in {rt_parent}: {name} (age {_format_age(age)}; {tail}\n")
         wrote = True
     if unsafe_reg_pos:
         out.write(f"Unsafe entries in registrations/ at sorted position(s): {', '.join(map(str, unsafe_reg_pos))}\n")
@@ -827,7 +1222,7 @@ def status_report(*, stream=None, runtime_parent=None) -> int:
 
     out = stream if stream is not None else sys.stdout
     inventory = RegistrationJournal.list_labels()
-    config = load_provider_config()
+    config, _ = load_managed_provider_config_with_digest()
     enabled = [
         spec.label for spec in (config.instances if config is not None else ())
         if spec.kind == "google" and spec.enabled
@@ -878,8 +1273,45 @@ def _check_unit_inactive(unit: str) -> None:
         )
 
 
-def _format_disconnect_prompt(summary) -> str:
-    lines = [f"Disconnect local Google registration: {summary.label}", f"  Phase: {summary.phase_label}"]
+def _sibling_google_labels(label: str, account_hold_key: str | None) -> tuple[str, ...]:
+    if not account_hold_key:
+        return ()
+    return tuple(item for item in _co_affected_google_labels(label, account_hold_key) if item != f"google/{label}")
+
+
+def _format_disconnect_action_lines(
+    summary, *, local_only: bool, has_token: bool, siblings: tuple[str, ...],
+) -> list[str]:
+    if local_only:
+        return [
+            "Skipping Google server revocation (--local-only): any active token remains valid at Google "
+            "until revoked in your Google account settings.",
+            f"Remove local Google registration {summary.label}? [y/N] ",
+        ]
+    if has_token:
+        warn = (
+            f"Warning: revoking at Google may also sign out sibling registration(s) ({', '.join(siblings)}) "
+            "and any other Antigravity sign-ins for that Google account."
+            if siblings
+            else "Warning: revoking at Google may also sign out other Antigravity sign-ins for that Google account."
+        )
+        return [
+            "Will revoke the Google OAuth refresh token at Google first, then remove local files.",
+            warn,
+            f"Revoke at Google and remove Google registration {summary.label}? [y/N] ",
+        ]
+    lines: list[str] = []
+    if not summary.is_empty_begin_stub:
+        lines.append("No local token file found; Google may still list access — check your Google account settings.")
+    lines.append(f"Remove local Google registration {summary.label}? [y/N] ")
+    return lines
+
+
+def _format_disconnect_prompt(
+    summary, *, local_only: bool = False, has_token: bool = False, siblings: tuple[str, ...] = (),
+) -> str:
+    heading = "Disconnect local Google registration" if local_only else "Disconnect Google registration"
+    lines = [f"{heading}: {summary.label}", f"  Phase: {summary.phase_label}"]
     if summary.is_empty_begin_stub:
         lines.append("  Profile: none (uninitialized stub; check `oc-sandbox google status` for any orphan profiles)")
     elif summary.generation is not None:
@@ -894,29 +1326,298 @@ def _format_disconnect_prompt(summary) -> str:
     lines.append(f"  Record:  {summary.label_path}")
     for rt in summary.runtime_targets:
         lines.append(f"  Runtime: {rt.parent / rt.leaf}")
-    lines.append("Local delete only; also revoke access in your Google account settings.")
-    lines.append(f"Remove local Google registration {summary.label}? [y/N] ")
+    lines.extend(_format_disconnect_action_lines(
+        summary, local_only=local_only, has_token=has_token, siblings=siblings,
+    ))
     return "\n".join(lines)
 
 
-def disconnect_for(label: str, *, runtime_parent=None, _hook=None) -> int:
-    """Attended, crash-safe, profile-first local removal of one Google registration."""
+def _format_disconnect_done(summary, *, local_only: bool, outcome: RevokeOutcome | None) -> str:
+    if local_only:
+        return (
+            f"Removed local Google registration {summary.label}. "
+            "Local delete only: any active token remains valid at Google until revoked in your Google account settings.\n"
+        )
+    if outcome is RevokeOutcome.ACCEPTED:
+        return (
+            "Revocation request accepted by Google (propagation may take a short time); "
+            f"removed local registration {summary.label}.\n"
+        )
+    if outcome is RevokeOutcome.INVALID_TOKEN:
+        return (
+            "Google does not recognise this token (it may already be revoked or expired); "
+            f"removed local registration {summary.label}. Check your Google account settings if unsure.\n"
+        )
+    if summary.is_empty_begin_stub:
+        return f"Removed uninitialized Google registration stub {summary.label}.\n"
+    return (
+        f"Removed local Google registration {summary.label}. "
+        "No local token file found; Google may still list access — check your Google account settings.\n"
+    )
+
+
+@contextmanager
+def _interruptible_revoke():
+    try:
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _write_disconnect_revoke_failed(owner, label: str, reason: str) -> None:
+    _write_operator_note(
+        owner,
+        f"Could not confirm OAuth revocation at Google ({reason}); local profile and registration were kept.\n"
+        f"Retry: oc-sandbox google disconnect {label}\n"
+        "Or revoke access in your Google account settings, then remove local files with: "
+        f"oc-sandbox google disconnect {label} --local-only\n",
+    )
+
+
+def _revoke_for_disconnect(owner, plan, token_buf: RefreshTokenBuffer, revoke_fn) -> tuple[RevokeOutcome | None, int]:
+    label = plan.summary.label
+    account_key = plan.summary.account_hold_key
+    extra_gens = (plan.summary.generation,) if plan.summary.generation else ()
+    prior_marker = None
+    attempt_marker = None
+    if account_key is not None:
+        prior_marker, attempt_marker = begin_account_revocation_attempt(
+            account_key, trigger_label=label, extra_generations=extra_gens,
+        )
+    try:
+        with _interruptible_revoke():
+            outcome = revoke_fn(token_buf.form_body(), deadline=time.monotonic() + 15.0)
+    except KeyboardInterrupt:
+        _write_disconnect_revoke_failed(owner, label, "interrupted")
+        return None, 130
+    except (_MetadataSetupError, OAuthExchangeError) as exc:
+        _safe_restore_revocation(account_key, prior_marker, attempt_marker)
+        _write_disconnect_revoke_failed(owner, label, str(exc).strip() or "request failed")
+        return None, 1
+    except MetadataDestinationError as exc:
+        _write_disconnect_revoke_failed(owner, label, str(exc).strip() or "request failed")
+        return None, 1
+    if account_key is not None:
+        if outcome is RevokeOutcome.ACCEPTED:
+            record_account_revocation(account_key, state="revoked", trigger_label=label, extra_generations=extra_gens)
+        else:
+            _safe_restore_revocation(account_key, prior_marker, attempt_marker)
+    return outcome, 0
+
+
+def _ensure_no_active_session_for_disconnect(label: str, rt_parent, plan) -> None:
+    session_block = active_session_for_disconnect(
+        rt_parent,
+        generation=plan.summary.generation,
+        account_hold_key=plan.summary.account_hold_key,
+    )
+    if session_block is None:
+        return
+    if session_block == _SESSION_IN_USE_MSG:
+        raise RegistrationBusy(
+            f"Cannot disconnect {label} while a running oc-sandbox session is using this profile or account; "
+            "stop the running session first."
+        )
+    raise RegistrationUnavailable(
+        f"Cannot disconnect {label}: {session_block}; inspect runtime directory permissions first."
+    )
+
+
+def _acquire_disconnect_account_lock(lock_stack: ExitStack, journal: RegistrationJournal) -> str | None:
+    hold_key = journal.peek_disconnect_hold_key()
+    if hold_key is not None:
+        try:
+            lock_stack.enter_context(google_account_session_lock(hold_key, shared=False))
+        except AccountSessionBusy as exc:
+            raise ConnectError(str(exc)) from None
+    return hold_key
+
+
+def disconnect_for(label: str, *, local_only: bool = False, runtime_parent=None, _hook=None, _revoke=None) -> int:
+    """Attended, crash-safe, revoke-first removal of one Google registration."""
     if not is_valid_instance_label(label):
-        raise ConnectError("Invalid Google registration label.")
+        raise ConnectError(_INVALID_LABEL_MSG)
     rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
+    revoke_fn = _revoke if _revoke is not None else exchange_revoke
     journal = RegistrationJournal(label)
-    with (
-        _attended_owner() as owner,
-        journal.prepare_disconnect(check_unit_inactive=_check_unit_inactive, runtime_parent=rt_parent) as plan,
-    ):
-        if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
+    with _attended_owner() as owner, ExitStack() as lock_stack:
+        hold_key = _acquire_disconnect_account_lock(lock_stack, journal)
+        with journal.prepare_disconnect(
+            check_unit_inactive=_check_unit_inactive,
+            runtime_parent=rt_parent,
+            expected_account_hold_key=hold_key,
+        ) as plan:
+            _ensure_no_active_session_for_disconnect(label, rt_parent, plan)
+            token_buf = None
+            try:
+                if not local_only:
+                    token_buf = plan.read_pinned_refresh_token()
+                siblings = _sibling_google_labels(label, plan.summary.account_hold_key)
+                prompt = _format_disconnect_prompt(
+                    plan.summary, local_only=local_only, has_token=(token_buf is not None), siblings=siblings,
+                )
+                if not owner.confirm_prompt(prompt):
+                    return 1
+                outcome = None
+                if not local_only and token_buf is not None:
+                    outcome, rc = _revoke_for_disconnect(owner, plan, token_buf, revoke_fn)
+                    if rc != 0:
+                        return rc
+                if plan.execute(_hook=_hook):
+                    owner.write_once(_format_disconnect_done(plan.summary, local_only=local_only, outcome=outcome))
+                return 0
+            finally:
+                if token_buf is not None:
+                    token_buf.clear()
+
+
+def _format_cleanup_prompt(target: CleanupTarget, *, local_only: bool) -> str:
+    kind_labels = {
+        "orphan_profile": "Orphan Google profile directory",
+        "runtime_leftover": "Unreferenced leftover Google runtime directory",
+        "ambiguous_registration": "Unrecoverable ambiguous Google registration directory",
+    }
+    if target.token_error:
+        token_state = target.token_error
+    elif target.matches_registered_profile:
+        token_state = "acp_token.json matches an active registered profile (will NOT revoke at Google)"
+    elif target.has_token:
+        token_state = "acp_token.json present"
+    else:
+        token_state = "no acp_token.json"
+    lines = [
+        f"{kind_labels[target.kind]}: {target.path}",
+        f"  Age:   {_format_age(target.age_seconds)}",
+        f"  Token: {token_state}",
+    ]
+    if local_only:
+        lines.append(
+            "Skipping Google server revocation (--local-only): any active token remains valid at Google "
+            "until revoked in your Google account settings."
+        )
+        lines.append(f"Remove {target.path}? [y/N] ")
+    elif target.matches_registered_profile:
+        lines.append("Removing leftover session copy only; active registered profile token will NOT be revoked.")
+        lines.append(f"Remove leftover copy {target.path}? [y/N] ")
+    elif target.has_token:
+        lines.append(
+            "Warning: revoking an unidentified profile's token at Google may sign out other registrations "
+            "and Antigravity sign-ins for that Google account."
+        )
+        lines.append(f"Revoke at Google and remove {target.path}? [y/N] ")
+    else:
+        lines.append(f"Remove {target.path}? [y/N] ")
+    return "\n".join(lines)
+
+
+def _cleanup_outcome_message(target: CleanupTarget, outcome: str) -> str:
+    if outcome == "accepted":
+        return (
+            f"Revocation request accepted by Google (propagation may take a short time); removed {target.path}.\n"
+            "Check the others with oc-sandbox google status; they may need a new sign-in.\n"
+        )
+    if outcome == "invalid_token":
+        return (
+            f"Google does not recognise this token (it may already be revoked or expired); removed {target.path}. "
+            "Check your Google account settings if unsure.\n"
+        )
+    if outcome == "skipped_registered_copy":
+        return (
+            f"Removed leftover session copy {target.path} "
+            "(token matches an active registered profile; skipped Google server revocation).\n"
+        )
+    if outcome == "local_only":
+        return (
+            f"Removed {target.path}. Local delete only: any active token remains valid at Google "
+            "until revoked in your Google account settings.\n"
+        )
+    return f"Removed {target.path}.\n"
+
+
+def _run_cleanup_target(owner, target: CleanupTarget, *, local_only: bool, revoke_fn, check_unit, rt_parent) -> int:
+    if target.token_error and not local_only:
+        _write_operator_note(
+            owner,
+            f"Refusing {target.path}: {target.token_error}; revoke access in your Google account settings "
+            "and re-run with: oc-sandbox google cleanup --local-only\n",
+        )
+        return 1
+    if not owner.confirm_prompt(_format_cleanup_prompt(target, local_only=local_only), cancel_on_decline=False):
+        if getattr(owner, "signal", None) is not None:
+            return 130
+        if getattr(owner, "cancelled", False) or not owner.authorized():
             return 1
-        if plan.execute(_hook=_hook):
-            owner.write_once(
-                f"Removed local Google registration {plan.summary.label}. "
-                "Local delete only: also revoke access in your Google account settings.\n"
+        return 0
+    try:
+        with _interruptible_revoke():
+            outcome = execute_cleanup_target(
+                target,
+                local_only=local_only,
+                revoke_fn=lambda tok: revoke_fn(tok.form_body(), deadline=time.monotonic() + 15.0).value,
+                check_unit_inactive=check_unit,
+                runtime_parent=rt_parent,
             )
+    except KeyboardInterrupt:
+        _write_operator_note(
+            owner,
+            f"Could not confirm OAuth revocation at Google for {target.path} (interrupted); kept intact.\n"
+            "Retry: oc-sandbox google cleanup (or revoke in Google account settings and run --local-only)\n",
+        )
+        return 130
+    except (MetadataDestinationError, OAuthExchangeError, RegistrationUnavailable) as exc:
+        reason = str(exc).strip() or "cleanup failed"
+        _write_operator_note(
+            owner,
+            f"Could not clean {target.path} ({reason}); kept intact.\n",
+        )
+        return 1
+    owner.write_once(_cleanup_outcome_message(target, outcome))
     return 0
+
+
+def _run_cleanup_targets(owner, targets, *, local_only: bool, revoke_fn, check_unit, rt_parent, had_issue: bool) -> int:
+    for target in targets:
+        rc = _run_cleanup_target(
+            owner, target, local_only=local_only, revoke_fn=revoke_fn, check_unit=check_unit, rt_parent=rt_parent,
+        )
+        if rc == 130:
+            return 130
+        if rc != 0:
+            had_issue = True
+        if getattr(owner, "cancelled", False):
+            return 1
+    return 1 if had_issue else 0
+
+
+def cleanup_for(*, local_only: bool = False, runtime_parent=None, _revoke=None, _check_unit=None) -> int:
+    """Attended inspection and revoke-first cleanup of orphan Google profiles and leftover runtimes."""
+    rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
+    revoke_fn = _revoke if _revoke is not None else exchange_revoke
+    check_unit = _check_unit if _check_unit is not None else _check_unit_inactive
+    with _attended_owner() as owner:
+        scan = scan_cleanup_targets(check_unit_inactive=check_unit, runtime_parent=rt_parent)
+        if scan.busy_labels:
+            _write_operator_note(
+                owner,
+                f"Active Google sign-in(s) in progress ({', '.join(scan.busy_labels)}); "
+                "refusing cleanup while any registration is busy.\n",
+            )
+            return 1
+        had_issue = bool(scan.refusals)
+        for refusal in scan.refusals:
+            _write_operator_note(owner, f"Refusing {refusal.path}: {refusal.reason}\n")
+        if not scan.targets:
+            owner.write_once("No orphan Google profiles or leftover runtime directories found.\n")
+            return 1 if had_issue else 0
+        return _run_cleanup_targets(
+            owner, scan.targets,
+            local_only=local_only, revoke_fn=revoke_fn, check_unit=check_unit, rt_parent=rt_parent, had_issue=had_issue,
+        )
 
 
 def _co_affected_google_labels(label: str, account_hold_key: str) -> tuple[str, ...]:

@@ -857,11 +857,24 @@ class ColdMetadataSessionTest(unittest.TestCase):
         self.assertIs(status.phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
         self.profile_scope.close()
         self.assertIs(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
-        self.assertEqual(self.read_historical_catalog().models, ())
+        self.assertEqual(self.read_historical_catalog().models, ("gemini-fixture",))
 
     def test_cold_retirement_publishes_only_observed_allowlisted_models(self):
         payload = json.loads(self.responses[CATALOG])
         payload["models"][_FLASH] = payload["models"]["gemini-fixture"]
+        payload["models"]["claude-decoy"] = {
+            "displayName": "Claude Decoy",
+            "model": "claude-decoy",
+            "modelProvider": "MODEL_PROVIDER_ANTHROPIC",
+            "apiProvider": "API_PROVIDER_ANTHROPIC",
+            "maxTokens": 65536,
+            "maxOutputTokens": 8192,
+        }
+        payload["models"]["gemini-internal"] = {
+            **payload["models"]["gemini-fixture"],
+            "model": "gemini-internal",
+            "isInternal": True,
+        }
         self.responses[CATALOG] = json.dumps(payload).encode()
         replica, _, observation, settlement, identity = self.cold_custody_settlement()
         self.finish_native_retirement(settlement, identity)
@@ -871,9 +884,13 @@ class ColdMetadataSessionTest(unittest.TestCase):
         self.assertEqual(self.journal.status(), status)
         root = self.scratch / ".local/state/oc-sandbox/google/registrations/fixture"
         raw = (root / "registration.json").read_bytes()
-        self.assertEqual(json.loads(raw).get("historical_catalog_models"), [_FLASH])
-        self.assertNotIn(b"gemini-fixture", raw)
-        self.assertEqual(self.read_historical_catalog().models, (_FLASH,))
+        decoded = json.loads(raw)
+        self.assertEqual(decoded.get("version"), 3)
+        self.assertEqual(decoded.get("historical_catalog_models"), ["gemini-fixture", _FLASH])
+        self.assertNotIn(b"claude-decoy", raw)
+        self.assertNotIn(b"gemini-internal", raw)
+        self.assertNotIn(b"Fixture Gemini", raw)
+        self.assertEqual(self.read_historical_catalog().models, ("gemini-fixture", _FLASH))
 
     def test_cold_retirement_rejects_mismatched_completion_and_invalid_models(self):
         replica, _, observation, settlement, identity = self.cold_custody_settlement()
@@ -1004,7 +1021,9 @@ class ColdMetadataSessionTest(unittest.TestCase):
                     authorized=lambda: True, fence=self.fence,
                 )
         published.assert_not_called()
-        self.assertEqual(self.read_historical_catalog(), registration.HistoricalGoogleCatalog((_FLASH,)))
+        receipt = self.read_historical_catalog()
+        self.assertEqual(receipt.models, ("gemini-fixture", _FLASH))
+        self.assertEqual(receipt.version, 3)
 
     def test_unstaged_cold_attempt_cannot_send_a_refresh(self):
         self.native_gate.side_effect = lambda: _NATIVE_CURRENT(self.profile.spend_metadata.__self__)

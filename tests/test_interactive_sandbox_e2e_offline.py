@@ -1864,7 +1864,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             backend, fake_net = self._make_connected_openai_backend(stack)
             adapters = default_session_adapters(backend_factory=lambda: backend)
 
-            # 1. Production registry binds claude to Stage-0-gated ClaudeT2cSessionAdapter and google to GoogleSessionAdapter.
+            # 1. Production registry binds claude to closed-route ClaudeT2cSessionAdapter and google to GoogleSessionAdapter.
             from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
             claude_adapter = adapters["claude"]
             self.assertIsInstance(claude_adapter, ClaudeT2cSessionAdapter)
@@ -1874,7 +1874,14 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
 
             claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
             claude_pf = claude_adapter.preflight_instance(claude_spec)
-            self.assertEqual(claude_pf, InstancePreflight(spec=claude_spec, readiness=ReadinessState.UNQUALIFIED))
+            self.assertEqual(
+                claude_pf,
+                InstancePreflight(
+                    spec=claude_spec,
+                    readiness=ReadinessState.UNQUALIFIED,
+                    route_policy="Claude is not available yet: sign-in and required protections are still missing.",
+                ),
+            )
 
             with self.assertRaises(ProviderIntegrityError) as cfg_err:
                 claude_adapter.provider_config_entry(claude_pf, port=8402, worker_token="tok-unused")
@@ -2070,7 +2077,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for --provider {target}")
                 self.assertEqual(
                     proc.stderr.strip(),
-                    f"oc-sandbox: --provider {target} is not yet qualified for sandbox launch",
+                    "oc-sandbox: Claude is not available yet: sign-in and required protections are still missing.",
                 )
             proc = subprocess.run(
                 ["/bin/bash", str(script), "claude", "connect", "work"],
@@ -2088,8 +2095,24 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, "Expected rc=2 refusal for `claude connect work`")
             self.assertEqual(
                 proc.stderr.strip(),
-                "oc-sandbox: unexpected argument: claude",
+                "oc-sandbox: usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}",
             )
+            # P3-1: bash --ttl-days rejects 64-bit wrap (2^64 + 1) and out-of-range values before Python
+            for bad_ttl in ("18446744073709551617", "31", "0", "07"):
+                proc_ttl = subprocess.run(
+                    ["/bin/bash", str(script), "claude", "attest-billing", "work", "--ttl-days", bad_ttl],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(proc_ttl.returncode, 2, f"Expected rc=2 for --ttl-days {bad_ttl}: {proc_ttl.stderr}")
+                self.assertTrue(
+                    proc_ttl.stderr.strip().startswith("oc-sandbox: usage:"),
+                    f"Expected shell wrapper refusal for --ttl-days {bad_ttl}, got: {proc_ttl.stderr!r}",
+                )
+                self.assertFalse(stub_log.exists(), f"Host stub should not run for bad --ttl-days {bad_ttl}")
             # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
             # and refuses the mismatched scratch HOME before any host tool or network step.
             proc_g = subprocess.run(

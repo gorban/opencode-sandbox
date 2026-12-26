@@ -66,9 +66,14 @@ RESERVED_NAMES=" agent chromium chrome postgres pg dind home openai-relay openai
 usage() {
   cat <<EOF
 Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
+       ${0##*/} --remote[=NAME] [--provider KIND[/LABEL]] [-i NAME] [--push-workspace SUBDIR] [-C DIR]   (not yet verified)
+       ${0##*/} --remote[=NAME] --build-images [--rebuild] [-y]   (not yet verified)
+       ${0##*/} --remote[=NAME] --preflight | -l | [-i NAME] -x | -i NAME -d [--purge-workspace]   (not yet verified)
+       ${0##*/} --remote[=NAME] [-i NAME] pull-patch | pull-files --dest NEW_DIR [--compress]   (not yet verified)
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
-       ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
+       ${0##*/} google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}
+       ${0##*/} claude {connect LABEL --install-root PATH|status|recover-hold LABEL|disconnect LABEL}
        ${0##*/} orchestrate [--synthetic-check]
        ${0##*/} orchestrate --synthetic-check --provider claude
 
@@ -79,7 +84,28 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   --mini      Launch OpenCode Mini (built-in minimal UI on the pinned OpenCode binary) instead of full OpenCode.
   --no-mini   Launch full OpenCode even when [launch].mini = true in ~/.config/oc-sandbox/providers.toml.
   --provider KIND[/LABEL]
-              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/personal, google, or google/personal).
+              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/LABEL, google, or google/LABEL).
+  --remote[=NAME]
+              [Not yet usable: end-to-end remote verification is not complete.]
+              Planned hardened-SSH mode to run the OpenCode sandbox on a configured remote Linux host
+              while keeping all provider credentials, OAuth sessions, and inference brokers on this workstation.
+              Uses ~/.config/oc-sandbox/remote-ssh.env (or remote-ssh.NAME.env).
+  --build-images
+              With --remote (not yet verified), build the pinned rootless agent and relay container images
+              on the remote host and record them in its 0600 image ledger (downloads base images/packages
+              after explicit confirmation; -y confirms non-interactively only with --build-images).
+  --rebuild   With --remote --build-images, force rebuilding both remote images with --no-cache.
+  --preflight With --remote (not yet verified), verify remote prerequisites (Podman, SELinux Enforcing, tunneling, disk, images).
+  --push-workspace SUBDIR
+              With --remote (not yet verified), pack \$SB/SUBDIR (strict subdirectory, no symlinks/hardlinks/.bridge)
+              and stream it into a fresh remote workspace before starting the agent.
+  --purge-workspace
+              With --remote -i NAME -d (not yet verified), also remove the remote workspace for that instance.
+  pull-patch  With --remote (not yet verified), fetch git diff and untracked filenames into a 0600 patch file under
+              ~/.local/share/oc-sandbox/remote-imports/ (never auto-applied).
+  pull-files --dest NEW_DIR [--compress]
+              With --remote (not yet verified), fetch regular workspace files (excluding .git) into a new 0700 directory
+              with 0600 file modes.
   -i NAME     Work on instance NAME (default: the "default" instance). Every instance has its own
               pod, Chromium (and profile), Postgres data and docker-in-docker storage, so several can
               run the same app on the same ports at once. Names: a-z, 0-9, '-'.
@@ -226,13 +252,24 @@ fi
 
 if [[ ${1:-} == google ]]; then
   case $#:${2:-} in
-    2:status) ;;
-    3:connect|3:disconnect|3:recover-hold)
+    2:status|2:cleanup) ;;
+    3:cleanup)
+      [[ $3 == --local-only ]] ||
+        die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}"
+      ;;
+    3:connect|3:refresh|3:disconnect|3:recover-hold)
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
       ;;
-    *) die "usage: oc-sandbox google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}" ;;
+    4:disconnect)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ $4 == --local-only ]] ||
+        die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}"
+      ;;
+    *) die "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}" ;;
   esac
   google_pkg=$SCRIPT_DIR/oc_google
   [[ -d $google_pkg && ! -L $google_pkg ]] || die "refusing an unsafe Google package path"
@@ -247,6 +284,45 @@ if [[ ${1:-} == google ]]; then
   cd -- "$SCRIPT_DIR"
   shift
   exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$google_host" "$@"
+fi
+
+if [[ ${1:-} == claude ]]; then
+  case $#:${2:-} in
+    2:status) ;;
+    3:disconnect|3:recover-hold|3:attest-billing)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      ;;
+    5:attest-billing)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ ${4:-} == --ttl-days && ${5:-} =~ ^([1-9]|[12][0-9]|30)$ ]] ||
+        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
+      ;;
+    5:connect)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      [[ ${4:-} == --install-root && -n ${5:-} && ${5:-} == /* && "/${5}/" != *"/../"* && "/${5}/" != *"/./"* ]] ||
+        die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
+      ;;
+    *) die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}" ;;
+  esac
+  claude_pkg=$SCRIPT_DIR/oc_claude
+  [[ -d $claude_pkg && ! -L $claude_pkg ]] || die "refusing an unsafe Claude package path"
+  read -r claude_owner claude_mode < <(/usr/bin/stat -c '%u %a' -- "$claude_pkg") ||
+    die "cannot verify Claude package ownership"
+  (( (claude_owner == EUID || claude_owner == 0) && !(8#$claude_mode & 022) )) ||
+    die "refusing unprotected Claude package directory"
+  helper=$claude_pkg/cli_entry.py
+  verify_openai_helper "$helper"
+  claude_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then claude_host=distrobox; fi
+  cd -- "$SCRIPT_DIR"
+  shift
+  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$claude_host" "$@"
 fi
 
 if [[ ${1:-} == orchestrate ]]; then
@@ -360,9 +436,71 @@ atomic_host_file() {  # destination, mode; contents on stdin
 DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0
 INST="" INST_SET=0 CWD_ARG="" WT_ARG="" PORT_ARGS=() PROVIDER="" PROVIDER_SET=0
 CLI_UI_MODE="default" UI_MODE_SET=0
+REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0 REMOTE_BUILD_IMAGES=0 REMOTE_REBUILD=0
+PUSH_WORKSPACE="" PUSH_WORKSPACE_SET=0 PULL_ACTION="" PULL_DEST="" PULL_DEST_SET=0 PULL_COMPRESS=0
 GETOPTS_ARGS=()
 while (( $# )); do
   case $1 in
+    --remote)
+      (( !REMOTE )) || die "--remote may only be specified once"
+      REMOTE=1 REMOTE_NAME=""
+      shift
+      ;;
+    --remote=*)
+      (( !REMOTE )) || die "--remote may only be specified once"
+      REMOTE=1 REMOTE_NAME=${1#--remote=}
+      [[ -n $REMOTE_NAME ]] || die "--remote= needs a profile name"
+      LC_ALL=C
+      [[ $REMOTE_NAME =~ ^[a-z0-9][a-z0-9._-]{0,31}$ && $REMOTE_NAME != *..* && $REMOTE_NAME != *. ]] ||
+        die "invalid --remote profile name '$REMOTE_NAME'"
+      shift
+      ;;
+    --purge-workspace)
+      PURGE_WORKSPACE=1
+      shift
+      ;;
+    --preflight)
+      REMOTE_PREFLIGHT=1
+      shift
+      ;;
+    --build-images)
+      REMOTE_BUILD_IMAGES=1
+      shift
+      ;;
+    --rebuild)
+      REMOTE_REBUILD=1
+      shift
+      ;;
+    --push-workspace)
+      (( !PUSH_WORKSPACE_SET )) || die "--push-workspace may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--push-workspace needs a subdirectory inside $SB"
+      PUSH_WORKSPACE=$2 PUSH_WORKSPACE_SET=1
+      shift 2
+      ;;
+    --push-workspace=*)
+      (( !PUSH_WORKSPACE_SET )) || die "--push-workspace may only be specified once"
+      PUSH_WORKSPACE=${1#--push-workspace=}
+      [[ -n $PUSH_WORKSPACE ]] || die "--push-workspace needs a subdirectory inside $SB"
+      PUSH_WORKSPACE_SET=1
+      shift
+      ;;
+    --dest)
+      (( !PULL_DEST_SET )) || die "--dest may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--dest needs a new destination directory path"
+      PULL_DEST=$2 PULL_DEST_SET=1
+      shift 2
+      ;;
+    --dest=*)
+      (( !PULL_DEST_SET )) || die "--dest may only be specified once"
+      PULL_DEST=${1#--dest=}
+      [[ -n $PULL_DEST ]] || die "--dest needs a new destination directory path"
+      PULL_DEST_SET=1
+      shift
+      ;;
+    --compress)
+      PULL_COMPRESS=1
+      shift
+      ;;
     --mini)
       (( !UI_MODE_SET )) || die "--mini and --no-mini may only be specified once"
       CLI_UI_MODE="mini" UI_MODE_SET=1
@@ -411,7 +549,21 @@ if [[ -n $PROVIDER ]]; then
   fi
   case $provider_kind in
     openai|google) ;;
-    claude) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
+    claude)
+      claude_route_rc=0
+      /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+        /usr/bin/python3 -IB -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from oc_claude.live_route import is_live_route_open
+raise SystemExit(0 if is_live_route_open() else 3)
+' "$SCRIPT_DIR" 2>/dev/null || claude_route_rc=$?
+      if (( claude_route_rc == 3 )); then
+        die "Claude is not available yet: sign-in and required protections are still missing."
+      elif (( claude_route_rc != 0 )); then
+        die "--provider $PROVIDER availability check failed"
+      fi
+      ;;
     *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;
   esac
 fi
@@ -426,7 +578,17 @@ while getopts ":hdarnykKxplDi:P:C:W:" o; do
     *) usage >&2; exit 2 ;;
   esac
 done
-(( OPTIND > $# )) || die "unexpected argument: ${!OPTIND}"
+if (( OPTIND <= $# )); then
+  if (( REMOTE )) && [[ ${!OPTIND} == pull-patch || ${!OPTIND} == pull-files ]]; then
+    PULL_ACTION=${!OPTIND}
+    if (( OPTIND < $# )); then
+      next_arg=$((OPTIND + 1))
+      die "unexpected argument: ${!next_arg}"
+    fi
+  else
+    die "unexpected argument: ${!OPTIND}"
+  fi
+fi
 if [[ -n $PROVIDER ]] && (( DELETE || NOLAUNCH || EXEC || LIST || LISTKEYS )); then
   die "--provider cannot be combined with -n, -d, -x, -l or -k"
 fi
@@ -436,6 +598,65 @@ fi
 if (( ALL && !DELETE )); then die "-a only makes sense with -d"; fi
 if (( DELETE || EXEC || LIST || LISTKEYS )) && { (( PG || DIND || ${#PORT_ARGS[@]} )) || [[ -n $CWD_ARG$WT_ARG ]]; }; then
   die "-p, -D, -P, -C and -W only apply when setting up or starting an instance"
+fi
+if (( PURGE_WORKSPACE )) && (( !REMOTE || !DELETE )); then
+  die "--purge-workspace requires --remote and -d"
+fi
+if (( REMOTE_PREFLIGHT )) && (( !REMOTE )); then
+  die "--preflight requires --remote"
+fi
+if (( REMOTE_BUILD_IMAGES )) && (( !REMOTE )); then
+  die "--build-images requires --remote"
+fi
+if (( REMOTE_REBUILD )) && (( !REMOTE || !REMOTE_BUILD_IMAGES )); then
+  die "--rebuild requires --remote and --build-images"
+fi
+if (( PUSH_WORKSPACE_SET )) && (( !REMOTE )); then
+  die "--push-workspace requires --remote"
+fi
+if (( PULL_DEST_SET )) && [[ $PULL_ACTION != pull-files ]]; then
+  die "--dest requires --remote pull-files"
+fi
+if (( PULL_COMPRESS )) && [[ $PULL_ACTION != pull-files ]]; then
+  die "--compress requires --remote pull-files"
+fi
+if (( REMOTE )); then
+  pull_flag=0; [[ -z $PULL_ACTION ]] || pull_flag=1
+  (( !ALL )) || die "--remote does not support -d -a; use --remote -i NAME -d --purge-workspace to remove one remote instance and its workspace"
+  (( !PG && !DIND && !${#PORT_ARGS[@]} )) && [[ -z $WT_ARG ]] ||
+    die "--remote does not support -p, -D, -P or -W"
+  (( !UI_MODE_SET )) || die "--remote does not support --mini or --no-mini"
+  (( !NOLAUNCH && !LISTKEYS && !NOKEY && !REBUILD )) ||
+    die "--remote does not support -n, -k, -K or -r"
+  if (( YES && !REMOTE_BUILD_IMAGES )); then
+    die "--remote only supports -y with --build-images"
+  fi
+  (( REMOTE_PREFLIGHT + REMOTE_BUILD_IMAGES + LIST + DELETE + EXEC + pull_flag <= 1 )) ||
+    die "--remote accepts at most one of --preflight, --build-images, -l, -x, -d, pull-patch or pull-files"
+  if (( REMOTE_PREFLIGHT )) && [[ -n $PROVIDER ]]; then
+    die "--provider cannot be combined with --preflight"
+  fi
+  if (( REMOTE_BUILD_IMAGES )) && [[ -n $PROVIDER ]]; then
+    die "--provider cannot be combined with --build-images"
+  fi
+  if (( REMOTE_BUILD_IMAGES && INST_SET )); then
+    die "-i cannot be combined with --build-images"
+  fi
+  if (( pull_flag )) && [[ -n $PROVIDER ]]; then
+    die "--provider cannot be combined with $PULL_ACTION"
+  fi
+  if (( PUSH_WORKSPACE_SET )) && (( REMOTE_PREFLIGHT || REMOTE_BUILD_IMAGES || LIST || DELETE || EXEC || pull_flag )); then
+    die "--push-workspace only applies when launching a remote instance"
+  fi
+  if [[ -n $CWD_ARG ]] && (( REMOTE_PREFLIGHT || REMOTE_BUILD_IMAGES || LIST || DELETE || EXEC || pull_flag )); then
+    die "-C only applies when launching a remote instance"
+  fi
+  if [[ $PULL_ACTION == pull-files ]] && (( !PULL_DEST_SET )); then
+    die "pull-files requires --dest NEW_DIR"
+  fi
+  if (( DELETE && !INST_SET )); then
+    die "--remote -d requires -i NAME (use -i default for the default instance)"
+  fi
 fi
 DNS_MODE=${OC_DNS_MODE-host}
 case $DNS_MODE in
@@ -478,9 +699,7 @@ detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in 
   local rc=0
   /usr/bin/python3 -IB - "$HOME" <<'PYCODE' || rc=$?
 import os, pwd, stat, sys
-def inspect_base(base):
-    if not base or not base.startswith("/"):
-        return 2
+def inspect_config(base):
     cfg = os.path.join(base, ".config")
     try:
         st = os.lstat(cfg)
@@ -508,6 +727,41 @@ def inspect_base(base):
         except OSError:
             return 2
     return 0
+def inspect_claude_profiles(base):
+    cur = base
+    for part in (".local", "state", "oc-sandbox", "claude", "profiles"):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return 2
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return 1
+    try:
+        entries = os.listdir(cur)
+    except OSError:
+        return 2
+    for entry in entries:
+        if entry == ".registration.lock":
+            try:
+                est = os.lstat(os.path.join(cur, entry))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return 2
+            if stat.S_ISREG(est.st_mode):
+                continue
+        return 1
+    return 0
+def inspect_base(base):
+    if not base or not base.startswith("/"):
+        return 2
+    status = inspect_config(base)
+    if status != 0:
+        return status
+    return inspect_claude_profiles(base)
 try:
     account_home = pwd.getpwuid(os.geteuid()).pw_dir
 except KeyError:
@@ -531,7 +785,7 @@ PYCODE
 }
 
 MANAGED_MODE=0
-if (( !DELETE && !LIST && !EXEC && !LISTKEYS )) && detect_managed_mode; then
+if (( !REMOTE && !DELETE && !LIST && !EXEC && !LISTKEYS )) && detect_managed_mode; then
   MANAGED_MODE=1
 fi
 
@@ -566,6 +820,89 @@ if [[ -n $WT_ARG ]]; then
   WT_BRANCH=${WT_BRANCH:-$ILABEL}
   valid_relpath "$WT_REPO" || die "-W: '$WT_REPO' must be a plain relative path inside $SB"
   [[ $WT_BRANCH =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "-W: invalid branch name '$WT_BRANCH'"
+fi
+
+run_remote_mode() {
+  local helper remote_intent remote_action=launch remote_cwd=/sandbox push_path="" pull_dest="" terminal_in terminal_out remote_pid remote_rfd remote_wfd session_host=local rc=0
+  if [[ -n ${CONTAINER_ID:-} ]]; then session_host=distrobox; fi
+  helper=$SCRIPT_DIR/oc-openai-session.py
+  verify_openai_helper "$helper"
+  case "$REMOTE_PREFLIGHT:$REMOTE_BUILD_IMAGES:$LIST:$DELETE:$EXEC:$PULL_ACTION" in
+    1:*) remote_action=preflight ;;
+    0:1:*) remote_action=build-images ;;
+    0:0:1:*) remote_action=list ;;
+    0:0:0:1:*) remote_action=delete ;;
+    0:0:0:0:1:*) remote_action=exec ;;
+    0:0:0:0:0:pull-patch) remote_action=pull-patch ;;
+    0:0:0:0:0:pull-files) remote_action=pull-files ;;
+  esac
+  [[ -z $CWD_ARG ]] || remote_cwd=/sandbox/$CWD_ARG
+  if (( PUSH_WORKSPACE_SET )); then
+    if [[ $PUSH_WORKSPACE == /* ]]; then
+      push_path=$PUSH_WORKSPACE
+    else
+      valid_relpath "$PUSH_WORKSPACE" || die "--push-workspace: '$PUSH_WORKSPACE' must be a plain relative path inside $SB"
+      push_path=$SB/$PUSH_WORKSPACE
+    fi
+  fi
+  if (( PULL_DEST_SET )); then
+    if [[ $PULL_DEST == /* ]]; then
+      pull_dest=$PULL_DEST
+    else
+      pull_dest=$CALLER_PHYSICAL/$PULL_DEST
+    fi
+  fi
+  remote_intent=$(/usr/bin/python3 -IB -c '
+import json, sys
+print(json.dumps({
+    "remote_name": sys.argv[1] or None,
+    "instance": sys.argv[2],
+    "action": sys.argv[3],
+    "provider_filter": sys.argv[4],
+    "cwd": sys.argv[5],
+    "purge_workspace": sys.argv[6] == "1",
+    "agent_mem": sys.argv[7],
+    "script_dir": sys.argv[8],
+    "config_dir": sys.argv[9],
+    "state_dir": sys.argv[10],
+    "sandbox_root": sys.argv[11],
+    "push_workspace": sys.argv[12] or None,
+    "pull_dest": sys.argv[13] or None,
+    "pull_compress": sys.argv[14] == "1",
+    "rebuild": sys.argv[15] == "1",
+    "assume_yes": sys.argv[16] == "1",
+}))
+' "$REMOTE_NAME" "$ILABEL" "$remote_action" "$PROVIDER" "$remote_cwd" "$PURGE_WORKSPACE" \
+  "$AGENT_MEM" "$SCRIPT_DIR" "$CONF_DIR" "$STATE" "$SB" "$push_path" "$pull_dest" "$PULL_COMPRESS" \
+  "$REMOTE_REBUILD" "$YES")
+  exec {terminal_in}<&0 {terminal_out}>&1
+  coproc OC_REMOTE_SESSION {
+    cd -- "$SCRIPT_DIR" || exit 2
+    exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
+      SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+      /usr/bin/python3 -IB "$helper" --remote-session "$session_host" \
+      3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
+  }
+  remote_pid=$!
+  remote_rfd=${OC_REMOTE_SESSION[0]}
+  remote_wfd=${OC_REMOTE_SESSION[1]}
+  exec {terminal_in}<&- {terminal_out}>&-
+  trap '' INT PIPE
+  trap 'kill -TERM "$remote_pid" 2>/dev/null || true' TERM
+  trap 'kill -HUP "$remote_pid" 2>/dev/null || true' HUP
+  printf '%s\n' "$remote_intent" >&"$remote_wfd" || true
+  IFS= read -r -u "$remote_rfd" _ || true
+  exec {remote_rfd}<&- {remote_wfd}>&- 2>/dev/null || true
+  while :; do
+    rc=0
+    wait "$remote_pid" && break || rc=$?
+    kill -0 "$remote_pid" 2>/dev/null || break
+  done
+  exit "$rc"
+}
+
+if (( REMOTE )); then
+  run_remote_mode
 fi
 
 # ---- run podman/systemctl on the host even when invoked from a distrobox ----
@@ -1375,7 +1712,8 @@ managed_response_idle() {
 }
 
 admit_managed_session() {
-  local helper intent workspace_mode=automatic terminal_in terminal_out
+  local helper intent workspace_mode=automatic terminal_in terminal_out session_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then session_host=distrobox; fi
   helper=$SCRIPT_DIR/oc-openai-session.py
   verify_openai_helper "$helper"
   [[ -z $CWD_ARG ]] || workspace_mode=explicit
@@ -1397,7 +1735,7 @@ print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
   coproc OC_MANAGED_SESSION {
     cd -- "$SCRIPT_DIR" || exit 2
     exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
-      /usr/bin/python3 -IB "$helper" --admission \
+      /usr/bin/python3 -IB "$helper" --admission "$session_host" \
       3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
   }
   MANAGED_PID=$!
@@ -2385,137 +2723,27 @@ finally:
     for fd in reversed(fds): os.close(fd)
 sys.exit(bool(bad))'
 
+emit_template() {  # name destination mode
+  local helper tmp rc=0
+  helper=$(trusted_file "$SCRIPT_DIR/oc_remote/templates.py") || die "missing or unsafe oc_remote/templates.py"
+  tmp=$(mktemp "${2%/*}/.oc-write.XXXXXXXX") || return 1
+  if chmod "$3" "$tmp" && /usr/bin/python3 -IB "$helper" emit "$1" > "$tmp"; then
+    mv -f -- "$tmp" "$2" || rc=$?
+  else
+    rc=$?
+  fi
+  [[ ! -e $tmp ]] || rm -f -- "$tmp"
+  return "$rc"
+}
+
 # ---- build context ------------------------------------------------------------
 for helper in oc-opencode-update.py oc-opencode-run.py; do
   helper_path=$(trusted_file "$SCRIPT_DIR/$helper") || die "missing or unsafe $helper"
   atomic_host_file "$BUILD/$helper" 0644 < "$helper_path"
 done
-atomic_host_file "$BUILD/Containerfile.agent" 0644 <<'EOF'
-FROM ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652
-ARG OHMYZSH_DIR=oh-my-zsh-pinned
-RUN apk add --no-cache nodejs npm git zsh vim tmux jq curl less ripgrep fd ncurses \
-      build-base make perl xz python3 py3-pip postgresql17-client \
-      bash tar unzip docker-cli docker-cli-compose
-RUN curl -fsSL --proto =https --tlsv1.2 \
-      https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-1.14.0.tgz \
-      -o /tmp/chrome-devtools-mcp.tgz \
- && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
-      'b0eec6626aa7be68d0d25f638aebf0d83c8fc62de70404c56f1bcd53c02b6a960e51713bf73e9f6e280ab836c9f3f8ec8bfe0e0373af1e51aaf379872f07a618' \
-      | sha512sum -c - \
- && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
-      '6c2eb2bdfc4dd0ed762804fe08689b8dc217bb935a583e0237c9cc347cdecf8a' \
-      | sha256sum -c - \
- && mkdir -p /opt/chrome-devtools-mcp \
- && tar --no-same-owner --no-same-permissions -xzf /tmp/chrome-devtools-mcp.tgz \
-      --strip-components=1 -C /opt/chrome-devtools-mcp \
- && rm -f /tmp/chrome-devtools-mcp.tgz \
- && /usr/bin/python3 -IB -c 'import json, pathlib, subprocess; p = json.loads(pathlib.Path("/opt/chrome-devtools-mcp/package.json").read_text()); assert p["version"] == "1.14.0" and p["bin"]["chrome-devtools-mcp"] == "./out/Default/gen/src/bin/chrome-devtools-mcp.js" and not p.get("dependencies") and not p.get("optionalDependencies"); major, minor = (int(x) for x in subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v").split(".")[:2]); assert (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major >= 23' \
- && chmod 0755 /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js \
- && ln -s /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js /usr/local/bin/chrome-devtools-mcp \
- && /usr/local/bin/chrome-devtools-mcp --version
-COPY ${OHMYZSH_DIR} /opt/oh-my-zsh
-ARG OHMYZSH_FETCH_URL
-ARG OHMYZSH_FETCH_COMMIT
-ARG ZSH_VI_MODE_FETCH_URL
-ARG ZSH_VI_MODE_FETCH_COMMIT
-RUN set -eu; \
-    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0; \
-    pinned_git() { git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always "$@"; }; \
-    fetch_checkout() { \
-      url=$1; commit=$2; dest=$3; \
-      mkdir -p "${dest%/*}"; \
-      mkdir "$dest"; \
-      pinned_git init -q "$dest"; \
-      pinned_git -C "$dest" fetch -q --no-tags --depth 1 "$url" "$commit"; \
-      test "$(pinned_git -C "$dest" rev-parse --verify FETCH_HEAD)" = "$commit"; \
-      pinned_git -C "$dest" checkout -q --detach "$commit"; \
-      test "$(pinned_git -C "$dest" rev-parse --verify HEAD)" = "$commit"; \
-      rm -rf "$dest/.git"; \
-    }; \
-    if [ -n "${OHMYZSH_FETCH_COMMIT:-}" ]; then \
-      rmdir /opt/oh-my-zsh; \
-      fetch_checkout "$OHMYZSH_FETCH_URL" "$OHMYZSH_FETCH_COMMIT" /opt/oh-my-zsh; \
-    fi; \
-    if [ -n "${ZSH_VI_MODE_FETCH_COMMIT:-}" ]; then \
-      test ! -L /opt/oh-my-zsh/custom; \
-      test ! -L /opt/oh-my-zsh/custom/plugins; \
-      fetch_checkout "$ZSH_VI_MODE_FETCH_URL" "$ZSH_VI_MODE_FETCH_COMMIT" /opt/oh-my-zsh/custom/plugins/zsh-vi-mode; \
-    fi
-COPY zshrc /opt/zsh/.zshrc
-COPY gitconfig /etc/gitconfig
-COPY gitignore_global /etc/gitignore_global
-COPY bridge-open /usr/local/bin/bridge-open
-COPY opencode-sandbox.json /etc/opencode/oc-sandbox.json
-COPY oc-opencode-update.py /usr/local/bin/oc-opencode-update
-COPY oc-opencode-run.py /usr/local/bin/oc-opencode-run
-ENTRYPOINT ["python3", "-IB", "/usr/local/bin/oc-opencode-run"]
-RUN chmod +x /usr/local/bin/bridge-open \
- && ln -s bridge-open /usr/local/bin/code \
- && ln -s bridge-open /usr/local/bin/bcompare
-# PATH: default execution uses only the digest-pinned baked OpenCode binary; verified opt-in updates
-# are loaded by oc-opencode-run via a kernel-sealed memfd.
-# TAR_OPTIONS: skip ownership restore when extracting without CHOWN.
-# OPENCODE_CONFIG: extra config (Chromium DevTools MCP) merged with your global and project configs.
-ENV OC_SANDBOX=1 ZDOTDIR=/opt/zsh LANG=en_US.UTF-8 TAR_OPTIONS=--no-same-owner \
-    OPENCODE_CONFIG=/etc/opencode/oc-sandbox.json \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-EOF
-
-atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "chrome-devtools": {
-      "type": "local",
-      "command": ["/usr/local/bin/chrome-devtools-mcp",
-                  "--browserUrl", "http://127.0.0.1:9222"]
-    }
-  }
-}
-EOF
-
-atomic_host_file "$BUILD/Containerfile.chromium" 0644 <<'EOF'
-FROM registry.fedoraproject.org/fedora:45@sha256:1bd80cd53c142fe07d25dac925494e02fa7aec33534ea30440e74f85014359a1
-RUN dnf install -y chromium curl && dnf clean all
-# Hide the "unsupported command-line flag: --no-sandbox" bar (the container is the sandbox here).
-# This policy only affects that warning; it does not turn the Chromium sandbox back on.
-RUN mkdir -p /etc/chromium/policies/managed \
- && printf '{"CommandLineFlagSecurityWarningsEnabled": false}\n' > /etc/chromium/policies/managed/oc.json
-EOF
-
-atomic_host_file "$BUILD/zshrc" 0644 <<'EOF'
-export ZSH=/opt/oh-my-zsh
-ZSH_THEME="robbyrussell"
-DISABLE_AUTO_UPDATE=true
-ZSH_DISABLE_COMPFIX=true
-plugins=(git zsh-vi-mode)        # system-clipboard omitted: no display in this container
-HISTFILE=/root/.zsh_history; HISTSIZE=10000; SAVEHIST=10000
-bindkey -v
-source $ZSH/oh-my-zsh.sh
-# make it obvious this is the sandbox (and which instance), not your host or distrobox
-PROMPT="%B%F{red}[sandbox${OC_INSTANCE:+:$OC_INSTANCE}]%f%b $PROMPT"
-EOF
-
-atomic_host_file "$BUILD/bridge-open" 0644 <<'EOF'
-#!/bin/sh
-tool=$(basename "$0"); base=/sandbox/.bridge
-[ -d "$base/requests" ] || { echo "$tool: $base/requests missing (is /sandbox mounted?)" >&2; exit 1; }
-# copies of files from outside /sandbox (made below) are dropped after 7 days
-find "$base/files" -mindepth 1 -maxdepth 1 -mtime +6 -exec rm -rf {} + 2>/dev/null
-id=$(date +%s)-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' ')
-tmp="$base/tmp/$id"; printf '%s\n' "$tool" > "$tmp"
-for a in "$@"; do
-  case "$a" in -*) continue;; esac
-  p=$(realpath "$a" 2>/dev/null) || continue
-  case "$p" in
-    /sandbox/*) ;;
-    *) mkdir -p "$base/files/$id"; cp -a "$p" "$base/files/$id/" 2>/dev/null || continue
-       p="$base/files/$id/$(basename "$p")";;
-  esac
-  printf '%s\n' "$p" >> "$tmp"
+for tpl in Containerfile.agent opencode-sandbox.json Containerfile.chromium zshrc bridge-open; do
+  emit_template "$tpl" "$BUILD/$tpl" 0644
 done
-mv "$tmp" "$base/requests/$id.req"
-EOF
 
 # Host Git must never discover the agent-controlled caller repository, even for --file.
 # Drop inherited Git overrides while retaining the normal host HOME and PATH.
@@ -2808,9 +3036,7 @@ PULL=(); (( REBUILD )) && PULL=(--pull=always)
 ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR" "${agent_build_args[@]}"
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
-  atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'
-FROM docker.io/library/python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
-EOF
+  emit_template Containerfile.relay "$BUILD/Containerfile.relay" 0644
   relay_hash=$(cd "$BUILD" && sha256sum Containerfile.relay | cut -d' ' -f1)
   ensure_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay
 fi

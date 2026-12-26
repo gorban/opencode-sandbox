@@ -18,6 +18,7 @@ DEFAULT_MAX_TOTAL_REQUESTS_PER_LAUNCH = 2_000
 MAX_TOTAL_REQUESTS_PER_LAUNCH_CEILING = 100_000
 DEFAULT_MAX_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS_CEILING = 8
+CLAUDE_MAX_CONCURRENT_REQUESTS = 1
 DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE = 150_000_000
 MIN_USAGE_TOKENS_LIMIT = 1_050_000
 MAX_USAGE_TOKENS_PER_INSTANCE_CEILING = 2_000_000_000
@@ -63,6 +64,8 @@ def resolve_effective_instance_limits(launch: object, spec: object) -> tuple[int
     eff_req = ovr_req if ovr_req is not None else base_req
     eff_conc_raw = ovr_conc if ovr_conc is not None else base_conc
     eff_conc = min(eff_conc_raw, eff_req, total_req)
+    if getattr(spec, "kind", None) == "claude":
+        eff_conc = min(eff_conc, CLAUDE_MAX_CONCURRENT_REQUESTS)
     eff_tok = ovr_tok if ovr_tok is not None else base_tok
     return eff_req, eff_conc, eff_tok
 
@@ -160,6 +163,13 @@ class BudgetExceededError(RuntimeError):
             "telemetry_missing_hold": (
                 f"{self.scope_label} is closed for the rest of this launch after {MAX_CONSECUTIVE_MISSING_USAGE} "
                 f"consecutive completed responses without readable usage. {switch_hint}"
+            ),
+            "post_run_state_anomaly": (
+                f"{self.scope_label} is closed because a post-run safety check detected an unexpected state "
+                f"or unconfirmed process exit. {switch_hint}"
+            ),
+            "previous_run_not_finished": (
+                f"{self.scope_label} is closed because a previous run did not finish cleanly. {switch_hint}"
             ),
         }
         return messages.get(self.code, f"Request refused by launch budget ({self.code}). {launch_hint}")

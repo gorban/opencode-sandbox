@@ -9,8 +9,8 @@ from threading import Lock
 from .account_binding import AccountBindingError, MetadataOperation, SubjectProof, _unique_fields
 from .metadata_destination import MetadataDestinationError, MetadataRoute, _ObservedDelivery, _ObservedPostDelivery, exchange
 from .oauth_exchange import (
-    _GrantRefused, _reject_constant, validate_authorization_code_exchange, validate_cold_grant,
-    validate_enrollment_grant,
+    _GrantRefused, _reject_constant, extract_refresh_token_from_grant,
+    validate_authorization_code_exchange, validate_cold_grant, validate_enrollment_grant,
 )
 from .token_diagnostic import (
     CurrentTierDetail, LoadBodyReason, OriginalProjectDetail, PostTokenStage, ScopedPostTokenDiagnostic,
@@ -349,7 +349,7 @@ class VerifiedTokenReply:
 
 def verify_initial_exchange(
     *, offer, callback_gate, authorization, form, bind_subject, deadline, spend, destination=exchange,
-    diagnostic=None,
+    diagnostic=None, on_grant_issued=None,
 ):
     """Return the native token reply only after the same issued bearer proves a subject.
 
@@ -364,6 +364,10 @@ def verify_initial_exchange(
         MetadataRoute.TOKEN, authorization=authorization, body=form, deadline=deadline,
         spend=spend, destination=destination, diagnostic=diagnostic,
     )
+    if on_grant_issued is not None:
+        raw_refresh = extract_refresh_token_from_grant(reply)
+        if raw_refresh is not None:
+            on_grant_issued(raw_refresh)
     try:
         grant = validate_enrollment_grant(reply)
     except _GrantRefused as error:

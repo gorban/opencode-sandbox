@@ -551,9 +551,10 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
     def test_egress_allowlist_strict_host_sni_and_shared_env_validator(self):
         from oc_claude import t2c_egress, t2c_launch
 
-        self.assertEqual(t2c_egress.ANTHROPIC_ALLOWED_HOSTS, frozenset({"api.anthropic.com"}))
+        self.assertEqual(t2c_egress.ANTHROPIC_ALLOWED_HOSTS, frozenset({"api.anthropic.com", "platform.claude.com"}))
         self.assertEqual(str(t2c_egress.validate_egress_target("api.anthropic.com", 443, "160.79.104.10")), "160.79.104.10")
         self.assertEqual(str(t2c_egress.validate_egress_target("API.ANTHROPIC.COM.", 443, "160.79.104.10")), "160.79.104.10")
+        self.assertEqual(str(t2c_egress.validate_egress_target("platform.claude.com", 443, "160.79.104.10")), "160.79.104.10")
 
         for args in (
             (123, 443, "160.79.104.10"),
@@ -565,7 +566,7 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
             ("api.anthropic.com..", 443, "160.79.104.10"),
             (".api.anthropic.com", 443, "160.79.104.10"),
             ("claude.ai", 443, "160.79.104.10"),
-            ("platform.claude.com", 443, "160.79.104.10"),
+            ("console.anthropic.com", 443, "160.79.104.10"),
             ("evil.example", 443, "160.79.104.10"),
             ("api.anthropic.com", 80, "160.79.104.10"),
             ("api.anthropic.com", 443, "not-an-ip"),
@@ -726,8 +727,10 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "control_response",
                 "response": {"subtype": "success", "request_id": "init1", "response": {
-                    "commands": [], "agents": [], "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                    "commands": [], "agents": [], "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                     "claude_code_version": "2.1.257",
+                    "remote_control_available": False, "remote_control_auto_enable": False,
+                    "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
                 }},
             }),
             write_child=c_out.append, write_sandbox=s_out.append,
@@ -751,8 +754,8 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         holder.process_child_line(
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": sys_uuid, "session_id": holder_sid,
-                "cwd": "/host", "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
-                "model": real_model, "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "cwd": "/host", "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                "model": real_model, "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c_out.append, write_sandbox=s_out.append,
@@ -1033,28 +1036,15 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         self.assertIsNone(h2.consume_step_usage())
 
 
-    def test_t2c_relay_disable_core_dumps_refusals_and_sticky_tmp_preflight(self):
-        import ctypes, resource, stat
-        from oc_claude import t2c_preflight, t2c_relay
+    def test_t2c_relay_disable_core_dumps_refusals(self):
+        import ctypes, resource
+        from oc_claude import t2c_relay
 
         with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(1, 1)):
             self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
         fake_libc = type("L", (), {"prctl": staticmethod(lambda *_a: -1)})()
         with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(0, 0)), patch.object(ctypes, "CDLL", return_value=fake_libc):
             self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
-        sticky_stat = os.stat_result((stat.S_IFDIR | stat.S_ISVTX | 0o777, 1, 1, 2, 0, 0, 0, 0, 0, 0))
-        root_stat = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 0, 0, 0, 0, 0, 0))
-        real_stat = Path.stat
-
-        def _fake_stat(self_p, *a, **k):
-            if self_p == t2c_preflight._STICKY_TMP:
-                return sticky_stat
-            if self_p in (Path("/"), t2c_preflight._STICKY_TMP / "sub"):
-                return root_stat
-            return real_stat(self_p, *a, **k)
-
-        with patch.object(Path, "stat", _fake_stat):
-            self.assertTrue(t2c_preflight._check_ancestors_trusted(t2c_preflight._STICKY_TMP / "sub", uid=0))
 
 if __name__ == "__main__":
     unittest.main()
@@ -1657,6 +1647,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )):
                 with patch.object(t2c_session_adapter, "_account_home", return_value=Path("/home/synthetic-user")), \
                      patch.object(_t2c_ns, "_USER_RUNTIME_BASE", rt_base), \
+                     patch.object(_t2c_ns, "_verify_early_bwrap_binary", return_value=None), \
                      patch.dict(os.environ, test_env, clear=True), \
                      patch.object(t2c_session_adapter.subprocess, "Popen") as mock_popen:
                     sp = t2c_session_adapter._default_namespace_runner(
@@ -1664,24 +1655,32 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         holder_argv=(str(exe), "--output-format", "stream-json"),
                         holder_env={"PATH": str(inst_dir), "LANG": "C.UTF-8", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384"},
                         derived_cwd="/sandbox/app", private_root=base / f"priv-{idx}",
+                        allow_closed_live_route_for_testing=True,
                     )
-                    self.assertIsNotNone(sp.namespace_plan)
-                    mock_popen.assert_called_once()
-                    # systemd-run --user gets fixed uid/passwd host-bus env regardless of os.environ
-                    popen_env = mock_popen.call_args.kwargs.get("env")
-                    self.assertEqual(popen_env, expected_bus_env)
-                    self.assertNotIn("UNRELATED_SECRET", popen_env)
-                    self.assertNotIn("CLAUDE_CONFIG_DIR", popen_env)
-                    argv_list = list(sp.namespace_plan.argv)
-                    setenv_pairs = {argv_list[i + 1]: argv_list[i + 2] for i, a in enumerate(argv_list) if a == "--setenv"}
-                    self.assertEqual(setenv_pairs["CLAUDE_CONFIG_DIR"], "/run/oc-claude-cfg")
-                    self.assertEqual(setenv_pairs["HOME"], "/run/oc-holder-scratch/home")
-                    self.assertEqual(setenv_pairs["XDG_RUNTIME_DIR"], "/run/oc-holder-scratch/runtime")
-                    self.assertEqual(setenv_pairs["TMPDIR"], "/tmp")
-                    self.assertIn("/run/oc-claude-bin", setenv_pairs["PATH"].split(":"))
-                    self.assertEqual(setenv_pairs["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
-                    self.assertNotIn(str(inst_dir), setenv_pairs["PATH"])
-                    self.assertNotIn(str(cfg_acct), setenv_pairs["CLAUDE_CONFIG_DIR"])
+                    try:
+                        self.assertIsNotNone(sp.namespace_plan)
+                        self.assertIsNotNone(sp.on_turn_state)
+                        self.assertIsNotNone(sp.consume_egress_refusal)
+                        self.assertIsNotNone(sp.close_control)
+                        mock_popen.assert_called_once()
+                        # systemd-run --user gets fixed uid/passwd host-bus env regardless of os.environ
+                        popen_env = mock_popen.call_args.kwargs.get("env")
+                        self.assertEqual(popen_env, expected_bus_env)
+                        self.assertNotIn("UNRELATED_SECRET", popen_env)
+                        self.assertNotIn("CLAUDE_CONFIG_DIR", popen_env)
+                        argv_list = list(sp.namespace_plan.argv)
+                        setenv_pairs = {argv_list[i + 1]: argv_list[i + 2] for i, a in enumerate(argv_list) if a == "--setenv"}
+                        self.assertEqual(setenv_pairs["CLAUDE_CONFIG_DIR"], "/run/oc-claude-cfg")
+                        self.assertEqual(setenv_pairs["HOME"], "/run/oc-holder-scratch/home")
+                        self.assertEqual(setenv_pairs["XDG_RUNTIME_DIR"], "/run/oc-holder-scratch/runtime")
+                        self.assertEqual(setenv_pairs["TMPDIR"], "/tmp")
+                        self.assertIn("/run/oc-claude-bin", setenv_pairs["PATH"].split(":"))
+                        self.assertEqual(setenv_pairs["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+                        self.assertNotIn(str(inst_dir), setenv_pairs["PATH"])
+                        self.assertNotIn(str(cfg_acct), setenv_pairs["CLAUDE_CONFIG_DIR"])
+                    finally:
+                        if sp.close_control is not None:
+                            sp.close_control()
 
             # Real oc-sandbox `env -i` line: child Python gets usable bus address for systemd-run stand-in (hermetic rt_base)
             repo_root = Path(__file__).resolve().parent.parent
@@ -1711,13 +1710,17 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         "    cap['env'] = kw.get('env')",
                         "    return object()",
                         "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
+                        "     patch.object(t2c_namespace, '_verify_early_bwrap_binary', return_value=None), \\",
                         "     patch.object(t2c_session_adapter.subprocess, 'Popen', side_effect=_fake_popen):",
-                        "    t2c_session_adapter._default_namespace_runner(",
+                        "    sp = t2c_session_adapter._default_namespace_runner(",
                         "        snapshot=snap, entrypoint=inst / 'claude',",
                         "        holder_argv=(str(inst / 'claude'), '--output-format', 'stream-json'),",
                         "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8'},",
                         "        derived_cwd='/sandbox', private_root=priv,",
+                        "        allow_closed_live_route_for_testing=True,",
                         "    )",
+                        "    if sp.close_control is not None:",
+                        "        sp.close_control()",
                         "print(json.dumps(cap['env']))",
                     )),
                     str(repo_root), str(inst_dir), str(cfg_acct), str(base / "priv-envi"), str(rt_base),
@@ -1726,35 +1729,59 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )
             self.assertEqual(json.loads(env_i_probe.stdout), expected_bus_env)
 
-            # Stage 0 absent -> unqualified, zero probes!
+            # Closed live route -> unqualified, zero probes!
+            from oc_claude import t2c_profiles as _t2c_prof
+            (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            _t2c_prof.write_billing_attestation(
+                state_root / "profiles" / "work",
+                _t2c_prof.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox_root,
+            )
             probed = [False]
             def _load():
                 probed[0] = True
                 return {"work": snap}
             stub_runner = lambda **kw: None
-            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+            ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=_load, runner_factory=stub_runner,
+            )
+            self.assertFalse(ad_closed.is_qualified("api_key", "sandbox"))
+            self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
+            self.assertIsNone(ad_closed.active_label())
+            self.assertEqual(ad_closed.selection_state().state, SelectionState.UNSET)
+            self.assertEqual(ad_closed.discover_instances(), ())
+            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
+            self.assertEqual(ad_closed.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
+            self.assertFalse(probed[0])
+
+            # Offline test opt-in exercises qualified discovery & preflight
+            def _stub_ver_probe(r, _p):
+                return "2.1.257", t2c_pin.compute_tree_digest(r)
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
+                profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
             ad_no_bridge = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=_load,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             self.assertFalse(ad.is_qualified("api_key", "sandbox"))
-            self.assertFalse(ad.is_qualified("subscription", "sandbox"))
-            self.assertIsNone(ad.active_label())
-            self.assertEqual(ad.selection_state().state, SelectionState.UNSET)
-            self.assertEqual(ad.discover_instances(), ())
-            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
-            self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
-            self.assertFalse(probed[0])
-
-            # Enable Stage 0
-            s0 = cfg_root / "claude-stage0.toml"
-            s0.write_text("authorized = true\n", encoding="ascii")
-            s0.chmod(0o600)
             self.assertTrue(ad.is_qualified("subscription", "sandbox"))
+            self.assertEqual(
+                ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="work", enabled=False, auth_mode="subscription")).readiness,
+                ReadinessState.UNQUALIFIED,
+            )
             self.assertEqual(ad.active_label(), "work")
             self.assertEqual(ad.selection_state().state, SelectionState.SELECTED)
             self.assertEqual(len(ad.discover_instances()), 1)
@@ -1771,16 +1798,25 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_bad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": bad_snap},
+                allow_closed_live_route_for_testing=True,
             )
             self.assertEqual(ad_bad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
 
+            mismatch_pin = t2c_pin.ClaudeBinaryPin(
+                sdk_version=pin.sdk_version,
+                claude_version="9.9.9",
+                tree_sha256=pin.tree_sha256,
+                entrypoint_relpath=pin.entrypoint_relpath,
+            )
             mismatch_snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=inst_dir,
-                binary_pin=pin, observed_claude_version="9.9.9", models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+                binary_pin=mismatch_pin, observed_claude_version="9.9.9", models=("claude-sonnet-4-6",), config_dir=cfg_acct,
             )
             ad_mis = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": mismatch_snap},
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             pf_mis = ad_mis.preflight_instance(spec_work)
             self.assertEqual(pf_mis.readiness, ReadinessState.NEEDS_VERIFY)
@@ -1792,10 +1828,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             (op_claude / ".credentials.json").write_text("{}", encoding="ascii")
             (home_dir / ".claude.json").write_text("{}", encoding="ascii")
             self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.READY)
-            # regression: without egress bridge (runner_factory=None), preflight reports NEEDS_VERIFY
-            pf_nobridge = ad_no_bridge.preflight_instance(spec_work)
-            self.assertEqual(pf_nobridge.readiness, ReadinessState.NEEDS_VERIFY)
-            self.assertIn("not yet enabled", pf_nobridge.route_policy)
+            # With the egress bridge attached as default runner, preflight is READY when the test opt-in is set
+            pf_bridged = ad_no_bridge.preflight_instance(spec_work)
+            self.assertEqual(pf_bridged.readiness, ReadinessState.READY)
 
             mounted_home = base / "mounted-home"
             (mounted_home / ".claude").mkdir(parents=True, mode=0o700)
@@ -1804,6 +1839,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(mounted_home,),
                 profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             pf_mounted = ad_mounted.preflight_instance(spec_work)
             self.assertEqual(pf_mounted.readiness, ReadinessState.NEEDS_VERIFY)
@@ -1815,6 +1852,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(clean_mounted,),
                 profile_loader=_load, runner_factory=stub_runner,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             self.assertEqual(ad_clean_mounted.preflight_instance(spec_work).readiness, ReadinessState.READY)
             (clean_mounted / "a" / ".claude").mkdir(mode=0o700)
@@ -1898,25 +1937,24 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 # Good handshake but pin mismatch on broker (after route activation)
                 h_d.activate_route()
                 h_d.broker._snapshot = mismatch_snap
-                b_ok = json.dumps({"worker_token": "tok-d", "argv": ["shim"], "cwd": "/sandbox", "env": {}}).encode("ascii")
-                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_ok)) + b_ok))
-                h_d.broker._snapshot = snap
-                # Spawn limiter busy
-                h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
                 b_good_env = json.dumps({
                     "worker_token": "tok-d",
                     "argv": ["shim"],
                     "cwd": "/sandbox",
                     "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
                 }).encode("ascii")
-                self.assertIn(b"spawn_queue_full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                h_d.broker._snapshot = snap
+                # Spawn limiter busy
+                h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
+                self.assertIn(b"Claude spawn queue is full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 # Empty EOF during handshake (covers EOFError handler cleanly)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_eof:
                     c_eof.connect(str(h_d.job.provider_socket))
                 # Route retired -> clean message
                 h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad1"))
                 h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad2"))
-                self.assertIn(b"claude_route_retired", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                self.assertIn(b"Claude route was retired", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 # Revoke triggers on_revoke once and drops subsequent connections
                 h_d.broker.revoke()
                 h_d.broker.revoke()
@@ -2010,10 +2048,19 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 slot_ports={"openai--o": 8401, "claude--p": 8402, "claude--work": 8403},
                 slot_tokens={"openai--o": "t0", "claude--p": "t1", "claude--work": "t2"},
             )
+            bad_mount_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with patch.object(t2c_session_adapter.os, "geteuid", return_value=os.geteuid() + 1):
+                    with self.assertRaisesRegex(ValueError, "unsafe Claude mount directory owner"):
+                        t2c_session_adapter._open_private_dir_fd(bad_mount_fd, "stage_mounts2", mode=0o700)
+            finally:
+                os.close(bad_mount_fd)
 
             ad_noscan = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap}, runner_factory=stub_runner, scan_credentials=False,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold", "digest": "d" * 64, "recoverable": True})()):
                 self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.HELD)
@@ -2027,9 +2074,13 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 binary_pin=fake_pin, observed_claude_version="2.1.257",
                 models=("claude-sonnet-4-6",), config_dir=cfg_acct,
             )
+            (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
             pf_live = ad_live.preflight_instance(spec_work)
@@ -2077,7 +2128,12 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                                         _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read", "description": "R", "inputSchema": {"type": "object"}}]}}}}})
                                     elif meth == "tools/call":
                                         _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
-                                elif auto_tool and fr.get("type") == "system":
+                                elif (
+                                    auto_tool
+                                    and fr.get("type") == "control_response"
+                                    and isinstance(fr.get("response"), dict)
+                                    and fr["response"].get("request_id") == "init1"
+                                ):
                                     _put({"type": "user", "uuid": "22222222-2222-4222-8222-222222222222", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
                                 elif fr.get("type") in ("result", "holder_error"):
                                     break
@@ -2584,13 +2640,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             kill_child=lambda: None,
             write_sandbox=lambda _: None,
         )
+        from oc_claude import t2c_namespace as _t2c_ns
         with tempfile.TemporaryDirectory() as rt_td:
             rt_base = Path(rt_td)
             rt_base.chmod(0o700)
             rt_uid_dir = rt_base / str(os.getuid())
             rt_uid_dir.mkdir(mode=0o700)
             with patch.dict(os.environ, {}, clear=True):
-                bus_env = t2c_session_adapter.systemd_user_bus_env(runtime_base=rt_base)
+                bus_env = _t2c_ns.systemd_user_bus_env(runtime_base=rt_base)
                 self.assertEqual(bus_env["XDG_RUNTIME_DIR"], str(rt_uid_dir))
                 self.assertEqual(bus_env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt_uid_dir}/bus")
         # Mixed frame: raw_line has workspace example AND decoded frame has \u0073-escaped unknown credential -> Rule #1 wins!
@@ -2678,7 +2735,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 s1.close()
                 raw1 = s2.recv(4096)
                 s2.close()
-                self.assertIn(b"claude_route_revoked", raw1)
+                self.assertIn(b"Claude route was revoked", raw1)
                 self.assertEqual(spawns[0], 0)
 
                 # Clear _revoked flag alone -> durable hold still blocks pre-spawn with 0 spawns!
@@ -3223,8 +3280,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             inst = root / f"inst-{secrets.token_hex(8)}"
             for p in (cfg_dir, sbox, state_dir, state_dir / "holds", slot_root, inst):
                 p.mkdir(mode=0o700)
-            (cfg_dir / "claude-stage0.toml").write_text("authorized = true\n", encoding="ascii")
-            (cfg_dir / "claude-stage0.toml").chmod(0o600)
             # Fake claude child: handles initialize, streams 5-char split of ws_tok, pauses 0.25 s while pending, then sends content_block_stop!
             fake_claude = inst / "claude"
             fake_claude.write_text(
@@ -3236,8 +3291,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 "    msg = json.loads(raw)\n"
                 "    if msg.get('type') == 'control_request' and msg.get('request', {}).get('subtype') == 'initialize':\n"
                 "        rid = msg['request_id']\n"
-                "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {'commands': [], 'agents': [], 'output_style': 'default', 'available_output_styles': ['default'], 'models': [{'value': 'claude-sonnet-4-6', 'displayName': 'Sonnet', 'description': 'S'}], 'account': {'apiProvider': 'firstParty', 'tokenSource': 'oauth'}, 'claude_code_version': '2.1.257'}}}), flush=True)\n"
-                "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': '/sandbox', 'tools': [], 'mcp_servers': [], 'model': 'claude-sonnet-4-6', 'permissionMode': 'dontAsk', 'slash_commands': [], 'apiKeySource': 'none', 'claude_code_version': '2.1.257', 'plugins': [], 'uuid': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}), flush=True)\n"
+                "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {'commands': [], 'agents': [], 'output_style': 'default', 'available_output_styles': ['default'], 'models': [{'value': 'claude-sonnet-4-6', 'displayName': 'Sonnet', 'description': 'S'}], 'account': {'apiProvider': 'firstParty', 'subscriptionType': 'Claude Max'}, 'claude_code_version': '2.1.257', 'remote_control_available': False, 'remote_control_auto_enable': False, 'ide_rc_auto_enable_gate': False, 'current_permission_mode': 'default'}}}), flush=True)\n"
+                "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': '/sandbox', 'tools': [], 'mcp_servers': [], 'model': 'claude-sonnet-4-6', 'permissionMode': 'default', 'slash_commands': [], 'skills': [], 'apiKeySource': 'none', 'claude_code_version': '2.1.257', 'plugins': [], 'uuid': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}), flush=True)\n"
                 "    elif msg.get('type') == 'user':\n"
                 "        print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'message_start', 'message': {'id': 'msg_1', 'role': 'assistant', 'model': 'claude-sonnet-4-6', 'usage': {'input_tokens': 10, 'output_tokens': 1}}}}), flush=True)\n"
                 "        for _ in range(20):\n"
@@ -3259,6 +3314,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=root / "claude-cfg",
             )
             (root / "claude-cfg").mkdir(mode=0o700)
+            from oc_claude import t2c_profiles as _t2c_prof_coord
+            (state_dir / "profiles" / "personal").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_dir / "profiles").chmod(0o700)
+            _t2c_prof_coord.write_billing_attestation(
+                state_dir / "profiles" / "personal",
+                _t2c_prof_coord.prompt_billing_attestation(
+                    label="personal", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
 
             def _runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
                 proc = subprocess.Popen(
@@ -3269,7 +3334,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
 
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_dir, sandbox_root=sbox, state_root=state_dir,
+                mounted_homes=(sbox,),
                 profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             stop_event = threading.Event()
             coordinator = session_broker._SessionSlotCoordinator(stop_event)
@@ -3358,7 +3426,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     _open_stream(s2)
                     ref_s2 = _recv_frame(s2)
                     self.assertIsNotNone(ref_s2)
-                    self.assertEqual(ref_s2["errors"], ["claude_route_revoked"])
+                    self.assertEqual(
+                        ref_s2["errors"],
+                        ["Claude route was revoked for this launch; start a fresh `oc-sandbox` launch to resume."],
+                    )
                 finally:
                     s2.close()
 
@@ -3378,7 +3449,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self.assertNotIn(ws_tok, raw_received)
                 err_frames = [f for f in received if f.get("type") == "result" and f.get("is_error") is True]
                 self.assertEqual(len(err_frames), 1, repr(received))
-                self.assertEqual(err_frames[0]["errors"], ["sandbox_echoed_token_shape"])
+                self.assertEqual(err_frames[0]["errors"], [t2c_holder.SANDBOX_ECHOED_TOKEN_MESSAGE])
                 self.assertIn("account remains usable", err_frames[0]["result"])
                 self.assertIn("Start a new oc-sandbox launch", err_frames[0]["result"])
 
@@ -3485,6 +3556,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
                 observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=cfg_d,
             )
+            from oc_claude import t2c_profiles as _t2c_prof_r5
+            _t2c_prof_r5.write_billing_attestation(
+                base,
+                _t2c_prof_r5.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
             rev_calls: list[int] = []
             brk = t2c_session_adapter.ClaudeT2cBroker(
                 snapshot=snap, socket_path=base / "r5.sock", relay_proof=b"p" * 32,
@@ -3518,7 +3597,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led2"),
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_calls.append(2), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(locks_dir=base / "locks", on_revoke=lambda: rev_calls.append(2), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
                 )),
             )
@@ -3537,6 +3616,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self_h._on_verdict_pending()
                 raise RuntimeError("unexpected_holder_crash")
             try:
+                brk2._locks_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
                 with patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", _boom):
                     with self.assertRaises(RuntimeError):
                         brk2._run_holder_session(s_a, ex, launch_obj, "oc-claude-0000000000000001", "claude-sonnet-4-6")
@@ -3569,9 +3649,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             home_dir = base / "home"
             for d in (cfg_root, sbox_root, state_root, home_dir):
                 d.mkdir(mode=0o700)
-            s0 = cfg_root / "claude-stage0.toml"
-            s0.write_text("authorized = true\n", encoding="ascii")
-            s0.chmod(0o600)
             holds_root = state_root / "holds"
             holds_root.mkdir(mode=0o700)
             hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root)
@@ -3614,9 +3691,23 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     proc=proc, kill_fn=proc.kill, namespace_plan=None,
                 )
 
+            (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            )
+            from oc_claude import t2c_profiles as _t2c_prof_leak
+            (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state_root / "profiles").chmod(0o700)
+            _t2c_prof_leak.write_billing_attestation(
+                state_root / "profiles" / "work",
+                _t2c_prof_leak.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox_root,
             )
             adapter.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=1)
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
@@ -3683,42 +3774,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             held_after = hold_store.inspect_account(ak)
             self.assertTrue(held_after.held)
             self.assertEqual(held_after.reason, "ambiguous_send_hold")
-
-    def test_stage0_is_inside_matches_bind_mounted_sandbox_by_dev_and_ino(self):
-        """Bind-mounted home spellings (/home vs /var/home in devbox) must be refused by (st_dev, st_ino)."""
-        from oc_claude import t2c_preflight
-
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td).resolve()
-            real_sbox = base / "var_home" / "u" / "opencode-sandbox"
-            alias_sbox = base / "home" / "u" / "opencode-sandbox"
-            alias_cfg = alias_sbox / "cfg"
-            outside_cfg = base / "home" / "u" / "outside"
-            real_sbox.mkdir(parents=True, mode=0o700)
-            alias_cfg.mkdir(parents=True, mode=0o700)
-            outside_cfg.mkdir(parents=True, mode=0o700)
-            f = alias_cfg / t2c_preflight.STAGE0_FILENAME
-            f.write_text("authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-
-            real_os_stat = os.stat
-            sbox_st = real_os_stat(real_sbox)
-
-            def _bind_mount_stat(p, *args, **kwargs):
-                if Path(p) == alias_sbox:
-                    return sbox_st
-                return real_os_stat(p, *args, **kwargs)
-
-            with unittest.mock.patch.object(t2c_preflight.os, "stat", side_effect=_bind_mount_stat):
-                res = t2c_preflight.check_stage0_authorization(alias_cfg, sandbox_root=real_sbox)
-                self.assertFalse(res.authorized)
-                self.assertEqual(res.reason, "stage0_inside_sandbox")
-                # Non-existent leaf under bind-mounted sandbox is still caught via parent ancestor match
-                self.assertTrue(t2c_preflight._is_inside(alias_sbox / "missing" / "leaf", real_sbox))
-                # Path genuinely outside the sandbox is NOT inside
-                self.assertFalse(t2c_preflight._is_inside(outside_cfg, real_sbox))
-            # Missing sandbox_root returns False without raising
-            self.assertFalse(t2c_preflight._is_inside(outside_cfg, base / "no-such-sandbox"))
 
     def test_holder_private_paths_catches_linked_and_bind_mounted_home_spellings(self):
         """HolderPrivatePaths must scrub and tripwire both spellings of a linked or bind-mounted host home."""
@@ -3793,3 +3848,584 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     t2c_session_adapter._home_spellings(Path("/var/home/missing")),
                     ("/var/home/missing",),
                 )
+
+    def test_p16_single_holder_serialization_multi_waiter_wakeup_and_real_entry_disclosure(self):
+        """Point 16: <=1 live holder per profile, multi-waiter close/revoke/admissions wakeup, P3-1..P3-3."""
+        import io
+        import secrets
+        import select
+        import socket
+        import struct
+        import threading
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from oc_claude import t2c_accounting, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_openai import session_admission as admission
+        from oc_openai import session_broker as broker_mod
+        from oc_openai.cli import StreamTerminal
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        with tempfile.TemporaryDirectory(prefix="oc-p16-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sandbox"
+            (sbox / "construct").mkdir(parents=True)
+            state = base / "state"
+            holds_dir = state / "holds"
+            inst_dir = base / "bin"
+            cfg_dir = base / "cfg"
+            for d in (state, holds_dir, inst_dir, cfg_dir):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                ep = inst_dir / "claude"
+                ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                ep.chmod(0o500)
+                inst_dir.chmod(0o500)
+                pin = t2c_pin.ClaudeBinaryPin(
+                    sdk_version=t2c_pin.PINNED_SDK_VERSION,
+                    claude_version="2.1.257",
+                    tree_sha256=t2c_pin.compute_tree_digest(inst_dir),
+                    entrypoint_relpath="claude",
+                )
+            except BaseException:
+                inst_dir.chmod(0o700)
+                raise
+            self.addCleanup(lambda: inst_dir.exists() and inst_dir.chmod(0o700))
+            hold_store = OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"p16-acct")
+            pdir = state / "profiles" / "work"
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state / "profiles").chmod(0o700)
+            pdir.chmod(0o700)
+            now_u = int(time.time())
+            att_file = pdir / "billing-attestation.json"
+            att_file.write_text(
+                json.dumps({
+                    "version": 1, "label": "work", "account_hold_key": ak,
+                    "extra_usage_enabled": False, "allow_extra_usage_overage": False,
+                    "attested_at_unix": now_u, "expires_at_unix": now_u + 86_400,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            att_file.chmod(0o600)
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_dir,
+                config_dir=cfg_dir, binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",),
+            )
+            tok = "tok-p16"
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            good_open = json.dumps({
+                "worker_token": tok,
+                "argv": ["shim"],
+                "cwd": "/sandbox",
+                "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+            }).encode("ascii")
+
+            def _send_open(sock_path: Path, proof: bytes) -> bytes:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                    c.settimeout(5.0)
+                    c.connect(str(sock_path))
+                    c.sendall(t2c_session_adapter.PROOF_PREFIX + proof + struct.pack("!I", len(good_open)) + good_open)
+                    chunks: list[bytes] = []
+                    while True:
+                        try:
+                            data = c.recv(4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    return b"".join(chunks)
+
+            # 1. P3-1: Explicit oversized spawn_limiter (max_live=2) rejected with ValueError
+            bud4 = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work", max_concurrent=4)
+            with self.assertRaises(ValueError):
+                t2c_session_adapter.ClaudeT2cBroker(
+                    snapshot=snap, socket_path=base / "bad.sock", relay_proof=b"a" * 32,
+                    worker_token=tok, allowed_opaque_models={oid: "claude-sonnet-4-6"},
+                    projected_models=(), hold_store=hold_store,
+                    rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-bad"),
+                    request_budget=bud4, tools_enabled=False,
+                    options=t2c_session_adapter.ClaudeBrokerOptions(spawn_limiter=SimpleNamespace(max_live=2)),
+                )
+
+            # 2. Single-holder serialization (<=1 live holder even when budget requests 4): Call 2 waits cleanly for Call 1
+            live_lock = threading.Lock()
+            live_now = [0]
+            max_live_seen = [0]
+            call1_started = threading.Event()
+            release_call1 = threading.Event()
+            calls_completed = [0]
+
+            def _serial_holder(self_brk, conn, *_a, **_kw):
+                with live_lock:
+                    live_now[0] += 1
+                    max_live_seen[0] = max(max_live_seen[0], live_now[0])
+                    idx = calls_completed[0] + 1
+                try:
+                    if idx == 1:
+                        call1_started.set()
+                        release_call1.wait(timeout=5.0)
+                    with live_lock:
+                        calls_completed[0] += 1
+                    t2c_session_adapter._send_framed_line(conn, json.dumps({"type": "result", "idx": idx}).encode("utf-8"))
+                finally:
+                    with live_lock:
+                        live_now[0] -= 1
+
+            proof1 = secrets.token_bytes(32)
+            sock1 = base / "s1.sock"
+            brk1 = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=sock1, relay_proof=proof1, worker_token=tok,
+                allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-1"),
+                request_budget=bud4, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            self.assertEqual(brk1._spawn_limiter.max_live, 1)
+            brk1.start()
+            try:
+                with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _serial_holder):
+                    res: list[bytes] = [b"", b""]
+                    t1 = threading.Thread(target=lambda: res.__setitem__(0, _send_open(sock1, proof1)))
+                    t2 = threading.Thread(target=lambda: res.__setitem__(1, _send_open(sock1, proof1)))
+                    t1.start()
+                    self.assertTrue(call1_started.wait(timeout=3.0))
+                    t2.start()
+                    time.sleep(0.05)
+                    self.assertEqual(max_live_seen[0], 1)
+                    release_call1.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                self.assertEqual(max_live_seen[0], 1)
+                self.assertEqual(calls_completed[0], 2)
+                self.assertIn(b'"result"', res[0])
+                self.assertIn(b'"result"', res[1])
+            finally:
+                brk1.close()
+
+            # 3. Queue-full refusal reports live values ("1 live, 0 waiting") cleanly
+            proof_q = secrets.token_bytes(32)
+            sock_q = base / "sq.sock"
+            q_started = threading.Event()
+            q_release = threading.Event()
+
+            def _hold_q(self_brk, conn, *_a, **_kw):
+                q_started.set()
+                q_release.wait(timeout=5.0)
+                t2c_session_adapter._send_framed_line(conn, json.dumps({"type": "result"}).encode("utf-8"))
+
+            brk_q = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=sock_q, relay_proof=proof_q, worker_token=tok,
+                allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-q"),
+                request_budget=bud4, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    spawn_limiter=t2c_accounting.SpawnRateLimiter(max_live=1, max_waiters=0),
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            brk_q.start()
+            try:
+                with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _hold_q):
+                    t_hold = threading.Thread(target=lambda: _send_open(sock_q, proof_q))
+                    t_hold.start()
+                    self.assertTrue(q_started.wait(timeout=3.0))
+                    raw_full = _send_open(sock_q, proof_q)
+                    self.assertIn(b"Claude spawn queue is full", raw_full)
+                    self.assertIn(b"1 live, 0 waiting", raw_full)
+                    q_release.set()
+                    t_hold.join(timeout=3.0)
+            finally:
+                brk_q.close()
+
+            # 4. P2-1: Multi-waiter immediate wakeup on close(), revoke(), and close_new_admissions()
+            for action in ("close", "revoke", "close_new_admissions"):
+                proof_w = secrets.token_bytes(32)
+                sock_w = base / f"sw-{action}.sock"
+                active_ev = threading.Event()
+                unblock_active = threading.Event()
+
+                def _park_holder(self_brk, conn, *_a, **_kw):
+                    active_ev.set()
+                    unblock_active.wait(timeout=5.0)
+
+                brk_w = t2c_session_adapter.ClaudeT2cBroker(
+                    snapshot=snap, socket_path=sock_w, relay_proof=proof_w, worker_token=tok,
+                    allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                    hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / f"led-{action}"),
+                    request_budget=bud4, tools_enabled=False,
+                    options=t2c_session_adapter.ClaudeBrokerOptions(
+                        profile_dir=pdir, sandbox_root=sbox,
+                        version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                    ),
+                )
+                brk_w.start()
+                try:
+                    with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _park_holder):
+                        w_out: list[bytes] = [b"", b""]
+                        ta = threading.Thread(target=lambda: _send_open(sock_w, proof_w))
+                        tw1 = threading.Thread(target=lambda: w_out.__setitem__(0, _send_open(sock_w, proof_w)))
+                        tw2 = threading.Thread(target=lambda: w_out.__setitem__(1, _send_open(sock_w, proof_w)))
+                        ta.start()
+                        self.assertTrue(active_ev.wait(timeout=3.0))
+                        tw1.start()
+                        tw2.start()
+                        # Wait until both waiters are queued inside SpawnRateLimiter (30s wait)
+                        wait_dl = time.monotonic() + 3.0
+                        while brk_w._spawn_limiter._waiters < 2 and time.monotonic() < wait_dl:
+                            time.sleep(0.01)
+                        self.assertEqual(brk_w._spawn_limiter._waiters, 2)
+                        t0 = time.monotonic()
+                        if action == "close":
+                            # Delay active holder exit slightly so queued waiters MUST wake from close()'s wake_waiters()
+                            unblock_timer = threading.Timer(0.15, unblock_active.set)
+                            unblock_timer.start()
+                            try:
+                                brk_w.close()
+                            finally:
+                                unblock_timer.cancel()
+                            tw1.join(timeout=2.0)
+                            tw2.join(timeout=2.0)
+                            ta.join(timeout=2.0)
+                            elapsed = time.monotonic() - t0
+                            self.assertLess(elapsed, 2.0, f"{action} took {elapsed:.2f}s waiting on queued waiters")
+                            # Clean live-lock release unlinked live-*.lock
+                            acct_dir = holds_dir / ak
+                            live_files = list(acct_dir.glob("live-*.lock")) if acct_dir.exists() else []
+                            self.assertEqual(live_files, [])
+                        else:
+                            if action == "revoke":
+                                brk_w.revoke()
+                            else:
+                                brk_w.close_new_admissions()
+                            # Join BOTH queued waiters BEFORE unblocking active holder: proves wake_waiters() wakes them immediately!
+                            tw1.join(timeout=1.5)
+                            tw2.join(timeout=1.5)
+                            elapsed = time.monotonic() - t0
+                            self.assertFalse(tw1.is_alive(), f"{action} waiter 1 stayed parked while active holder ran")
+                            self.assertFalse(tw2.is_alive(), f"{action} waiter 2 stayed parked while active holder ran")
+                            self.assertLess(elapsed, 1.5, f"{action} took {elapsed:.2f}s waiting on queued waiters")
+                            unblock_active.set()
+                            ta.join(timeout=3.0)
+                            for idx, raw in enumerate(w_out):
+                                self.assertIn(b"Claude launch is closing or revoked", raw, f"{action} waiter {idx}: {raw!r}")
+                                self.assertIn(b"closing or revoked", raw, f"{action} waiter {idx}: {raw!r}")
+                finally:
+                    unblock_active.set()
+                    brk_w.close()
+
+            # 5. Real-entry local launch through run_admission_session() discloses Claude concurrency=1 ceiling
+            spec = ProviderInstanceSpec("claude", "work", True, "subscription")
+            prov_cfg = ProviderConfig((spec,), {}, LaunchDefaults())
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=base, config_root=base, sandbox_root=sbox, state_root=state,
+                mounted_homes=(sbox,),
+                profile_loader=lambda: {"work": snap},
+                scan_credentials=False,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                allow_closed_live_route_for_testing=True,
+            )
+            intent = {
+                "instance": "default", "cwd": "construct", "provider_filter": "claude/work",
+                "cli_ui_mode": "mini", "workspace_mode": "automatic", "caller_cwd": "/tmp/work",
+                "lifecycle_dir": str(state), "sandbox": str(sbox),
+                "worktree_repo": "", "worktree_branch": "",
+            }
+            req_fd, send_fd = os.pipe()
+            recv_fd, reply_fd = os.pipe()
+            channel = admission.AdmissionChannel(req_fd, reply_fd, os.getppid())
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            term = StreamTerminal(io.StringIO("n\n"), out_buf, err_buf)
+            os.write(send_fd, json.dumps(intent).encode("ascii") + b"\n")
+            try:
+                with (
+                    unittest.mock.patch.object(admission.AdmissionTerminal, "confirm", return_value=False),
+                    unittest.mock.patch.object(broker_mod, "_qualify_session", return_value=0),
+                    unittest.mock.patch.object(admission, "load_managed_provider_config_with_digest", return_value=(prov_cfg, "d" * 64)),
+                    unittest.mock.patch.object(broker_mod, "_resolve_adapters_and_lock_dir", return_value=({"claude": adapter}, state)),
+                    unittest.mock.patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
+                    unittest.mock.patch.object(admission, "_report_prepared_workspace"),
+                    unittest.mock.patch.object(broker_mod, "_run_admitted_session") as run_sess,
+                ):
+                    rc = admission.run_admission_session(channel, term)
+                self.assertEqual(rc, 1)
+                run_sess.assert_not_called()
+                self.assertEqual(select.select([recv_fd], [], [], 0)[0], [])
+                self.assertIn(
+                    "1 concurrent (serialized for single-use token safety; Claude ceiling is 1 live spawn)",
+                    out_buf.getvalue(),
+                )
+            finally:
+                channel.finish()
+                for fd in (req_fd, send_fd, reply_fd, recv_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def test_pre_init_refusal_bounded_read_request_id_validation_and_stop_abort(self) -> None:
+        """Package 4: bounded pre-init read answers valid initialize, rejects bad request_id/oversize/EOF/timeout/stop."""
+        import struct
+        import threading
+        from oc_claude import t2c_launch, t2c_protocol, t2c_session_adapter
+
+        def _recv_all_frames(sock: socket.socket) -> list[dict[str, object]]:
+            sock.settimeout(1.0)
+            out: list[dict[str, object]] = []
+            while True:
+                hdr = b""
+                while len(hdr) < 4:
+                    ch = sock.recv(4 - len(hdr))
+                    if not ch:
+                        return out
+                    hdr += ch
+                flen = struct.unpack("!I", hdr)[0]
+                body = b""
+                while len(body) < flen:
+                    ch = sock.recv(flen - len(body))
+                    if not ch:
+                        return out
+                    body += ch
+                out.append(json.loads(body.decode("utf-8")))
+
+        # 1. Valid initialize -> sends control_response(subtype="error") followed by error result frame
+        c1, s1 = socket.socketpair()
+        try:
+            init_line = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-ok-1", "request": {"subtype": "initialize"},
+            })
+            c1.sendall(struct.pack("!I", len(init_line)) + init_line)
+            t2c_session_adapter._send_pre_init_refusal(s1, "Profile is busy; retry later.", timeout_s=0.2)
+            s1.close()
+            frames = _recv_all_frames(c1)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(frames[0]["type"], "control_response")
+            self.assertEqual(frames[0]["response"], {"subtype": "error", "request_id": "init-ok-1", "error": "Profile is busy; retry later."})
+            self.assertEqual(frames[1]["type"], "result")
+            self.assertEqual(frames[1]["errors"], ["Profile is busy; retry later."])
+            self.assertEqual(frames[1]["result"], "Profile is busy; retry later.")
+        finally:
+            c1.close()
+            s1.close()
+
+        # 2. Invalid request_id, non-initialize frame, malformed JSON, flen==0, flen>MAX_INITIALIZE_BYTES -> no control_response
+        bad_payloads = [
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "bad id\n", "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "a" * 129, "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": 123, "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "r1", "request": {"subtype": "set_model"}}),
+            t2c_protocol.encode_t2c_line({"type": "user", "message": {"role": "user", "content": []}}),
+            b"not-valid-json\n",
+        ]
+        for pay in bad_payloads:
+            cx, sx = socket.socketpair()
+            try:
+                cx.sendall(struct.pack("!I", len(pay)) + pay)
+                t2c_session_adapter._send_pre_init_refusal(sx, "Refused cleanly.", timeout_s=0.1)
+                sx.close()
+                frames = _recv_all_frames(cx)
+                self.assertEqual(len(frames), 1, f"bad payload {pay!r} must not emit control_response: {frames}")
+                self.assertEqual(frames[0]["type"], "result")
+                self.assertEqual(frames[0]["errors"], ["Refused cleanly."])
+            finally:
+                cx.close()
+                sx.close()
+
+        for bad_len in (0, t2c_protocol.MAX_INITIALIZE_BYTES + 1):
+            cx, sx = socket.socketpair()
+            try:
+                cx.sendall(struct.pack("!I", bad_len))
+                self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(sx, timeout_s=0.1))
+            finally:
+                cx.close()
+                sx.close()
+
+        # 3. EOF, timeout, and stop_event abort
+        c_eof, s_eof = socket.socketpair()
+        try:
+            c_eof.sendall(b"\x00\x00")
+            c_eof.shutdown(socket.SHUT_WR)
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_eof, timeout_s=0.1))
+        finally:
+            c_eof.close()
+            s_eof.close()
+
+        c_to, s_to = socket.socketpair()
+        try:
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_to, timeout_s=0.04))
+        finally:
+            c_to.close()
+            s_to.close()
+
+        c_st, s_st = socket.socketpair()
+        try:
+            stop_ev = threading.Event()
+            stop_ev.set()
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_st, timeout_s=2.0, stop_event=stop_ev))
+        finally:
+            c_st.close()
+            s_st.close()
+
+        # 4. Authenticated _serve_client T2cRefusal (invalid launch argv after valid handshake) answers waiting initialize
+        c_auth, s_auth = socket.socketpair()
+        try:
+            fake_brk = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
+            fake_brk._lock = threading.Lock()
+            fake_brk._clients = {s_auth}
+            fake_brk._wait_abort_event = threading.Event()
+            fake_brk._authenticate_handshake = lambda _c: {"worker_token": "t", "argv": [], "cwd": "/sandbox", "env": {}}
+            fake_brk._handle_authenticated_stream = lambda _c, _o: (_ for _ in ()).throw(
+                t2c_launch.T2cRefusal("invalid_launch_argv", direction="sandbox_to_holder", message_type="handshake")
+            )
+            init_line2 = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-auth-1", "request": {"subtype": "initialize"},
+            })
+            c_auth.sendall(struct.pack("!I", len(init_line2)) + init_line2)
+            fake_brk._serve_client(s_auth)
+            frames_auth = _recv_all_frames(c_auth)
+            self.assertEqual(len(frames_auth), 2)
+            self.assertEqual(frames_auth[0]["type"], "control_response")
+            self.assertEqual(frames_auth[0]["response"]["request_id"], "init-auth-1")
+            expected_auth_msg = (
+                "Claude launch refused (invalid_launch_argv); "
+                "inspect launch arguments or start a fresh `oc-sandbox` launch."
+            )
+            self.assertEqual(frames_auth[0]["response"]["error"], expected_auth_msg)
+            self.assertEqual(frames_auth[1]["type"], "result")
+            self.assertEqual(frames_auth[1]["errors"], [expected_auth_msg])
+            self.assertEqual(
+                t2c_session_adapter._format_authenticated_refusal_message(
+                    t2c_launch.T2cRefusal("disallowed_ambient_env_var", field="ANTHROPIC_API_KEY", refusal_class="env")
+                ),
+                "Unset environment variable ANTHROPIC_API_KEY before starting Claude.",
+            )
+        finally:
+            c_auth.close()
+            s_auth.close()
+
+        # 5. Durable hold pre-initialize refusal surfaces reason and recover-hold path in control_response and result.errors
+        c_hold, s_hold = socket.socketpair()
+        try:
+            from oc_claude import t2c_accounting
+            hold_msg = t2c_accounting.format_hold_message("work", "post_run_state_anomaly", finding_kind="post_run_scan_error")
+            fake_hold = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
+            fake_hold._lock = threading.Lock()
+            fake_hold._clients = {s_hold}
+            fake_hold._wait_abort_event = threading.Event()
+            fake_hold._authenticate_handshake = lambda _c: {"worker_token": "t", "argv": [], "cwd": "/sandbox", "env": {}}
+            fake_hold._pre_spawn_refusal = lambda: ("post_run_state_anomaly", hold_msg)
+            init_hold = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-hold-1", "request": {"subtype": "initialize"},
+            })
+            c_hold.sendall(struct.pack("!I", len(init_hold)) + init_hold)
+            fake_hold._serve_client(s_hold)
+            frames_hold = _recv_all_frames(c_hold)
+            self.assertEqual(len(frames_hold), 2)
+            self.assertEqual(frames_hold[0]["type"], "control_response")
+            self.assertEqual(frames_hold[0]["response"]["subtype"], "error")
+            self.assertEqual(frames_hold[0]["response"]["request_id"], "init-hold-1")
+            self.assertEqual(frames_hold[0]["response"]["error"], hold_msg)
+            self.assertIn("recover-hold work", hold_msg)
+            self.assertEqual(frames_hold[1]["type"], "result")
+            self.assertEqual(frames_hold[1]["errors"], [hold_msg])
+            self.assertEqual(frames_hold[1]["result"], hold_msg)
+        finally:
+            c_hold.close()
+            s_hold.close()
+
+    def test_pkg4_r2_pre_init_trickle_deadline_and_stop_abort_regression(self) -> None:
+        """P2-1 regression: trickling pre-init peer cannot bypass deadline or stop_event; timeout restored & BlockingIOError handled."""
+        import socket
+        import struct
+        import threading
+        import time
+        from oc_claude import t2c_session_adapter
+
+        for use_stop in (False, True):
+            c_tr, s_tr = socket.socketpair()
+            stop_trickle = threading.Event()
+            tr_thread: threading.Thread | None = None
+            try:
+                s_tr.settimeout(None)
+                announced_len = 200_000
+                c_tr.sendall(struct.pack("!I", announced_len))
+                trickle_until = time.monotonic() + 0.45
+
+                def _trickle(
+                    peer: socket.socket = c_tr,
+                    stop_flag: threading.Event = stop_trickle,
+                    end_at: float = trickle_until,
+                ) -> None:
+                    while not stop_flag.is_set() and time.monotonic() < end_at:
+                        try:
+                            peer.sendall(b"x")
+                        except OSError:
+                            return
+                        time.sleep(0.0005)
+
+                tr_thread = threading.Thread(target=_trickle, daemon=True)
+                tr_thread.start()
+                stop_ev2 = threading.Event()
+                if use_stop:
+                    stop_ev2.set()
+                t0 = time.monotonic()
+                rid_tr = t2c_session_adapter._try_read_pending_init_request_id(
+                    s_tr, timeout_s=0.05 if not use_stop else 2.0, stop_event=stop_ev2,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertIsNone(rid_tr)
+                self.assertLess(elapsed, 0.20, f"trickling peer bypassed pre-init cap (use_stop={use_stop}, elapsed={elapsed:.3f}s)")
+                self.assertIsNone(s_tr.gettimeout(), "socket timeout must be restored after _read_exact_pre_init")
+            finally:
+                stop_trickle.set()
+                if tr_thread is not None:
+                    tr_thread.join(timeout=1.0)
+                c_tr.close()
+                s_tr.close()
+
+        # Spurious readiness -> BlockingIOError on non-blocking recv retries cleanly without raising
+        c_sp, s_sp = socket.socketpair()
+        try:
+            orig_recv = s_sp.recv
+            spurious_once = [True]
+
+            class _SpuriousSock:
+                def fileno(self) -> int:
+                    return s_sp.fileno()
+
+                def gettimeout(self) -> float | None:
+                    return s_sp.gettimeout()
+
+                def settimeout(self, val: float | None) -> None:
+                    s_sp.settimeout(val)
+
+                def setblocking(self, flag: bool) -> None:
+                    s_sp.setblocking(flag)
+
+                def recv(self, n: int) -> bytes:
+                    if spurious_once[0]:
+                        spurious_once[0] = False
+                        raise BlockingIOError()
+                    return orig_recv(n)
+
+            c_sp.sendall(b"ABCD")
+            got = t2c_session_adapter._read_exact_pre_init(
+                _SpuriousSock(),  # type: ignore[arg-type]
+                4,
+                deadline=time.monotonic() + 1.0,
+                stop_event=None,
+            )
+            self.assertEqual(got, b"ABCD")
+        finally:
+            c_sp.close()
+            s_sp.close()

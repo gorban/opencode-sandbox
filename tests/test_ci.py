@@ -1676,6 +1676,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
              '-p', 'test_interactive_sandbox_e2e_offline.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_vm_harness.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_held_musl_records.py'),
@@ -3067,7 +3068,7 @@ class RenovateConfigTests(unittest.TestCase):
     def image_pattern(self):
         (manager,) = self.config['customManagers']
         self.assertEqual(manager['customType'], 'regex')
-        self.assertEqual(manager['managerFilePatterns'], ['/^oc-sandbox$/'])
+        self.assertEqual(manager['managerFilePatterns'], ['/^oc-sandbox$/', '/^oc_remote\\/templates\\.py$/'])
         self.assertEqual(manager['datasourceTemplate'], 'docker')
         (pattern,) = manager['matchStrings']
         # Renovate uses RE2, which has no lookaround or backreferences.
@@ -3094,7 +3095,10 @@ class RenovateConfigTests(unittest.TestCase):
 
     def test_scope_is_launcher_images_and_ci_tools(self):
         self.assertEqual(self.config['enabledManagers'], ['custom.regex', 'mise'])
-        self.assertEqual(self.config['includePaths'], ['oc-sandbox', 'tools/ci/mise.toml', 'tools/ci/mise.lock'])
+        self.assertEqual(
+            self.config['includePaths'],
+            ['oc-sandbox', 'oc_remote/templates.py', 'tools/ci/mise.toml', 'tools/ci/mise.lock'],
+        )
         self.assertEqual(self.config['minimumReleaseAge'], '7 days')
         self.assertEqual(self.config['minimumReleaseAgeBehaviour'], 'timestamp-required')
         self.assertEqual(self.config['internalChecksFilter'], 'strict')
@@ -3114,13 +3118,14 @@ class RenovateConfigTests(unittest.TestCase):
 
     def test_every_digest_pinned_launcher_image_is_matched(self):
         pattern = self.image_pattern()
-        launcher = (self.ROOT / 'oc-sandbox').read_text(encoding='utf-8')
-        matches = list(pattern.finditer(launcher))
-        self.assertGreaterEqual(len(matches), 1)
-        self.assertEqual(len(matches), launcher.count('@sha256:'))
-        for found in matches:
-            self.assertRegex(found.group('depName'), r'^[a-z0-9.-]+\.[a-z]+/')
-            self.assertTrue(found.group('currentValue'))
+        for rel in ('oc-sandbox', 'oc_remote/templates.py'):
+            text = (self.ROOT / rel).read_text(encoding='utf-8')
+            matches = list(pattern.finditer(text))
+            self.assertGreaterEqual(len(matches), 1, rel)
+            self.assertEqual(len(matches), text.count('@sha256:'), rel)
+            for found in matches:
+                self.assertRegex(found.group('depName'), r'^[a-z0-9.-]+\.[a-z]+/')
+                self.assertTrue(found.group('currentValue'))
 
     def test_image_pattern_forms(self):
         pattern = self.image_pattern()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -28,7 +29,7 @@ from .t2c_launch import DEFAULT_RESERVED_OUTPUT_TOKENS, T2cRefusal, resolve_effe
 DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 MAX_CALLS_PER_DISPATCH = 100
 MAX_CALLS_PER_JOB = 1_000
-MAX_LIVE_SPAWNS = 4
+MAX_LIVE_SPAWNS = 1
 MAX_SPAWN_QUEUE_WAITERS = 8
 MAX_SPAWN_QUEUE_WAIT_S = 30.0
 MAX_SPAWNS_PER_HOUR = 240
@@ -51,25 +52,76 @@ _MSG_ACCT = "accounting"
 _REFUSAL_LIMIT = "limit"
 _REFUSAL_UPSTREAM = "upstream"
 _LEDGER_FILENAME = "rolling-ledger.json"
+_ORIGINS_FILENAME = "rolling-origins.json"
 _LEDGER_LOCK_NAME = "rolling-ledger.lock"
 _MAX_LEDGER_BYTES = 1 * 1024 * 1024
 _READ_CHUNK = 65_536
 
 
-def format_hold_message(label: str, reason: str) -> str:
+def format_hold_message(label: str, reason: str, *, finding_kind: str | None = None) -> str:
     """Return the one-sentence actionable message for a durable Claude hold."""
+    detail = f"{reason}: {finding_kind}" if finding_kind else reason
     return (
-        f"Claude instance '{label}' is held ({reason}); "
+        f"Claude instance '{label}' is held ({detail}); "
         f"run `oc-sandbox claude recover-hold {label}` after verifying account usage."
     )
 
 
-def format_spawn_busy_message(code: str) -> str:
+def _require_bounded_int(name: str, value: object, minimum: int, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _is_finite_positive_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def resolve_claude_max_live_spawns(request_budget: object) -> int:
+    """Return effective per-profile live spawn cap clamped to MAX_LIVE_SPAWNS."""
+    if request_budget is None:
+        return MAX_LIVE_SPAWNS
+    raw = getattr(request_budget, "max_concurrent", None)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return MAX_LIVE_SPAWNS
+    return min(MAX_LIVE_SPAWNS, raw)
+
+
+def format_spawn_busy_message(
+    code: str,
+    *,
+    max_live: int = MAX_LIVE_SPAWNS,
+    max_waiters: int = MAX_SPAWN_QUEUE_WAITERS,
+    max_wait_s: float = MAX_SPAWN_QUEUE_WAIT_S,
+) -> str:
     """Return a clear one-sentence non-strike busy/rate-cap message."""
+    if code == "claude_profile_busy":
+        return (
+            "Another Claude turn is currently active for this profile (only one turn, including nested "
+            "Claude subagents, can run per profile at a time; concurrent sessions stay serialized at 1 "
+            "until concurrent token-refresh safety is verified); retry once it finishes."
+        )
     if code == "spawn_queue_full":
-        return "Claude spawn queue is full (4 live, 8 waiting); wait for an active turn to finish and retry."
+        return (
+            f"Claude spawn queue is full ({max_live} live, {max_waiters} waiting); "
+            "wait for an active turn to finish and retry."
+        )
     if code == "spawn_queue_timeout":
-        return "Timed out waiting for a free Claude slot (30s); retry once an active turn completes."
+        safe_wait = max_wait_s if _is_finite_positive_number(max_wait_s) else MAX_SPAWN_QUEUE_WAIT_S
+        wait_label = f"{int(safe_wait)}s" if safe_wait == int(safe_wait) else f"{safe_wait:g}s"
+        return (
+            f"Timed out waiting for a free Claude slot ({wait_label}); only one Claude turn can run per "
+            "profile at a time (including nested Claude subagents). Retry once the active turn completes."
+        )
+    if code == "spawn_aborted":
+        return "Claude launch is closing or revoked; start a fresh `oc-sandbox` launch to resume."
     return "Claude spawn rate limit reached for this hour or launch; retry later or start a new launch."
 
 
@@ -327,6 +379,70 @@ class DurableRollingLedger:
             raise T2cRefusal("rolling_7d_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, field=detail, refusal_class=_REFUSAL_LIMIT)
         return used_5h, used_7d, res_total
 
+    def _has_origins_file(self) -> bool:
+        try:
+            os.lstat(self._dir / _ORIGINS_FILENAME)
+            return True
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _parse_origin_entries(items: object, now: int) -> list[list[int]]:
+        if not isinstance(items, list) or type(items) is not list:
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        cleaned: list[list[int]] = []
+        for item in items:
+            if type(item) is not list or len(item) != 2 or _strict_nonneg_int(item[0]) is None or _strict_nonneg_int(item[1]) is None:
+                raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            if now - item[0] < ROLLING_7D_WINDOW_S and item[1] > 0:
+                cleaned.append([item[0], item[1]])
+        return cleaned
+
+    def _parse_origins_bytes(self, raw: bytes, now: int) -> dict[str, list[list[int]]]:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+        if not isinstance(obj, dict):
+            raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        out: dict[str, list[list[int]]] = {}
+        for orig_id, items in obj.items():
+            if type(orig_id) is not str or not orig_id:
+                raise T2cRefusal("corrupt_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            cleaned = self._parse_origin_entries(items, now)
+            if cleaned:
+                out[orig_id] = cleaned
+        return out
+
+    def _read_origins_locked(self, uid: int, now: int, fallback_pruned: list[list[int]]) -> dict[str, list[list[int]]]:
+        path = self._dir / _ORIGINS_FILENAME
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return {self._dir.name: [list(e) for e in fallback_pruned if e[1] > 0]}
+        except OSError:
+            raise T2cRefusal("untrusted_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > _MAX_LEDGER_BYTES:
+                raise T2cRefusal("untrusted_rolling_ledger", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+            raw = _read_bounded_fd(fd, _MAX_LEDGER_BYTES)
+        finally:
+            os.close(fd)
+        return self._parse_origins_bytes(raw, now)
+
+    def _write_origins_locked(self, origins: Mapping[str, list[list[int]]]) -> None:
+        _atomic_write_json(self._dir, _ORIGINS_FILENAME, {k: v for k, v in origins.items() if v})
+
+    def _record_origin_deltas_if_tracked(self, now: int, pruned: list[list[int]], additions: list[tuple[int, int]]) -> None:
+        if not self._has_origins_file():
+            return
+        origins = self._read_origins_locked(os.getuid(), now, pruned)
+        own = origins.setdefault(self._dir.name, [])
+        for ts, tokens in additions:
+            _coalesce_bucket(own, ts, tokens)
+        self._write_origins_locked(origins)
+
     def _persist(self, now: int, pruned: list[list[int]], reserved: Mapping[str, list[int]]) -> None:
         _atomic_write_json(self._dir, _LEDGER_FILENAME, {"last_unix_ts": now, "entries": pruned, "reserved": dict(reserved)})
 
@@ -373,6 +489,7 @@ class DurableRollingLedger:
         def _settle(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
             reserved.pop(claim_id, None)
             _coalesce_bucket(pruned, now, charged_tokens)
+            self._record_origin_deltas_if_tracked(now, pruned, [(now, charged_tokens)])
             self._persist(now, pruned, reserved)
             used_5h, used_7d, res_total = self._totals(now, pruned, reserved)
             return used_5h + res_total, used_7d + res_total
@@ -395,9 +512,11 @@ class DurableRollingLedger:
         """Convert unresolved reservations into settled worst-case usage at their ORIGINAL timestamps (one atomic write)."""
         def _clear(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
             if reserved:
-                for orig_ts, units in reserved.values():
+                additions = [(orig_ts, units) for orig_ts, units in reserved.values()]
+                for orig_ts, units in additions:
                     _coalesce_bucket(pruned, orig_ts, units)
                 pruned = [e for e in pruned if now - e[0] < ROLLING_7D_WINDOW_S]
+                self._record_origin_deltas_if_tracked(now, pruned, additions)
                 count = len(reserved)
                 reserved.clear()
                 _atomic_write_json(
@@ -409,13 +528,79 @@ class DurableRollingLedger:
 
         return self._run_locked(_clear)
 
+    def export_origins_state(self) -> tuple[dict[str, list[list[int]]], dict[str, list[int]]]:
+        """Return a snapshot of unexpired per-origin 7d buckets and active reservations under lock."""
+        captured: list[tuple[dict[str, list[list[int]]], dict[str, list[int]]]] = []
+
+        def _snap(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
+            origins = self._read_origins_locked(os.getuid(), now, pruned)
+            captured.append(({k: [list(e) for e in v] for k, v in origins.items()}, {k: list(v) for k, v in reserved.items()}))
+            used_5h, used_7d, res_total = self._totals(now, pruned, reserved)
+            return used_5h + res_total, used_7d + res_total
+
+        self._run_locked(_snap, allow_small_backstep=True)
+        return captured[0]
+
+    @staticmethod
+    def _merge_buckets(
+        now: int, pruned: list[list[int]], src_entries: list[list[int]],
+    ) -> list[list[int]]:
+        buckets: dict[int, int] = {}
+        for ts, units in pruned:
+            buckets[ts] = buckets.get(ts, 0) + units
+        src_buckets: dict[int, int] = {}
+        for ts, units in src_entries:
+            if now - ts < ROLLING_7D_WINDOW_S and units > 0:
+                b_ts = min(ts, now)
+                src_buckets[b_ts] = src_buckets.get(b_ts, 0) + units
+        for b_ts, units in src_buckets.items():
+            if units > buckets.get(b_ts, 0):
+                buckets[b_ts] = units
+        return [[b_ts, units] for b_ts, units in sorted(buckets.items())]
+
+    @staticmethod
+    def _sum_origin_buckets(origins: Mapping[str, list[list[int]]]) -> list[list[int]]:
+        totals: dict[int, int] = {}
+        for entries in origins.values():
+            for ts, units in entries:
+                totals[ts] = totals.get(ts, 0) + units
+        return [[ts, units] for ts, units in sorted(totals.items())]
+
+    def merge_from(self, source: "DurableRollingLedger") -> tuple[int, int]:
+        """Carry over unexpired 5h/7d buckets and reservations via an exact per-origin G-Counter join.
+
+        Distinct origin ledgers running in the same 1-minute bucket sum cleanly without losing usage,
+        while repeated merges and round-trips (A -> B -> A) remain strictly idempotent.
+        """
+        if source._dir == self._dir:
+            return self.check_headroom(0)
+        src_origins, src_reserved = source.export_origins_state()
+        if not any(src_origins.values()) and not src_reserved:
+            return self.check_headroom(0)
+
+        def _merge(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
+            dst_origins = self._read_origins_locked(os.getuid(), now, pruned)
+            for orig_id, orig_entries in src_origins.items():
+                if orig_entries:
+                    dst_origins[orig_id] = self._merge_buckets(now, dst_origins.get(orig_id, []), orig_entries)
+            merged = self._sum_origin_buckets(dst_origins)
+            for claim_id, (ts, units) in src_reserved.items():
+                if claim_id not in reserved and units > 0:
+                    reserved[claim_id] = [min(ts, now), units]
+            self._write_origins_locked(dst_origins)
+            self._persist(now, merged, reserved)
+            used_5h, used_7d, res_total = self._totals(now, merged, reserved)
+            return used_5h + res_total, used_7d + res_total
+
+        return self._run_locked(_merge, allow_small_backstep=True)
+
     def record_tokens(self, tokens: int) -> tuple[int, int]:
         """Persist settled token usage to the durable rolling ledger and return (used_5h, used_7d)."""
         return self.settle_reservation("", tokens)
 
 
 class SpawnRateLimiter:
-    """Enforces 4 live spawns + bounded queue (<=8 waiters, <=30s) + 240/hr + 1,000/job spawn caps."""
+    """Enforces per-profile live spawn cap (<=1 until concurrent refresh is proven), bounded queue, and rate caps."""
 
     def __init__(
         self,
@@ -428,11 +613,13 @@ class SpawnRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         is_aborted: Callable[[], bool] | None = None,
     ) -> None:
-        self._max_live = max_live
-        self._max_waiters = max_waiters
-        self._max_wait_s = max_wait_s
-        self._max_per_hour = max_per_hour
-        self._max_per_job = max_per_job
+        self._max_live = _require_bounded_int("max_live", max_live, 0, MAX_LIVE_SPAWNS)
+        self._max_waiters = _require_bounded_int("max_waiters", max_waiters, 0)
+        if not _is_finite_positive_number(max_wait_s):
+            raise ValueError("max_wait_s must be a finite positive number")
+        self._max_wait_s = float(max_wait_s)
+        self._max_per_hour = _require_bounded_int("max_per_hour", max_per_hour, 1)
+        self._max_per_job = _require_bounded_int("max_per_job", max_per_job, 1)
         self._clock = clock
         self._is_aborted = is_aborted
         self._cond = threading.Condition()
@@ -440,6 +627,23 @@ class SpawnRateLimiter:
         self._waiters = 0
         self._job_spawns = 0
         self._hour_timestamps: list[float] = []
+
+    @property
+    def max_live(self) -> int:
+        return self._max_live
+
+    @property
+    def max_waiters(self) -> int:
+        return self._max_waiters
+
+    @property
+    def max_wait_s(self) -> float:
+        return self._max_wait_s
+
+    def wake_waiters(self) -> None:
+        """Wake all queued spawn waiters immediately on close, revoke, or admissions close."""
+        with self._cond:
+            self._cond.notify_all()
 
     def _check_rates_locked(self, now: float) -> None:
         cutoff = now - 3600.0
@@ -449,36 +653,58 @@ class SpawnRateLimiter:
         if len(self._hour_timestamps) >= self._max_per_hour:
             raise T2cRefusal("spawn_hourly_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
 
-    def acquire(self, *, wait_fn: Callable[[float], None] | None = None) -> None:
-        """Acquire one live spawn slot, waiting in bounded queue if all 4 slots are busy."""
+    def acquire(
+        self,
+        *,
+        wait_fn: Callable[[float], None] | None = None,
+        deadline_monotonic: float | None = None,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Acquire one live spawn slot, waiting in bounded queue if the live slot limit is busy."""
         with self._cond:
-            deadline = self._clock() + self._max_wait_s
-            self._wait_for_live_slot_locked(deadline, wait_fn=wait_fn)
+            deadline = self._clock() + self._max_wait_s if deadline_monotonic is None else deadline_monotonic
+            self._wait_for_live_slot_locked(deadline, wait_fn=wait_fn, is_aborted=is_aborted)
             now = self._clock()
             self._check_rates_locked(now)
             self._live += 1
             self._job_spawns += 1
             self._hour_timestamps.append(now)
 
-    def _wait_for_live_slot_locked(self, deadline: float, *, wait_fn: Callable[[float], None] | None) -> None:
+    def _check_aborted_locked(
+        self, *, notify: bool = False, is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
+        aborted = (self._is_aborted is not None and self._is_aborted()) or (
+            is_aborted is not None and is_aborted()
+        )
+        if aborted:
+            if notify:
+                self._cond.notify_all()
+            raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+
+    def _wait_for_live_slot_locked(
+        self,
+        deadline: float,
+        *,
+        wait_fn: Callable[[float], None] | None,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
         if self._live < self._max_live:
-            if self._is_aborted is not None and self._is_aborted():
-                raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+            self._check_aborted_locked(is_aborted=is_aborted)
             return
         if self._waiters >= self._max_waiters:
             raise T2cRefusal("spawn_queue_full", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
         self._waiters += 1
         try:
             while self._live >= self._max_live:
-                if self._is_aborted is not None and self._is_aborted():
-                    raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+                self._check_aborted_locked(notify=True, is_aborted=is_aborted)
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     raise T2cRefusal("spawn_queue_timeout", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
                 if wait_fn is not None:
                     wait_fn(remaining)
                 else:
-                    self._cond.wait(timeout=remaining)
+                    self._cond.wait(timeout=min(0.05, remaining))
+            self._check_aborted_locked(notify=True, is_aborted=is_aborted)
         finally:
             self._waiters -= 1
 
@@ -632,19 +858,42 @@ class ClaudeCallAccountant:
             self._turn_earlier_out_headroom += max(0, active.claim.worst_case_output - usage_pair[1])
         return result
 
+    def _settle_missing_turn_usage(
+        self,
+        active: ActiveCallClaim,
+        *,
+        last_step_usage: tuple[int, int] | None,
+        upstream_completed: bool,
+        policy_stop: bool,
+    ) -> str:
+        if not (policy_stop and upstream_completed):
+            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+        cons_in = (
+            last_step_usage[0]
+            if (last_step_usage is not None and last_step_usage[0] <= active.claim.worst_case_input)
+            else active.claim.worst_case_input
+        )
+        return self.settle_active_call(
+            usage_pair=(cons_in, active.claim.worst_case_output),
+            upstream_completed=True,
+        )
+
     def settle_turn_result(
         self,
         *,
         usage_pair: tuple[int, int] | None,
         last_step_usage: tuple[int, int] | None = None,
         upstream_completed: bool,
+        policy_stop: bool = False,
     ) -> str:
         """Settle the final call of a turn safely for both cumulative and last-call-only result.usage shapes."""
         active = self._active
         if active is None:
             return "no_active_call"
         if usage_pair is None:
-            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+            return self._settle_missing_turn_usage(
+                active, last_step_usage=last_step_usage, upstream_completed=upstream_completed, policy_stop=policy_stop,
+            )
         if self._turn_settled_in == 0 and self._turn_settled_out == 0:
             eff = usage_pair
             if last_step_usage is not None:

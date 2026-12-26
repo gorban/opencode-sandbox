@@ -22,6 +22,7 @@ _ADMISSION_PACKAGES: tuple[str, ...] = (
     "oc_egress",
     "oc_claude",
 )
+_REMOTE_PACKAGES: tuple[str, ...] = (*_ADMISSION_PACKAGES, "oc_remote")
 _ALLOWED_NON_PY: frozenset[tuple[str, str]] = frozenset({
     ("oc_claude", "native_namespace.c"),
     ("oc_egress", "conformance/rule4_vectors.json"),
@@ -160,28 +161,89 @@ def _disable_core_dumps() -> None:
         raise OSError(ctypes.get_errno(), "could not mark the process non-dumpable")
 
 
+def _read_remote_intent(fd: int) -> dict[str, object]:
+    import json
+
+    chunks = bytearray()
+    with os.fdopen(fd, "rb", buffering=0) as stream:
+        while len(chunks) <= 65536:
+            byte = stream.read(1)
+            if not byte or byte == b"\n":
+                break
+            chunks.extend(byte)
+        else:
+            raise ValueError("remote launch intent too large")
+    payload = json.loads(chunks.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("remote launch intent must be a JSON object")
+    return payload
+
+
+_SUPERVISOR_UNAVAILABLE_MSG = "oc-sandbox: trusted workstation supervisor unavailable."
+_SUPERVISOR_MODES: frozenset[str] = frozenset({"--admission", "--remote-session"})
+_HOST_MODES: frozenset[str] = frozenset({"local", "distrobox"})
+
+
+def _parse_supervisor_argv(argv: list[str]) -> tuple[str, str] | None:
+    if len(argv) != 2 or argv[0] not in _SUPERVISOR_MODES or argv[1] not in _HOST_MODES:
+        return None
+    return argv[0], argv[1]
+
+
+def _run_remote_mode(host_mode: str) -> int:
+    import signal
+
+    try:
+        _admission_parent()
+        intent = _read_remote_intent(3)
+        os.close(4)
+        for package_name in _REMOTE_PACKAGES:
+            _load_package(package_name)
+        from oc_orchestrator.runtime import configure_host_mode
+        configure_host_mode(host_mode)
+        from oc_openai.cli import StreamTerminal
+        from oc_remote.session import run_remote_cli_intent
+        terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
+    except UnverifiedCacheError as exc:
+        msg = _format_cache_refusal(exc.cache_dir)
+        print(msg or _SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
+        return 1
+    except (ImportError, OSError, ValueError):
+        print(_SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
+        return 1
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    return run_remote_cli_intent(intent, terminal=terminal)
+
+
 def main() -> int:
-    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
+    parsed = _parse_supervisor_argv(sys.argv[1:])
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or parsed is None:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
+    mode, host_mode = parsed
     try:
         _disable_core_dumps()
     except (OSError, ValueError):
         print("oc-sandbox: could not disable core dumps.", file=sys.stderr)
         return 1
+    if mode == "--remote-session":
+        return _run_remote_mode(host_mode)
     try:
         parent = _admission_parent()
         for package_name in _ADMISSION_PACKAGES:
             _load_package(package_name)
+        from oc_orchestrator.runtime import configure_host_mode
+        configure_host_mode(host_mode)
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
     except UnverifiedCacheError as exc:
         msg = _format_cache_refusal(exc.cache_dir)
-        print(msg or "oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
+        print(msg or _SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
         return 1
     except (ImportError, OSError, ValueError):
-        print("oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
+        print(_SUPERVISOR_UNAVAILABLE_MSG, file=sys.stderr)
         return 1
     return run_admission_session(AdmissionChannel(3, 4, parent), terminal)
 

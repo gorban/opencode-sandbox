@@ -7,12 +7,12 @@
   ],
   "extends": [":disableDependencyDashboard"],
   "enabledManagers": ["custom.regex", "mise"],
-  "includePaths": ["oc-sandbox", "tools/ci/mise.toml", "tools/ci/mise.lock"],
+  "includePaths": ["oc-sandbox", "oc_remote/templates.py", "tools/ci/mise.toml", "tools/ci/mise.lock"],
   "customManagers": [
     {
       "customType": "regex",
       "description": "Image references written as name:tag@sha256:digest in the launcher.",
-      "managerFilePatterns": ["/^oc-sandbox$/"],
+      "managerFilePatterns": ["/^oc-sandbox$/", "/^oc_remote\\/templates\\.py$/"],
       "matchStrings": [
         "(?<depName>[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+):(?<currentValue>[A-Za-z0-9_][A-Za-z0-9._-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],

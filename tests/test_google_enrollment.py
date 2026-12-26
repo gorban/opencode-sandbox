@@ -305,3 +305,29 @@ class LoadShapeTest(unittest.TestCase):
                          LoadObservation(tier_reported=True, project_reported=False))
         self.assertEqual(enrollment._observe_load_reply(b'{"cloudaicompanionProject":"fixture-project"}'),
                          LoadObservation(tier_reported=False, project_reported=True))
+
+
+class GrantCaptureCallbackTest(InitialExchangeTest):
+    def test_on_grant_issued_fires_before_grant_refusal_and_userinfo_failure(self):
+        captured: list[bytes] = []
+        self.token_reply = grant(scope="https://www.googleapis.com/auth/drive")
+        with self.assertRaises(OAuthExchangeError):
+            verify_initial_exchange(
+                offer=offer(), callback_gate=self.gate, authorization=AUTHORIZATION, form=form(),
+                bind_subject=lambda bearer, body: self.profile.bind_subject(bearer, body, authorized=lambda: True),
+                deadline=time.monotonic() + 5, spend=self.spend,
+                destination=self.destination, on_grant_issued=captured.append,
+            )
+        self.assertEqual(captured, [json.loads(self.token_reply)["refresh_token"].encode("ascii")])
+
+    def test_on_grant_issued_skips_when_token_reply_lacks_valid_refresh_token(self):
+        captured: list[bytes] = []
+        self.token_reply = b'{"access_token":"only-access"}'
+        with self.assertRaises(OAuthExchangeError):
+            verify_initial_exchange(
+                offer=offer(), callback_gate=self.gate, authorization=AUTHORIZATION, form=form(),
+                bind_subject=lambda bearer, body: self.profile.bind_subject(bearer, body, authorized=lambda: True),
+                deadline=time.monotonic() + 5, spend=self.spend,
+                destination=self.destination, on_grant_issued=captured.append,
+            )
+        self.assertEqual(captured, [])

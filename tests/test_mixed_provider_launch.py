@@ -978,6 +978,14 @@ class PublicCliConfigEntryTests(unittest.TestCase):
                 dst = checkout / sibling
                 shutil.copy2(src, dst)
                 dst.chmod(0o644)
+        (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
+        (checkout / "oc_remote" / "templates.py").chmod(0o644)
+        shutil.copytree(
+            REPO_ROOT / "oc_claude",
+            checkout / "oc_claude",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         # These CLI tests exercise provider handoff, with no real launch receipt.
         # Keep the recovery helper confined to this scratch checkout so a test
         # cannot reach host Podman through the production recovery dispatcher.
@@ -1042,7 +1050,7 @@ raise SystemExit(2)
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             f"out = {str(capture_file)!r}\n"
-            "if sys.argv[1:] == ['--admission']:\n"
+            "if len(sys.argv[1:]) == 2 and sys.argv[1] == '--admission' and sys.argv[2] in ('local', 'distrobox'):\n"
             "    with os.fdopen(3, 'rb', buffering=0) as rd, os.fdopen(4, 'wb', buffering=0) as wr:\n"
             "        intent_line = b''\n"
             "        while not intent_line.endswith(b'\\n'):\n"
@@ -1207,6 +1215,96 @@ esac
         self.assertIn("-v oc-home:/root", log_text)
         self.assertNotIn("oc-openai-home", log_text)
 
+    def test_bare_claude_only_profiles_enter_managed_mode_and_ignore_only_regular_reg_lock(self):
+        script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
+        home, env = self._prepare_home("claude_only_home", script, stub_dir, with_toml=False)
+        py_stub = self.root / "acct_py_claude"
+        py_stub.write_text(
+            "#!/usr/bin/python3 -IB\n"
+            "import os, pwd, sys, types\n"
+            "fake = os.environ['HOME']\n"
+            "orig = pwd.getpwuid\n"
+            "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=fake, pw_uid=orig(uid).pw_uid)\n"
+            "code = sys.stdin.read()\n"
+            "sys.argv = ['-', sys.argv[-1]]\n"
+            "exec(compile(code, '<detect>', 'exec'), {'__name__': '__main__'})\n",
+            encoding="utf-8",
+        )
+        py_stub.chmod(0o755)
+        orig_src = script.read_text(encoding="utf-8")
+        patched_src = orig_src.replace('/usr/bin/python3 -IB - "$HOME"', f'{py_stub} - "$HOME"', 1)
+        self.assertNotEqual(patched_src, orig_src)
+        script.write_text(patched_src, encoding="utf-8")
+        script.chmod(0o755)
+
+        profiles_dir = home / ".local" / "state" / "oc-sandbox" / "claude" / "profiles"
+        profiles_dir.mkdir(parents=True, mode=0o700)
+        reg_lock = profiles_dir / ".registration.lock"
+        reg_lock.write_text("", encoding="ascii")
+        reg_lock.chmod(0o600)
+
+        # 1. Inert regular .registration.lock alone (post-disconnect) stays legacy unmanaged mode.
+        res_lock = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_lock.returncode, 0, res_lock.stderr)
+        self.assertFalse(capture_file.exists(), "Inert regular .registration.lock alone must not force managed mode")
+        self.assertIn("podman create -it --rm --name oc-agent", podman_log.read_text(encoding="utf-8"))
+
+        # 2. Real Claude profile directory (zero providers.toml, zero openai dir) enters managed mode.
+        pdir = profiles_dir / "personal"
+        pdir.mkdir(mode=0o700)
+        (pdir / "profile.json").write_text('{"label":"personal"}\n', encoding="utf-8")
+        podman_log.write_text("", encoding="utf-8")
+        res_prof = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_prof.returncode, 0, res_prof.stderr)
+        self.assertTrue(capture_file.exists(), "Claude-only profile must enter managed mode instead of legacy fallback")
+        self.assertNotIn("podman create -it --rm --name oc-agent", podman_log.read_text(encoding="utf-8"))
+        capture_file.unlink()
+        (pdir / "profile.json").unlink()
+        pdir.rmdir()
+
+        # 3. Damaged hidden staging entry (not .registration.lock) also routes to managed mode.
+        hidden_dmg = profiles_dir / ".partial-staging"
+        hidden_dmg.write_text("x", encoding="ascii")
+        res_hid = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_hid.returncode, 0, res_hid.stderr)
+        self.assertTrue(capture_file.exists(), "Hidden/damaged Claude profile state must route to managed mode")
+        capture_file.unlink()
+        hidden_dmg.unlink()
+
+        # 4. Symlinked .registration.lock routes to managed mode.
+        reg_lock.unlink()
+        reg_lock.symlink_to(home / "nowhere")
+        res_sym = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+        self.assertTrue(capture_file.exists(), "Symlinked .registration.lock must route to managed mode")
+        capture_file.unlink()
+        reg_lock.unlink()
+
+        # 5. Unreadable profiles dir fails closed with exit non-zero (never falls back to legacy).
+        profiles_dir.chmod(0o000)
+        try:
+            res_err = subprocess.run(
+                ["bash", str(script)],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(res_err.returncode, 0)
+            self.assertIn("cannot verify provider configuration state", res_err.stderr)
+            self.assertFalse(capture_file.exists())
+        finally:
+            profiles_dir.chmod(0o700)
+
     def test_bare_and_mini_with_toml_handoff_exact_fd3_and_reject_google_flag(self):
         script, stub_dir, capture_file, _podman_log = self._prepare_stub_checkout()
         home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
@@ -1252,7 +1350,7 @@ esac
                 env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
-            self.assertIn("not yet qualified", res_c.stderr)
+            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", res_c.stderr)
         for target in ("google", "google/personal"):
             if capture_file.exists():
                 capture_file.unlink()

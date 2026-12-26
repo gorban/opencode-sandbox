@@ -33,6 +33,28 @@ ORDINARY_HOLD_REASONS: frozenset[str] = frozenset({
     "telemetry_missing_hold",
     "unsettled_crash_hold",
     "ambiguous_send_hold",
+    "post_run_state_anomaly",
+    "previous_run_not_finished",
+})
+POST_RUN_ANOMALY_FINDING_KINDS: frozenset[str] = frozenset({
+    "holder_termination_unconfirmed",
+    "missing_namespace_plan",
+    "post_run_scan_error",
+    "untrusted_workspace_dir",
+    "workspace_dir_non_empty",
+    "missing_scratch_leaf",
+    "scan_depth_exceeded",
+    "scan_entry_cap_exceeded",
+    "unexpected_socket",
+    "unexpected_symlink",
+    "unexpected_special",
+    "untrusted_config_dir",
+    "untrusted_config_dir_mode",
+    "unexpected_config_backups",
+    "unexpected_config_backup_entry",
+    "unexpected_config_mode",
+    "unexpected_config_entry",
+    "unknown_anomaly",
 })
 MAX_HOLD_BYTES = 64 * 1024
 MAX_PENDING_ENTRIES = 64
@@ -139,6 +161,7 @@ class OrdinaryHoldRecord:
     observed_input: int | None
     observed_output: int | None
     consecutive_missing_usage: int
+    finding_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -441,11 +464,15 @@ def _read_regular_file(dir_fd: int, filename: str) -> tuple[bytes, os.stat_resul
 
 
 def _validate_hold_payload(parsed: object, *, expected_provider: ProviderId, expected_account_key: str) -> OrdinaryHoldRecord:
-    if not isinstance(parsed, dict) or type(parsed) is not dict or set(parsed) != _HOLD_RECORD_KEYS:
+    if not isinstance(parsed, dict) or type(parsed) is not dict or set(parsed) not in (_HOLD_RECORD_KEYS, _HOLD_RECORD_KEYS | {"finding_kind"}):
         raise OrdinaryHoldError("ordinary_hold_corrupt", "Hold record schema mismatch.")
     obs_in = parsed["observed_input"]
     obs_out = parsed["observed_output"]
     valid_obs = (obs_in is None and obs_out is None) or (_is_int(obs_in, minimum=0) and _is_int(obs_out, minimum=0))
+    finding_kind = parsed.get("finding_kind")
+    valid_finding = ("finding_kind" not in parsed) or (
+        type(finding_kind) is str and finding_kind in POST_RUN_ANOMALY_FINDING_KINDS
+    )
     if (
         parsed["version"] != 1
         or type(parsed["version"]) is not int
@@ -462,6 +489,7 @@ def _validate_hold_payload(parsed: object, *, expected_provider: ProviderId, exp
         or not _is_int(parsed["worst_case_units"], minimum=1)
         or not valid_obs
         or not _is_int(parsed["consecutive_missing_usage"], minimum=0)
+        or not valid_finding
     ):
         raise OrdinaryHoldError("ordinary_hold_corrupt", "Hold record field validation failed.")
     return OrdinaryHoldRecord(
@@ -479,6 +507,7 @@ def _validate_hold_payload(parsed: object, *, expected_provider: ProviderId, exp
         observed_input=int(obs_in) if obs_in is not None else None,
         observed_output=int(obs_out) if obs_out is not None else None,
         consecutive_missing_usage=int(parsed["consecutive_missing_usage"]),
+        finding_kind=finding_kind,
     )
 
 
@@ -529,6 +558,10 @@ def _validate_pending_payload(
 def _encode_hold_record(record: OrdinaryHoldRecord) -> dict[str, object]:
     data = asdict(record)
     data["version"] = 1
+    if record.finding_kind is None:
+        data.pop("finding_kind")
+    elif record.finding_kind not in POST_RUN_ANOMALY_FINDING_KINDS:
+        raise ValueError("Invalid hold finding_kind.")
     return data
 
 
@@ -1053,7 +1086,12 @@ class OrdinaryHoldStore:
 
     @staticmethod
     def _resolve_hold_reason(settlement_outcome: str, *, hold_on_ambiguity: bool) -> str | None:
-        if settlement_outcome in ("overage_hold", "telemetry_missing_hold"):
+        if settlement_outcome in (
+            "overage_hold",
+            "telemetry_missing_hold",
+            "post_run_state_anomaly",
+            "previous_run_not_finished",
+        ):
             return settlement_outcome
         if settlement_outcome == "uncertain_charged" and hold_on_ambiguity:
             return "ambiguous_send_hold"

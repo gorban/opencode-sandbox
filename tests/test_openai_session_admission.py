@@ -263,14 +263,13 @@ class AdmissionTests(unittest.TestCase):
         runtime_dir = f"/run/user/{os.getuid()}"
         host_overrides = [f"CONTAINERS_CONF_OVERRIDE={self.state / 'worker-attach.conf'}"] if prepared else []
         event_options = ["--events-backend=file"] if prepared else []
-        detach_options = ["--detach-keys="] if expected_source in ("--mini", "providers.toml") else []
         popen.assert_called_once_with(
             [
                 "/usr/bin/host-spawn", "--env=", "/usr/bin/env", "-i",
                 "PATH=/usr/bin:/bin", f"HOME={home}", "TERM=xterm", f"XDG_RUNTIME_DIR={runtime_dir}",
                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus", *host_overrides,
                 "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null", *event_options,
-                "start", "-ai", *detach_options, *selector,
+                "start", "-ai", "--detach-keys=", *selector,
             ],
             env={
                 "PATH": "/usr/bin:/bin", "HOME": str(home), "TERM": "xterm",
@@ -278,7 +277,7 @@ class AdmissionTests(unittest.TestCase):
             },
         )
 
-    def test_attach_argv_enables_palette_for_resolved_mini_only(self):
+    def test_attach_argv_disables_detach_keys_for_full_and_mini(self):
         for cli, configured_mini, source in (
             ("mini", False, "--mini"),
             ("default", True, "providers.toml"),
@@ -305,6 +304,9 @@ class AdmissionTests(unittest.TestCase):
             package = self.state / name
             package.mkdir()
             (package / "__init__.py").touch()
+        (self.state / "oc_orchestrator" / "runtime.py").write_text(
+            "def configure_host_mode(mode): assert mode in ('local', 'distrobox')\n", encoding="ascii",
+        )
         (self.state / "oc_openai" / "cli.py").write_text(
             "def StreamTerminal(*streams): return streams\n", encoding="ascii",
         )
@@ -322,7 +324,7 @@ class AdmissionTests(unittest.TestCase):
         launcher = self.state / "oc-sandbox"
         launcher.write_text(
             "set -euo pipefail\n"
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'pid=$!\n'
             'IFS= read -r -t 3 -u "${ADMISSION[0]}" reply\n'
             '[[ $reply == VALID ]]\n'
@@ -335,7 +337,7 @@ class AdmissionTests(unittest.TestCase):
         )
         self.assertEqual(private.returncode, 0, private.stderr)
         direct = subprocess.run(
-            ["/usr/bin/python3", "-IB", str(helper), "--admission"],
+            ["/usr/bin/python3", "-IB", str(helper), "--admission", "distrobox"],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
         )
         self.assertEqual(direct.returncode, 1)
@@ -350,7 +352,7 @@ class AdmissionTests(unittest.TestCase):
 
         # Non-shebang bash forms (-s, omitted -p, option-argument like -o pipefail) must be refused.
         check_cmd = (
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'wait "$!"\n'
         )
         for label, argv, stdin_bytes in (
@@ -509,7 +511,7 @@ class AdmissionTests(unittest.TestCase):
                     patch.object(broker, "_qualify_session", return_value=qualification),
                     patch.object(admission, "load_managed_provider_config_with_digest", side_effect=configs),
                     patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                    patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                    patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                     patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
                     patch.object(admission, "_report_prepared_workspace"),
                     patch.object(broker, "_run_admitted_session") as guarded_effects,
@@ -579,7 +581,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(provider_config, "_read_trusted_toml_bytes", side_effect=(NAMED_SET, changed)),
                 patch.object(broker, "_qualify_session", return_value=0),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                 patch.object(broker, "_run_admitted_session") as effects,
             ):
                 self.assertEqual(admission.run_admission_session(channel, self.terminal), 1)
@@ -632,7 +634,7 @@ class AdmissionTests(unittest.TestCase):
     def test_two_ack_boundaries_preserve_the_plan_and_release_guard(self):
         with make_channel() as (channel, send, receive):
             placement = {"spec": valid_spec(self.sandbox), "pod_id": POD_ID, "lifecycle_pid": 1234}
-            plan = object()
+            plan = SimpleNamespace(admitted=())
             stages = []
             replies = []
             observed = threading.Event()
@@ -758,9 +760,8 @@ class AdmissionTests(unittest.TestCase):
             self.assertNotIn(grants[0][0].reference.value, cfg.read_text())
             return "e" * 64
 
-        def attach(_agent, coordinator, stopped, _root, cleanup, cutover, *, ui_mode):
+        def attach(_agent, coordinator, stopped, _root, cleanup, cutover):
             self.assertIsNone(cutover)
-            self.assertEqual(ui_mode, plan.ui_mode)
             broker._release_session_creation_guard(coordinator, stopped, cleanup)
             return 0
 
@@ -963,7 +964,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(broker, "podman", side_effect=runtime.JobRuntimeError("Podman stop failed")) as stop,
                 self.assertRaises(runtime.JobRuntimeError),
             ):
-                broker._launch_agent_tty("e" * 64, stop_event, ui_mode="full")
+                broker._launch_agent_tty("e" * 64, stop_event)
             stop.assert_called_once_with("stop", "-t", "2", "e" * 64, check=False, timeout=6)
             self.assertIsNotNone(process.returncode, "Owned transport survived failed Podman stop")
         finally:
@@ -991,7 +992,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker, "podman", return_value=rejected_stop),
             self.assertRaisesRegex(broker._AgentTransportUnverified, "Could not reap"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None)
         child.terminate.assert_called_once()
         child.kill.assert_called_once()
         self.assertEqual(child.wait.call_count, 2)
@@ -1212,7 +1213,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker.subprocess, "Popen", return_value=child),
             self.assertRaisesRegex(broker._AgentAttachUnverified, "attached worker selection"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None)
         self.assertIsNone(coordinator._cleanup_error)
         evidence.verify.assert_called_once()
 

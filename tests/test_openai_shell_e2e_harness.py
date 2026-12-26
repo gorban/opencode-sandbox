@@ -663,6 +663,10 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
+            (launcher_dir / "oc_remote").mkdir(mode=0o700)
+            tpl_dst = launcher_dir / "oc_remote" / "templates.py"
+            tpl_dst.write_bytes((REPO_ROOT / "oc_remote" / "templates.py").read_bytes())
+            os.chmod(tpl_dst, 0o644)
             (launcher_dir / "tools").mkdir(mode=0o700)
             (launcher_dir / "tools" / "oc_net.py").write_text(
                 "import os, pathlib, sys\n"
@@ -695,7 +699,7 @@ from pathlib import Path
 import sys
 import time
 
-assert sys.argv[1:] == ["--admission"]
+assert len(sys.argv[1:]) == 2 and sys.argv[1] == "--admission" and sys.argv[2] in ("local", "distrobox")
 with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
     intent = json.loads(requests.readline())
     replies.write(b"ADMITTED\\n")

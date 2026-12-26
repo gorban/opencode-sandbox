@@ -60,8 +60,10 @@ from oc_providers.ordinary_holds import (
     PendingWriteDirSyncError,
 )
 
+from .cold_catalog import CatalogModelSpec
 from .live_acp_client import (
     AcpAuthExpiredError,
+    AcpModelRejectedError,
     AcpToolFaultError,
     AcpTurnDriver,
     AcpUpstreamError,
@@ -97,7 +99,16 @@ from .native_artifacts import NativeArtifactError, _DIRECTORY, _rmtree_owned_fd,
 from .native_namespace import prepare_inference_namespace
 from .native_peer import NativePeerError, admit_native_peer
 from .native_service import _run_service, read_host_cgroup
-from .registration import Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable
+from .registration import (
+    AccountSessionBusy,
+    Phase,
+    RegistrationBusy,
+    RegistrationJournal,
+    RegistrationUnavailable,
+    acquire_session_runtime_lock,
+    google_account_session_lock,
+    is_registration_revoked,
+)
 
 
 _MAX_NEWEST_MESSAGE_BYTES = 262_144
@@ -191,6 +202,14 @@ class GoogleProfileSnapshot:
     models: tuple[str, ...]
     profile_dir: Path
     account_hold_key: str | None = None
+    model_specs: tuple[CatalogModelSpec, ...] = ()
+    record_mtime_ns: int | None = None
+
+    def spec_for_model(self, model: str) -> CatalogModelSpec:
+        for spec in self.model_specs:
+            if spec.id == model:
+                return spec
+        return CatalogModelSpec(id=model, tools=True, context_limit=65_536, output_limit=_MAX_OUTPUT_TOKENS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,6 +774,66 @@ def _parse_newest_input_item(newest_raw: object, prior: list[dict]) -> tuple[str
     raise RequestRefused(400, _ERR_INVALID_INPUT, "Latest input item must be a message or tool output.")
 
 
+def _refuse_tools_for_text_only_model(obj: dict, model: str) -> None:
+    """Refuse tool declarations, tool_choice, previous_response_id, or tool items on text-only models."""
+    msg = f"Model '{model}' does not support tool calling or tool continuation on this Google slot."
+    if obj.get("previous_response_id") is not None:
+        raise RequestRefused(400, "tools_unsupported_for_model", msg)
+    raw_tools = obj.get("tools")
+    if isinstance(raw_tools, list) and type(raw_tools) is list and raw_tools:
+        raise RequestRefused(400, "tools_unsupported_for_model", msg)
+    raw_choice = obj.get("tool_choice")
+    if raw_choice is not None and raw_choice != "none":
+        raise RequestRefused(400, "tools_unsupported_for_model", msg)
+    items = obj.get("input")
+    if isinstance(items, list) and type(items) is list:
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and type(item) is dict
+                and item.get("type") in (_KEY_FUNCTION_CALL, _KEY_FUNCTION_CALL_OUTPUT)
+            ):
+                raise RequestRefused(400, "tools_unsupported_for_model", msg)
+
+
+def _check_extra_request_keys(
+    obj: dict,
+    *,
+    allowed_models: frozenset[str],
+    allow_tools: bool,
+    model_tools_supported: Callable[[str], bool] | None,
+) -> None:
+    extra_keys = obj.keys() - _REQUEST_ALLOWED_KEYS
+    if not extra_keys:
+        return
+    if extra_keys == {"previous_response_id"} and allow_tools and model_tools_supported is not None:
+        cand_model = obj.get("model")
+        if (
+            isinstance(cand_model, str)
+            and type(cand_model) is str
+            and cand_model in allowed_models
+            and not model_tools_supported(cand_model)
+        ):
+            _refuse_tools_for_text_only_model(obj, cand_model)
+    raise RequestRefused(400, _ERR_INVALID_REQUEST, "Unexpected request fields.")
+
+
+def _resolve_request_model(
+    obj: dict,
+    *,
+    allowed_models: frozenset[str],
+    allow_tools: bool,
+    model_tools_supported: Callable[[str], bool] | None,
+) -> tuple[str, bool]:
+    model = obj.get("model")
+    if not isinstance(model, str) or type(model) is not str or model not in allowed_models:
+        raise RequestRefused(400, "unknown_model", "Requested model is not available on this Google slot.")
+    model_allows_tools = True if model_tools_supported is None else bool(model_tools_supported(model))
+    if allow_tools and not model_allows_tools:
+        _refuse_tools_for_text_only_model(obj, model)
+    return model, model_allows_tools
+
+
 def parse_google_responses_request(
     raw: bytes,
     *,
@@ -762,6 +841,7 @@ def parse_google_responses_request(
     allowed_models: frozenset[str],
     expected_port: int,
     allow_tools: bool = True,
+    model_tools_supported: Callable[[str], bool] | None = None,
 ) -> _ParsedGoogleRequest:
     """Validate an OpenCode Responses request for Google text or sandbox-tool turns."""
     route, body, header_binding = _parse_http_head_with_headers(raw, expected_token, expected_port)
@@ -772,13 +852,22 @@ def parse_google_responses_request(
     except (ValueError, RecursionError):
         raise RequestRefused(400, "invalid_json", "Invalid JSON request body.") from None
     obj = _sanitize_responses_json(decoded)
-    if not isinstance(obj, dict) or type(obj) is not dict or not _REQUEST_ALLOWED_KEYS.issuperset(obj):
+    if not isinstance(obj, dict) or type(obj) is not dict:
         raise RequestRefused(400, _ERR_INVALID_REQUEST, "Unexpected request fields.")
-    model = obj.get("model")
-    if not isinstance(model, str) or type(model) is not str or model not in allowed_models:
-        raise RequestRefused(400, "unknown_model", "Requested model is not available on this Google slot.")
+    _check_extra_request_keys(
+        obj,
+        allowed_models=allowed_models,
+        allow_tools=allow_tools,
+        model_tools_supported=model_tools_supported,
+    )
+    model, model_allows_tools = _resolve_request_model(
+        obj,
+        allowed_models=allowed_models,
+        allow_tools=allow_tools,
+        model_tools_supported=model_tools_supported,
+    )
     raw_instructions, cache_key = _validate_instructions_and_cache_key(obj)
-    active_tools, tools_fp = _validate_tools_and_choice(obj, allow_tools=allow_tools)
+    active_tools, tools_fp = _validate_tools_and_choice(obj, allow_tools=allow_tools and model_allows_tools)
     items = obj.get("input")
     if not isinstance(items, list) or type(items) is not list or not 1 <= len(items) <= _MAX_INPUT_ITEMS_TOOLS:
         raise RequestRefused(400, _ERR_INVALID_INPUT, "Request input must contain 1..4096 items.")
@@ -1406,6 +1495,7 @@ class _InferenceForwardServer:
                 allowed_callable_tools=permit.allowed_callable_tools,
                 allowed_thought_signatures=permit.allowed_thought_signatures,
                 observed_denied_or_unknown_calls=permit.observed_denied_or_unknown_calls,
+                max_output_tokens=permit.max_output_tokens,
             )
         except MetadataIngressError:
             permit.refused_validation = True
@@ -1530,6 +1620,7 @@ class _LiveAgyProcessRunner:
         self._on_async_fault = on_async_fault
         self._closed = False
         self._root: Path | None = None
+        self._session_lock_fd: int | None = None
         self._gate: InferenceGateState | None = None
         self._forwarder: _InferenceForwardServer | None = None
         self._mcp_bridge: VirtualMcpBridgeServer | None = None
@@ -1539,6 +1630,7 @@ class _LiveAgyProcessRunner:
         self._service_cm = None
         self._service = None
         self._client: LiveAcpClient | None = None
+        self._active_model: str | None = None
         try:
             self._start_isolated(snapshot)
         except BaseException:
@@ -1571,6 +1663,12 @@ class _LiveAgyProcessRunner:
         parent = scratch_parent()
         self._root = parent / ("oc-g-" + secrets.token_hex(12))
         self._root.mkdir(mode=0o700)
+        self._session_lock_fd = acquire_session_runtime_lock(
+            self._root,
+            label=snapshot.label,
+            generation=snapshot.generation,
+            account_hold_key=snapshot.account_hold_key,
+        )
         acp_state = self._root / "acp-state"
         acp_state.mkdir(mode=0o700)
         sock_dir = self._root / "sock"
@@ -1621,6 +1719,8 @@ class _LiveAgyProcessRunner:
         return self._mcp_port
 
     def revoke_mcp_session(self) -> None:
+        with self._tool_call_lock:
+            self._on_tool_call_cb = None
         self._mcp_bridge.revoke_session()
 
     def set_step_turn(
@@ -1646,6 +1746,7 @@ class _LiveAgyProcessRunner:
         self._mcp_bridge.clear_step_calls()
 
     def new_session(self, *, deadline: float, tools: tuple[McpToolSpec, ...] = ()) -> str:
+        self._active_model = None
         if tools:
             session_token = secrets.token_hex(32)
             self._gate.add_canary(session_token.encode("ascii"))
@@ -1658,6 +1759,14 @@ class _LiveAgyProcessRunner:
             )
         self.revoke_mcp_session()
         return self._client.new_session(deadline=deadline)
+
+    def _select_model(self, session_id: str, model: str, *, deadline: float) -> None:
+        try:
+            self._client.set_model(session_id, model, deadline=deadline)
+        except BaseException:
+            self._active_model = None
+            raise
+        self._active_model = model
 
     def start_tool_turn(
         self,
@@ -1677,8 +1786,10 @@ class _LiveAgyProcessRunner:
         on_before_resource_deny: Callable[[], None],
     ) -> AcpTurnDriver:
         with self._tool_call_lock:
+            self._on_tool_call_cb = None
+        self._select_model(session_id, model, deadline=deadline)
+        with self._tool_call_lock:
             self._on_tool_call_cb = on_tool_call
-        self._client.set_model(session_id, model, deadline=deadline)
         req_id = self._client.allocate_request_id()
         driver = AcpTurnDriver(
             self._client,
@@ -1693,6 +1804,8 @@ class _LiveAgyProcessRunner:
         try:
             self._client.start_prompt(session_id, prompt_text, deadline=deadline, req_id=req_id)
         except BaseException:
+            with self._tool_call_lock:
+                self._on_tool_call_cb = None
             driver.stop()
             driver.join(timeout=1.0)
             raise
@@ -1708,9 +1821,10 @@ class _LiveAgyProcessRunner:
         cancel_event,
         claim_budget,
         on_receipt=None,
+        max_output_tokens: int = _MAX_OUTPUT_TOKENS,
     ) -> LiveAcpTurnResult:
-        permit = TurnPermit(expected_model=model)
-        self._client.set_model(session_id, model, deadline=deadline)
+        permit = TurnPermit(expected_model=model, max_output_tokens=max_output_tokens)
+        self._select_model(session_id, model, deadline=deadline)
         self._forwarder.set_turn(permit, claim_budget)
         try:
             return self._client.prompt(session_id, prompt_text, permit=permit, deadline=deadline, cancel_event=cancel_event)
@@ -1723,6 +1837,7 @@ class _LiveAgyProcessRunner:
         if self._closed:
             return
         self._closed = True
+        self._active_model = None
         lock = getattr(self, "_tool_call_lock", None)
         if lock is not None:
             with lock:
@@ -1739,6 +1854,11 @@ class _LiveAgyProcessRunner:
                 self._service_cm.__exit__(None, None, None)
         if self._root is not None:
             _safe_remove_runtime_root(self._root)
+        lock_fd = getattr(self, "_session_lock_fd", None)
+        if lock_fd is not None:
+            self._session_lock_fd = None
+            with suppress(OSError):
+                os.close(lock_fd)
 
 
 def _budget_error_status_and_retry(exc: Exception) -> tuple[int, str, str, int | None]:
@@ -2323,25 +2443,89 @@ class GoogleTextSessionBroker(SessionBroker):
         else:
             sid = runner.new_session(deadline=deadline)
         self._main_session_id = sid
+        self._committed_fingerprint = None
         self._committed_instructions_sha256 = parsed.instructions_sha256
         self._committed_tools_fingerprint = parsed.tools_fingerprint
         self._committed_prompt_bytes = 0
         return sid
 
-    def _run_turn_on_runner(self, runner, session_id: str, parsed: _ParsedGoogleRequest, prompt_text: str,
-                            deadline: float, cancel, claim_budget, observed_receipt: list) -> LiveAcpTurnResult:
-        return runner.run_turn(
-            session_id=session_id,
-            model=parsed.model,
-            prompt_text=prompt_text,
-            deadline=deadline,
-            cancel_event=cancel,
-            claim_budget=claim_budget,
-            on_receipt=observed_receipt.append,
-        )
+    def _model_spec(self, model: str | None) -> CatalogModelSpec:
+        if not model:
+            return CatalogModelSpec(id="", tools=True, context_limit=65_536, output_limit=_MAX_OUTPUT_TOKENS)
+        return self._snapshot.spec_for_model(model)
 
-    def _claim_google_budget(self, state, *, wc_in: int, op_id: str):
-        kwargs = {"worst_case_input": wc_in, "worst_case_output": _MAX_OUTPUT_TOKENS, "attempts": 1}
+    def _effective_output_limit(self, model: str | None) -> int:
+        return min(self._model_spec(model).output_limit, _MAX_OUTPUT_TOKENS)
+
+    def _map_upstream_refusal(
+        self, exc: AcpUpstreamError, *, model: str, tools_active: bool,
+    ) -> RequestRefused | None:
+        label = self._snapshot.label
+        if isinstance(exc, AcpModelRejectedError):
+            return RequestRefused(
+                400,
+                "google_model_unavailable",
+                f"Model '{model}' is not available on this Google session; run `oc-sandbox google refresh {label}`.",
+            )
+        status = getattr(exc, "status", None)
+        err_status = getattr(exc, "error_status", None)
+        if status == 403 or err_status == "PERMISSION_DENIED":
+            return RequestRefused(
+                400,
+                "google_model_entitlement_refused",
+                f"Your Google account does not have access to model '{model}'.",
+            )
+        if status == 404 or err_status == "NOT_FOUND":
+            return RequestRefused(
+                400,
+                "google_model_not_found",
+                f"Model '{model}' was not found by Google; run `oc-sandbox google refresh {label}`.",
+            )
+        if status == 429 or err_status == "RESOURCE_EXHAUSTED":
+            return RequestRefused(
+                400,
+                "google_rate_limited",
+                f"Google rate limit or quota reached for model '{model}'; try again later.",
+            )
+        if status == 400 or err_status == "INVALID_ARGUMENT":
+            kind = "tool request" if tools_active else "request"
+            return RequestRefused(
+                400,
+                "google_request_refused",
+                f"Google rejected the {kind} for model '{model}'.",
+            )
+        return None
+
+    def _run_turn_on_runner(
+        self,
+        runner,
+        session_id: str,
+        parsed: _ParsedGoogleRequest,
+        prompt_text: str,
+        deadline: float,
+        cancel,
+        claim_budget,
+        observed_receipt: list,
+        *,
+        max_output_tokens: int = _MAX_OUTPUT_TOKENS,
+    ) -> LiveAcpTurnResult:
+        kwargs = {
+            "session_id": session_id,
+            "model": parsed.model,
+            "prompt_text": prompt_text,
+            "deadline": deadline,
+            "cancel_event": cancel,
+            "claim_budget": claim_budget,
+            "on_receipt": observed_receipt.append,
+        }
+        if isinstance(runner, _LiveAgyProcessRunner) or max_output_tokens != _MAX_OUTPUT_TOKENS:
+            kwargs["max_output_tokens"] = max_output_tokens
+        return runner.run_turn(**kwargs)
+
+    def _claim_google_budget(
+        self, state, *, wc_in: int, op_id: str, max_output_tokens: int = _MAX_OUTPUT_TOKENS,
+    ):
+        kwargs = {"worst_case_input": wc_in, "worst_case_output": max_output_tokens, "attempts": 1}
         if self._ordinary_hold_store is not None and self._account_key:
             return self._budget.claim_before_write(state, claim_id=op_id, **kwargs)
         return self._budget.claim_before_write(state, **kwargs)
@@ -2424,7 +2608,8 @@ class GoogleTextSessionBroker(SessionBroker):
             if self._turn_or_slot_stopped(turn):
                 raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' turn ended before send.")
         self._recheck_after_acquire(peer)
-        self._budget.check_claimable(worst_case_units=wc_in + _MAX_OUTPUT_TOKENS, attempts=1)
+        out_limit = self._effective_output_limit(model)
+        self._budget.check_claimable(worst_case_units=wc_in + out_limit, attempts=1)
         write_ctx: dict[str, object] = {"acct": None}
         with self._google_write_fence(write_ctx):
             with turn._lock:
@@ -2432,7 +2617,7 @@ class GoogleTextSessionBroker(SessionBroker):
                     raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' turn ended before send.")
             self._check_ordinary_hold_before_write(write_ctx)
             op_id = secrets.token_hex(16)
-            claim = self._claim_google_budget(state, wc_in=wc_in, op_id=op_id)
+            claim = self._claim_google_budget(state, wc_in=wc_in, op_id=op_id, max_output_tokens=out_limit)
             if self._ordinary_hold_store is not None and self._account_key:
                 self._record_google_pending(model, state, claim, write_ctx["acct"])
             self._commit_claim_or_abort(turn, state, claim, write_ctx["acct"])
@@ -2478,6 +2663,7 @@ class GoogleTextSessionBroker(SessionBroker):
             allowed_callable_tools=callable_tools,
             allowed_thought_signatures=frozenset(ot.observed_thought_signatures),
             observed_denied_or_unknown_calls=frozenset(ot.observed_denied_or_unknown_calls),
+            max_output_tokens=self._effective_output_limit(ot.model),
         )
 
     def _check_outbound_text_security(self, peer: socket.socket, runner, raw_text: str) -> str:
@@ -2505,7 +2691,16 @@ class GoogleTextSessionBroker(SessionBroker):
         safe = self._check_outbound_text_security(peer, runner, str(err))
         return f"Google turn failed: {safe}"
 
-    def _raise_step_exception(self, peer: socket.socket, runner, exc: BaseException, *, canary_hit: bool) -> None:
+    def _raise_step_exception(
+        self,
+        peer: socket.socket,
+        runner,
+        exc: BaseException,
+        *,
+        canary_hit: bool,
+        model: str = "",
+        tools_active: bool = True,
+    ) -> None:
         if canary_hit:
             self._handle_canary_fault(peer)
         if isinstance(exc, OrdinaryHoldActiveError):
@@ -2522,6 +2717,12 @@ class GoogleTextSessionBroker(SessionBroker):
                 f"`oc-sandbox google disconnect {self._snapshot.label}` and "
                 f"`oc-sandbox google connect {self._snapshot.label}`.",
             ) from None
+        if isinstance(exc, AcpUpstreamError) and model:
+            mapped = self._map_upstream_refusal(exc, model=model, tools_active=tools_active)
+            if mapped is not None:
+                if not isinstance(exc, AcpModelRejectedError):
+                    self._retire_runner()
+                raise mapped from None
         if isinstance(exc, (AcpUpstreamError, LiveAcpError, MetadataDestinationError, NativeArtifactError)):
             msg = self._safe_turn_error_message(peer, runner, exc)
             self._retire_runner()
@@ -2539,7 +2740,9 @@ class GoogleTextSessionBroker(SessionBroker):
             canary_hit = bool(event[2]) or bool(prev_async and prev_async[1])
             runner = ot.runner
             self._abort_open_turn(force_retire=True)
-            self._raise_step_exception(peer, runner, event[1], canary_hit=canary_hit)
+            self._raise_step_exception(
+                peer, runner, event[1], canary_hit=canary_hit, model=ot.model, tools_active=bool(ot.active_tools),
+            )
         if kind == "tool_call":
             pending: PendingMcpCall = event[1]
             if ot.rounds_used >= _MAX_TOOL_ROUNDS_PER_TURN:
@@ -2677,7 +2880,7 @@ class GoogleTextSessionBroker(SessionBroker):
         tool_out: _TrailingToolOutput,
         cancel: threading.Event,
     ) -> None:
-        est_wc = len(tool_out.output.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
+        est_wc = len(tool_out.output.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + self._effective_output_limit(ot.model)
         accountant = _GoogleStepAccountant(self, peer, ot.model)
         ot.rounds_used += 1
         ot.internal_retries_used = 0
@@ -2708,6 +2911,10 @@ class GoogleTextSessionBroker(SessionBroker):
             self._handle_open_turn_event(peer, ot, event)
         except AcpUpstreamError as err:
             exc_info = (type(err), err, err.__traceback__)
+            mapped = self._map_upstream_refusal(err, model=ot.model, tools_active=bool(ot.active_tools))
+            if mapped is not None:
+                self._abort_open_turn(force_retire=False)
+                raise mapped from None
             msg = self._safe_turn_error_message(peer, ot.runner, err)
             self._abort_open_turn(force_retire=False)
             raise RequestRefused(400, "google_turn_failed", msg) from None
@@ -2730,7 +2937,7 @@ class GoogleTextSessionBroker(SessionBroker):
     ) -> None:
         reuse = self._can_reuse_session(parsed)
         prompt_text, shortened = _build_prompt_with_meta(parsed, reuse_session=reuse)
-        est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
+        est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + self._effective_output_limit(parsed.model)
         accountant = _GoogleStepAccountant(self, peer, str(parsed.model))
         ev_q: queue.Queue = queue.Queue()
         ot: _OpenTurn | None = None
@@ -2799,9 +3006,22 @@ class GoogleTextSessionBroker(SessionBroker):
             event = self._wait_open_turn_event(ot, cancel, deadline)
             completed = event[0] in ("tool_call", "complete")
             self._handle_open_turn_event(peer, ot, event)
+        except AcpModelRejectedError as err:
+            exc_info = (type(err), err, err.__traceback__)
+            with suppress(Exception):
+                ot.runner.revoke_mcp_session()
+            with self._runner_lock:
+                self._reset_session_binding_locked()
+            mapped = self._map_upstream_refusal(err, model=str(parsed.model), tools_active=parsed.tools_active)
+            raise mapped from None
         except AcpUpstreamError as err:
             exc_info = (type(err), err, err.__traceback__)
-            msg = self._safe_turn_error_message(peer, self._runner, err)
+            runner = self._runner
+            mapped = self._map_upstream_refusal(err, model=str(parsed.model), tools_active=parsed.tools_active)
+            if mapped is not None:
+                self._abort_open_turn(force_retire=False)
+                raise mapped from None
+            msg = self._safe_turn_error_message(peer, runner, err)
             self._abort_open_turn(force_retire=False)
             raise RequestRefused(400, "google_turn_failed", msg) from None
         except (LiveAcpError, MetadataDestinationError, NativeArtifactError) as err:
@@ -2864,11 +3084,32 @@ class GoogleTextSessionBroker(SessionBroker):
         self._committed_fingerprint = _items_fingerprint(next_prior)
         self._committed_prompt_bytes += len(prompt_text.encode("utf-8")) + len(clean_text.encode("utf-8"))
 
+    def _handle_text_only_model_rejected(
+        self, parsed: _ParsedGoogleRequest, reuse: bool, err: AcpModelRejectedError,
+    ) -> None:
+        if not reuse and not parsed.is_auxiliary:
+            with self._runner_lock:
+                self._reset_session_binding_locked()
+        mapped = self._map_upstream_refusal(err, model=str(parsed.model), tools_active=False)
+        raise mapped from None
+
+    def _handle_text_only_upstream_error(
+        self, peer: socket.socket, runner, err: AcpUpstreamError, *, model: str,
+    ) -> None:
+        mapped = self._map_upstream_refusal(err, model=model, tools_active=False)
+        if mapped is not None:
+            self._retire_runner()
+            raise mapped from None
+        msg = self._safe_turn_error_message(peer, runner, err)
+        self._retire_runner()
+        raise RequestRefused(400, "google_turn_failed", msg) from None
+
     def _execute_text_only_turn(self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event) -> None:
         self._require_account_not_held()
         reuse = self._can_reuse_session(parsed)
         prompt_text, shortened = _build_prompt_with_meta(parsed, reuse_session=reuse)
-        est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
+        out_limit = self._effective_output_limit(parsed.model)
+        est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + out_limit
 
         with self._budget.attempt(worst_case_units=est_wc, attempts=1) as state:
             self._recheck_after_acquire(peer)
@@ -2889,7 +3130,15 @@ class GoogleTextSessionBroker(SessionBroker):
                 deadline = self._clock() + _TURN_DEADLINE_S
                 session_id = self._open_turn_session(runner, parsed, reuse, deadline)
                 result = self._run_turn_on_runner(
-                    runner, session_id, parsed, prompt_text, deadline, cancel, claim_budget, observed_receipt,
+                    runner,
+                    session_id,
+                    parsed,
+                    prompt_text,
+                    deadline,
+                    cancel,
+                    claim_budget,
+                    observed_receipt,
+                    max_output_tokens=out_limit,
                 )
                 upstream_completed = True
                 clean_text = self._check_outbound_text_security(peer, runner, result.text)
@@ -2918,6 +3167,10 @@ class GoogleTextSessionBroker(SessionBroker):
                     f"`oc-sandbox google disconnect {self._snapshot.label}` and "
                     f"`oc-sandbox google connect {self._snapshot.label}`.",
                 ) from None
+            except AcpModelRejectedError as err:
+                self._handle_text_only_model_rejected(parsed, reuse, err)
+            except AcpUpstreamError as err:
+                self._handle_text_only_upstream_error(peer, self._runner, err, model=str(parsed.model))
             except (LiveAcpError, MetadataDestinationError, NativeArtifactError) as err:
                 msg = self._safe_turn_error_message(peer, self._runner, err)
                 self._retire_runner()
@@ -3013,6 +3266,7 @@ class GoogleTextSessionBroker(SessionBroker):
                 allowed_models=self._allowed_models,
                 expected_port=self._expected_port,
                 allow_tools=self._allow_tools,
+                model_tools_supported=lambda m: self._model_spec(m).tools,
             )
             if parsed.route == "models":
                 peer.sendall(format_models_response(self._models))
@@ -3052,7 +3306,13 @@ def _default_profile_loader() -> dict[str, GoogleProfileSnapshot]:
             catalog = journal.read_historical_catalog(expected_build_digest=expected, deadline=time.monotonic() + 2.0)
         except (RegistrationUnavailable, OSError):
             continue
-        models = tuple(m for m in catalog.models if is_valid_model_slug(m))
+        raw_specs = (
+            catalog.resolved_specs()
+            if hasattr(catalog, "resolved_specs")
+            else tuple(CatalogModelSpec(id=m) for m in catalog.models)
+        )
+        specs = tuple(s for s in raw_specs if is_valid_model_slug(s.id))
+        models = tuple(s.id for s in specs)
         if models:
             ready[label] = GoogleProfileSnapshot(
                 label=label,
@@ -3061,6 +3321,8 @@ def _default_profile_loader() -> dict[str, GoogleProfileSnapshot]:
                 models=models,
                 profile_dir=profiles_root / st.generation,
                 account_hold_key=st.account_hold_key,
+                model_specs=specs,
+                record_mtime_ns=st.record_mtime_ns,
             )
     return ready
 
@@ -3131,6 +3393,39 @@ class GoogleSessionAdapter:
         )
         return OrdinaryHoldStore(state_dir, "google", sandbox_root=home / "opencode-sandbox")
 
+    def _inspect_account_revocation(
+        self, instance: ProviderInstanceSpec, snap: GoogleProfileSnapshot,
+    ) -> InstancePreflight | None:
+        try:
+            revoked = is_registration_revoked(
+                snap.account_hold_key,
+                snap.generation,
+                snap.record_mtime_ns,
+                state_root=self._hold_state_dir,
+            )
+        except RegistrationUnavailable:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="google account revocation state requires inspection",
+            )
+        if revoked is None:
+            return None
+        prefix = "sign in again" if revoked.state == "revoked" else "may need sign in again"
+        reason = (
+            f"account OAuth access was revoked via {revoked.trigger_label}"
+            if revoked.state == "revoked"
+            else f"revocation was attempted via {revoked.trigger_label}"
+        )
+        return InstancePreflight(
+            spec=instance,
+            readiness=ReadinessState.NEEDS_VERIFY,
+            route_policy=(
+                f"{prefix} ({reason}; run `oc-sandbox google disconnect {instance.label} --local-only` "
+                f"and `oc-sandbox google connect {instance.label}`)"
+            ),
+        )
+
     def _inspect_ordinary_hold(
         self, instance: ProviderInstanceSpec, account_key: str,
     ) -> InstancePreflight | None:
@@ -3192,6 +3487,14 @@ class GoogleSessionAdapter:
             if is_valid_instance_label(label)
         )
 
+    @staticmethod
+    def _label_exists_but_unready(label: str) -> bool:
+        try:
+            st = RegistrationJournal(label).status()
+        except (RegistrationUnavailable, OSError):
+            return True
+        return st is not None
+
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
         if instance.kind != "google" or not instance.enabled or not self.is_qualified(instance.auth_mode, "sandbox"):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
@@ -3205,6 +3508,8 @@ class GoogleSessionAdapter:
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
         snap = snapshots.get(instance.label)
         if snap is None:
+            if self._profile_loader is _default_profile_loader and self._label_exists_but_unready(instance.label):
+                return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
         if snap.build_digest != self._expected_digest() or not snap.models:
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
@@ -3220,6 +3525,9 @@ class GoogleSessionAdapter:
         held = self._inspect_ordinary_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
+        revoked = self._inspect_account_revocation(instance, snap)
+        if revoked is not None:
+            return revoked
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,
@@ -3238,18 +3546,27 @@ class GoogleSessionAdapter:
         proof_hardened: bool = False,
     ) -> dict:
         label = display_label or preflight.spec.label
+        snap = preflight.handle if isinstance(preflight.handle, GoogleProfileSnapshot) else None
+        models_cfg: dict[str, dict] = {}
+        for model in preflight.models:
+            spec = snap.spec_for_model(model) if snap is not None else CatalogModelSpec(id=model)
+            models_cfg[model] = {
+                "name": f"{model} - {label}",
+                "capabilities": {
+                    "tools": (not proof_hardened) and spec.tools,
+                    "input": ["text"],
+                    "output": ["text"],
+                },
+                "limit": {
+                    "context": spec.context_limit,
+                    "output": min(spec.output_limit, _MAX_OUTPUT_TOKENS),
+                },
+            }
         return {
             "name": expected_provider_display_name(preflight, label),
             "package": "@opencode/ai/providers/openai-compatible/responses",
             "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token, "store": False},
-            "models": {
-                model: {
-                    "name": f"{model} - {label}",
-                    "capabilities": {"tools": not proof_hardened, "input": ["text"], "output": ["text"]},
-                    "limit": {"context": 65536, "output": _MAX_OUTPUT_TOKENS},
-                }
-                for model in preflight.models
-            },
+            "models": models_cfg,
         }
 
     def _resolve_slot_hold(
@@ -3281,6 +3598,67 @@ class GoogleSessionAdapter:
             bind(snap.account_hold_key)
         return store, snap.account_hold_key
 
+    def _verify_slot_catalog_after_lock(self, snap: GoogleProfileSnapshot) -> None:
+        """Re-verify terminal phase, absence of cold custody files, and catalog match after LOCK_SH."""
+        journal = RegistrationJournal(snap.label)
+        try:
+            st = journal.status()
+            if (
+                st is None
+                or st.phase is not Phase.COLD_RETIREMENT_OBSERVED
+                or st.generation != snap.generation
+                or st.build_digest != snap.build_digest
+                or st.account_hold_key != snap.account_hold_key
+            ):
+                raise ProviderIntegrityError(
+                    "google_catalog_changed",
+                    f"Google registration '{snap.label}' changed before launch; retry.",
+                )
+            if is_registration_revoked(
+                st.account_hold_key, st.generation, st.record_mtime_ns, state_root=self._hold_state_dir
+            ) is not None:
+                raise ProviderIntegrityError(
+                    "google_account_revoked",
+                    f"Google registration '{snap.label}' was revoked before launch; reconnect.",
+                )
+            catalog = journal.read_historical_catalog(
+                expected_build_digest=snap.build_digest, deadline=time.monotonic() + 2.0
+            )
+        except (RegistrationUnavailable, OSError) as exc:
+            raise ProviderIntegrityError(
+                "google_catalog_changed",
+                f"Google registration '{snap.label}' is unavailable or refreshing ({exc}).",
+            ) from None
+        raw_specs = (
+            catalog.resolved_specs()
+            if hasattr(catalog, "resolved_specs")
+            else tuple(CatalogModelSpec(id=m) for m in catalog.models)
+        )
+        live_specs = tuple(s for s in raw_specs if is_valid_model_slug(s.id))
+        live_models = tuple(s.id for s in live_specs)
+        if live_models != snap.models or (snap.model_specs and live_specs != snap.model_specs):
+            raise ProviderIntegrityError(
+                "google_catalog_changed",
+                f"Google registration '{snap.label}' model catalog changed before launch; retry.",
+            )
+
+    @contextmanager
+    def _acquire_slot_session_lock(self, snap: GoogleProfileSnapshot, *, discovery_only: bool):
+        if discovery_only:
+            yield
+            return
+        try:
+            with google_account_session_lock(
+                str(snap.account_hold_key), shared=True, state_dir=self._hold_state_dir
+            ):
+                if self._profile_loader is _default_profile_loader:
+                    self._verify_slot_catalog_after_lock(snap)
+                yield
+        except AccountSessionBusy as exc:
+            raise ProviderIntegrityError("google_account_busy", str(exc)) from None
+        except RegistrationUnavailable as exc:
+            raise ProviderIntegrityError("google_session_lock_unavailable", str(exc)) from None
+
     @contextmanager
     def _open_slot_impl(
         self,
@@ -3301,56 +3679,57 @@ class GoogleSessionAdapter:
         ordinary_hold_store, account_key = self._resolve_slot_hold(
             snap, discovery_only=discovery_only, request_budget=request_budget,
         )
-        slot_root.mkdir(mode=0o700, exist_ok=True)
-        job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
-        job.prepare(config_payload=None)
-        release = _SlotReleaseGate()
-        broker = None
-        try:
-            def _snapshot_status(label: str):
-                cur = self._safe_load_profiles()[0].get(label)
-                if cur is None:
-                    return None
-                return _SnapshotRegStatus(cur.generation, Phase.COLD_RETIREMENT_OBSERVED, cur.build_digest)
-
-            checker = self._status_checker
-            if checker is None:
-                checker = _default_status_check if self._profile_loader is _default_profile_loader else _snapshot_status
-            broker = GoogleTextSessionBroker(
-                snapshot=snap,
-                runner_factory=self._runner_factory,
-                request_budget=request_budget,
-                idle_reap_s=self._idle_reap_s,
-                allow_tools=not discovery_only,
-                socket_path=job.provider_socket,
-                relay_proof=job.relay_proof,
-                worker_token=worker_token,
-                lease=job.lease,
-                connection=_GoogleSlotConnection(snap, status_checker=checker),
-                binding=snap,
-                models=preflight.models,
-                profile_label=snap.label,
-                expected_port=port,
-                policy=SessionPolicy(
-                    acknowledged_exposure_digest=acknowledged_exposure_digest,
-                    on_revoke=lambda: on_revoke(slot_index),
-                    job_incarnation=job.incarnation,
-                    request_budget=request_budget,
-                    ordinary_hold_store=ordinary_hold_store,
-                    account_key=account_key,
-                    hold_on_ambiguity=False,
-                ),
-            )
-            broker.start()
-            yield _build_slot_handle(preflight, slot_index, port, job, broker, release)
-        finally:
+        with self._acquire_slot_session_lock(snap, discovery_only=discovery_only):
+            slot_root.mkdir(mode=0o700, exist_ok=True)
+            job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
+            job.prepare(config_payload=None)
+            release = _SlotReleaseGate()
+            broker = None
             try:
-                job.revoke()
+                def _snapshot_status(label: str):
+                    cur = self._safe_load_profiles()[0].get(label)
+                    if cur is None:
+                        return None
+                    return _SnapshotRegStatus(cur.generation, Phase.COLD_RETIREMENT_OBSERVED, cur.build_digest)
+
+                checker = self._status_checker
+                if checker is None:
+                    checker = _default_status_check if self._profile_loader is _default_profile_loader else _snapshot_status
+                broker = GoogleTextSessionBroker(
+                    snapshot=snap,
+                    runner_factory=self._runner_factory,
+                    request_budget=request_budget,
+                    idle_reap_s=self._idle_reap_s,
+                    allow_tools=not discovery_only,
+                    socket_path=job.provider_socket,
+                    relay_proof=job.relay_proof,
+                    worker_token=worker_token,
+                    lease=job.lease,
+                    connection=_GoogleSlotConnection(snap, status_checker=checker),
+                    binding=snap,
+                    models=preflight.models,
+                    profile_label=snap.label,
+                    expected_port=port,
+                    policy=SessionPolicy(
+                        acknowledged_exposure_digest=acknowledged_exposure_digest,
+                        on_revoke=lambda: on_revoke(slot_index),
+                        job_incarnation=job.incarnation,
+                        request_budget=request_budget,
+                        ordinary_hold_store=ordinary_hold_store,
+                        account_key=account_key,
+                        hold_on_ambiguity=False,
+                    ),
+                )
+                broker.start()
+                yield _build_slot_handle(preflight, slot_index, port, job, broker, release)
             finally:
-                if broker is not None:
-                    broker.close()
-            if release.allows_release():
-                release.record_outcome("removed")
+                try:
+                    job.revoke()
+                finally:
+                    if broker is not None:
+                        broker.close()
+                if release.allows_release():
+                    release.record_outcome("removed")
 
     def open_slot(
         self,

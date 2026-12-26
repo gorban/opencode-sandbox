@@ -51,6 +51,21 @@ class AcpAuthExpiredError(LiveAcpError):
 class AcpUpstreamError(LiveAcpError):
     """Upstream inference failed, timed out, or lacked a verified 200 SSE receipt."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        error_status: str | None = None,
+    ):
+        super().__init__(message)
+        self.status = status
+        self.error_status = error_status
+
+
+class AcpModelRejectedError(AcpUpstreamError):
+    """Native ACP cleanly rejected the requested model without breaking framing."""
+
 
 @dataclass(frozen=True, slots=True)
 class LiveAcpTurnResult:
@@ -253,7 +268,11 @@ def _verify_turn_receipt(permit: TurnPermit) -> InferenceForwardReceipt:
     if receipt.status == 401:
         raise AcpAuthExpiredError("Google upstream returned HTTP 401")
     if receipt.status != 200:
-        raise AcpUpstreamError(f"Google upstream returned HTTP {receipt.status}")
+        raise AcpUpstreamError(
+            f"Google upstream returned HTTP {receipt.status}",
+            status=receipt.status,
+            error_status=receipt.upstream_error_status,
+        )
     if permit.refused_extra_call:
         raise AcpToolFaultError("Host forwarder refused an extra inference call after 200")
     if not receipt.complete_200_sse:
@@ -424,9 +443,15 @@ class LiveAcpClient:
     def set_model(self, session_id: str, model: str, *, deadline: float) -> None:
         params = {"sessionId": session_id, "configId": "model", "value": model}
         req_id = self._send_request("session/set_config_option", params, deadline)
-        result = self._read_reply(req_id, deadline).get("result")
+        reply = self._read_reply(req_id, deadline)
+        if "error" in reply and "result" not in reply:
+            err = reply["error"]
+            if type(err) is dict and type(err.get("code")) is int:
+                raise AcpModelRejectedError("Standalone Google ACP rejected requested model")
+            raise LiveAcpError("Malformed standalone Google ACP error frame")
+        result = reply.get("result")
         if not _config_option_matches(result, model):
-            raise LiveAcpError("Standalone Google ACP did not confirm requested model")
+            raise AcpModelRejectedError("Standalone Google ACP did not confirm requested model")
 
     def _append_chunk(self, chunks: list[str], total_bytes: int, delta: str) -> int:
         if not delta:

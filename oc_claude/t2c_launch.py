@@ -6,6 +6,7 @@ import json
 import re
 
 PINNED_SDK_VERSION = "0.3.301"
+HOST_BWRAP_PATH = "/usr/bin/bwrap"
 SANDBOX_ROOT = "/sandbox"
 SANDBOX_EMPTY_CLAUDE_CONFIG_DIR = "/run/oc-claude/empty-config"
 MAX_WORKSPACE_PATH_BYTES = 256
@@ -24,6 +25,7 @@ _FLAG_ALLOWED_TOOLS = "--allowedTools"
 _FLAG_TOOLS = "--tools"
 _FLAG_SETTING_SOURCES = "--setting-sources"
 _FLAG_STRICT_MCP = "--strict-mcp-config"
+_FLAG_DISABLE_SLASH = "--disable-slash-commands"
 _FLAG_PERMISSION_MODE = "--permission-mode"
 _FLAG_INCLUDE_PARTIAL = "--include-partial-messages"
 _FLAG_NO_PERSIST = "--no-session-persistence"
@@ -111,6 +113,15 @@ _MANAGED_SETTINGS: dict[str, object] = {
     "channelsEnabled": False,
     "forceLoginMethod": "claudeai",
 }
+_DISABLED_BUILTIN_PLUGINS: tuple[str, ...] = (
+    "cc-plugin-agents-md",
+    "cc-plugin-flag",
+    "cc-plugin-flag-gate",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-privacy",
+    "cc-plugin-sec-default",
+    "cc-plugin-verbs",
+)
 
 
 class T2cRefusal(ValueError):
@@ -383,7 +394,7 @@ def build_holder_argv(launch: LaunchInputs, *, executable_path: str, holder_sess
         args.append(f"{_FLAG_EFFORT}={launch.effort}")
     args.extend([
         f"{_FLAG_ALLOWED_TOOLS}=mcp__opencode__*", f"{_FLAG_TOOLS}=", f"{_FLAG_SETTING_SOURCES}=",
-        _FLAG_STRICT_MCP, f"{_FLAG_PERMISSION_MODE}=dontAsk",
+        _FLAG_STRICT_MCP, _FLAG_DISABLE_SLASH, f"{_FLAG_PERMISSION_MODE}=default",
     ])
     if launch.include_partial_messages:
         args.append(_FLAG_INCLUDE_PARTIAL)
@@ -432,4 +443,15 @@ def build_holder_env(
 
 
 def managed_settings_payload() -> dict[str, object]:
-    return {**_MANAGED_SETTINGS, "permissions": {"deny": ["SendMessage", "ListAgents"]}}
+    disabled_plugins: dict[str, bool] = {}
+    for plugin in _DISABLED_BUILTIN_PLUGINS:
+        disabled_plugins[plugin] = False
+        disabled_plugins[f"{plugin}@builtin"] = False
+    return {
+        **_MANAGED_SETTINGS,
+        "enabledPlugins": disabled_plugins,
+        "extraKnownMarketplaces": {},
+        "strictKnownMarketplaces": [],
+        "permissions": {"deny": ["SendMessage", "ListAgents"]},
+        "sandbox": {"bwrapPath": HOST_BWRAP_PATH},
+    }

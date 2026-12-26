@@ -378,7 +378,7 @@ class BootstrapFilesTest(unittest.TestCase):
             sess_ns = script_globals(SESSION)
             err_s = StringIO()
             sess_ns.update(
-                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'],
+                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission', 'distrobox'],
                                     stdin=StringIO(), stdout=StringIO(), stderr=err_s),
                 _disable_core_dumps=Mock(),
                 _admission_parent=Mock(return_value=1),
@@ -390,7 +390,7 @@ class BootstrapFilesTest(unittest.TestCase):
 
             err_sfb = StringIO()
             sess_ns.update(
-                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'],
+                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission', 'distrobox'],
                                     stdin=StringIO(), stdout=StringIO(), stderr=err_sfb),
                 _load_package=Mock(side_effect=sess_ns['UnverifiedCacheError'](Path('/bad\n/__pycache__'))),
             )
@@ -715,9 +715,15 @@ class SessionEntryPointTest(unittest.TestCase):
         parent = Mock()
         self.namespace['_admission_parent'] = parent
         for flags, argv in (
-            (isolated_flags(isolated=0), ['--admission']),
-            (isolated_flags(dont_write_bytecode=0), ['--admission']),
-            (isolated_flags(), ['--other']),
+            (isolated_flags(isolated=0), ['--admission', 'distrobox']),
+            (isolated_flags(dont_write_bytecode=0), ['--admission', 'distrobox']),
+            (isolated_flags(), ['--other', 'local']),
+            (isolated_flags(), ['--admission']),
+            (isolated_flags(), ['--remote-session']),
+            (isolated_flags(), ['--admission', 'unknown']),
+            (isolated_flags(), ['--remote-session', 'podman']),
+            (isolated_flags(), ['--admission', 'local', 'extra']),
+            (isolated_flags(), ['--remote-session', 'distrobox', 'extra']),
         ):
             stderr = StringIO()
             self.namespace['sys'] = SimpleNamespace(flags=flags, argv=[str(SESSION), *argv], stderr=stderr)
@@ -726,7 +732,7 @@ class SessionEntryPointTest(unittest.TestCase):
         parent.assert_not_called()
 
     def test_main_passes_the_admitted_descriptors_parent_and_terminal_to_the_session(self):
-        streams = SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'],
+        streams = SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission', 'local'],
                                   stdin=StringIO(), stdout=StringIO(), stderr=StringIO())
         package = ModuleType('oc_openai')
         cli = ModuleType('oc_openai.cli')
@@ -734,31 +740,44 @@ class SessionEntryPointTest(unittest.TestCase):
         admission = ModuleType('oc_openai.session_admission')
         admission.AdmissionChannel = Mock()
         admission.run_admission_session = Mock(return_value=23)
+        orch_pkg = ModuleType('oc_orchestrator')
+        orch_runtime = ModuleType('oc_orchestrator.runtime')
+        orch_runtime.configure_host_mode = Mock()
         load = Mock()
         parent = Mock(return_value=101)
         self.namespace.update(sys=streams, _admission_parent=parent, _load_package=load)
-        modules = {'oc_openai': package, 'oc_openai.cli': cli, 'oc_openai.session_admission': admission}
+        modules = {
+            'oc_openai': package,
+            'oc_openai.cli': cli,
+            'oc_openai.session_admission': admission,
+            'oc_orchestrator': orch_pkg,
+            'oc_orchestrator.runtime': orch_runtime,
+        }
         with patch.dict(sys.modules, modules):
             self.assertEqual(self.namespace['main'](), 23)
             self.assertEqual(
                 load.call_args_list,
                 [call(name) for name in self.namespace['_ADMISSION_PACKAGES']],
             )
+            orch_runtime.configure_host_mode.assert_called_once_with('local')
             cli.StreamTerminal.assert_called_once_with(streams.stdin, streams.stdout, streams.stderr)
             admission.AdmissionChannel.assert_called_once_with(3, 4, 101)
             admission.run_admission_session.assert_called_once_with(
                 admission.AdmissionChannel.return_value, cli.StreamTerminal.return_value)
             load.reset_mock()
+            orch_runtime.configure_host_mode.reset_mock()
             admission.run_admission_session.reset_mock()
             load.side_effect = [None, None, None, None, None, ValueError('bad claude package')]
             self.assertEqual(self.namespace['main'](), 1)
             self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            orch_runtime.configure_host_mode.assert_not_called()
             admission.run_admission_session.assert_not_called()
             load.reset_mock(side_effect=True)
             parent.side_effect = ValueError('refused parent')
             self.assertEqual(self.namespace['main'](), 1)
             self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
             load.assert_not_called()
+            orch_runtime.configure_host_mode.assert_not_called()
             admission.run_admission_session.assert_not_called()
 
     def test_isolated_admission_packages_load_default_session_adapters_and_match_allowlist(self):
@@ -809,7 +828,7 @@ class SessionEntryPointTest(unittest.TestCase):
                 it = iter(responses)
                 libc = SimpleNamespace(prctl=lambda *a: (calls.append(a), next(it))[1])
                 self.namespace.update(
-                    sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'], stderr=stderr),
+                    sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission', 'distrobox'], stderr=stderr),
                     _admission_parent=parent,
                 )
                 with patch.object(resource, 'setrlimit') as setrlimit, \
@@ -818,6 +837,285 @@ class SessionEntryPointTest(unittest.TestCase):
                 setrlimit.assert_called_once_with(resource.RLIMIT_CORE, (0, 0))
                 self.assertIn('could not disable core dumps', stderr.getvalue())
                 parent.assert_not_called()
+
+    def test_read_remote_intent_validates_size_and_json_object(self):
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'{"action":"list","instance":"default"}\n')
+        os.close(wfd)
+        self.assertEqual(self.namespace['_read_remote_intent'](rfd), {'action': 'list', 'instance': 'default'})
+
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'[]\n')
+        os.close(wfd)
+        with self.assertRaisesRegex(ValueError, 'JSON object'):
+            self.namespace['_read_remote_intent'](rfd)
+
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'{"a":1}')
+        os.close(wfd)
+        self.assertEqual(self.namespace['_read_remote_intent'](rfd), {'a': 1})
+
+        oversized = BytesIO(b'x' * 70000)
+        with patch.object(self.namespace['os'], 'fdopen', return_value=oversized):
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                self.namespace['_read_remote_intent'](99)
+
+    def test_main_remote_session_dispatches_and_handles_unavailable_bootstrap(self):
+        streams = SimpleNamespace(
+            flags=isolated_flags(),
+            argv=[str(SESSION), '--remote-session', 'local'],
+            stdin=StringIO(),
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        package = ModuleType('oc_openai')
+        cli = ModuleType('oc_openai.cli')
+        cli.StreamTerminal = Mock()
+        orch_pkg = ModuleType('oc_orchestrator')
+        orch_runtime = ModuleType('oc_orchestrator.runtime')
+        orch_runtime.configure_host_mode = Mock()
+        remote_pkg = ModuleType('oc_remote')
+        remote_session = ModuleType('oc_remote.session')
+        remote_session.run_remote_cli_intent = Mock(return_value=19)
+        load = Mock()
+        rparent = Mock(return_value=101)
+        rintent = Mock(return_value={'action': 'preflight'})
+        close_fd = Mock()
+        self.namespace.update(
+            sys=streams,
+            _admission_parent=rparent,
+            _read_remote_intent=rintent,
+            _load_package=load,
+        )
+        modules = {
+            'oc_openai': package,
+            'oc_openai.cli': cli,
+            'oc_orchestrator': orch_pkg,
+            'oc_orchestrator.runtime': orch_runtime,
+            'oc_remote': remote_pkg,
+            'oc_remote.session': remote_session,
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(self.namespace['os'], 'close', close_fd),
+            patch.object(signal, 'signal') as set_sig,
+        ):
+            self.assertEqual(self.namespace['main'](), 19)
+            close_fd.assert_called_once_with(4)
+            self.assertEqual(
+                load.call_args_list,
+                [call(name) for name in self.namespace['_REMOTE_PACKAGES']],
+            )
+            orch_runtime.configure_host_mode.assert_called_once_with('local')
+            remote_session.run_remote_cli_intent.assert_called_once_with(
+                {'action': 'preflight'},
+                terminal=cli.StreamTerminal.return_value,
+            )
+            self.assertEqual(
+                set_sig.call_args_list,
+                [call(signal.SIGINT, signal.default_int_handler), call(signal.SIGQUIT, signal.SIG_DFL)],
+            )
+            load.reset_mock()
+            orch_runtime.configure_host_mode.reset_mock()
+            close_fd.reset_mock()
+            remote_session.run_remote_cli_intent.reset_mock()
+            load.side_effect = [None, None, None, None, None, ValueError('bad claude package')]
+            self.assertEqual(self.namespace['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            orch_runtime.configure_host_mode.assert_not_called()
+            remote_session.run_remote_cli_intent.assert_not_called()
+            load.reset_mock(side_effect=True)
+            close_fd.reset_mock()
+            rparent.side_effect = ValueError('bad remote parent')
+            self.assertEqual(self.namespace['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            close_fd.assert_not_called()
+            load.assert_not_called()
+            orch_runtime.configure_host_mode.assert_not_called()
+            remote_session.run_remote_cli_intent.assert_not_called()
+
+    def test_host_mode_reaches_google_native_service_for_both_modes_and_launches(self):
+        import json
+        import subprocess
+        from oc_google import native_service
+        from oc_orchestrator import runtime as orch_runtime
+
+        launcher_src = (ROOT / 'oc-sandbox').read_text(encoding='utf-8')
+        self.assertIn('/usr/bin/python3 -IB "$helper" --remote-session "$session_host"', launcher_src)
+        self.assertIn('/usr/bin/python3 -IB "$helper" --admission "$session_host"', launcher_src)
+
+        with TemporaryDirectory(prefix='oc-host-mode-') as td:
+            root = Path(td)
+            root.chmod(0o700)
+            home = root / 'home'
+            sb = home / 'opencode-sandbox'
+            cfg = home / '.config' / 'oc-sandbox'
+            cfg.mkdir(parents=True, mode=0o700)
+            sb.mkdir(parents=True, mode=0o700)
+            home.chmod(0o700)
+            (cfg / 'providers.toml').write_text('', encoding='ascii')
+            (cfg / 'providers.toml').chmod(0o600)
+            checkout = root / 'repo'
+            checkout.mkdir(mode=0o700)
+            shutil.copy2(ROOT / 'oc-sandbox', checkout / 'oc-sandbox')
+            (checkout / 'oc-sandbox').chmod(0o755)
+            out_file = root / 'argv.json'
+            admit_start = launcher_src.index('\nadmit_managed_session() {\n') + 1
+            admit_end = launcher_src.index('\n}\n', admit_start) + 3
+            admit_fn = launcher_src[admit_start:admit_end]
+            admit_runner = root / 'run-admit.sh'
+            admit_runner.write_text(
+                '#!/usr/bin/bash -p\nset -euo pipefail\n'
+                f'SCRIPT_DIR={shlex.quote(str(checkout))}\n'
+                f'STATE={shlex.quote(str(home / ".local/share/oc-sandbox"))}\n'
+                f'SB={shlex.quote(str(sb))}\n'
+                f'CALLER_PHYSICAL={shlex.quote(str(root))}\n'
+                'ILABEL=default CWD=construct CWD_ARG="" PROVIDER="" CLI_UI_MODE=default WT_REPO="" WT_BRANCH=""\n'
+                'verify_openai_helper() { :; }\n'
+                'retire_managed_supervisor() { :; }\n'
+                'managed_pipe_is_current() { return 0; }\n'
+                'expect_managed_phase() { IFS= read -r -t 5 -u "$MANAGED_READ_FD" _ || true; wait "$MANAGED_PID" || true; }\n'
+                + admit_fn
+                + '\nadmit_managed_session\n',
+                encoding='utf-8',
+            )
+            admit_runner.chmod(0o755)
+            (checkout / 'oc-openai-session.py').write_text(
+                'import json, os, pathlib, sys\n'
+                f'pathlib.Path({str(out_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="ascii")\n'
+                'os.read(3, 65536)\n'
+                'os.write(4, b"ADMITTED\\n" if sys.argv[1] == "--admission" else b"\\n")\n'
+                'raise SystemExit(0)\n',
+                encoding='ascii',
+            )
+            (checkout / 'oc-openai-session.py').chmod(0o600)
+
+            for host_mode, env_extra in (('local', {}), ('distrobox', {'CONTAINER_ID': 'devbox'})):
+                for launch_kind, cmd in (
+                    ('--remote-session', [str(checkout / 'oc-sandbox'), '--remote', '--preflight']),
+                    ('--admission', [str(admit_runner)]),
+                ):
+                    with self.subTest(host_mode=host_mode, launch_kind=launch_kind):
+                        if out_file.exists():
+                            out_file.unlink()
+                        env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', **env_extra}
+                        subprocess.run(
+                            cmd,
+                            cwd=root,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                            check=False,
+                        )
+                        self.assertTrue(out_file.exists(), f'launcher did not invoke supervisor for {host_mode}/{launch_kind}')
+                        passed_argv = json.loads(out_file.read_text(encoding='ascii'))
+                        self.assertEqual(passed_argv, [launch_kind, host_mode])
+
+                        # Drive real oc-openai-session.py main() with passed_argv up to oc_google.native_service._spawn().
+                        prev_mode = orch_runtime._HOST_MODE
+                        captured: dict[str, object] = {}
+
+                        def _probe_spawn(*_args, **_kwargs):
+                            ns = SimpleNamespace(argv=('/usr/bin/systemd-run', '--user'))
+                            with patch.object(native_service.subprocess, 'Popen') as popen:
+                                native_service._spawn(ns)
+                                captured['argv'] = list(popen.call_args.args[0])
+                                captured['dbus'] = popen.call_args.kwargs['env']['DBUS_SESSION_BUS_ADDRESS']
+                            return 0
+
+                        try:
+                            orch_runtime.configure_host_mode('distrobox' if host_mode == 'local' else 'local')
+                            sess_ns = script_globals(SESSION)
+                            streams = SimpleNamespace(
+                                flags=isolated_flags(),
+                                argv=[str(SESSION), *passed_argv],
+                                stdin=StringIO(),
+                                stdout=StringIO(),
+                                stderr=StringIO(),
+                            )
+                            cli_mod = ModuleType('oc_openai.cli')
+                            cli_mod.StreamTerminal = Mock()
+                            adm_mod = ModuleType('oc_openai.session_admission')
+                            adm_mod.AdmissionChannel = Mock()
+                            adm_mod.run_admission_session = Mock(side_effect=_probe_spawn)
+                            rem_mod = ModuleType('oc_remote.session')
+                            rem_mod.run_remote_cli_intent = Mock(side_effect=_probe_spawn)
+                            sess_ns.update(
+                                sys=streams,
+                                _disable_core_dumps=Mock(),
+                                _admission_parent=Mock(return_value=101),
+                                _read_remote_intent=Mock(return_value={'action': 'launch'}),
+                                _load_package=Mock(),
+                            )
+                            patched_mods = {
+                                'oc_openai': ModuleType('oc_openai'),
+                                'oc_openai.cli': cli_mod,
+                                'oc_openai.session_admission': adm_mod,
+                                'oc_remote': ModuleType('oc_remote'),
+                                'oc_remote.session': rem_mod,
+                                'oc_orchestrator': sys.modules['oc_orchestrator'],
+                                'oc_orchestrator.runtime': orch_runtime,
+                            }
+                            with (
+                                patch.dict(sys.modules, patched_mods),
+                                patch.object(sess_ns['os'], 'close'),
+                                patch.object(signal, 'signal'),
+                            ):
+                                self.assertEqual(sess_ns['main'](), 0)
+                            self.assertEqual(orch_runtime._HOST_MODE, host_mode)
+                            if host_mode == 'local':
+                                self.assertEqual(captured['argv'][0], '/usr/bin/env')
+                                self.assertNotIn('/run/host', str(captured['dbus']))
+                            else:
+                                self.assertEqual(captured['argv'][0], '/usr/bin/host-spawn')
+                        finally:
+                            orch_runtime.configure_host_mode(prev_mode)
+
+    def test_isolated_remote_packages_load_default_and_remote_adapters(self):
+        import json
+        import subprocess
+        import tempfile
+
+        script = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "session_path = Path(sys.argv[1])\n"
+            "spec = importlib.util.spec_from_file_location('oc_openai_session_probe', session_path)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "for name in mod._REMOTE_PACKAGES:\n"
+            "    mod._load_package(name)\n"
+            "from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter\n"
+            "from oc_providers.registry import default_session_adapters\n"
+            "from oc_remote import session as remote_session\n"
+            "default_keys = sorted(default_session_adapters(backend_factory=lambda: object()))\n"
+            "with mock.patch('oc_openai.live.make_backend', return_value=object()):\n"
+            "    remote_adapters = remote_session._resolve_remote_adapters(None)\n"
+            "claude_ad = remote_adapters['claude']\n"
+            "print(json.dumps({\n"
+            "    'default_keys': default_keys,\n"
+            "    'remote_keys': sorted(remote_adapters),\n"
+            "    'remote_claude_adapter': isinstance(claude_ad, ClaudeT2cSessionAdapter),\n"
+            "    'remote_claude_placement': getattr(claude_ad, '_placement', None),\n"
+            "}))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix='oc-ib-remote-neutral-') as neutral:
+            res = subprocess.run(
+                ['/usr/bin/python3', '-IB', '-c', script, str(SESSION)],
+                cwd=neutral,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload['default_keys'], ['claude', 'google', 'openai'])
+        self.assertEqual(payload['remote_keys'], ['claude', 'google', 'openai'])
+        self.assertTrue(payload['remote_claude_adapter'])
+        self.assertEqual(payload['remote_claude_placement'], 'remote')
 
     def test_script_entry_refuses_an_unqualified_invocation(self):
         stderr = StringIO()
