@@ -1449,6 +1449,963 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             s_noprev.previous_active_json = None
             s_noprev._reconcile_reused_active_json()
 
+    def test_worker_validate_agent_cwd_and_session_transfer_cli_wiring(self):
+        """Worker validates -C subdirs via O_NOFOLLOW and session.py wires push-workspace, -C, pull-patch, and pull-files."""
+        import contextlib
+        from types import SimpleNamespace
+        from oc_remote import session as remote_session
+        from oc_remote.config import RemoteProfile
+        from oc_remote.ssh import ManagedAgent, SshRunResult
+
+        with tempfile.TemporaryDirectory(prefix="oc-tr-cli-") as td:
+            base = Path(td).resolve()
+            base.chmod(0o700)
+            home = base / "home"
+            sb = home / "opencode-sandbox"
+            app_dir = sb / "proj"
+            sub_dir = app_dir / "pkg"
+            state_dir = base / "state"
+            cfg_dir = base / "cfg"
+            ws_dir = base / "ws-112233445566"
+            for d in (home, sb, app_dir, sub_dir, state_dir, cfg_dir, ws_dir, ws_dir / "pkg"):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (sub_dir / "big.txt").write_bytes(b"A" * 70_000)
+            (ws_dir / "sym").symlink_to(base)
+
+            # 1. Worker _validate_agent_cwd checks
+            self.assertEqual(worker._validate_agent_cwd(None, ws_dir), "/sandbox")
+            self.assertEqual(worker._validate_agent_cwd("/sandbox", ws_dir), "/sandbox")
+            self.assertEqual(worker._validate_agent_cwd("/sandbox/pkg", ws_dir), "/sandbox/pkg")
+            for bad_cwd in ("/etc", "/sandbox/../etc", "/sandbox/a//b", "/sandbox/missing", "/sandbox/sym", 123):
+                with self.assertRaises(worker.WorkerError):
+                    worker._validate_agent_cwd(bad_cwd, ws_dir)
+            with patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaises(worker.WorkerError):
+                    worker._validate_agent_cwd("/sandbox/pkg", ws_dir)
+
+            # 2. RemoteControlClient.call with multi-chunk binary payload (>64 KiB) and plain payload=None
+            r_in, w_in = os.pipe()
+            r_out, w_out = os.pipe()
+            os.write(w_out, b'{"v":1,"id":1,"ok":true,"result":{"file_count":1}}\n{"v":1,"id":2,"ok":true,"result":{"ok":true}}\n')
+            os.close(w_out)
+            received = bytearray()
+
+            def _drain_pipe():
+                with os.fdopen(r_in, "rb", buffering=0) as rf:
+                    while True:
+                        ch = rf.read(65_536)
+                        if not ch:
+                            break
+                        received.extend(ch)
+
+            import threading
+            reader = threading.Thread(target=_drain_pipe, daemon=True)
+            reader.start()
+            fake_proc = SimpleNamespace(
+                stdin=os.fdopen(w_in, "wb", buffering=0),
+                stdout=os.fdopen(r_out, "rb", buffering=0),
+                poll=lambda: None,
+            )
+            try:
+                ctrl = remote_session.RemoteControlClient(fake_proc)  # type: ignore[arg-type]
+                big_payload = b"Z" * 80_000
+                res_call = ctrl.call("push-workspace", {"tar_bytes": len(big_payload)}, payload=big_payload)
+                self.assertEqual(res_call, {"file_count": 1})
+                self.assertEqual(ctrl.call("retire", {}), {"ok": True})
+            finally:
+                fake_proc.stdin.close()
+                fake_proc.stdout.close()
+                reader.join(timeout=5.0)
+            hdr_line, body_rest = bytes(received).split(b"\n", 1)
+            self.assertEqual(json.loads(hdr_line)["op"], "push-workspace")
+            self.assertTrue(body_rest.startswith(big_payload))
+
+            # 3. End-to-end session.py pull-patch & pull-files (uncompressed, compressed, worker JSON error, stderr error, missing dest)
+            profile = RemoteProfile(
+                profile_key="default",
+                config_path=cfg_dir / "remote-ssh.env",
+                user="dev",
+                host="remote.example",
+                port=22,
+                known_hosts_path=cfg_dir / "known_hosts",
+                podman_bin="/usr/bin/podman",
+                agent_mode="existing",
+                keeper_bin=None,
+                keeper_config=None,
+            )
+            fake_bundle = bundle.RemoteBundle(
+                bundle_hash="b" * 64,
+                tar_bytes=b"",
+                manifest_sha256="b" * 64,
+                build_context_hashes={},
+            )
+            fake_agent = ManagedAgent(ssh_auth_sock=base / "agent.sock", mode="existing", pid=None)
+            patch_data = b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
+            framed_patch = transfer.encode_pull_patch_frame(patch_data, b"?? extra.txt\x00")
+            framed_empty = transfer.encode_pull_patch_frame(b"", b"")
+            pulled_tar = _make_tar_bytes([_reg_info("out/hello.txt", b"world\n", mode=0o755)])
+            pulled_gz = gzip.compress(pulled_tar, mtime=0)
+
+            ssh_replies: list[SshRunResult] = []
+            ssh_calls: list[dict[str, object]] = []
+
+            class _FakeSsh:
+                def __init__(self, *_a, **_kw) -> None:
+                    pass
+
+                def run_exec(
+                    self,
+                    *,
+                    stdin_bytes: bytes,
+                    timeout_s: float = 30.0,
+                    max_stdout: int = 1_048_576,
+                    max_stderr: int = 65_536,
+                    idle_timeout_s: float | None = None,
+                    first_byte_timeout_s: float | None = None,
+                ) -> SshRunResult:
+                    ssh_calls.append({
+                        "len": len(stdin_bytes),
+                        "timeout_s": timeout_s,
+                        "max_stdout": max_stdout,
+                        "idle_timeout_s": idle_timeout_s,
+                        "first_byte_timeout_s": first_byte_timeout_s,
+                    })
+                    return ssh_replies.pop(0)
+
+            @contextlib.contextmanager
+            def _fake_agent_ctx(*_a, **_kw):
+                yield fake_agent
+
+            def _run_sess(intent: remote_session.RemoteLaunchIntent) -> tuple[int, list[str], list[str]]:
+                outs: list[str] = []
+                errs: list[str] = []
+                with patch.object(remote_session, "load_remote_profile", return_value=profile), \
+                     patch.object(remote_session, "managed_ssh_agent", side_effect=_fake_agent_ctx), \
+                     patch.object(remote_session, "HardenedSshClient", _FakeSsh):
+                    rc = remote_session.run_remote_session(
+                        intent,
+                        script_dir=ROOT,
+                        config_dir=cfg_dir,
+                        state_dir=state_dir,
+                        sandbox_root=sb,
+                        home=home,
+                        out_write=outs.append,
+                        err_write=errs.append,
+                        deps=remote_session.RemoteSessionDeps(
+                            ip_resolver=lambda _h: "192.0.2.10",
+                            bundle_builder=lambda _p: fake_bundle,
+                        ),
+                    )
+                return rc, outs, errs
+
+            # 3a. pull-patch with changed & untracked files
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(0, framed_patch, b""),
+            ]
+            rc, outs, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-patch"))
+            self.assertEqual((rc, errs), (0, []))
+            self.assertTrue(any("not auto-applied" in line for line in outs))
+            self.assertTrue(any("app.py" in line for line in outs))
+            self.assertTrue(any("extra.txt" in line for line in outs))
+
+            # 3b. pull-patch with empty diff & untracked
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(0, framed_empty, b""),
+            ]
+            rc, outs, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-patch"))
+            self.assertEqual((rc, errs), (0, []))
+            self.assertEqual(len(outs), 1)
+
+            # 3c. pull-patch worker JSON error & non-JSON stderr error
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(1, b'{"ok":false,"error":{"code":"workspace_not_found","message":"no workspace"}}\n', b""),
+            ]
+            rc, _, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-patch"))
+            self.assertEqual(rc, 1)
+            self.assertIn("no workspace", errs[0])
+
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(2, b"not-json", b"ssh broken"),
+            ]
+            rc, _, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-patch"))
+            self.assertEqual(rc, 1)
+            self.assertIn("ssh broken", errs[0])
+
+            # 3d. pull-files uncompressed & compressed + missing/bad dest fail-fast before SSH
+            dest_raw = home / "pulled-raw"
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(0, pulled_tar, b""),
+            ]
+            rc, outs, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=str(dest_raw)))
+            self.assertEqual((rc, errs), (0, []))
+            self.assertEqual((dest_raw / "out" / "hello.txt").read_text(encoding="ascii"), "world\n")
+            self.assertEqual((dest_raw / "out" / "hello.txt").stat().st_mode & 0o777, 0o600)
+
+            dest_gz = home / "pulled-gz"
+            ssh_replies[:] = [
+                SshRunResult(0, b'{"ok":true}\n', b""),
+                SshRunResult(0, pulled_gz, b""),
+            ]
+            rc, outs, errs = _run_sess(
+                remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=str(dest_gz), pull_compress=True)
+            )
+            self.assertEqual((rc, errs), (0, []))
+            self.assertEqual((dest_gz / "out" / "hello.txt").read_text(encoding="ascii"), "world\n")
+
+            ssh_calls.clear()
+            rc, _, errs = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=None))
+            self.assertEqual((rc, ssh_calls), (1, []))
+            self.assertIn("Remote workspace transfer failed", errs[0])
+
+            rc_bad_act, _, errs_bad_act = _run_sess(remote_session.RemoteLaunchIntent(None, "dev1", "unknown-action"))
+            self.assertEqual(rc_bad_act, 1)
+            self.assertIn("Unsupported remote action", errs_bad_act[0])
+
+            # 4. _run_remote_handshake with push_tar_bytes + non-default cwd, plus ws_reused refusal
+            recorded_ops: list[tuple[str, dict[str, object], bytes | None]] = []
+
+            class _FakeCtrl:
+                def __init__(self, *, reuse_ws: bool = False) -> None:
+                    self._reuse_ws = reuse_ws
+
+                def send_bootstrap(self, _b: bytes) -> None:
+                    pass
+
+                def call(
+                    self,
+                    op: str,
+                    params: dict[str, object],
+                    *,
+                    payload: bytes | None = None,
+                    reply_timeout_s: float | None = None,
+                ) -> dict[str, object]:
+                    del reply_timeout_s
+                    recorded_ops.append((op, dict(params), payload))
+                    if op == "prepare-session":
+                        return {
+                            "pod_id": _POD_ID,
+                            "seccomp_path": "/x/seccomp.json",
+                            "agent_mcs_level": "s0:c1,c2",
+                            "relay_mcs_levels": ["s0:c3,c4"],
+                            "remote_ssh_in_socks": ["/tmp/s0.sock"],
+                            "workspace_dir": "/x/ws-112233445566",
+                            "workspace_reused": self._reuse_ws,
+                        }
+                    if op == "inspect-relays-prestart":
+                        return {"pod": {}, "relays": []}
+                    if op == "start-relays-and-verify":
+                        return {"relays": []}
+                    if op == "start-agent-and-activate-grants":
+                        return {"agent_container_id": "d" * 64, "agent_inspect": {}}
+                    return {"file_count": 1, "total_bytes": 10}
+
+            class _FakeTunnelSsh:
+                def start_reverse_tunnel(self, _fwd):
+                    return SimpleNamespace(poll=lambda: None)
+
+            rec_file = state_dir / "rec.json"
+            ls_ok = remote_session._LaunchState()
+            with patch.object(remote_session, "verify_relays_prestart"), \
+                 patch.object(remote_session, "verify_relays_poststart"), \
+                 patch.object(remote_session, "verify_agent_inspection"):
+                remote_session._run_remote_handshake(
+                    ctrl=_FakeCtrl(reuse_ws=False),
+                    ssh=_FakeTunnelSsh(),
+                    bundle=fake_bundle,
+                    handles=[SimpleNamespace()],
+                    slots_meta=[{"index": 0, "port": 8401, "incarnation": "inc1", "generation": 1, "proof_hex": "00", "provider_socket": "/tmp/p.sock"}],
+                    opencode_cfg={"provider": {}},
+                    record_path=rec_file,
+                    launch_state=ls_ok,
+                    spec=remote_session._HandshakeSessionSpec(
+                        session_id=_SESSION_ID,
+                        instance="dev1",
+                        profile_key="default",
+                        agent_img=_IMG_ID,
+                        relay_img=_IMG_ID,
+                        agent_mem="4g",
+                        ttl=60,
+                        push_tar_bytes=pulled_tar,
+                        cwd="/sandbox/pkg",
+                    ),
+                )
+            ops_by_name = {op: (p, pl) for op, p, pl in recorded_ops}
+            self.assertTrue(ops_by_name["prepare-session"][0]["push_workspace"])
+            self.assertEqual(ops_by_name["push-workspace"][0]["tar_bytes"], len(pulled_tar))
+            self.assertEqual(ops_by_name["push-workspace"][1], pulled_tar)
+            self.assertEqual(ops_by_name["start-agent-and-activate-grants"][0]["cwd"], "/sandbox/pkg")
+
+            # Handshake without push_tar_bytes and default /sandbox omits push-workspace and cwd
+            recorded_ops.clear()
+            with patch.object(remote_session, "verify_relays_prestart"), \
+                 patch.object(remote_session, "verify_relays_poststart"), \
+                 patch.object(remote_session, "verify_agent_inspection"):
+                remote_session._run_remote_handshake(
+                    ctrl=_FakeCtrl(reuse_ws=True),
+                    ssh=_FakeTunnelSsh(),
+                    bundle=fake_bundle,
+                    handles=[SimpleNamespace()],
+                    slots_meta=[{"index": 0, "port": 8401, "incarnation": "inc1", "generation": 1, "proof_hex": "00", "provider_socket": "/tmp/p.sock"}],
+                    opencode_cfg={"provider": {}},
+                    record_path=rec_file,
+                    launch_state=remote_session._LaunchState(),
+                    spec=remote_session._HandshakeSessionSpec(
+                        session_id=_SESSION_ID,
+                        instance="dev1",
+                        profile_key="default",
+                        agent_img=_IMG_ID,
+                        relay_img=_IMG_ID,
+                        agent_mem="4g",
+                        ttl=60,
+                    ),
+                )
+            ops_no_push = {op: p for op, p, _ in recorded_ops}
+            self.assertNotIn("push-workspace", ops_no_push)
+            self.assertNotIn("cwd", ops_no_push["start-agent-and-activate-grants"])
+
+            # Worker falsely returning workspace_reused=True when push_tar_bytes is requested fails closed
+            with self.assertRaises(remote_session.RemoteSessionError) as reuse_err:
+                remote_session._run_remote_handshake(
+                    ctrl=_FakeCtrl(reuse_ws=True),
+                    ssh=_FakeTunnelSsh(),
+                    bundle=fake_bundle,
+                    handles=[SimpleNamespace()],
+                    slots_meta=[{"index": 0, "port": 8401, "incarnation": "inc1", "generation": 1, "proof_hex": "00", "provider_socket": "/tmp/p.sock"}],
+                    opencode_cfg={"provider": {}},
+                    record_path=rec_file,
+                    launch_state=remote_session._LaunchState(),
+                    spec=remote_session._HandshakeSessionSpec(
+                        session_id=_SESSION_ID,
+                        instance="dev1",
+                        profile_key="default",
+                        agent_img=_IMG_ID,
+                        relay_img=_IMG_ID,
+                        agent_mem="4g",
+                        ttl=60,
+                        push_tar_bytes=pulled_tar,
+                    ),
+                )
+            self.assertEqual(reuse_err.exception.code, "push_workspace_reused")
+
+            # 5. _execute_remote_launch packs --push-workspace fail-fast locally + valid pack reaches preflight
+            rc_bad_push, _, errs_bad_push = _run_sess(
+                remote_session.RemoteLaunchIntent(None, "dev1", "launch", push_workspace=str(sb))
+            )
+            self.assertEqual(rc_bad_push, 1)
+            self.assertIn("Remote workspace transfer failed", errs_bad_push[0])
+
+            # Valid push_workspace packs successfully and then fails at preflight stub (proving pack_outbound_workspace ran)
+            with patch.object(remote_session, "load_remote_profile", return_value=profile), \
+                 patch.object(remote_session, "managed_ssh_agent", side_effect=_fake_agent_ctx), \
+                 patch.object(remote_session, "HardenedSshClient", _FakeSsh):
+                errs_pf: list[str] = []
+                rc_ok_pack = remote_session.run_remote_session(
+                    remote_session.RemoteLaunchIntent(None, "dev1", "launch", push_workspace=str(app_dir), cwd="/sandbox/pkg"),
+                    script_dir=ROOT,
+                    config_dir=cfg_dir,
+                    state_dir=state_dir,
+                    sandbox_root=sb,
+                    home=home,
+                    err_write=errs_pf.append,
+                    deps=remote_session.RemoteSessionDeps(
+                        ip_resolver=lambda _h: "192.0.2.10",
+                        bundle_builder=lambda _p: fake_bundle,
+                        preflight_runner=lambda _s, _b: (_ for _ in ()).throw(remote_session.PreflightError("stop", "stop_after_pack")),
+                    ),
+                )
+            self.assertEqual(rc_ok_pack, 1)
+            self.assertIn("stop_after_pack", errs_pf[0])
+
+            # Launch without push_workspace skips pack_outbound_workspace and reaches preflight directly
+            with patch.object(remote_session, "load_remote_profile", return_value=profile), \
+                 patch.object(remote_session, "managed_ssh_agent", side_effect=_fake_agent_ctx), \
+                 patch.object(remote_session, "HardenedSshClient", _FakeSsh):
+                errs_pf2: list[str] = []
+                rc_no_pack = remote_session.run_remote_session(
+                    remote_session.RemoteLaunchIntent(None, "dev1", "launch"),
+                    script_dir=ROOT,
+                    config_dir=cfg_dir,
+                    state_dir=state_dir,
+                    sandbox_root=sb,
+                    home=home,
+                    err_write=errs_pf2.append,
+                    deps=remote_session.RemoteSessionDeps(
+                        ip_resolver=lambda _h: "192.0.2.10",
+                        bundle_builder=lambda _p: fake_bundle,
+                        preflight_runner=lambda _s, _b: (_ for _ in ()).throw(remote_session.PreflightError("stop", "no_pack_ok")),
+                    ),
+                )
+            self.assertEqual(rc_no_pack, 1)
+            self.assertIn("no_pack_ok", errs_pf2[0])
+
+            # 6. run_remote_cli_intent forwards push_workspace, pull_dest, pull_compress
+            captured_intents: list[remote_session.RemoteLaunchIntent] = []
+            with patch.object(remote_session, "run_remote_session", side_effect=lambda it, **_kw: captured_intents.append(it) or 0):
+                rc_cli = remote_session.run_remote_cli_intent({
+                    "remote_name": "work",
+                    "instance": "dev1",
+                    "action": "pull-files",
+                    "push_workspace": str(app_dir),
+                    "pull_dest": str(home / "d"),
+                    "pull_compress": True,
+                    "script_dir": str(ROOT),
+                    "config_dir": str(cfg_dir),
+                    "state_dir": str(state_dir),
+                    "sandbox_root": str(sb),
+                })
+            self.assertEqual(rc_cli, 0)
+            self.assertEqual(captured_intents[0].push_workspace, str(app_dir))
+            self.assertEqual(captured_intents[0].pull_dest, str(home / "d"))
+            self.assertTrue(captured_intents[0].pull_compress)
+
+            # 7. _report_exit_workspace_summary names pull-patch and pull-files
+            sum_lines: list[str] = []
+            ssh_replies[:] = [SshRunResult(0, b'{"instances":[{"instance":"dev1","workspace_count":2}]}\n', b"")]
+            remote_session._report_exit_workspace_summary(
+                ssh=_FakeSsh(),  # type: ignore[arg-type]
+                bundle=fake_bundle,
+                profile=profile,
+                instance="dev1",
+                workspace_dir="/x/ws-112233445566",
+                workspace_reused=False,
+                out_write=sum_lines.append,
+            )
+            self.assertIn("pull-patch", sum_lines[0])
+            self.assertIn("pull-files", sum_lines[0])
+
+    def test_local_fail_fast_push_record_cleanup_and_idle_transfer_timeouts(self):
+        """Local fail-fast runs before DNS/SSH agent, fatal push clears local record, and SSH exec enforces first-byte/idle timeouts."""
+        import contextlib
+        import time
+        from types import SimpleNamespace
+        from oc_remote import session as remote_session
+        from oc_remote import ssh as remote_ssh
+        from oc_remote.config import RemoteProfile
+        from oc_remote.ssh import ManagedAgent, SshRunResult, SshTransportError
+
+        with tempfile.TemporaryDirectory(prefix="oc-tr-idle-") as td:
+            base = Path(td).resolve()
+            base.chmod(0o700)
+            home = base / "home"
+            sb = home / "opencode-sandbox"
+            state_dir = base / "state"
+            cfg_dir = base / "cfg"
+            for d in (home, sb, state_dir, cfg_dir):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            profile = RemoteProfile(
+                profile_key="default",
+                config_path=cfg_dir / "remote-ssh.env",
+                user="dev",
+                host="remote.example",
+                port=22,
+                known_hosts_path=cfg_dir / "known_hosts",
+                podman_bin="/usr/bin/podman",
+                agent_mode="existing",
+                keeper_bin=None,
+                keeper_config=None,
+            )
+            fake_bundle = bundle.RemoteBundle(
+                bundle_hash="b" * 64, tar_bytes=b"", manifest_sha256="b" * 64, build_context_hashes={},
+            )
+
+            # 1. Local fail-fast for --push-workspace and pull-files --dest runs BEFORE DNS and managed_ssh_agent
+            def _forbid_dns(_host: str) -> str:
+                raise AssertionError("ip_resolver must not run on invalid local transfer inputs")
+
+            def _forbid_agent(*_a, **_kw):
+                raise AssertionError("managed_ssh_agent must not run on invalid local transfer inputs")
+
+            for bad_intent in (
+                remote_session.RemoteLaunchIntent(None, "dev1", "launch", push_workspace=str(sb)),
+                remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=None),
+                remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest="relative-dir"),
+                remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=str(home / "sub" / ".." / "escape")),
+            ):
+                errs: list[str] = []
+                with patch.object(remote_session, "load_remote_profile", return_value=profile), \
+                     patch.object(remote_session, "managed_ssh_agent", side_effect=_forbid_agent):
+                    rc = remote_session.run_remote_session(
+                        bad_intent,
+                        script_dir=ROOT,
+                        config_dir=cfg_dir,
+                        state_dir=state_dir,
+                        sandbox_root=sb,
+                        home=home,
+                        err_write=errs.append,
+                        deps=remote_session.RemoteSessionDeps(
+                            ip_resolver=_forbid_dns,
+                            bundle_builder=lambda _p: fake_bundle,
+                        ),
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("Remote workspace transfer failed", errs[0])
+
+            # Defensive check inside _run_pull_files_action directly when pull_dest is None
+            with self.assertRaises(transfer.TransferError):
+                remote_session._run_pull_files_action(
+                    intent=remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=None),
+                    instance="dev1",
+                    profile=profile,
+                    ssh=SimpleNamespace(),  # type: ignore[arg-type]
+                    bundle=fake_bundle,
+                    script_dir=ROOT,
+                    sandbox_root=sb,
+                    home=home,
+                    out_write=lambda _s: None,
+                )
+
+            # 2. Fatal push-workspace WorkerError clears local record (no ghost disconnected entry), while EOF keeps it
+            rec_path = state_dir / "dev1.json"
+
+            class _FailPushCtrl:
+                def __init__(self, exc: BaseException) -> None:
+                    self._exc = exc
+
+                def send_bootstrap(self, _b: bytes) -> None:
+                    pass
+
+                def call(self, op: str, _params: dict[str, object], *, payload: bytes | None = None, reply_timeout_s: float | None = None) -> dict[str, object]:
+                    del payload, reply_timeout_s
+                    if op == "prepare-session":
+                        return {
+                            "pod_id": _POD_ID, "seccomp_path": "/x/seccomp.json",
+                            "agent_mcs_level": "s0:c1,c2", "relay_mcs_levels": ["s0:c3,c4"],
+                            "remote_ssh_in_socks": ["/tmp/s0.sock"],
+                            "workspace_dir": "/x/ws-112233445566", "workspace_reused": False,
+                        }
+                    raise self._exc
+
+            ls_fatal = remote_session._LaunchState()
+            with self.assertRaises(worker.WorkerError):
+                remote_session._run_remote_handshake(
+                    ctrl=_FailPushCtrl(worker.WorkerError("workspace_push_failed", "bad tar")),
+                    ssh=SimpleNamespace(),
+                    bundle=fake_bundle,
+                    handles=[SimpleNamespace()],
+                    slots_meta=[{"index": 0, "port": 8401, "incarnation": "i", "generation": 1, "proof_hex": "00", "provider_socket": "/tmp/p"}],
+                    opencode_cfg={},
+                    record_path=rec_path,
+                    launch_state=ls_fatal,
+                    spec=remote_session._HandshakeSessionSpec(
+                        session_id=_SESSION_ID,
+                        instance="dev1",
+                        profile_key="default",
+                        agent_img=_IMG_ID,
+                        relay_img=_IMG_ID,
+                        agent_mem="4g",
+                        ttl=60,
+                        push_tar_bytes=b"tar",
+                    ),
+                )
+            self.assertIsNone(ls_fatal.pod_id)
+            self.assertFalse(rec_path.exists())
+            remote_session._retire_after_session(
+                ctrl=None, control_proc=None, tunnel_proc=None, handles=[],
+                disconnect_reason="error", pod_id=ls_fatal.pod_id, record_path=rec_path,
+                session_id=_SESSION_ID, instance="dev1", profile_key="default", agent_started=False,
+            )
+            self.assertFalse(rec_path.exists())
+
+            # Non-retired error (e.g. non-fatal invalid_phase or control_eof) keeps pod_id so disconnected record stays
+            for keep_exc in (
+                worker.WorkerError("invalid_phase", "not retired"),
+                remote_session.RemoteSessionError("control_eof", "dropped", "check"),
+            ):
+                ls_keep = remote_session._LaunchState()
+                with self.assertRaises(type(keep_exc)):
+                    remote_session._run_remote_handshake(
+                        ctrl=_FailPushCtrl(keep_exc),
+                        ssh=SimpleNamespace(),
+                        bundle=fake_bundle,
+                        handles=[SimpleNamespace()],
+                        slots_meta=[{"index": 0, "port": 8401, "incarnation": "i", "generation": 1, "proof_hex": "00", "provider_socket": "/tmp/p"}],
+                        opencode_cfg={},
+                        record_path=rec_path,
+                        launch_state=ls_keep,
+                        spec=remote_session._HandshakeSessionSpec(
+                            session_id=_SESSION_ID,
+                            instance="dev1",
+                            profile_key="default",
+                            agent_img=_IMG_ID,
+                            relay_img=_IMG_ID,
+                            agent_mem="4g",
+                            ttl=60,
+                            push_tar_bytes=b"tar",
+                        ),
+                    )
+                self.assertEqual(ls_keep.pod_id, _POD_ID)
+                self.assertTrue(rec_path.exists())
+
+            # 3. Verify pull-patch & pull-files pass first_byte_timeout_s > worker silent phase, idle_timeout_s, and generous total cap
+            recorded_exec_kw: list[dict[str, object]] = []
+
+            class _CapSsh:
+                def __init__(self, reply: bytes) -> None:
+                    self._reply = reply
+                    self._step = 0
+
+                def run_exec(self, *, stdin_bytes: bytes, **kw) -> SshRunResult:
+                    del stdin_bytes
+                    self._step += 1
+                    if self._step == 1:
+                        return SshRunResult(0, b'{"ok":true}\n', b"")
+                    recorded_exec_kw.append(dict(kw))
+                    return SshRunResult(0, self._reply, b"")
+
+            remote_session._run_pull_patch_action(
+                instance="dev1", profile=profile,
+                ssh=_CapSsh(transfer.encode_pull_patch_frame(b"", b"")),  # type: ignore[arg-type]
+                bundle=fake_bundle, state_dir=state_dir, sandbox_root=sb, out_write=lambda _s: None,
+            )
+            self.assertEqual(recorded_exec_kw[-1]["first_byte_timeout_s"], 60.0)
+            self.assertEqual(recorded_exec_kw[-1]["idle_timeout_s"], 30.0)
+            self.assertEqual(recorded_exec_kw[-1]["timeout_s"], 1800.0)
+
+            remote_session._run_pull_files_action(
+                intent=remote_session.RemoteLaunchIntent(None, "dev1", "pull-files", pull_dest=str(home / "cap-out")),
+                instance="dev1", profile=profile,
+                ssh=_CapSsh(_make_tar_bytes([_reg_info("a.txt", b"ok\n")])),  # type: ignore[arg-type]
+                bundle=fake_bundle, script_dir=ROOT, sandbox_root=sb, home=home, out_write=lambda _s: None,
+            )
+            self.assertEqual(recorded_exec_kw[-1]["first_byte_timeout_s"], 90.0)
+            self.assertEqual(recorded_exec_kw[-1]["idle_timeout_s"], 30.0)
+            self.assertEqual(recorded_exec_kw[-1]["timeout_s"], 1800.0)
+
+            # 4. Real _communicate_bounded / HardenedSshClient.run_exec first-byte silence, slow steady transfer, and stall termination
+            fake_agent = ManagedAgent(ssh_auth_sock=base / "agent.sock", mode="existing", pid=None)
+
+            def _make_fake_ssh_script(name: str, body: str) -> Path:
+                p = base / name
+                p.write_text(f"#!/usr/bin/python3\n{body}", encoding="utf-8")
+                p.chmod(0o700)
+                return p
+
+            # 4a. Pre-first-byte silence (~worker silent phase) + slow steady stream exceeding both idle and first_byte timeouts -> PASSES
+            slow_steady = _make_fake_ssh_script(
+                "ssh-slow-steady",
+                "import sys, time\n"
+                "sys.stdin.buffer.read()\n"
+                "time.sleep(0.22)\n"  # longer than idle_timeout_s=0.14, shorter than first_byte_timeout_s=0.45
+                "for i in range(5):\n"
+                "    sys.stdout.buffer.write(f'chunk{i}\\n'.encode())\n"
+                "    sys.stdout.buffer.flush()\n"
+                "    time.sleep(0.06)\n",
+            )
+            cli_steady = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(slow_steady))
+            res_steady = cli_steady.run_exec(
+                stdin_bytes=b"hello",
+                timeout_s=5.0,
+                first_byte_timeout_s=0.50,
+                idle_timeout_s=0.15,
+            )
+            self.assertEqual(res_steady.returncode, 0)
+            self.assertEqual(res_steady.stdout, b"chunk0\nchunk1\nchunk2\nchunk3\nchunk4\n")
+
+            # 4b. Stalled after first byte -> fails promptly within idle_timeout_s (well before timeout_s=5.0)
+            stall_after = _make_fake_ssh_script(
+                "ssh-stall-after",
+                "import sys, time\n"
+                "sys.stdout.buffer.write(b'first')\n"
+                "sys.stdout.buffer.flush()\n"
+                "time.sleep(5.0)\n",
+            )
+            cli_stall_after = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(stall_after))
+            t0 = time.monotonic()
+            with self.assertRaises(SshTransportError):
+                cli_stall_after.run_exec(stdin_bytes=b"", timeout_s=5.0, first_byte_timeout_s=0.50, idle_timeout_s=0.12)
+            self.assertLess(time.monotonic() - t0, 1.5)
+
+            # 4c. Stalled before first byte -> fails promptly within first_byte_timeout_s (well before timeout_s=5.0)
+            stall_before = _make_fake_ssh_script(
+                "ssh-stall-before",
+                "import time\ntime.sleep(5.0)\n",
+            )
+            cli_stall_before = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(stall_before))
+            t1 = time.monotonic()
+            with self.assertRaises(SshTransportError):
+                cli_stall_before.run_exec(stdin_bytes=b"", timeout_s=5.0, first_byte_timeout_s=0.12, idle_timeout_s=0.05)
+            self.assertLess(time.monotonic() - t1, 1.5)
+
+            # 4d. Relative --dest refused directly by validate_pull_files_dest (absolute check stays intact)
+            with self.assertRaises(transfer.TransferError):
+                transfer.validate_pull_files_dest(Path("rel-only"), home_dir=home, forbidden_roots=())
+            with self.assertRaises(transfer.TransferError):
+                transfer.validate_pull_files_dest(home / "sub" / ".." / "escape", home_dir=home, forbidden_roots=())
+
+            # 5. RemoteControlClient bounded write: stalled peer times out cleanly, short writer loses zero bytes, zero writer fails
+            r_stall, w_stall = os.pipe()
+            r_out_s, w_out_s = os.pipe()
+            stall_proc = SimpleNamespace(
+                stdin=os.fdopen(w_stall, "wb", buffering=0),
+                stdout=os.fdopen(r_out_s, "rb", buffering=0),
+                poll=lambda: None,
+            )
+            try:
+                cli_stall = remote_session.RemoteControlClient(stall_proc, timeout_s=0.15)  # type: ignore[arg-type]
+                t_stall = time.monotonic()
+                with self.assertRaises(remote_session.RemoteSessionError) as st_err:
+                    cli_stall.call("push-workspace", {"tar_bytes": 1_048_576}, payload=b"X" * 1_048_576)
+                self.assertEqual(st_err.exception.code, "control_timeout")
+                self.assertLess(time.monotonic() - t_stall, 1.5)
+            finally:
+                stall_proc.stdin.close()
+                stall_proc.stdout.close()
+                os.close(r_stall)
+                os.close(w_out_s)
+
+            class _ShortWriter:
+                def __init__(self, cap: int) -> None:
+                    self._cap = cap
+                    self.buf = bytearray()
+
+                def write(self, data: memoryview) -> int:
+                    chunk = bytes(data[: self._cap])
+                    self.buf.extend(chunk)
+                    return len(chunk)
+
+                def flush(self) -> None:
+                    pass
+
+            short_in = _ShortWriter(4096)
+            r_sh, w_sh = os.pipe()
+            os.write(w_sh, b'{"v":1,"id":1,"ok":true,"result":{"ok":true}}\n')
+            os.close(w_sh)
+            short_proc = SimpleNamespace(stdin=short_in, stdout=os.fdopen(r_sh, "rb", buffering=0), poll=lambda: None)
+            try:
+                cli_short = remote_session.RemoteControlClient(short_proc, timeout_s=1.0)  # type: ignore[arg-type]
+                payload_short = b"S" * 10_066
+                self.assertEqual(
+                    cli_short.call("push-workspace", {"tar_bytes": len(payload_short)}, payload=payload_short),
+                    {"ok": True},
+                )
+            finally:
+                short_proc.stdout.close()
+            _, sent_body = bytes(short_in.buf).split(b"\n", 1)
+            self.assertEqual(sent_body, payload_short)
+
+            zero_proc = SimpleNamespace(stdin=_ShortWriter(0), stdout=io.BytesIO(), poll=lambda: None)
+            with self.assertRaises(remote_session.RemoteSessionError) as z_err:
+                remote_session.RemoteControlClient(zero_proc).send_bootstrap(b"ok\n")  # type: ignore[arg-type]
+            self.assertEqual(z_err.exception.code, "control_write_failed")
+
+            # 6. _raise_one_shot_worker_error skips json.loads when stdout > 65536 bytes
+            with self.assertRaises(remote_session.RemoteSessionError) as big_err:
+                remote_session._raise_one_shot_worker_error(
+                    "pull-files",
+                    SshRunResult(1, b'{"ok":false,"error":{"code":"x","message":"' + (b"A" * 70_000) + b'"}}', b"oversized err"),
+                )
+            self.assertEqual(big_err.exception.code, "remote_cmd_failed")
+            self.assertIn("oversized err", big_err.exception.cause)
+
+            # 7. _run_pull_patch_action succeeds on fresh workstation where state_dir does not yet exist
+            fresh_state = home / "fresh-state-dir"
+            self.assertFalse(fresh_state.exists())
+            remote_session._run_pull_patch_action(
+                instance="dev1", profile=profile,
+                ssh=_CapSsh(transfer.encode_pull_patch_frame(b"", b"")),  # type: ignore[arg-type]
+                bundle=fake_bundle, state_dir=fresh_state, sandbox_root=sb, out_write=lambda _s: None,
+            )
+            self.assertTrue((fresh_state / "remote-imports").is_dir())
+            self.assertEqual(fresh_state.stat().st_mode & 0o777, 0o700)
+
+    def test_ssh_stderr_banner_first_byte_timeout_and_control_write_hardening(self):
+        """SSH stderr banners do not trip idle timeout, stderr trickles do not stretch deadlines, and control writes enforce total cap and surface early worker errors."""
+        import threading
+        import time
+        from types import SimpleNamespace
+        from oc_remote import session as remote_session
+        from oc_remote import ssh as remote_ssh
+        from oc_remote.config import RemoteProfile
+        from oc_remote.ssh import ManagedAgent, SshTransportError
+
+        with tempfile.TemporaryDirectory(prefix="oc-tr-r3-") as td:
+            base = Path(td).resolve()
+            base.chmod(0o700)
+            home = base / "home"
+            cfg_dir = base / "cfg"
+            for d in (home, cfg_dir):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            profile = RemoteProfile(
+                profile_key="default",
+                config_path=cfg_dir / "remote-ssh.env",
+                user="dev",
+                host="remote.example",
+                port=22,
+                known_hosts_path=cfg_dir / "known_hosts",
+                podman_bin="/usr/bin/podman",
+                agent_mode="existing",
+                keeper_bin=None,
+                keeper_config=None,
+            )
+            fake_agent = ManagedAgent(ssh_auth_sock=base / "agent.sock", mode="existing", pid=None)
+
+            def _make_fake_ssh_script(name: str, body: str) -> Path:
+                p = base / name
+                p.write_text(f"#!/usr/bin/python3\n{body}", encoding="utf-8")
+                p.chmod(0o700)
+                return p
+
+            # 1. Server SSH login banner on stderr + silent worker phase > idle_timeout_s and < first_byte_timeout_s -> PASSES
+            banner_ssh = _make_fake_ssh_script(
+                "ssh-banner",
+                "import sys, time\n"
+                "sys.stdin.buffer.read()\n"
+                "sys.stderr.write('Authorized use only\\n')\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(0.24)\n"
+                "sys.stdout.buffer.write(b'ok-data\\n')\n"
+                "sys.stdout.buffer.flush()\n",
+            )
+            cli_banner = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(banner_ssh))
+            res_banner = cli_banner.run_exec(
+                stdin_bytes=b"req",
+                timeout_s=5.0,
+                first_byte_timeout_s=0.60,
+                idle_timeout_s=0.10,
+            )
+            self.assertEqual(res_banner.returncode, 0)
+            self.assertEqual(res_banner.stdout, b"ok-data\n")
+            self.assertIn(b"Authorized use only", res_banner.stderr)
+
+            # 2. Hostile stderr-only trickle must NOT stretch first_byte_timeout_s
+            stderr_trickle = _make_fake_ssh_script(
+                "ssh-stderr-trickle",
+                "import sys, time\n"
+                "for _ in range(40):\n"
+                "    sys.stderr.write('banner\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    time.sleep(0.04)\n",
+            )
+            cli_trickle = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(stderr_trickle))
+            t0 = time.monotonic()
+            with self.assertRaises(SshTransportError):
+                cli_trickle.run_exec(stdin_bytes=b"", timeout_s=5.0, first_byte_timeout_s=0.18, idle_timeout_s=0.08)
+            self.assertLess(time.monotonic() - t0, 1.2)
+
+            # 3. Hostile stderr trickle AFTER first stdout byte must NOT stretch idle_timeout_s
+            stderr_after = _make_fake_ssh_script(
+                "ssh-stderr-after",
+                "import sys, time\n"
+                "sys.stdout.buffer.write(b'x')\n"
+                "sys.stdout.buffer.flush()\n"
+                "for _ in range(40):\n"
+                "    sys.stderr.write('noise\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    time.sleep(0.04)\n",
+            )
+            cli_after = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(stderr_after))
+            t1 = time.monotonic()
+            with self.assertRaises(SshTransportError):
+                cli_after.run_exec(stdin_bytes=b"", timeout_s=5.0, first_byte_timeout_s=0.60, idle_timeout_s=0.12)
+            self.assertLess(time.monotonic() - t1, 1.2)
+
+            # 4. Zero-progress BlockingIOError on stdin write does not advance last_activity
+            echo_ssh = _make_fake_ssh_script(
+                "ssh-echo",
+                "import sys\n"
+                "data = sys.stdin.buffer.read()\n"
+                "sys.stdout.buffer.write(data)\n"
+                "sys.stdout.buffer.flush()\n",
+            )
+            cli_echo = remote_ssh.HardenedSshClient(profile, "192.0.2.10", fake_agent, home=home, ssh_bin=str(echo_ssh))
+            real_write_step = remote_ssh._write_stdin_step
+            first_try = [True]
+
+            def _once_block(in_stream, view, offset):
+                if first_try[0]:
+                    first_try[0] = False
+                    return offset, False
+                return real_write_step(in_stream, view, offset)
+
+            with patch.object(remote_ssh, "_write_stdin_step", side_effect=_once_block):
+                res_echo = cli_echo.run_exec(stdin_bytes=b"ping", timeout_s=5.0, first_byte_timeout_s=1.0, idle_timeout_s=0.5)
+            self.assertEqual(res_echo.stdout, b"ping")
+
+            # 5. RemoteControlClient total write cap stops slow-drip peers even when per-chunk writes stay under timeout_s
+            r_slow, w_slow = os.pipe()
+            r_out_slow, w_out_slow = os.pipe()
+            stop_slow = threading.Event()
+
+            def _drip_drain():
+                with os.fdopen(r_slow, "rb", buffering=0) as rf:
+                    while not stop_slow.is_set():
+                        if not rf.read(4096):
+                            break
+                        stop_slow.wait(0.04)
+
+            drip_thread = threading.Thread(target=_drip_drain, daemon=True)
+            drip_thread.start()
+            slow_proc = SimpleNamespace(
+                stdin=os.fdopen(w_slow, "wb", buffering=0),
+                stdout=os.fdopen(r_out_slow, "rb", buffering=0),
+                poll=lambda: None,
+            )
+            try:
+                cli_drip = remote_session.RemoteControlClient(
+                    slow_proc,  # type: ignore[arg-type]
+                    timeout_s=0.25,
+                    write_total_timeout_s=0.18,
+                )
+                t_drip = time.monotonic()
+                with self.assertRaises(remote_session.RemoteSessionError) as drip_err:
+                    cli_drip.call("push-workspace", {"tar_bytes": 1_048_576}, payload=b"D" * 1_048_576)
+                self.assertEqual(drip_err.exception.code, "control_timeout")
+                self.assertLess(time.monotonic() - t_drip, 1.2)
+            finally:
+                stop_slow.set()
+                slow_proc.stdin.close()
+                slow_proc.stdout.close()
+                os.close(w_out_slow)
+                drip_thread.join(timeout=2.0)
+
+            # 6. Early worker error reply surfaced on BrokenPipeError during large push-workspace write
+            r_eb, w_eb = os.pipe()
+            r_out_eb, w_out_eb = os.pipe()
+            os.close(r_eb)
+            os.write(w_out_eb, b'{"v":1,"id":1,"ok":false,"error":{"code":"invalid_tar_bytes","message":"bad tar header"}}\n')
+            os.close(w_out_eb)
+            eb_proc = SimpleNamespace(
+                stdin=os.fdopen(w_eb, "wb", buffering=0),
+                stdout=os.fdopen(r_out_eb, "rb", buffering=0),
+                poll=lambda: 1,
+            )
+            try:
+                cli_eb = remote_session.RemoteControlClient(eb_proc, timeout_s=1.0)  # type: ignore[arg-type]
+                with self.assertRaises(worker.WorkerError) as w_err:
+                    cli_eb.call("push-workspace", {"tar_bytes": 1_048_576}, payload=b"E" * 1_048_576)
+                self.assertEqual(w_err.exception.code, "invalid_tar_bytes")
+                self.assertIn("bad tar header", w_err.exception.message)
+            finally:
+                eb_proc.stdin.close()
+                eb_proc.stdout.close()
+
+            # 7. BrokenPipeError with NO reply (EOF) or non-error ok:true reply still raises control_write_failed
+            for early_bytes in (b"", b'{"v":1,"id":1,"ok":true,"result":{"ok":true}}\n'):
+                r_nr, w_nr = os.pipe()
+                r_out_nr, w_out_nr = os.pipe()
+                os.close(r_nr)
+                if early_bytes:
+                    os.write(w_out_nr, early_bytes)
+                os.close(w_out_nr)
+                nr_proc = SimpleNamespace(
+                    stdin=os.fdopen(w_nr, "wb", buffering=0),
+                    stdout=os.fdopen(r_out_nr, "rb", buffering=0),
+                    poll=lambda: 1,
+                )
+                try:
+                    cli_nr = remote_session.RemoteControlClient(nr_proc, timeout_s=0.5)  # type: ignore[arg-type]
+                    with self.assertRaises(remote_session.RemoteSessionError) as nr_err:
+                        cli_nr.call("push-workspace", {"tar_bytes": 1_048_576}, payload=b"N" * 1_048_576)
+                    self.assertEqual(nr_err.exception.code, "control_write_failed")
+                finally:
+                    nr_proc.stdin.close()
+                    nr_proc.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

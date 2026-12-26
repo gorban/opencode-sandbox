@@ -635,6 +635,40 @@ def _drain_ready_reads(
             read_fds.remove(fd)
 
 
+def _next_exec_wait(
+    now: float,
+    *,
+    total_deadline: float,
+    last_activity: float,
+    got_output: bool,
+    first_byte_timeout_s: float | None,
+    idle_timeout_s: float | None,
+) -> float:
+    effective = total_deadline
+    idle_cap = first_byte_timeout_s if (not got_output and first_byte_timeout_s is not None) else idle_timeout_s
+    if idle_cap is not None:
+        effective = min(effective, last_activity + idle_cap)
+    remaining = effective - now
+    if remaining <= 0:
+        raise SshTransportError("SSH exec command timed out")
+    return min(0.1, remaining)
+
+
+def _pump_stdin_ready(
+    in_stream: object,
+    view: memoryview,
+    offset: int,
+    write_fds: list[int],
+    last_activity: float,
+) -> tuple[int, float]:
+    new_offset, done = _write_stdin_step(in_stream, view, offset)
+    if new_offset > offset:
+        last_activity = time.monotonic()
+    if done:
+        write_fds.clear()
+    return new_offset, last_activity
+
+
 def _communicate_bounded(
     proc: subprocess.Popen[bytes],
     *,
@@ -642,6 +676,8 @@ def _communicate_bounded(
     timeout_s: float,
     max_stdout: int,
     max_stderr: int,
+    idle_timeout_s: float | None = None,
+    first_byte_timeout_s: float | None = None,
 ) -> tuple[bytes, bytes]:
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     in_fd = proc.stdin.fileno()
@@ -658,17 +694,27 @@ def _communicate_bounded(
     out_buf = bytearray()
     err_buf = bytearray()
     streams = {out_fd: (out_buf, max_stdout, "stdout"), err_fd: (err_buf, max_stderr, "stderr")}
-    deadline = time.monotonic() + timeout_s
+    start = time.monotonic()
+    total_deadline = start + timeout_s
+    last_activity = start
+    got_output = False
     while read_fds or write_fds:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise SshTransportError("SSH exec command timed out")
-        r_ready, w_ready, _ = select.select(read_fds, write_fds, [], min(0.1, remaining))
+        wait_s = _next_exec_wait(
+            time.monotonic(),
+            total_deadline=total_deadline,
+            last_activity=last_activity,
+            got_output=got_output,
+            first_byte_timeout_s=first_byte_timeout_s,
+            idle_timeout_s=idle_timeout_s,
+        )
+        r_ready, w_ready, _ = select.select(read_fds, write_fds, [], wait_s)
         if w_ready:
-            offset, done = _write_stdin_step(proc.stdin, view, offset)
-            if done:
-                write_fds.clear()
+            offset, last_activity = _pump_stdin_ready(proc.stdin, view, offset, write_fds, last_activity)
+        prev_stdout = len(out_buf)
         _drain_ready_reads(r_ready, read_fds, streams)
+        if len(out_buf) > prev_stdout:
+            got_output = True
+            last_activity = time.monotonic()
     return bytes(out_buf), bytes(err_buf)
 
 
@@ -700,6 +746,8 @@ class HardenedSshClient:
         timeout_s: float = 30.0,
         max_stdout: int = 1_048_576,
         max_stderr: int = 65_536,
+        idle_timeout_s: float | None = None,
+        first_byte_timeout_s: float | None = None,
     ) -> SshRunResult:
         """Run one bounded non-TTY SSH exec call with non-blocking stdin/stdout/stderr."""
         argv = exec_ssh_argv(self.profile, self.resolved_ip, ssh_bin=self.ssh_bin)
@@ -718,6 +766,8 @@ class HardenedSshClient:
                 timeout_s=timeout_s,
                 max_stdout=max_stdout,
                 max_stderr=max_stderr,
+                idle_timeout_s=idle_timeout_s,
+                first_byte_timeout_s=first_byte_timeout_s,
             )
             try:
                 rc = proc.wait(timeout=2.0)

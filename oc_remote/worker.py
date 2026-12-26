@@ -37,6 +37,7 @@ _MEM_RE = re.compile(r"^[1-9]\d{0,5}[mMgG]\Z", re.ASCII)
 _READY_LINE_RE = re.compile(r"OC_RELAY_READY\s+([0-9a-f]{64})")
 _INCARNATION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z", re.ASCII)
 _WS_CHILD_RE = re.compile(r"^ws-[0-9a-f]{12}\Z", re.ASCII)
+_CWD_PART_RE = re.compile(r"^[A-Za-z0-9._@+-]+\Z", re.ASCII)
 _TERM_RE = re.compile(r"^[A-Za-z0-9_./+:-]{1,64}\Z", re.ASCII)
 _RELAY_PORT_MIN = 8401
 _RELAY_PORT_MAX = 8416
@@ -60,6 +61,7 @@ _AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _SECCOMP_DEFAULT_PATH = Path("/usr/share/containers/seccomp.json")
 _DEFAULT_TMP_ROOT = Path("/", "tmp")
 _WORK_ROOT_NAME = "oc-sandbox-remote-work"
+_SANDBOX_DIR = "/sandbox"
 _SECCOMP_FILENAME = "seccomp.json"
 _ACTIVE_JSON_NAME = "active.json"
 _SECCOMP_TOP_KEYS = frozenset({"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"})
@@ -1273,6 +1275,7 @@ class RemoteSessionSupervisor:
         agent_mem = params.get("agent_mem", "4g")
         _require(isinstance(opencode_json, dict), "invalid_opencode_json", "opencode_json must be a JSON object")
         _require(isinstance(agent_mem, str) and bool(_MEM_RE.fullmatch(agent_mem)), "invalid_agent_mem", "Invalid agent_mem")
+        agent_cwd = _validate_agent_cwd(params.get("cwd"), self.workspace_dir)
 
         agent_cfg_dir = _ensure_private_chain(self.session_dir, ("agent-cfg",))  # type: ignore[arg-type]
         cfg_file = agent_cfg_dir / "opencode.json"
@@ -1292,7 +1295,7 @@ class RemoteSessionSupervisor:
             f"--memory={agent_mem}", f"--memory-swap={agent_mem}",
             _VOLUME_OPT, f"{self.workspace_dir}:/sandbox:rw,Z,nosuid,nodev",
             _VOLUME_OPT, f"{cfg_file}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
-            "-w", "/sandbox",
+            "-w", agent_cwd,
             _ENV_OPT, f"OC_INSTANCE={self.instance}",
             _ENV_OPT, f"PATH={_AGENT_PATH}",
             _ENV_OPT, "OPENCODE_CONFIG=/etc/opencode/opencode.json",
@@ -1674,6 +1677,39 @@ def _count_instance_workspaces(root: Path, instance: str) -> int:
         os.close(rfd)
 
 
+def _validate_agent_cwd(raw_cwd: object, workspace_dir: Path) -> str:
+    if raw_cwd is None or raw_cwd == _SANDBOX_DIR:
+        return _SANDBOX_DIR
+    prefix = f"{_SANDBOX_DIR}/"
+    _require(
+        isinstance(raw_cwd, str) and raw_cwd.startswith(prefix) and len(raw_cwd) <= 256,
+        "invalid_cwd",
+        "Remote working directory must be /sandbox or a clean subdirectory inside it",
+    )
+    parts = str(raw_cwd)[len(prefix):].split("/")
+    for part in parts:
+        _require(
+            bool(part) and part not in (".", "..") and bool(_CWD_PART_RE.fullmatch(part)),
+            "invalid_cwd",
+            "Remote working directory contains invalid path segments",
+        )
+    expected_uid = os.geteuid()
+    cur_fd = _open_private_dir_fd(workspace_dir)
+    try:
+        for part in parts:
+            try:
+                nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                raise WorkerError("invalid_cwd", "Requested working directory does not exist inside remote workspace") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            info = os.fstat(cur_fd)
+            _require(info.st_uid == expected_uid, "invalid_cwd", "Requested working directory is not owned by the user")
+    finally:
+        os.close(cur_fd)
+    return str(raw_cwd)
+
+
 def _merge_stopped_workspaces(root: Path, by_instance: dict[str, dict[str, object]]) -> None:
     try:
         rfd = _open_private_dir_fd(root)
@@ -1823,7 +1859,7 @@ def build_attach_exec_argv(
     cid = _validate_hex(raw_cids[0], _HEX64_RE, "agent_container_id")
     if subcmd == "attach-tui":
         return [podman_bin, "attach", cid]
-    return [podman_bin, "exec", "-it", "-w", "/sandbox", cid, "/bin/sh"]
+    return [podman_bin, "exec", "-it", "-w", _SANDBOX_DIR, cid, "/bin/sh"]
 
 
 def run_attach_entry(

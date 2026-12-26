@@ -66,8 +66,9 @@ RESERVED_NAMES=" agent chromium chrome postgres pg dind home openai-relay openai
 usage() {
   cat <<EOF
 Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
-       ${0##*/} --remote[=NAME] [--provider KIND[/LABEL]] [-i NAME]
+       ${0##*/} --remote[=NAME] [--provider KIND[/LABEL]] [-i NAME] [--push-workspace SUBDIR] [-C DIR]
        ${0##*/} --remote[=NAME] --preflight | -l | [-i NAME] -x | -i NAME -d [--purge-workspace]
+       ${0##*/} --remote[=NAME] [-i NAME] pull-patch | pull-files --dest NEW_DIR [--compress]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
        ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
@@ -88,8 +89,16 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
               keeping all provider credentials, OAuth sessions, and inference brokers on this workstation.
               Uses ~/.config/oc-sandbox/remote-ssh.env (or remote-ssh.NAME.env).
   --preflight With --remote, verify remote prerequisites (Podman, SELinux Enforcing, tunneling, disk).
+  --push-workspace SUBDIR
+              With --remote, pack \$SB/SUBDIR (strict subdirectory, no symlinks/hardlinks/.bridge)
+              and stream it into a fresh remote workspace before starting the agent.
   --purge-workspace
               With --remote -i NAME -d, also remove the remote workspace for that instance.
+  pull-patch  With --remote, fetch git diff and untracked filenames into a 0600 patch file under
+              ~/.local/share/oc-sandbox/remote-imports/ (never auto-applied).
+  pull-files --dest NEW_DIR [--compress]
+              With --remote, fetch regular workspace files (excluding .git) into a new 0700 directory
+              with 0600 file modes.
   -i NAME     Work on instance NAME (default: the "default" instance). Every instance has its own
               pod, Chromium (and profile), Postgres data and docker-in-docker storage, so several can
               run the same app on the same ports at once. Names: a-z, 0-9, '-'.
@@ -402,7 +411,8 @@ atomic_host_file() {  # destination, mode; contents on stdin
 DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0
 INST="" INST_SET=0 CWD_ARG="" WT_ARG="" PORT_ARGS=() PROVIDER="" PROVIDER_SET=0
 CLI_UI_MODE="default" UI_MODE_SET=0
-REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0 REMOTE_TRANSFER_UNSUPPORTED=0
+REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0
+PUSH_WORKSPACE="" PUSH_WORKSPACE_SET=0 PULL_ACTION="" PULL_DEST="" PULL_DEST_SET=0 PULL_COMPRESS=0
 GETOPTS_ARGS=()
 while (( $# )); do
   case $1 in
@@ -428,8 +438,34 @@ while (( $# )); do
       REMOTE_PREFLIGHT=1
       shift
       ;;
-    --push-workspace|--push-workspace=*)
-      REMOTE_TRANSFER_UNSUPPORTED=1
+    --push-workspace)
+      (( !PUSH_WORKSPACE_SET )) || die "--push-workspace may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--push-workspace needs a subdirectory inside $SB"
+      PUSH_WORKSPACE=$2 PUSH_WORKSPACE_SET=1
+      shift 2
+      ;;
+    --push-workspace=*)
+      (( !PUSH_WORKSPACE_SET )) || die "--push-workspace may only be specified once"
+      PUSH_WORKSPACE=${1#--push-workspace=}
+      [[ -n $PUSH_WORKSPACE ]] || die "--push-workspace needs a subdirectory inside $SB"
+      PUSH_WORKSPACE_SET=1
+      shift
+      ;;
+    --dest)
+      (( !PULL_DEST_SET )) || die "--dest may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--dest needs a new destination directory path"
+      PULL_DEST=$2 PULL_DEST_SET=1
+      shift 2
+      ;;
+    --dest=*)
+      (( !PULL_DEST_SET )) || die "--dest may only be specified once"
+      PULL_DEST=${1#--dest=}
+      [[ -n $PULL_DEST ]] || die "--dest needs a new destination directory path"
+      PULL_DEST_SET=1
+      shift
+      ;;
+    --compress)
+      PULL_COMPRESS=1
       shift
       ;;
     --mini)
@@ -468,18 +504,6 @@ while (( $# )); do
       ;;
   esac
 done
-if (( REMOTE_TRANSFER_UNSUPPORTED )); then
-  die "--push-workspace is not supported yet; workspace push/pull arrives in a follow-up change"
-fi
-if (( REMOTE )); then
-  for arg in "${GETOPTS_ARGS[@]}"; do
-    case $arg in
-      pull-patch|pull-files)
-        die "--remote does not support $arg yet; workspace push/pull arrives in a follow-up change"
-        ;;
-    esac
-  done
-fi
 if [[ -n $PROVIDER ]]; then
   provider_kind=${PROVIDER%%/*}
   provider_inst=""
@@ -512,7 +536,17 @@ while getopts ":hdarnykKxplDi:P:C:W:" o; do
     *) usage >&2; exit 2 ;;
   esac
 done
-(( OPTIND > $# )) || die "unexpected argument: ${!OPTIND}"
+if (( OPTIND <= $# )); then
+  if (( REMOTE )) && [[ ${!OPTIND} == pull-patch || ${!OPTIND} == pull-files ]]; then
+    PULL_ACTION=${!OPTIND}
+    if (( OPTIND < $# )); then
+      next_arg=$((OPTIND + 1))
+      die "unexpected argument: ${!next_arg}"
+    fi
+  else
+    die "unexpected argument: ${!OPTIND}"
+  fi
+fi
 if [[ -n $PROVIDER ]] && (( DELETE || NOLAUNCH || EXEC || LIST || LISTKEYS )); then
   die "--provider cannot be combined with -n, -d, -x, -l or -k"
 fi
@@ -529,19 +563,40 @@ fi
 if (( REMOTE_PREFLIGHT )) && (( !REMOTE )); then
   die "--preflight requires --remote"
 fi
+if (( PUSH_WORKSPACE_SET )) && (( !REMOTE )); then
+  die "--push-workspace requires --remote"
+fi
+if (( PULL_DEST_SET )) && [[ $PULL_ACTION != pull-files ]]; then
+  die "--dest requires --remote pull-files"
+fi
+if (( PULL_COMPRESS )) && [[ $PULL_ACTION != pull-files ]]; then
+  die "--compress requires --remote pull-files"
+fi
 if (( REMOTE )); then
+  pull_flag=0; [[ -z $PULL_ACTION ]] || pull_flag=1
   (( !ALL )) || die "--remote does not support -d -a; use --remote -i NAME -d --purge-workspace to remove one remote instance and its workspace"
   (( !PG && !DIND && !${#PORT_ARGS[@]} )) && [[ -z $WT_ARG ]] ||
     die "--remote does not support -p, -D, -P or -W"
   (( !UI_MODE_SET )) || die "--remote does not support --mini or --no-mini"
   (( !NOLAUNCH && !LISTKEYS && !NOKEY && !REBUILD && !YES )) ||
     die "--remote does not support -n, -k, -K, -r or -y"
-  (( REMOTE_PREFLIGHT + LIST + DELETE + EXEC <= 1 )) ||
-    die "--remote accepts at most one of --preflight, -l, -x or -d"
+  (( REMOTE_PREFLIGHT + LIST + DELETE + EXEC + pull_flag <= 1 )) ||
+    die "--remote accepts at most one of --preflight, -l, -x, -d, pull-patch or pull-files"
   if (( REMOTE_PREFLIGHT )) && [[ -n $PROVIDER ]]; then
     die "--provider cannot be combined with --preflight"
   fi
-  [[ -z $CWD_ARG ]] || die "--remote does not support -C yet; workspace push/pull arrives in a follow-up change"
+  if (( pull_flag )) && [[ -n $PROVIDER ]]; then
+    die "--provider cannot be combined with $PULL_ACTION"
+  fi
+  if (( PUSH_WORKSPACE_SET )) && (( REMOTE_PREFLIGHT || LIST || DELETE || EXEC || pull_flag )); then
+    die "--push-workspace only applies when launching a remote instance"
+  fi
+  if [[ -n $CWD_ARG ]] && (( REMOTE_PREFLIGHT || LIST || DELETE || EXEC || pull_flag )); then
+    die "-C only applies when launching a remote instance"
+  fi
+  if [[ $PULL_ACTION == pull-files ]] && (( !PULL_DEST_SET )); then
+    die "pull-files requires --dest NEW_DIR"
+  fi
   if (( DELETE && !INST_SET )); then
     die "--remote -d requires -i NAME (use -i default for the default instance)"
   fi
@@ -678,16 +733,33 @@ if [[ -n $WT_ARG ]]; then
 fi
 
 run_remote_mode() {
-  local helper remote_intent remote_action=launch remote_cwd=/sandbox terminal_in terminal_out remote_pid remote_rfd remote_wfd rc=0
+  local helper remote_intent remote_action=launch remote_cwd=/sandbox push_path="" pull_dest="" terminal_in terminal_out remote_pid remote_rfd remote_wfd rc=0
   helper=$SCRIPT_DIR/oc-openai-session.py
   verify_openai_helper "$helper"
-  case "$REMOTE_PREFLIGHT:$LIST:$DELETE:$EXEC" in
+  case "$REMOTE_PREFLIGHT:$LIST:$DELETE:$EXEC:$PULL_ACTION" in
     1:*) remote_action=preflight ;;
     0:1:*) remote_action=list ;;
     0:0:1:*) remote_action=delete ;;
-    0:0:0:1) remote_action=exec ;;
+    0:0:0:1:*) remote_action=exec ;;
+    0:0:0:0:pull-patch) remote_action=pull-patch ;;
+    0:0:0:0:pull-files) remote_action=pull-files ;;
   esac
   [[ -z $CWD_ARG ]] || remote_cwd=/sandbox/$CWD_ARG
+  if (( PUSH_WORKSPACE_SET )); then
+    if [[ $PUSH_WORKSPACE == /* ]]; then
+      push_path=$PUSH_WORKSPACE
+    else
+      valid_relpath "$PUSH_WORKSPACE" || die "--push-workspace: '$PUSH_WORKSPACE' must be a plain relative path inside $SB"
+      push_path=$SB/$PUSH_WORKSPACE
+    fi
+  fi
+  if (( PULL_DEST_SET )); then
+    if [[ $PULL_DEST == /* ]]; then
+      pull_dest=$PULL_DEST
+    else
+      pull_dest=$CALLER_PHYSICAL/$PULL_DEST
+    fi
+  fi
   remote_intent=$(/usr/bin/python3 -IB -c '
 import json, sys
 print(json.dumps({
@@ -702,9 +774,12 @@ print(json.dumps({
     "config_dir": sys.argv[9],
     "state_dir": sys.argv[10],
     "sandbox_root": sys.argv[11],
+    "push_workspace": sys.argv[12] or None,
+    "pull_dest": sys.argv[13] or None,
+    "pull_compress": sys.argv[14] == "1",
 }))
 ' "$REMOTE_NAME" "$ILABEL" "$remote_action" "$PROVIDER" "$remote_cwd" "$PURGE_WORKSPACE" \
-  "$AGENT_MEM" "$SCRIPT_DIR" "$CONF_DIR" "$STATE" "$SB")
+  "$AGENT_MEM" "$SCRIPT_DIR" "$CONF_DIR" "$STATE" "$SB" "$push_path" "$pull_dest" "$PULL_COMPRESS")
   exec {terminal_in}<&0 {terminal_out}>&1
   coproc OC_REMOTE_SESSION {
     cd -- "$SCRIPT_DIR" || exit 2

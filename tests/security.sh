@@ -2832,33 +2832,76 @@ check "--remote refuses -W" grep -q -- '--remote does not support -p, -D, -P or 
 remote_out=$(pathrun -- --remote -n)
 check "--remote refuses -n" grep -q -- '--remote does not support -n, -k, -K, -r or -y' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight -l)
-check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, -l, -x or -d' <<<"$remote_out"
+check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, -l, -x, -d, pull-patch or pull-files' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight --provider openai)
 check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --provider claude/work)
 check "--remote refuses --provider claude with clear message" bash -c 'grep -q "Claude is not available in a remote sandbox yet" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
-remote_out=$(pathrun -- --remote -C app)
-check "--remote refuses -C until transfer wiring lands" grep -q -- '--remote does not support -C yet' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight -C app)
-check "--remote --preflight refuses -C" grep -q -- '--remote does not support -C yet' <<<"$remote_out"
+check "--remote --preflight refuses -C" grep -q -- '-C only applies when launching a remote instance' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -C ../escape)
+check "--remote -C rejects path traversal" grep -q -- "must be a plain relative path" <<<"$remote_out"
 remote_out=$(pathrun -- --purge-workspace -d)
 check "--purge-workspace requires --remote and -d" grep -q -- '--purge-workspace requires --remote and -d' <<<"$remote_out"
 remote_out=$(pathrun -- --preflight)
 check "--preflight requires --remote" grep -q -- '--preflight requires --remote' <<<"$remote_out"
+remote_out=$(pathrun -- --push-workspace app)
+check "--push-workspace requires --remote" grep -q -- '--push-workspace requires --remote' <<<"$remote_out"
+remote_out=$(pathrun -- --dest /tmp/out)
+check "--dest requires --remote pull-files" grep -q -- '--dest requires --remote pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --compress)
+check "--compress requires --remote pull-files" grep -q -- '--compress requires --remote pull-files' <<<"$remote_out"
 remote_out=$(pathrun -- --remote=)
 check "--remote= requires a profile name" grep -q -- '--remote= needs a profile name' <<<"$remote_out"
 remote_out=$(pathrun -- --remote=../bad)
 check "--remote= rejects traversal profile names" grep -q -- 'invalid --remote profile name' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --remote=work)
 check "--remote refuses duplicate specification" grep -q -- '--remote may only be specified once' <<<"$remote_out"
-remote_out=$(pathrun -- --remote --push-workspace app)
-check "--remote refuses --push-workspace until transfer wiring lands" grep -q -- '--push-workspace is not supported yet' <<<"$remote_out"
-remote_out=$(pathrun -- --remote -i dev1 pull-patch)
-check "--remote refuses pull-patch until transfer wiring lands" grep -q -- '--remote does not support pull-patch yet' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace app --push-workspace other)
+check "--remote refuses duplicate --push-workspace" grep -q -- '--push-workspace may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace ../escape)
+check "--remote --push-workspace rejects relative traversal" grep -q -- 'must be a plain relative path' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace app -l)
+check "--remote refuses --push-workspace with -l" grep -q -- '--push-workspace only applies when launching a remote instance' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch --provider openai)
+check "--remote pull-patch refuses --provider" grep -q -- '--provider cannot be combined with pull-patch' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch --dest /tmp/out)
+check "--remote pull-patch refuses --dest" grep -q -- '--dest requires --remote pull-files' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 -C app pull-patch)
+check "--remote pull-patch refuses -C" grep -q -- '-C only applies when launching a remote instance' <<<"$remote_out"
 remote_out=$(pathrun -- --remote -i dev1 pull-files)
-check "--remote refuses pull-files until transfer wiring lands" grep -q -- '--remote does not support pull-files yet' <<<"$remote_out"
+check "--remote pull-files requires --dest" grep -q -- 'pull-files requires --dest NEW_DIR' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-files --dest /tmp/a --dest /tmp/b)
+check "--remote pull-files refuses duplicate --dest" grep -q -- '--dest may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch extra)
+check "--remote pull-patch refuses trailing positional args" grep -q -- 'unexpected argument: extra' <<<"$remote_out"
 remote_out=$(pathrun -- --remote=work --preflight)
 check "--remote fails closed without falling back to local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work --push-workspace app -C sub)
+check "--remote --push-workspace -C dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work -i dev1 pull-patch)
+check "--remote pull-patch dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote=work -i dev1 pull-files --dest /tmp/oc-nonexistent-dest --compress)
+check "--remote pull-files dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+# Relative --dest resolves against caller physical cwd (never $SCRIPT_DIR), preserving '..' for Python refusal
+R_DEST_REPO=$(mktemp -d /tmp/oc-rdest-repo.XXXXXX) || exit 2
+R_DEST_CALLER=$(mktemp -d /tmp/oc-rdest-caller.XXXXXX) || exit 2
+mkdir -p "$T/rdest-home/opencode-sandbox"
+chmod 700 "$R_DEST_REPO" "$R_DEST_CALLER" "$T/rdest-home" "$T/rdest-home/opencode-sandbox"
+cp "$SCRIPT" "$R_DEST_REPO/oc-sandbox"
+chmod +x "$R_DEST_REPO/oc-sandbox"
+cat > "$R_DEST_REPO/oc-openai-session.py" <<'PY'
+import json, os, sys
+raw = os.read(3, 65536).decode("utf-8").strip()
+os.write(4, b"ok\n")
+print("INTENT_PULL_DEST=" + str(json.loads(raw).get("pull_dest")))
+PY
+chmod 600 "$R_DEST_REPO/oc-openai-session.py"
+rel_dest_out=$(cd "$R_DEST_CALLER" && env -u CONTAINER_ID HOME="$T/rdest-home" PATH=/usr/bin:/bin "$R_DEST_REPO/oc-sandbox" --remote -i dev1 pull-files --dest my-out 2>&1 </dev/null || true)
+check "--remote pull-files resolves relative --dest against caller cwd" test "$rel_dest_out" = "INTENT_PULL_DEST=$R_DEST_CALLER/my-out"
+dotdot_dest_out=$(cd "$R_DEST_CALLER" && env -u CONTAINER_ID HOME="$T/rdest-home" PATH=/usr/bin:/bin "$R_DEST_REPO/oc-sandbox" --remote -i dev1 pull-files --dest ../escape 2>&1 </dev/null || true)
+check "--remote pull-files keeps '..' in relative --dest for Python refusal" test "$dotdot_dest_out" = "INTENT_PULL_DEST=$R_DEST_CALLER/../escape"
+rm -rf "$R_DEST_REPO" "$R_DEST_CALLER"
 
 echo "sandbox tree, worktrees and relabelling (in containers)"
 if [[ -n ${OC_TEST_NO_PODMAN:-} ]]; then echo "  skip  (OC_TEST_NO_PODMAN)"; else
