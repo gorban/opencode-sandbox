@@ -591,6 +591,16 @@ class OpenAIEntryPointTest(unittest.TestCase):
             ['--some-option'], terminal=cli.StreamTerminal.return_value, host_mode='local',
         )
 
+    def test_main_refuses_an_unknown_host_mode_before_loading_anything(self):
+        for arguments in (['--host-mode'], ['--host-mode', 'remote'], ['--host-mode', '--some-option']):
+            with self.subTest(arguments=arguments):
+                namespace = script_globals(OPENAI)
+                stderr = StringIO()
+                namespace.update(sys=SimpleNamespace(argv=[str(OPENAI), *arguments], stderr=stderr), load_cli=Mock())
+                self.assertEqual(namespace['main'](), 2)
+                self.assertEqual(stderr.getvalue(), 'oc-sandbox openai: invalid workstation host mode.\n')
+                namespace['load_cli'].assert_not_called()
+
     def test_script_entry_reports_a_refused_bootstrap(self):
         # With -IB, let only the OpenAI package probes fail. Without -I the flag check refuses first.
         original = importlib.util.spec_from_file_location
