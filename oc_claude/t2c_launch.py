@@ -36,6 +36,7 @@ _FLAG_EFFORT = "--effort"
 _FLAG_SESSION_ID = "--session-id"
 _ENV_MAX_OUTPUT = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
 _ENV_CONFIG_DIR = "CLAUDE_CONFIG_DIR"
+MIN_EXPLICIT_OUTPUT_TOKENS = 1_024
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.ASCII)
 _OPAQUE_MODEL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}\Z", re.ASCII)
@@ -62,6 +63,9 @@ EXPECTED_SDK_ENV_CONSTANTS: dict[str, str] = {
     "ENABLE_TOOL_SEARCH": "false",
     "MAX_MCP_OUTPUT_TOKENS": "200000",
 }
+HOLDER_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
+HOLDER_CONNECTION_CLOSE_HEADER = "Connection: close"
+CLAUDE_WIRE_COUNT_VERSION = "2.1.355"
 _HOLDER_HARDENING_ENV: dict[str, str] = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_UPDATES": "1",
@@ -153,6 +157,18 @@ class T2cRefusal(ValueError):
             "code": self.code, "direction": self.direction, "message_type": self.message_type,
             "subtype": self.subtype, "field": self.field, "refusal_class": self.refusal_class,
         }
+
+
+class T2cVersionRefusal(T2cRefusal):
+    """The pinned binary reports a version outside the counted route."""
+
+    def __init__(self, observed_version: str):
+        super().__init__("claude_connection_policy_unmeasured", direction="host", field="claude_version")
+        self.user_message = (
+            f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}, but found {observed_version}."
+            if len(observed_version) <= 64 and re.fullmatch(r"\d+\.\d+\.\d+[\w.-]{0,32}", observed_version, re.ASCII)
+            else f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}. Its version could not be verified."
+        )
 
 
 class T2cEffortLaunchRefusal(T2cRefusal):
@@ -326,6 +342,8 @@ def _classify_env_entry(
     if key == _ENV_MAX_OUTPUT:
         if _DECIMAL_INT_RE.fullmatch(val) is None or int(val) > max_output_cap:
             raise T2cRefusal("invalid_max_output_tokens", field=_ENV_MAX_OUTPUT)
+        if int(val) < MIN_EXPLICIT_OUTPUT_TOKENS:
+            raise T2cRefusal("claude_output_cap_too_low", field=_ENV_MAX_OUTPUT)
         return int(val), None
     return None, _classify_non_sdk_env(key, val)
 
@@ -410,8 +428,8 @@ def build_holder_argv(launch: LaunchInputs, *, executable_path: str, holder_sess
         f"{_FLAG_ALLOWED_TOOLS}=mcp__opencode__*", f"{_FLAG_TOOLS}=", f"{_FLAG_SETTING_SOURCES}=",
         _FLAG_STRICT_MCP, _FLAG_DISABLE_SLASH, f"{_FLAG_PERMISSION_MODE}=default",
     ])
-    if launch.include_partial_messages:
-        args.append(_FLAG_INCLUDE_PARTIAL)
+    # Observe native length-stop and usage before a final result.
+    args.append(_FLAG_INCLUDE_PARTIAL)
     args.extend([
         f"{_FLAG_SESSION_ID}={holder_session_id}", _FLAG_NO_PERSIST, _FLAG_SETTINGS,
         json.dumps({"disableAllHooks": True}, separators=(",", ":"), ensure_ascii=True),

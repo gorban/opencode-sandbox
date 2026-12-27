@@ -117,6 +117,13 @@ limit of up to 32,768 tokens. At the default output limit, the budget
 needs at least 2,065,536 tokens remaining, including for Sonnet 4.6 and
 Opus 4.6.
 
+The smallest explicit output limit is 1,024 tokens. If Claude reaches the
+output limit during chat, OpenCode can ask it to continue twice. Each
+continuation sends the full conversation again and uses a new reservation.
+One question can therefore use three full inputs, and a long task can use
+more. If a summary reaches the output limit, OpenCode keeps the prior
+conversation.
+
 ## Guides
 
 ### Parallel instances

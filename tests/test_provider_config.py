@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -1190,6 +1191,68 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
         from oc_providers.catalog import _format_ordinary_hold_detail
         self.assertIn("extra", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64, detail="extra")))
         self.assertIn("overage_hold", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64)))
+
+    def test_account_stop_callbacks_are_once_only_and_independent(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        coordinator = LaunchBudgetCoordinator()
+        account = "c" * 64
+        release = threading.Event()
+        hanging = threading.Event()
+        raised = threading.Event()
+        healthy = threading.Event()
+        concurrent = threading.Event()
+        late = threading.Event()
+        recorded = []
+        lock = threading.Lock()
+
+        def note(name, event):
+            with lock:
+                recorded.append(name)
+            event.set()
+
+        def blocks():
+            note("hanging", hanging)
+            release.wait(timeout=4)
+
+        def fails():
+            note("raising", raised)
+            raise RuntimeError("fixture callback failure")
+
+        def republishes():
+            coordinator.latch_account_hold(account, "ambiguous_send_hold", origin="healthy")
+            note("healthy", healthy)
+
+        coordinator.register_account_stop(account, "hanging", blocks)
+        coordinator.register_account_stop(account, "raising", fails)
+        coordinator.register_account_stop(account, "healthy", republishes)
+        coordinator.register_account_stop(account, "cancelled", lambda: note("cancelled", threading.Event()))()
+        barrier = threading.Barrier(3)
+
+        def publish():
+            barrier.wait(timeout=2)
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+
+        def register():
+            barrier.wait(timeout=2)
+            coordinator.register_account_stop(account, "concurrent", lambda: note("concurrent", concurrent))
+
+        threads = [threading.Thread(target=action) for action in (publish, publish, register)]
+        for thread in threads:
+            thread.start()
+        try:
+            for thread in threads:
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+            for event in (hanging, raised, healthy, concurrent):
+                self.assertTrue(event.wait(timeout=2))
+            coordinator.register_account_stop(account, "late", lambda: note("late", late))
+            self.assertTrue(late.wait(timeout=2))
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+            with lock:
+                self.assertCountEqual(recorded, ["hanging", "raising", "healthy", "concurrent", "late"])
+        finally:
+            release.set()
 
     def test_ordinary_holds_full_edge_and_branch_coverage(self):
         from oc_providers import ordinary_holds as oh

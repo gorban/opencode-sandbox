@@ -384,6 +384,11 @@ def apply_error_result_message(frame: dict[str, object], message: str) -> dict[s
     return frame
 
 
+def complete_token_usage(known: Mapping[str, int] | None = None) -> dict[str, int]:
+    """Fill all token counters read by the pinned client."""
+    return {key: (known or {}).get(key, 0) for key in sorted(_KNOWN_USAGE_INT_KEYS)}
+
+
 def build_error_result_frame(
     message: str,
     *,
@@ -396,6 +401,8 @@ def build_error_result_frame(
             _KEY_TYPE: _TYPE_RESULT,
             _KEY_SUBTYPE: subtype,
             "is_error": True,
+            "num_turns": 0,
+            "usage": complete_token_usage(),
             _KEY_SESSION_ID: session_id,
         },
         message,

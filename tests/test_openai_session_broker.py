@@ -4775,6 +4775,16 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
         )
         fake_slot_coord = Mock()
         fake_slot_coord.any_active.return_value = True
+        notice_sources = session_broker._SessionSlotCoordinator(threading.Event())
+        notice_sources._post_exit_notices.extend((lambda: None, lambda: "Claude hold after teardown" if after_teardown else None))
+        fake_slot_coord.write_post_exit_notices.side_effect = notice_sources.write_post_exit_notices
+        after_teardown = False
+
+        def final_teardown(*_args):
+            nonlocal after_teardown
+            after_teardown = True
+            return True
+
         session_spec = {"pod": "p", "instance": "i", "relay": "r", "agent": "a", "chromium": "", "postgres": "", "dind": ""}
         cleanup_base = {
             "clean": False, "proof_options": None, "prepared_pod": None, "checkpoint": None,
@@ -4788,7 +4798,7 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                 patch.object(session_broker, "_ensure_containers_idle"), \
                 patch.object(session_broker, "_open_single_admitted_slot", side_effect=_fake_open_single), \
                 patch.object(session_broker, "_start_session_agent", return_value="agent-1"), \
-                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+                patch.object(session_broker, "_finalize_session_teardown", side_effect=final_teardown):
             term_ok = _AutoTerminalBrokerL1()
             with tempfile.TemporaryDirectory() as td_ms, \
                     patch.object(session_broker, "_attach_session_worker", return_value=0):
@@ -4797,9 +4807,11 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                     Path(td_ms), threading.Event(), term_ok, dict(cleanup_base),
                 )
             self.assertEqual(rc, 0)
+            self.assertEqual(term_ok.lines.count("Claude hold after teardown"), 1)
             self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_ok.lines))
 
             term_exc = _AutoTerminalBrokerL1()
+            after_teardown = False
             with tempfile.TemporaryDirectory() as td_ms2, \
                     patch.object(session_broker, "_attach_session_worker", side_effect=RuntimeError("boom")):
                 with self.assertRaises(RuntimeError):
@@ -4808,9 +4820,21 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                         Path(td_ms2), threading.Event(), term_exc, dict(cleanup_base),
                     )
             self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_exc.lines))
+            self.assertEqual(term_exc.lines.count("Claude hold after teardown"), 1)
+
+            notice_sources._post_exit_notices[:] = [lambda: None]
+            quiet = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_quiet, patch.object(session_broker, "_attach_session_worker", return_value=0):
+                rc = _run_multi_slot_session(
+                    session_spec, fake_session_plan, {"openai": fake_adapter},
+                    Path(td_quiet), threading.Event(), quiet, dict(cleanup_base),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(all(line.startswith("[budget] ") for line in quiet.lines))
 
         # Early failure before budget_coord is created hits _emit_budget_summary(..., None) cleanly.
         term_early = _AutoTerminalBrokerL1()
+        after_teardown = False
         with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
                 patch.object(session_broker, "_verify_pod_with_containers", side_effect=RuntimeError("pod_missing")), \
                 patch.object(session_broker, "_finalize_session_teardown", return_value=True):

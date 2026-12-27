@@ -2133,10 +2133,12 @@ class ClaudeProfileManager:
             return 0, ()
         fallback_reason = "previous_run_not_finished" if has_marker else "orphan_reservations"
         reason_label = self._format_recovery_reason(plan, fallback_reason)
+        marker_detail = "  An unfinished holder run will also be cleared.\n" if has_marker and plan is not None else ""
         summary = (
             f"Claude hold recovery for '{label}'\n"
             f"  Co-affected labels: {', '.join(co_affected)}\n"
             f"  Reason: {reason_label}\n"
+            f"{marker_detail}"
             f"Clear this hold? [y/N] "
         )
         if not confirm_fn(summary):

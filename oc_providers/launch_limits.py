@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import math
 import secrets
@@ -242,6 +242,8 @@ class LaunchBudgetCoordinator:
         self._instances: dict[str, InstanceRequestBudget] = {}
         self._account_keys: dict[str, str] = {}
         self._held_accounts: dict[str, str] = {}
+        self._account_hold_origins: dict[str, str] = {}
+        self._account_stop_callbacks: dict[str, dict[object, tuple[str, Callable[[], None]]]] = {}
 
     def budget_for(
         self,
@@ -291,15 +293,52 @@ class LaunchBudgetCoordinator:
             if held_reason is not None and budget is not None and budget._held_reason is None:
                 budget._held_reason = held_reason
 
-    def latch_account_hold(self, account_key: str, reason: str) -> None:
-        """Atomically latch an in-memory hold across every slot sharing account_key in this launch."""
+    def register_account_stop(
+        self, account_key: str, scoped_id: str, callback: Callable[[], None],
+    ) -> Callable[[], None]:
+        """Register a broker stop, including a broker created after a hold was latched."""
+        token = object()
+        with self._lock:
+            held = account_key in self._held_accounts
+            if not held:
+                self._account_stop_callbacks.setdefault(account_key, {})[token] = (scoped_id, callback)
+        if held:
+            self._dispatch_account_stop(callback)
+
+        def unregister() -> None:
+            with self._lock:
+                callbacks = self._account_stop_callbacks.get(account_key)
+                if callbacks is not None:
+                    callbacks.pop(token, None)
+                    if not callbacks:
+                        self._account_stop_callbacks.pop(account_key, None)
+
+        return unregister
+
+    def latch_account_hold(self, account_key: str, reason: str, *, origin: str | None = None) -> None:
+        """Latch every linked budget and request peer stops outside the coordinator lock."""
         with self._lock:
             self._held_accounts.setdefault(account_key, reason)
+            if origin is not None:
+                self._account_hold_origins.setdefault(account_key, origin)
             for sid, key in self._account_keys.items():
                 if key == account_key:
                     budget = self._instances.get(sid)
                     if budget is not None and budget._held_reason is None:
                         budget._held_reason = reason
+            stops = self._account_stop_callbacks.pop(account_key, {})
+        for scoped_id, stop in stops.values():
+            if scoped_id != origin:
+                self._dispatch_account_stop(stop)
+
+    @staticmethod
+    def _dispatch_account_stop(callback: Callable[[], None]) -> None:
+        def notify() -> None:
+            with suppress(Exception):
+                callback()
+
+        with suppress(RuntimeError):
+            threading.Thread(target=notify, name="oc-account-stop", daemon=True).start()
 
     def post_exit_summary_lines(self) -> list[str]:
         """Return concise non-TTY/post-exit summary lines if any notable budget event occurred."""
@@ -380,7 +419,18 @@ class InstanceRequestBudget:
             if self._held_reason is None:
                 self._held_reason = reason
         if target_key is not None:
-            self._coord.latch_account_hold(target_key, reason)
+            self._coord.latch_account_hold(target_key, reason, origin=self.scoped_id)
+
+    def register_account_stop(self, account_key: str, callback: Callable[[], None]) -> Callable[[], None]:
+        return self._coord.register_account_stop(account_key, self.scoped_id, callback)
+
+    def account_stop_latched(self, account_key: str) -> bool:
+        with self._coord._lock:
+            return account_key in self._coord._held_accounts
+
+    def owns_account_hold_notice(self, account_key: str) -> bool:
+        with self._coord._lock:
+            return self._coord._account_hold_origins.get(account_key, self.scoped_id) == self.scoped_id
 
     def _summary_line_unlocked(self) -> str | None:
         notable = bool(

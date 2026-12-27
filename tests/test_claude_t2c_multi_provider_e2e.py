@@ -7,6 +7,7 @@ Zero live logins, zero real credentials, zero external network calls.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -1979,9 +1980,13 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 hs_case = OrdinaryHoldStore(hs_case_dir, "claude", require_scope_key=True, sandbox_root=sbox)
                 sk_case = hs_case.load_or_create_scope_key()
                 ak_case = derive_keyed_account_key("claude", sk_case, case.encode("ascii"))
+                case_pin = (
+                    replace(pin, claude_version=t2c_launch.CLAUDE_WIRE_COUNT_VERSION)
+                    if case == "missing_plan_default_runner" else pin
+                )
                 snap_case = t2c_session_adapter.ClaudeProfileSnapshot(
                     label="work", account_hold_key=ak_case, install_root=inst_dir,
-                    binary_pin=pin, observed_claude_version="2.1.257",
+                    binary_pin=case_pin, observed_claude_version=case_pin.claude_version,
                     models=("claude-sonnet-4-6",), config_dir=cfg_acct,
                 )
                 pdir_case = base / f"pdir-{case}"
@@ -2026,6 +2031,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     options=t2c_session_adapter.ClaudeBrokerOptions(
                         runner_factory=_case_runner,
                         profile_dir=pdir_case,
+                        locks_dir=base / f"locks-{case}",
                         sandbox_root=sbox,
                         version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                     ),
@@ -2046,10 +2052,12 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         if case == "missing_plan_default_runner"
                         else patch.object(t2c_session_adapter, "scan_post_run_state", side_effect=_wrapped_scan)
                     )
-                    with cm_runner:
+                    with cm_runner, patch.object(brk_c, "_run_started_holder", wraps=brk_c._run_started_holder) as started:
                         if case == "missing_plan_default_runner":
                             brk_c._runner_factory = t2c_session_adapter._default_namespace_runner
                         frames_c = _client_open_and_read(brk_c.socket_path, proof, tok, oid, send_eof=True)
+                    if case == "missing_plan_default_runner":
+                        started.assert_not_called()
                     self.assertTrue(brk_c._revoked.is_set(), f"{case}: broker not revoked")
                     insp = hs_case.inspect_account(ak_case)
                     self.assertTrue(insp.held, f"{case}: hold not latched")
@@ -3192,7 +3200,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 brk_r.start()
                 try:
                     t0 = time.monotonic()
-                    rev_timer = threading.Timer(0.08, brk_r.revoke)
+                    rev_timer = threading.Timer(0.08, brk_r.revoke, args=("lease_ended",))
                     rev_timer.start()
                     try:
                         frames_rev = self._run_broker_client_frames(sp_r, proof_r, tok_r, oid_r, send_user=False)
@@ -3374,9 +3382,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         self.assertTrue(insp_prev.held)
         self.assertEqual(insp_prev.reason, "previous_run_not_finished")
         # recover-hold clears BOTH hold (first) AND .run-open marker (second)!
-        self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+        prompts = []
+        self.assertEqual(mgr.recover_hold(
+            "work", confirm_fn=lambda prompt: (prompts.append(prompt) or True), stream=io.StringIO(),
+        ), 0)
+        self.assertIn("unfinished holder run", prompts[0])
         self.assertFalse(marker_path.exists())
         self.assertFalse(hold_store.inspect_account(snap.account_hold_key).held)
+        recovered_frames, recovered_spawns = self._run_local_broker_turn(
+            base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
+        )
+        self.assertEqual(recovered_spawns, 1)
+        self.assertTrue(any(frame.get("type") == "result" and frame.get("is_error") is False for frame in recovered_frames))
 
         # (c2) Credential-leak hold persistence failure (even when reap & scan are clean!) leaves .run-open marker ->
         #      broker closes -> next start refuses (0 spawns)!
@@ -3442,7 +3459,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
             )
         self.assertEqual(spawns_hwu, 0)
-        self.assertIn("not writable", str(frames_hwu))
+        results = [frame for frame in frames_hwu if frame.get("type") == "result"]
+        self.assertEqual(len(results), 1, frames_hwu)
+        self.assertTrue(results[0]["is_error"])
+        self.assertEqual(
+            results[0]["result"],
+            "Claude safety hold for 'work' could not be saved (unfinished_run). "
+            "Run `oc-sandbox claude recover-hold work`. The unfinished-run marker remains in place.",
+        )
         self.assertTrue(marker_path.exists())
         # recover-hold works when ONLY the marker exists (no hold file on disk yet)!
         self.assertFalse(hold_store.inspect_account(snap.account_hold_key).held)
@@ -5575,7 +5599,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 os.close(w2)
                 msg2 = os.read(r2, 4096).decode("utf-8")
                 os.close(r2)
-            self.assertTrue(persisted2)
+            self.assertFalse(persisted2, "an unconfirmed unit stop must retain the unfinished-run marker")
             self.assertIn("holder_termination_unconfirmed", msg2)
             insp2 = hold_store.inspect_account(snap.account_hold_key)
             self.assertTrue(insp2.held)
@@ -6436,7 +6460,7 @@ for raw in sys.stdin:
                     oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
                     tool_calls_seen: list[dict] = []
 
-                    def _run_turn(prompt_text: str) -> list[dict]:
+                    def _run_turn(prompt_text: str, *, include_partial: bool = True) -> list[dict]:
                         in_r, in_w = os.pipe()
                         out_r, out_w = os.pipe()
                         shim_env = {
@@ -6449,6 +6473,8 @@ for raw in sys.stdin:
                             "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
                             "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
                         ]
+                        if include_partial:
+                            argv.append("--include-partial-messages")
                         def _run_s():
                             try:
                                 t2c_shim.run_shim(argv, env=shim_env, cwd="/sandbox/app", routes_path=mounts.routes_path, stdin_fd=in_r, stdout_fd=out_w)
@@ -6507,6 +6533,14 @@ for raw in sys.stdin:
                         self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
                         self.assertEqual(budget.consecutive_missing_usage, 0)
                         self.assertIsNone(budget._held_reason)
+
+                    withheld = _run_turn("SPLIT_LEAK", include_partial=False)
+                    self.assertFalse(any(frame.get("type") == "stream_event" for frame in withheld))
+                    blocked = next(frame for frame in withheld if frame.get("type") == "result")
+                    self.assertTrue(blocked["is_error"])
+                    self.assertEqual(blocked["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+                    self.assertNotIn("operator.test@example.org", json.dumps(withheld).lower())
+                    self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
 
                     # 2. Overlapping non-matching prefix flushes cleanly without losing characters
                     f2 = _run_turn("PREFIX_NO_MATCH")
@@ -6604,7 +6638,8 @@ for raw in sys.stdin:
         })
         send({
             "type": "result", "subtype": "error_during_execution", "is_error": True,
-            "result": "OAuth refresh failed: invalid_grant", "errors": ["invalid_grant"],
+            "result": "Failed to authenticate: OAuth session expired and could not be refreshed",
+            "errors": ["invalid_grant"],
             "session_id": holder_sid, "stop_reason": "end_turn",
             "usage": {"input_tokens": 5, "output_tokens": 1},
         })

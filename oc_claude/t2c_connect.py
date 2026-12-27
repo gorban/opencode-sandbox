@@ -32,7 +32,7 @@ from .t2c_egress_bridge import (
     EgressBridgeError,
     start_bridged_unit_process,
 )
-from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal, build_holder_env
+from .t2c_launch import CLAUDE_WIRE_COUNT_VERSION, PINNED_SDK_VERSION, T2cRefusal, T2cVersionRefusal, build_holder_env
 from .t2c_namespace import (
     T2cNamespacePlan,
     cleanup_stale_oauth_refresh_lock,
@@ -57,7 +57,6 @@ from .t2c_profiles import (
 )
 
 
-MIN_CLAUDE_VERSION: tuple[int, int, int] = (2, 1, 248)
 MAX_AUTH_URL_LEN = 2048
 MAX_AUTH_STATUS_JSON_BYTES = 64 * 1024
 MAX_AUTH_JSON_DEPTH = 16
@@ -774,25 +773,6 @@ def resolve_pinned_entrypoint_relpath(bin_dir: Path) -> str:
     return "claude"
 
 
-def verify_claude_version_floor(
-    version: str,
-    *,
-    min_version: tuple[int, int, int] = MIN_CLAUDE_VERSION,
-) -> str:
-    """Verify numeric semver floor on a probed Claude version string."""
-    match = _SEMVER_PREFIX_RE.fullmatch(version)
-    if match is None:
-        raise ClaudeProfileError("invalid_claude_version", "Probed Claude version did not match expected format.")
-    semver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    if semver < min_version:
-        raise ClaudeProfileError(
-            "claude_version_below_floor",
-            f"Claude version {semver[0]}.{semver[1]}.{semver[2]} is below required minimum "
-            f"{min_version[0]}.{min_version[1]}.{min_version[2]}.",
-        )
-    return version
-
-
 def verify_signin_claude_version(
     bin_dir: Path,
     *,
@@ -801,7 +781,7 @@ def verify_signin_claude_version(
     uid: int | None = None,
     probe_version_fn: Callable[..., tuple[str, str]] = probe_pinned_claude_version,
 ) -> str:
-    """Run zero-network confined version probe, check digest parity, and enforce semver floor."""
+    """Verify the copied binary and require the version used by the counted route."""
     probe_pin = ClaudeBinaryPin(
         sdk_version=PINNED_SDK_VERSION,
         claude_version="0.0.0",
@@ -822,7 +802,12 @@ def verify_signin_claude_version(
     observed_version, observed_digest = result
     if not hmac.compare_digest(observed_digest, tree_sha256):
         raise ClaudeProfileError("binary_tree_digest_mismatch", "Copied Claude binary digest mismatch during version probe.")
-    return verify_claude_version_floor(observed_version)
+    if _SEMVER_PREFIX_RE.fullmatch(observed_version) is None:
+        raise ClaudeProfileError("invalid_claude_version", "Probed Claude version did not match expected format.")
+    if observed_version != CLAUDE_WIRE_COUNT_VERSION:
+        refusal = T2cVersionRefusal(observed_version)
+        raise ClaudeProfileError(refusal.code, refusal.user_message)
+    return observed_version
 
 
 def _cleanup_oauth_refresh_lock(cfg_dir: Path, *, uid: int) -> tuple[str, ...]:

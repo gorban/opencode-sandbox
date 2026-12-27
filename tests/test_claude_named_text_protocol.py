@@ -523,6 +523,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             _t2c_base_env(CLAUDE_AGENT_SDK_VERSION="9.9.9"),
             _t2c_base_env(ENABLE_TOOL_SEARCH="true"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="0"),
+            _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="1023"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="999999"),
             _t2c_base_env(CLAUDE_CONFIG_DIR="/tmp/evil"),
             _t2c_base_env(ANTHROPIC_API_KEY="sk-ant-test"),
@@ -583,7 +584,8 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         probe_argv = t2c_launch.build_holder_argv(
             probe, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
         )
-        self.assertNotIn("--include-partial-messages", probe_argv)
+        self.assertFalse(probe.include_partial_messages)
+        self.assertIn("--include-partial-messages", probe_argv)
         self.assertIn("--disable-slash-commands", probe_argv)
         self.assertNotIn("--model=", " ".join(probe_argv))
         self.assertFalse(any(arg.startswith("--effort") for arg in probe_argv))

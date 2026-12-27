@@ -3819,9 +3819,11 @@ class _SessionSlotCoordinator:
     def write_post_exit_notices(self, terminal: StreamTerminal) -> None:
         with self._lock:
             sources = tuple(self._post_exit_notices)
+        emitted: set[str] = set()
         for source in sources:
             notice = source()
-            if notice:
+            if notice and notice not in emitted:
+                emitted.add(notice)
                 terminal.write(notice)
 
     def retire_slot_for_cutover(self, slot_index: int) -> None:

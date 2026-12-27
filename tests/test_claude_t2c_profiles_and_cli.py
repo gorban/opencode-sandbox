@@ -3375,7 +3375,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     t2c_connect.parse_auth_status_json(bad_raw, entrypoint_relpath="claude", claude_version="2.1.355")
                 self.assertEqual(e_as.exception.code, exp_code)
 
-            # 7. resolve_pinned_entrypoint_relpath, verify_claude_version_floor, verify_signin_claude_version (P1-1!)
+            # 7. Verify the pinned entrypoint and exact version before sign-in.
             bin_dir = base / "bin"
             bin_dir.mkdir(mode=0o700)
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_me:
@@ -3391,14 +3391,16 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertEqual(e_nx.exception.code, "non_executable_pinned_entrypoint")
             exe.chmod(0o700)
             self.assertEqual(t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir), "claude")
-            self.assertEqual(t2c_connect.verify_claude_version_floor("2.1.355"), "2.1.355")
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_vf:
-                t2c_connect.verify_claude_version_floor("not-a-ver")
-            self.assertEqual(e_vf.exception.code, "invalid_claude_version")
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_fl:
-                t2c_connect.verify_claude_version_floor("2.1.247")
-            self.assertEqual(e_fl.exception.code, "claude_version_below_floor")
             digest = t2c_pin.compute_tree_digest(bin_dir)
+            for wrong in ("2.1.247", "2.1.257", "2.1.356"):
+                with self.subTest(wrong=wrong), self.assertRaises(t2c_profiles.ClaudeProfileError) as refused:
+                    t2c_connect.verify_signin_claude_version(
+                        bin_dir, tree_sha256=digest, entrypoint_relpath="claude",
+                        probe_version_fn=lambda *_args, **_kw: (wrong, digest),
+                    )
+                self.assertEqual(refused.exception.code, "claude_connection_policy_unmeasured")
+                self.assertEqual(str(refused.exception),
+                                 f"This version of oc-sandbox needs Claude Code 2.1.355, but found {wrong}.")
             # Bad return shape (bare str like r1's broken stub!) fails closed cleanly instead of crashing with TypeError
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_shape:
                 t2c_connect.verify_signin_claude_version(
@@ -5520,6 +5522,37 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         self.assertIn(format_signin_window(600, now=wall_start).encode("ascii"), tty_output)
         self.assertIn(b"Press Ctrl-C to cancel.", tty_output)
         self.assertIn(b"Verifying Claude sign-in", tty_output)
+
+    def test_unmeasured_version_is_refused_before_interactive_login(self) -> None:
+        from oc_claude import t2c_connect
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as tty:
+            base = Path(td)
+            runtime = base / "runtime"
+            runtime.mkdir(mode=0o700)
+            bin_dir = base / "bin"
+            bin_dir.mkdir(mode=0o700)
+            entrypoint = bin_dir / "claude"
+            entrypoint.write_text("#!/bin/sh\nprintf '%s\\n' '2.1.356 (Claude Code)'\n", encoding="ascii")
+            entrypoint.chmod(0o500)
+            deps = t2c_connect.SigninRuntimeDeps(
+                open_tty_fn=lambda: os.dup(tty.fileno()), passwd_home_fn=lambda: str(base),
+                preflight_fn=lambda *_args, **_kwargs: None,
+                probe_version_fn=lambda _bins, pin, **_kwargs: ("2.1.356", pin.tree_sha256),
+            )
+            with (
+                patch.object(t2c_connect, "_create_short_connect_ns_root", return_value=runtime),
+                patch.object(t2c_connect, "_ensure_private_dir", return_value=base),
+                patch.object(t2c_connect, "_run_confined_auth_login") as login,
+                self.assertRaises(t2c_profiles.ClaudeProfileError) as refused,
+            ):
+                t2c_connect.run_interactive_claude_signin(
+                    label="work", bin_dir=bin_dir, cfg_dir=base, state_root=base, sandbox_root=base,
+                    allow_closed_live_route_for_testing=True, deps=deps,
+                )
+            login.assert_not_called()
+            self.assertEqual(str(refused.exception),
+                             "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356.")
 
     def test_unexpected_signin_failure_after_a_sent_code_carries_the_account_note(self) -> None:
         from oc_claude import t2c_connect

@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime
 import errno
 import importlib.util
 import json
@@ -460,6 +461,7 @@ from oc_claude import t2c_launch
 from oc_claude import t2c_namespace
 from oc_claude import t2c_pin
 from oc_claude import t2c_protocol
+from oc_claude import t2c_profiles
 
 
 _C2_HOLDER_SID = "8672988d-e53f-41e8-bc86-696048ae5478"
@@ -1886,7 +1888,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
 
         def slow_client_round(reads, writes, _errors, _timeout):
             self.assertIn(io.sandbox_rfd, reads)
-            self.assertNotIn(io.c_out_fd, reads)
+            self.assertIn(io.c_out_fd, reads)
             self.assertEqual(writes, [io.sandbox_wfd])
             return [io.sandbox_rfd], [io.sandbox_wfd], []
 
@@ -2160,14 +2162,20 @@ class TestClaudeT2cHolder(unittest.TestCase):
         ):
             with self.assertRaises(t2c_launch.T2cRefusal):
                 h.process_child_line(bad_child, write_child=c.append, write_sandbox=s.append)
-        # Unknown informational SDKMessage top-level type (e.g. rate_limit_event) is dropped, counted in budget & drop log, never forwarded
-        before_s_info = len(s)
+        # Quota telemetry is consumed by the holder and never forwarded in either direction.
+        before_s_info, before_c_info = len(s), len(c)
+        info_frames = h._budget.turn_frames_to_sandbox
         self.assertTrue(h.process_child_line(
-            t2c_protocol.encode_t2c_line({"type": "rate_limit_event", "session_id": _C2_HOLDER_SID, "status": "ok"}),
+            t2c_protocol.encode_t2c_line({
+                "type": "rate_limit_event", "session_id": _C2_HOLDER_SID,
+                "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 100_000},
+            }),
             write_child=c.append, write_sandbox=s.append,
         ))
         self.assertEqual(len(s), before_s_info)
-        self.assertIn("rate_limit_event", h._outcome.dropped_info_types)
+        self.assertEqual(len(c), before_c_info)
+        self.assertEqual(h._budget.turn_frames_to_sandbox, info_frames + 1)
+        self.assertNotIn("rate_limit_event", h._outcome.dropped_info_types)
         before_c = len(c)
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             h.process_child_line(
@@ -2588,6 +2596,7 @@ for line in sys.stdin:
         })
         self.assertTrue(h7.process_child_line(ms_frame, write_child=c7.append, write_sandbox=s7.append))
         self.assertTrue(h7.process_child_line(delta_frame, write_child=c7.append, write_sandbox=s7.append))
+        self.assertEqual([json.loads(line)["event"]["type"] for line in s7], ["message_start", "content_block_delta"])
         self.assertEqual(budget7.turn_frames_to_sandbox, 2)
         h7.process_child_line(t2c_protocol.encode_t2c_line({
             "type": "stream_event", "session_id": _C2_HOLDER_SID,
@@ -3238,14 +3247,16 @@ for line in sys.stdin:
             os.close(w_fl)
 
         # 7. claude-acp P3-E: fixed host-chosen error summary for result(is_error=True) with zero raw upstream text leak!
-        for raw_msg, raw_errs, expected_sub in (
-            ("Not logged in - Please run /login (secret-acct-99)", None, "sign in"),
-            ("Credit balance is too low ($0.00)", None, "usage or billing limit"),
-            ("", ["overloaded_error"], "overloaded"),
-            ("", ["model_not_found"], "not currently available"),
-            ("internal opaque stack trace XYZ", ["api_error"], "could not complete"),
+        for status, raw_msg, raw_errs, expected_sub in (
+            (None, "Not logged in - Please run /login (secret-acct-99)", None, "refused"),
+            (402, "Credit balance is too low ($0.00)", None, "out of credit"),
+            (529, "", ["overloaded_error"], "still busy"),
+            (403, "model_not_available", ["model_not_found"], "choose another model"),
+            (None, "internal opaque stack trace XYZ", ["api_error"], "refused"),
         ):
-            out_msg = t2c_holder.classify_claude_error_message({"type": "result", "is_error": True, "result": raw_msg, "errors": raw_errs})
+            out_msg = t2c_holder.classify_claude_error_message({
+                "type": "result", "is_error": True, "api_error_status": status, "result": raw_msg, "errors": raw_errs,
+            })
             self.assertIn(expected_sub, out_msg.lower())
             self.assertNotIn("secret-acct-99", out_msg)
             self.assertNotIn("XYZ", out_msg)
@@ -5050,6 +5061,11 @@ for line in sys.stdin:
         all_messages: list[tuple[str, str]] = [
             ("holder:user_media_unsupported", t2c_holder.USER_MEDIA_UNSUPPORTED_MESSAGE),
             ("holder:sandbox_echoed_token", t2c_holder.SANDBOX_ECHOED_TOKEN_MESSAGE),
+            ("holder:account_stopped", t2c_holder.ACCOUNT_STOPPED_MESSAGE),
+            ("holder:waiting_limit", t2c_holder.TOO_MANY_WAITING_MESSAGES),
+            ("holder:text_limit", t2c_holder.MESSAGE_TOO_LARGE),
+            ("holder:unknown_tool", t2c_holder.UNKNOWN_TOOL_MESSAGE),
+            ("holder:program_error", t2c_holder.HOLDER_PROGRAM_ERROR_MESSAGE),
             ("holder:account_email_blocked", t2c_egress.ACCOUNT_EMAIL_BLOCKED_MESSAGE),
             ("holder:signed_out_named", t2c_profiles.format_signed_out_message("work")),
             ("holder:signed_out_generic", t2c_profiles.format_signed_out_message("")),
@@ -5058,6 +5074,8 @@ for line in sys.stdin:
             ("holder:classify_overloaded", t2c_holder._ERR_MSG_OVERLOADED),
             ("holder:classify_model", t2c_holder._ERR_MSG_MODEL),
             ("holder:classify_other", t2c_holder._ERR_MSG_OTHER),
+            ("holder:plan_limit", t2c_holder._format_plan_limit(None, now=0)),
+            ("holder:output_buffer_full", t2c_holder._OUTPUT_BUFFER_FULL_MESSAGE),
             ("broker:route_retired", "Claude route was retired for this launch after repeated protocol violations; start a fresh `oc-sandbox` launch to resume."),
             ("broker:route_revoked", "Claude route was revoked for this launch; start a fresh `oc-sandbox` launch to resume."),
             ("broker:hold_overage", t2c_accounting.format_hold_message("work", "overage_hold")),
@@ -5084,6 +5102,10 @@ for line in sys.stdin:
                 frame = json.loads(t2c_protocol.encode_error_result_line(expected_msg, session_id="s1", subtype=sub).decode("utf-8"))
                 rendered = _opencode_230_read_error(frame)
                 self.assertEqual(rendered, expected_msg, f"{name} ({sub})")
+                self.assertEqual(frame["usage"], {
+                    "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                })
                 self.assertIn(" ", rendered, f"{name} must be a readable sentence, not a raw code")
             syn = json.loads(t2c_session_adapter._synthetic_error_line(expected_msg).decode("utf-8"))
             self.assertEqual(_opencode_230_read_error(syn), expected_msg, f"synthetic:{name}")
@@ -5093,12 +5115,12 @@ for line in sys.stdin:
         h_cls = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
         h_cls._init_done = True
         h_cls._correlator._init_predicate_passed = True
-        for raw_err_txt, expected_cls in (
-            (f"OAuth invalid_grant {raw_secret}", t2c_profiles.format_signed_out_message("work")),
-            (f"rate limit reached {raw_secret}", t2c_holder._ERR_MSG_LIMIT),
-            (f"overloaded {raw_secret}", t2c_holder._ERR_MSG_OVERLOADED),
-            (f"model_not_found {raw_secret}", t2c_holder._ERR_MSG_MODEL),
-            (f"unrecognized failure {raw_secret}", t2c_holder._ERR_MSG_OTHER),
+        for status, raw_err_txt, expected_cls in (
+            (None, f"OAuth token has been revoked {raw_secret}", t2c_profiles.format_signed_out_message("work")),
+            (402, f"rate limit reached {raw_secret}", t2c_holder._ERR_MSG_LIMIT),
+            (529, f"overloaded {raw_secret}", t2c_holder._ERR_MSG_OVERLOADED),
+            (403, f"model_not_available {raw_secret}", t2c_holder._ERR_MSG_MODEL),
+            (None, f"unrecognized failure {raw_secret}", t2c_holder._ERR_MSG_OTHER),
         ):
             for sub in ("error_during_execution", "success"):
                 written: list[bytes] = []
@@ -5106,6 +5128,7 @@ for line in sys.stdin:
                     "type": "result",
                     "subtype": sub,
                     "is_error": True,
+                    "api_error_status": status,
                     "session_id": _C2_HOLDER_SID,
                     "result": raw_err_txt,
                     "errors": [raw_err_txt],
@@ -5190,14 +5213,21 @@ for line in sys.stdin:
             ("t2c_holder.py", "_handle_signed_out_refusal", "encode_error_result_line"),
             ("t2c_holder.py", "_handle_retry_limit_refusal", "encode_error_result_line"),
             ("t2c_holder.py", "_settle_failed_stop", "encode_error_result_line"),
+            ("t2c_holder.py", "_write_output_stop_result", "encode_error_result_line"),
+            ("t2c_holder.py", "_apply_clock_stop", "encode_error_result_line"),
+            ("t2c_holder.py", "_finish_refusal", "encode_error_result_line"),
+            ("t2c_holder.py", "_run_io_loop", "encode_error_result_line"),
+            ("t2c_holder.py", "_record_program_error", "encode_error_result_line"),
             ("t2c_session_adapter.py", "_synthetic_error_line", "encode_error_result_line"),
             ("t2c_session_adapter.py", "_close_holder_stream", "encode_error_result_line"),
+            ("t2c_session_adapter.py", "_run_started_holder", "encode_error_result_line"),
             ("t2c_session_adapter.py", "_send_pre_init_refusal", "_synthetic_error_line"),
             ("t2c_session_adapter.py", "_reply_pre_init_refusal", "_send_pre_init_refusal"),
             ("t2c_session_adapter.py", "_admit_stream_claim_capacity", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_serve_client", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_serve_client", "_synthetic_error_line"),
             ("t2c_session_adapter.py", "_latch_post_run_hold", "_synthetic_error_line"),
+            ("t2c_session_adapter.py", "_finalize_holder_post_run", "_synthetic_error_line"),
             ("t2c_session_adapter.py", "_check_previous_run_marker", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_run_under_profile_lock", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_handle_authenticated_stream", "_reply_pre_init_refusal"),
@@ -5225,6 +5255,188 @@ for line in sys.stdin:
             expected_sites,
             f"Unregistered or changed error-frame site(s): added={found_sites - expected_sites}, removed={expected_sites - found_sites}",
         )
+
+    def test_holder_exit_reasons_are_explicitly_classified(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(t2c_holder.ClaudeT2cHolder))
+        direct, indirect = set(), set()
+        clock_methods = {"_check_idle_clock", "_check_loop_clocks", "_check_write_stalls"}
+        for node in ast.walk(tree):
+            assignment = isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Attribute) and target.attr == "exit_reason" for target in node.targets
+            )
+            keyword = isinstance(node, ast.keyword) and node.arg == "exit_reason"
+            if assignment or keyword:
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    direct.add(node.value.value)
+                else:
+                    indirect.add(ast.unparse(node.value))
+            if isinstance(node, ast.FunctionDef) and node.name in clock_methods:
+                direct.update(
+                    leaf.value for result in ast.walk(node) if isinstance(result, ast.Return) and result.value is not None
+                    for leaf in ast.walk(result.value) if isinstance(leaf, ast.Constant) and isinstance(leaf.value, str)
+                )
+        self.assertEqual(indirect, {"reason", "refusal.code", "ACCOUNT_EMAIL_BLOCKED_CODE"})
+        direct.update(("claude_retry_limit", "account_email_blocked"))
+        self.assertEqual(direct, set(t2c_holder._HOLDER_TRANSPORT_ENDS))
+
+    def test_measured_oauth_refresh_refusal_keeps_signed_out_message(self) -> None:
+        holder = t2c_holder.ClaudeT2cHolder(
+            replace(_c2_holder_config(tools_enabled=False), profile_label="work"),
+        )
+        holder._init_done = True
+        holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        native_text = "Failed to authenticate: OAuth session expired and could not be refreshed"
+        written: list[bytes] = []
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "success", "is_error": True, "stop_reason": "stop_sequence",
+                "session_id": _C2_HOLDER_SID, "result": native_text,
+            }),
+            write_child=self.fail,
+            write_sandbox=written.append,
+        )
+
+        closing_line, = written
+        result = json.loads(closing_line)
+        self.assertEqual(result["subtype"], "success")
+        self.assertIs(result["is_error"], True)
+        self.assertEqual(result["result"], t2c_profiles.format_signed_out_message("work"))
+        self.assertEqual(holder._outcome.signed_out_trigger, "auth_error_result")
+        self.assertNotIn(native_text.encode("ascii"), closing_line)
+
+    def test_measured_model_access_404_uses_the_selected_model_message(self) -> None:
+        native = {
+            "subtype": "success",
+            "is_error": True,
+            "stop_reason": "stop_sequence",
+            "api_error_status": 404,
+            "result": (
+                "There's an issue with the selected model (claude-sonnet-4-6). "
+                "It may not exist or you may not have access to it."
+            ),
+        }
+        self.assertEqual(t2c_holder.classify_claude_error_message(native), t2c_holder._ERR_MSG_MODEL)
+
+    def test_typed_status_and_closed_error_phrases(self):
+        from oc_claude import t2c_holder
+
+        for status in (401.0, True, "401"):
+            with self.subTest(status=status):
+                self.assertEqual(t2c_holder.classify_claude_error_message({
+                    "api_error_status": status, "result": "Please run /login",
+                }), t2c_holder._ERR_MSG_OTHER)
+        for text, expected in (
+            ("Not allowed for this organization. Please run /login.", t2c_holder._ERR_MSG_OTHER),
+            ("Access to this model requires an access grant.", t2c_holder._ERR_MSG_MODEL),
+            ("MODEL_NOT_AVAILABLE. OAUTH TOKEN REVOKED.", t2c_holder._ERR_MSG_SIGN_IN),
+        ):
+            self.assertEqual(t2c_holder.classify_claude_error_message({
+                "api_error_status": 403, "result": text,
+            }), expected)
+
+    def test_error_with_cap_reason_keeps_the_signed_out_result(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(
+            tools_enabled=False, exit_after_normal_result=True, defer_closing_result=True, profile_label="work",
+        ))
+        holder._init_done = True
+        holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        holder._turn_claim_open = True
+        written = []
+        frame = {
+            "type": "result", "subtype": "success", "is_error": True, "api_error_status": 401,
+            "stop_reason": "max_tokens", "session_id": _C2_HOLDER_SID, "result": "upstream diagnostic",
+        }
+        self.assertFalse(holder.process_child_line(
+            t2c_protocol.encode_t2c_line(frame), write_child=self.fail, write_sandbox=written.append,
+        ))
+        result = json.loads(holder._outcome.closing_result)
+        self.assertEqual(written, [])
+        self.assertTrue(result["is_error"])
+        self.assertIsNone(result["stop_reason"])
+        self.assertEqual(result["result"], t2c_profiles.format_signed_out_message("work"))
+        self.assertEqual(holder._outcome.exit_reason, "e0_normal_result_exit")
+
+    def test_plan_limit_requires_rejected_quota_shape_and_formats_bounded_local_time(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+        holder._init_done = True
+        holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        holder._turn_claim_open = True
+        now = datetime(2026, 12, 27, 23, 30).timestamp()
+        denial = {"api_error_status": 429, "result": "provider value"}
+        generic = "Your Claude usage limit is reached. Check your Claude account to see when it resets."
+
+        def rate_limit(*, kind="five_hour", reset=None, status="rejected"):
+            info = {"status": status, "rateLimitType": kind, "resetsAt": reset}
+            event = {"type": "rate_limit_event", "session_id": _C2_HOLDER_SID, "rate_limit_info": info}
+            holder.process_child_line(t2c_protocol.encode_t2c_line(event), write_child=self.fail, write_sandbox=self.fail)
+
+        with patch.object(t2c_holder.time, "time", return_value=now):
+            for bad_time in (None, int(now) - 1, int(now) + 9 * 86_400, "1798353600", True, -45):
+                with self.subTest(bad_time=bad_time):
+                    rate_limit(reset=bad_time)
+                    self.assertEqual(holder._classify_error_result_message(denial), generic)
+            rate_limit(reset=int(now) + 10)
+            self.assertIn("It resets at 23:30", holder._classify_error_result_message(denial))
+            rate_limit(reset=int(now) + 3_600)
+            self.assertIn("It resets on Dec 28 at 00:30", holder._classify_error_result_message(denial))
+            rate_limit(kind="future_window", reset=None)
+            self.assertEqual(holder._classify_error_result_message(denial), generic)
+            for kind, status in ((None, "rejected"), ("unexpected value!", "rejected"), ("five_hour", "allowed")):
+                rate_limit(kind=kind, status=status, reset=int(now) + 3_600)
+                self.assertEqual(holder._classify_error_result_message(denial), t2c_holder._ERR_MSG_OVERLOADED)
+            rate_limit(reset=int(now) + 3_600)
+            self.assertEqual(holder._classify_error_result_message({"api_error_status": 402}), t2c_holder._ERR_MSG_LIMIT)
+            holder._set_turn_claim_open(False)
+            holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": "33333333-3333-4333-8333-333333333333",
+                    "client_composed": True, "parent_tool_use_id": None,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "next"}]},
+                }),
+                write_child=lambda _raw: None, write_sandbox=self.fail,
+            )
+            self.assertEqual(holder._classify_error_result_message(denial), t2c_holder._ERR_MSG_OVERLOADED)
+
+    def test_answering_model_notice_uses_last_call_inputs_and_skips_side_calls(self):
+        for mode, explicit_limit, expected in (("primary", False, 1), ("side_call", False, 0), ("primary", True, 0)):
+            with self.subTest(mode=mode, explicit_limit=explicit_limit):
+                holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(
+                    tools_enabled=False, exit_after_normal_result=True, explicit_output_limit=explicit_limit,
+                ))
+                holder._init_done = True
+                holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+                holder._init_mode = mode
+                holder._turn_claim_open = True
+                written = []
+                for frame in (
+                    {"type": "assistant", "message": {
+                        "type": "message", "role": "assistant", "id": "msg_fallback", "model": "claude-opus-4-6",
+                        "content": [{"type": "text", "text": "answer"}], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 12, "output_tokens": 8, "cache_read_input_tokens": 2},
+                    }},
+                    {"type": "result", "subtype": "success", "is_error": False, "result": "answer",
+                     "num_turns": 2, "usage": {"input_tokens": 25, "output_tokens": 18}},
+                ):
+                    holder.process_child_line(
+                        t2c_protocol.encode_t2c_line({**frame, "session_id": _C2_HOLDER_SID}),
+                        write_child=self.fail, write_sandbox=written.append,
+                    )
+                frames = [json.loads(item) for item in written]
+                self.assertEqual(len(frames), 2 + expected)
+                if expected:
+                    self.assertEqual(frames[-2]["message"]["usage"], {
+                        "input_tokens": 12, "output_tokens": 0, "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 0,
+                    })
+                    self.assertIn("Claude answered with", frames[-2]["message"]["content"][0]["text"])
+                self.assertEqual(frames[-1]["num_turns"], 1)
+                self.assertEqual(frames[-1]["usage"], {
+                    "input_tokens": 12, "output_tokens": 8, "cache_read_input_tokens": 2,
+                    "cache_creation_input_tokens": 0,
+                })
 
     def test_pkg4_r2_pre_init_control_error_and_non_success_result_regressions(self) -> None:
         """Regressions for Package 4 r2: P2-2 pre-init email/result/exit control_response errors & P3-1 non-success result."""
@@ -5273,6 +5485,7 @@ for line in sys.stdin:
             "subtype": "error_during_execution",
             "is_error": True,
             "session_id": _C2_HOLDER_SID,
+            "api_error_status": 529,
             "result": "overloaded RAW_SECRET_XYZ",
             "errors": ["overloaded RAW_SECRET_XYZ"],
         }
@@ -5324,6 +5537,7 @@ for line in sys.stdin:
             "subtype": "error_max_turns",
             "is_error": False,
             "session_id": _C2_HOLDER_SID,
+            "api_error_status": 529,
             "errors": ["overloaded RAW_LEAK_NS"],
             "permission_denials": [{"tool_name": "Bash", "reason": "RAW_LEAK_NS"}],
         }

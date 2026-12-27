@@ -19,6 +19,8 @@ import time
 from oc_providers.ordinary_holds import POST_RUN_ANOMALY_FINDING_KINDS
 
 from .t2c_launch import (
+    HOLDER_CONNECTION_CLOSE_HEADER,
+    HOLDER_CUSTOM_HEADERS_ENV,
     HOST_BWRAP_PATH,
     T2cRefusal,
     _has_forbidden_control_chars,
@@ -633,6 +635,8 @@ def validate_holder_env_for_bwrap(holder_env: Mapping[str, str]) -> None:
             or "\x00" in key or "\x00" in val or _has_forbidden_control_chars(key, allow_ws=False)
         ):
             raise T2cRefusal("invalid_holder_env", direction=_DIR_HOST, message_type=_MSG_NS, field="holder_env", refusal_class="upstream")
+        if key == HOLDER_CUSTOM_HEADERS_ENV and val == HOLDER_CONNECTION_CLOSE_HEADER:
+            continue
         if (
             key in _FORBIDDEN_HOLDER_ENV_EXACT
             or key.lower() in _FORBIDDEN_HOLDER_ENV_PROXY_LOWER

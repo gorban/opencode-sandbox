@@ -86,6 +86,9 @@ DEFAULT_IDLE_AGE_LIMIT_S = 1800.0
 DEFAULT_IDLE_SILENCE_TIMEOUT_S = 1860.0
 DEFAULT_PLATFORM_IDLE_TIMEOUT_S = 15.0
 _PLATFORM_HOST = "platform.claude.com"
+_MESSAGE_HOST = "api.anthropic.com"
+_MESSAGE_WIRE_THRESHOLD = 3_072
+CLAUDE_MESSAGE_SILENCE_S = 170.0
 INFO_FD_MAX_BYTES = 4096
 INFO_FD_TIMEOUT_S = 5.0
 HELPER_WAIT_TIMEOUT_S = 5.0
@@ -368,6 +371,8 @@ class EgressActivitySnapshot:
     tool_wait_dispatch_seq: int | None = None
     tool_wait_fresh_bytes: int | None = None
     tool_wait_reused_bytes: int | None = None
+    message_connections: int | None = None
+    message_connection_stalled: bool = False
 
     def is_idle(self) -> bool:
         return (
@@ -409,6 +414,8 @@ class EgressActivitySnapshot:
         if self.tool_wait_dispatch_seq is not None and self.tool_wait_fresh_bytes is not None and self.tool_wait_reused_bytes is not None:
             data.update(tool_wait_dispatch_seq=self.tool_wait_dispatch_seq, tool_wait_fresh_bytes=self.tool_wait_fresh_bytes,
                         tool_wait_reused_bytes=self.tool_wait_reused_bytes)
+        if self.message_connections is not None:
+            data.update(message_connections=self.message_connections, message_connection_stalled=self.message_connection_stalled)
         return data
 
     @classmethod
@@ -433,7 +440,11 @@ class EgressActivitySnapshot:
         tool_wait_keys = ("tool_wait_dispatch_seq", "tool_wait_fresh_bytes", "tool_wait_reused_bytes")
         if all(key in raw for key in tool_wait_keys):
             int_keys += tool_wait_keys
-        if set(raw) != {*int_keys, "workers_drained"}:
+        bool_keys = ("workers_drained",)
+        if "message_connections" in raw:
+            int_keys += ("message_connections",)
+            bool_keys += ("message_connection_stalled",)
+        if set(raw) != {*int_keys, *bool_keys}:
             return None
         vals: dict[str, int] = {}
         for key in int_keys:
@@ -441,8 +452,7 @@ class EgressActivitySnapshot:
             if type(val) is not int or val < 0:
                 return None
             vals[key] = val
-        drained = raw["workers_drained"]
-        if type(drained) is not bool:
+        if any(type(raw[key]) is not bool for key in bool_keys):
             return None
         return cls(
             conns_started_seq=vals["conns_started_seq"],
@@ -455,12 +465,14 @@ class EgressActivitySnapshot:
             c2u_discarded_bytes=vals["c2u_discarded_bytes"],
             baseline_seq=vals["baseline_seq"],
             server_close_notify_exempt_u2c=vals["server_close_notify_exempt_u2c"],
-            workers_drained=drained,
+            workers_drained=raw["workers_drained"],
             dispatch_fresh_bytes=vals.get("dispatch_fresh_bytes"),
             dispatch_reused_bytes=vals.get("dispatch_reused_bytes"),
             tool_wait_dispatch_seq=vals.get("tool_wait_dispatch_seq"),
             tool_wait_fresh_bytes=vals.get("tool_wait_fresh_bytes"),
             tool_wait_reused_bytes=vals.get("tool_wait_reused_bytes"),
+            message_connections=vals.get("message_connections"),
+            message_connection_stalled=raw.get("message_connection_stalled", False),
         )
 
 
@@ -495,6 +507,8 @@ class _SpliceState:
     post_baseline_u2c_overflow: bool = False
     close_notify_credited: bool = False
     sent_c2u: int = 0
+    uncertain_c2u: int = 0
+    message_counted: bool = False
 
     def record_post_baseline_u2c(self, chunk: bytes) -> None:
         if self.baseline_seq == 0 or self.post_baseline_u2c_overflow:
@@ -568,6 +582,7 @@ class ClaudeEgressBridge:
         self._active_handshakes = 0
         self._next_splice_id = 0
         self._active_splices: dict[int, _SpliceState] = {}
+        self._message_connections = 0
         self._dispatch_connections: dict[socket.socket, _DispatchConnection] = {}
         self._dispatch_fresh_bytes = 0
         self._dispatch_reused_bytes = 0
@@ -642,6 +657,7 @@ class ClaudeEgressBridge:
             pending_u2c = sum(s.pending_u2c for s in self._active_splices.values())
             awaiting = sum(1 for s in self._active_splices.values() if s.awaiting_reply or s.pending_c2u > 0)
             tool_wait_valid = self._tool_wait_dispatch_seq > 0 and not self._tool_wait_unknown_write
+            now = self._clock()
             return EgressActivitySnapshot(
                 conns_started_seq=self._conns_started_seq,
                 c2u_bytes=self._c2u_bytes,
@@ -657,6 +673,12 @@ class ClaudeEgressBridge:
                 tool_wait_dispatch_seq=self._tool_wait_dispatch_seq if tool_wait_valid else None,
                 tool_wait_fresh_bytes=self._tool_wait_fresh_bytes if tool_wait_valid else None,
                 tool_wait_reused_bytes=self._tool_wait_reused_bytes if tool_wait_valid else None,
+                message_connections=self._message_connections,
+                message_connection_stalled=any(
+                    state.message_counted and state.c_open and state.u_open
+                    and now - state.last_activity_at >= CLAUDE_MESSAGE_SILENCE_S
+                    for state in self._active_splices.values()
+                ),
             )
 
     def revoke_and_snapshot(self, *, join_timeout_s: float = _REVOKE_JOIN_TIMEOUT_S) -> EgressActivitySnapshot:
@@ -818,6 +840,8 @@ class ClaudeEgressBridge:
                 with self._activity_lock:
                     self._dispatch_unknown_write = True
                     self._tool_wait_unknown_write = True
+                    if expected_host == _MESSAGE_HOST and len(raw_records) > _MESSAGE_WIRE_THRESHOLD:
+                        self._message_connections += 1
                 self._record_refusal(expected_host, "upstream_send_failed")
                 return
             with self._activity_lock:
@@ -847,6 +871,7 @@ class ClaudeEgressBridge:
                 return
             raw_records, ch_err = read_and_validate_client_hello(
                 client, expected_host=expected_host, max_bytes=CLIENT_HELLO_MAX_BYTES, timeout_s=self._client_hello_timeout_s,
+                http11_only=expected_host == _MESSAGE_HOST,
             )
             if self._stop.is_set():
                 return
@@ -931,11 +956,22 @@ class ClaudeEgressBridge:
             elif n_u > 0:
                 state.awaiting_reply = False
 
-    def _register_active_splice(self, state: _SpliceState, handshake_released: list[bool] | None) -> int:
+    def _count_message_connection_locked(self, state: _SpliceState, expected_host: str) -> None:
+        if (
+            expected_host == _MESSAGE_HOST and not state.message_counted
+            and state.sent_c2u + state.uncertain_c2u > _MESSAGE_WIRE_THRESHOLD
+        ):
+            state.message_counted = True
+            self._message_connections += 1
+
+    def _register_active_splice(
+        self, state: _SpliceState, handshake_released: list[bool] | None, *, expected_host: str,
+    ) -> int:
         with self._activity_lock:
             self._next_splice_id += 1
             splice_id = self._next_splice_id
             self._active_splices[splice_id] = state
+            self._count_message_connection_locked(state, expected_host)
             if handshake_released is not None and not handshake_released[0]:
                 handshake_released[0] = True
                 self._active_handshakes -= 1
@@ -955,17 +991,16 @@ class ClaudeEgressBridge:
         with self._activity_lock:
             moved, n_c, n_u, n_c_discarded, u_chunks = self._step_splice_io(client, upstream, state, r_ready, w_ready)
             self._record_splice_activity(state, n_c=n_c, n_u=n_u, n_c_discarded=n_c_discarded, u_chunks=u_chunks)
+            self._count_message_connection_locked(state, expected_host)
+            if moved > 0:
+                state.total_bytes += moved
+                state.last_activity_at = now
             dispatch = self._dispatch_connections.get(upstream)
             if dispatch is not None:
                 dispatch.sent = state.sent_c2u
                 dispatch.waiting = state.pending_c2u
                 self._retain_dispatch_progress_locked(dispatch)
-        if moved > 0:
-            state.total_bytes += moved
-            state.last_activity_at = now
-            if self._should_idle_close(state, now, expected_host=expected_host):
-                return False
-        return True
+        return moved == 0 or not self._should_idle_close(state, now, expected_host=expected_host)
 
     def _run_splice_loop(
         self, client: socket.socket, upstream: socket.socket, state: _SpliceState, *, expected_host: str,
@@ -1024,7 +1059,7 @@ class ClaudeEgressBridge:
             awaiting_reply=True,
             sent_c2u=initial_bytes,
         )
-        splice_id = self._register_active_splice(state, handshake_released)
+        splice_id = self._register_active_splice(state, handshake_released, expected_host=expected_host)
         try:
             self._run_splice_loop(client, upstream, state, expected_host=expected_host)
         finally:
@@ -1037,11 +1072,15 @@ class ClaudeEgressBridge:
     @staticmethod
     def _flush_splice_write(
         sock: socket.socket, buf: bytearray, w_ready: Sequence[socket.socket], state: _SpliceState,
+        *, to_provider: bool = False,
     ) -> int:
         if sock not in w_ready or not buf:
             return 0
+        write_size = len(buf)
         ok, sent = _drain_nonblocking_send(sock, buf)
         if not ok:
+            if to_provider:
+                state.uncertain_c2u = write_size
             state.c_open = False
             state.u_open = False
         return sent
@@ -1092,7 +1131,7 @@ class ClaudeEgressBridge:
         w_ready: Sequence[socket.socket],
     ) -> tuple[int, int, int, int, list[bytes]]:
         n_u, u_chunks = cls._read_upstream_and_probe_eof(upstream, state, r_ready)
-        sent = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state) if state.u_open else 0
+        sent = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state, to_provider=True) if state.u_open else 0
         state.sent_c2u += sent
         moved = sent + cls._flush_splice_write(client, state.to_client, w_ready, state)
         n_c, n_c_discarded = cls._read_client_or_discard(client, state, r_ready)

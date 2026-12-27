@@ -1309,6 +1309,26 @@ def _close_proc_pipes(proc: subprocess.Popen[bytes] | None) -> None:
                 pass
 
 
+def _poll_attach_exit(
+    attach_proc: subprocess.Popen[bytes],
+    tunnel_proc: subprocess.Popen[bytes],
+    control_proc: subprocess.Popen[bytes],
+    all_revoked: threading.Event | None,
+) -> tuple[int, str] | None:
+    if all_revoked is not None and all_revoked.is_set():
+        return 1, _STATE_ACCOUNTS_REVOKED
+    transport_lost = tunnel_proc.poll() is not None or control_proc.poll() is not None
+    rc = None if transport_lost else attach_proc.poll()
+    # Cleanup can set the event too. Only observations made before cleanup may classify the loss.
+    if all_revoked is not None and all_revoked.is_set():
+        return (255 if rc == 255 else 1), _STATE_ACCOUNTS_REVOKED
+    if transport_lost:
+        return 1, _STATE_DISCONNECTED
+    if rc is None:
+        return None
+    return rc, _STATE_DISCONNECTED if rc == 255 else "normal_exit"
+
+
 def _run_attach_with_watchdog(
     attach_proc: subprocess.Popen[bytes],
     tunnel_proc: subprocess.Popen[bytes],
@@ -1319,20 +1339,15 @@ def _run_attach_with_watchdog(
 ) -> tuple[int, str]:
     """Wait for interactive attach while monitoring tunnel, control, and revocations; fail closed."""
     try:
-        while True:
-            revoked = all_revoked is not None and all_revoked.is_set()
-            if revoked or tunnel_proc.poll() is not None or control_proc.poll() is not None:
-                _revoke_and_close_slots(handles)
+        while (status := _poll_attach_exit(attach_proc, tunnel_proc, control_proc, all_revoked)) is None:
+            time.sleep(0.05)
+        rc, reason = status
+        if reason != "normal_exit":
+            _revoke_and_close_slots(handles)
+            if rc != 255 or reason == _STATE_ACCOUNTS_REVOKED:
                 terminate_process_group(attach_proc, grace_s=1.0)
                 _close_proc_pipes(attach_proc)
-                return 1, _STATE_ACCOUNTS_REVOKED if revoked else _STATE_DISCONNECTED
-            rc = attach_proc.poll()
-            if rc is not None:
-                if rc == 255:
-                    _revoke_and_close_slots(handles)
-                    return rc, _STATE_DISCONNECTED
-                return rc, "normal_exit"
-            time.sleep(0.05)
+        return status
     except KeyboardInterrupt:
         _revoke_and_close_slots(handles)
         terminate_process_group(attach_proc, grace_s=1.0)
@@ -1366,20 +1381,30 @@ _BUNDLE_INSTALL_FAILURE_REASONS = {
 
 def _write_attach_exit_notice(
     reason: str, handles: Sequence[SlotHandle], out_write: Callable[[str], None],
-    *, remote_flag: str, instance: str,
+    *, remote_flag: str, instance: str, pod_kept: bool = False, cleanup_notice_follows: bool = False,
 ) -> None:
-    if reason == _STATE_ACCOUNTS_REVOKED:
-        for handle in handles:
-            notice = handle.post_exit_notice() if handle.post_exit_notice is not None else None
-            if notice:
-                out_write(notice)
-    elif reason == _STATE_DISCONNECTED:
-        out_write(
-            "SSH connection lost; workstation inference revoked. "
-            f"Inspect with 'oc-sandbox {remote_flag} -l', "
-            f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
-            f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
-        )
+    if reason == _STATE_DISCONNECTED or pod_kept:
+        notice = _attach_transport_notice(reason, remote_flag, instance, cleanup_notice_follows=cleanup_notice_follows)
+        if notice:
+            out_write(notice)
+    emitted: set[str] = set()
+    for handle in handles:
+        notice = handle.post_exit_notice() if handle.post_exit_notice is not None else None
+        if notice and notice not in emitted:
+            emitted.add(notice)
+            out_write(notice)
+
+
+def _attach_transport_notice(reason: str, remote_flag: str, instance: str, *, cleanup_notice_follows: bool) -> str:
+    transport_lost = reason == _STATE_DISCONNECTED
+    lead = "SSH connection lost; workstation inference revoked." if transport_lost else "The remote pod may still be running."
+    if cleanup_notice_follows:
+        return lead if transport_lost else ""
+    return (
+        f"{lead} Inspect with 'oc-sandbox {remote_flag} -l', "
+        f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
+        f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
+    )
 
 
 def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> None:
@@ -2954,8 +2979,9 @@ def _notify_incomplete_retire(
     target = f" on {sanitize_ascii(host)}" if host else ""
     err_write(
         f"Remote cleanup{target} did not finish in time; the remote pod or workspace may still exist. "
-        f"Inspect with 'oc-sandbox {remote_flag} -l' or clean up with "
-        f"'oc-sandbox {remote_flag} -i {instance} -d'."
+        f"Inspect with 'oc-sandbox {remote_flag} -l', "
+        f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
+        f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
     )
 
 
@@ -2988,21 +3014,23 @@ def _retire_after_session(
             retired_ok = True
         except (OSError, WorkerError, RemoteSessionError):
             retired_ok = False
-    if retired_ok:
-        clear_session_record(record_path)
-    elif pod_id is not None:
-        write_session_record(
-            record_path,
-            {
-                "session_id": session_id,
-                "pod_id": pod_id,
-                "instance": instance,
-                "profile_key": profile_key,
-                "state": _STATE_DISCONNECTED,
-            },
-        )
-    terminate_process_group(control_proc, grace_s=1.0)
-    _close_proc_pipes(control_proc)
+    try:
+        if retired_ok:
+            clear_session_record(record_path)
+        elif pod_id is not None:
+            write_session_record(
+                record_path,
+                {
+                    "session_id": session_id,
+                    "pod_id": pod_id,
+                    "instance": instance,
+                    "profile_key": profile_key,
+                    "state": _STATE_DISCONNECTED,
+                },
+            )
+    finally:
+        terminate_process_group(control_proc, grace_s=1.0)
+        _close_proc_pipes(control_proc)
     return not (should_retire and pod_id is not None and not retired_ok)
 
 
@@ -3202,30 +3230,39 @@ def _execute_remote_launch(
                 return rc
             finally:
                 sig_guard.begin_cleanup()
-                retire_clean = _retire_after_session(
-                    ctrl=ctrl,
-                    control_proc=control_proc,
-                    tunnel_proc=launch_state.tunnel_proc,
-                    attach_proc=launch_state.attach_proc,
-                    handles=handles,
-                    disconnect_reason=disconnect_reason,
-                    pod_id=launch_state.pod_id,
-                    record_path=record_path,
-                    session_id=session_id,
-                    instance=instance,
-                    profile_key=conn.profile.profile_key,
-                    agent_started=launch_state.agent_started,
-                )
-                if launch_state.attach_proc is not None and disconnect_reason != "normal_exit":
-                    _restore_terminal_after_attach(terminal)
-                _write_attach_exit_notice(disconnect_reason, handles, out_write, remote_flag=remote_flag, instance=instance)
-                if not retire_clean:
-                    _notify_incomplete_retire(
-                        host=conn.profile.host,
-                        remote_flag=remote_flag,
+                retire_clean = False
+                try:
+                    retire_clean = _retire_after_session(
+                        ctrl=ctrl,
+                        control_proc=control_proc,
+                        tunnel_proc=launch_state.tunnel_proc,
+                        attach_proc=launch_state.attach_proc,
+                        handles=handles,
+                        disconnect_reason=disconnect_reason,
+                        pod_id=launch_state.pod_id,
+                        record_path=record_path,
+                        session_id=session_id,
                         instance=instance,
-                        err_write=err_write,
+                        profile_key=conn.profile.profile_key,
+                        agent_started=launch_state.agent_started,
                     )
+                finally:
+                    if launch_state.attach_proc is not None and disconnect_reason != "normal_exit":
+                        _restore_terminal_after_attach(terminal)
+                    pod_kept = launch_state.pod_id is not None and (
+                        not retire_clean or (launch_state.agent_started and disconnect_reason != "normal_exit")
+                    )
+                    _write_attach_exit_notice(
+                        disconnect_reason, handles, out_write, remote_flag=remote_flag, instance=instance, pod_kept=pod_kept,
+                        cleanup_notice_follows=not retire_clean,
+                    )
+                    if not retire_clean:
+                        _notify_incomplete_retire(
+                            host=conn.profile.host,
+                            remote_flag=remote_flag,
+                            instance=instance,
+                            err_write=err_write,
+                        )
                 if disconnect_reason == "normal_exit":
                     _report_exit_workspace_summary(
                         ssh=conn.ssh,
