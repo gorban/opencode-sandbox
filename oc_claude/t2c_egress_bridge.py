@@ -6,7 +6,7 @@ import array
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 import ctypes
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
@@ -615,7 +615,7 @@ class ClaudeEgressBridge:
                 self._tool_wait_reused_bytes = max(self._tool_wait_reused_bytes, connection.waiting)
             return self.snapshot_egress_activity()
 
-    def snapshot_dispatch_egress(self, *, begin: bool) -> EgressActivitySnapshot:
+    def snapshot_dispatch_egress(self, *, begin: bool, workers_drained: bool = False) -> EgressActivitySnapshot:
         """Snapshot the largest per-connection byte counts since the claim opened."""
         with self._activity_lock:
             if begin:
@@ -626,10 +626,7 @@ class ClaudeEgressBridge:
                 for connection in self._dispatch_connections.values():
                     connection.opening_sent = connection.sent
                     self._retain_dispatch_progress_locked(connection)
-            snap = self.snapshot_egress_activity()
-            if not self._dispatch_accounting_started or self._dispatch_unknown_write:
-                return snap
-            return replace(snap, dispatch_fresh_bytes=self._dispatch_fresh_bytes, dispatch_reused_bytes=self._dispatch_reused_bytes)
+            return self.snapshot_egress_activity(workers_drained=workers_drained, include_dispatch=True)
 
     def _stamp_baseline_locked(self) -> None:
         self._baseline_seq += 1
@@ -648,7 +645,7 @@ class ClaudeEgressBridge:
             state.close_notify_credited = False
 
     def snapshot_egress_activity(
-        self, *, workers_drained: bool = False, mark_baseline: bool = False,
+        self, *, workers_drained: bool = False, mark_baseline: bool = False, include_dispatch: bool = False,
     ) -> EgressActivitySnapshot:
         with self._activity_lock:
             if mark_baseline:
@@ -657,6 +654,7 @@ class ClaudeEgressBridge:
             pending_u2c = sum(s.pending_u2c for s in self._active_splices.values())
             awaiting = sum(1 for s in self._active_splices.values() if s.awaiting_reply or s.pending_c2u > 0)
             tool_wait_valid = self._tool_wait_dispatch_seq > 0 and not self._tool_wait_unknown_write
+            dispatch_valid = include_dispatch and self._dispatch_accounting_started and not self._dispatch_unknown_write
             now = self._clock()
             return EgressActivitySnapshot(
                 conns_started_seq=self._conns_started_seq,
@@ -670,6 +668,8 @@ class ClaudeEgressBridge:
                 baseline_seq=self._baseline_seq,
                 server_close_notify_exempt_u2c=self._server_close_notify_exempt_u2c,
                 workers_drained=workers_drained,
+                dispatch_fresh_bytes=self._dispatch_fresh_bytes if dispatch_valid else None,
+                dispatch_reused_bytes=self._dispatch_reused_bytes if dispatch_valid else None,
                 tool_wait_dispatch_seq=self._tool_wait_dispatch_seq if tool_wait_valid else None,
                 tool_wait_fresh_bytes=self._tool_wait_fresh_bytes if tool_wait_valid else None,
                 tool_wait_reused_bytes=self._tool_wait_reused_bytes if tool_wait_valid else None,
@@ -698,7 +698,7 @@ class ClaudeEgressBridge:
             and all(not t.is_alive() for t in workers)
             and not remaining
         )
-        return replace(self.snapshot_dispatch_egress(begin=False), workers_drained=drained)
+        return self.snapshot_dispatch_egress(begin=False, workers_drained=drained)
 
     def begin_turn(self) -> None:
         with self._turn_lock:

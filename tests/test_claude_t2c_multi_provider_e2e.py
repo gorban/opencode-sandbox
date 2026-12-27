@@ -6203,6 +6203,10 @@ for raw in sys.stdin:
                         th.start()
                         def _w(obj: dict) -> None:
                             os.write(in_w, t2c_protocol.encode_t2c_line(obj))
+                        def _w_after_stop(obj: dict) -> None:
+                            # A stopped answer ends its connection by itself, so it may be closed already.
+                            with contextlib.suppress(BrokenPipeError):
+                                _w(obj)
                         _w({
                             "type": "control_request", "request_id": "init1",
                             "request": {
@@ -6247,13 +6251,13 @@ for raw in sys.stdin:
                                             else:
                                                 _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
                                         elif meth == "notifications/cancelled":
-                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}})
+                                            _w_after_stop({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}})
                                             # Also send a late real tools/call reply after cancellation -> must be dropped!
-                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_int", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late-tool"}], "isError": False}}}}})
+                                            _w_after_stop({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_int", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late-tool"}], "isError": False}}}}})
                                 elif ft == "result":
                                     if interrupt_on_tool and not sent_followup and fr.get("stop_reason") == "interrupted":
                                         sent_followup = True
-                                        _w({
+                                        _w_after_stop({
                                             "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
                                             "parent_tool_use_id": None, "client_composed": True,
                                             "message": {"role": "user", "content": [{"type": "text", "text": "AFTER_INTERRUPT"}]},

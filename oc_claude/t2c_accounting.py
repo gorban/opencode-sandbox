@@ -429,7 +429,7 @@ class ClaudeStepUsageRecords:
     @staticmethod
     def _message_id(message: object) -> str | None:
         value = message.get("id") if isinstance(message, dict) else None
-        return value if type(value) is str and len(value) <= 256 and _CALL_MESSAGE_ID.fullmatch(value) else None
+        return value if isinstance(value, str) and len(value) <= 256 and _CALL_MESSAGE_ID.fullmatch(value) else None
 
     def _call_usage(self, message_id: str) -> _CallUsage:
         if message_id not in self._calls and len(self._calls) >= 64:
