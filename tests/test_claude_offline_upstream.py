@@ -1111,8 +1111,7 @@ class TestClaudeModelAdmission(_ModelFixture):
                 self.assertEqual((row.api_context, row.api_output), (1_000_000, 128_000))
                 self.assertEqual(picker[self.opaque(name)]["limit"], {"context": 200_000, "output": 32_768})
                 self.assertEqual(session.claude_display_limits(name), (200_000, 32_768))
-                inputs = 200_000 if name in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
-                self.assertEqual(session.claude_reservation_limits(name), (inputs, 32_768))
+                self.assertEqual(session.claude_reservation_limits(name), (1_000_000, 32_768))
         with self.assertRaises(TypeError):
             t2c_profiles._CLAUDE_MODELS["unknown"] = row
 
@@ -1238,6 +1237,16 @@ class TestClaudeModelAdmission(_ModelFixture):
             self.plan((_SHORT_MODEL, _PEER_MODEL), config)
 
 class TestClaudeTurnReservations(_ModelFixture):
+    peer_input = 1_000_000
+
+    def use_mixed_windows(self):
+        self.peer_input = 200_000
+        # Exercise unequal switch limits even when all production rows have the same window.
+        rows = dict(t2c_profiles._CLAUDE_MODELS)
+        for model in (_SHORT_MODEL, _PEER_MODEL):
+            rows[model] = replace(rows[model], reserve_input=200_000)
+        self.enterContext(patch.object(t2c_profiles, "_CLAUDE_MODELS", rows))
+
     def start(self, model, *, requested=None, cap="", discovery=False, spent=0):
         self.key = os.urandom(32).hex()
         self.snapshot = replace(self.snapshot, account_hold_key=self.key)
@@ -1352,7 +1361,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         frame, pending, instance, total, windows = self.writes[index]
         self.assertIn(frame["type"], ("user", "control_response"))
         entry, = pending
-        inputs = 200_000 if model in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
+        inputs = self.peer_input if model in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
         units = inputs + out
         self.assertEqual((entry.model, entry.worst_case_input, entry.worst_case_output, entry.worst_case_units),
                          (model, inputs, out, units))
@@ -1376,6 +1385,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertFalse(self.store.inspect_account(self.key).held)
 
     def test_switch_before_data_in_same_read(self):
+        self.use_mixed_windows()
         for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL)):
             for tool in (False, True):
                 with self.subTest(source=source, tool=tool):
@@ -1404,6 +1414,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.send(*chunks[form])
 
     def test_switch_after_claim_in_either_order_of_limits(self):
+        self.use_mixed_windows()
         for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL), (_SHORT_MODEL, _PEER_MODEL)):
             for tool in (False, True):
                 for form in ("together", "separate", "split"):
@@ -1439,6 +1450,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.finish()
 
     def test_peak_survives_tool_rechecks_priority_next_and_failed_switch(self):
+        self.use_mixed_windows()
         for success in (True, False):
             with self.subTest(success=success):
                 self.start(_LONG_MODEL)
@@ -1463,6 +1475,7 @@ class TestClaudeTurnReservations(_ModelFixture):
                 self.finish()
 
     def test_switch_back_during_a_large_claim_uses_the_turn_maximum(self):
+        self.use_mixed_windows()
         self.start(_LONG_MODEL)
         self.send(self.user(), self.switch(_SHORT_MODEL))
         self.child(self.response("change"))
@@ -1486,6 +1499,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertEqual(self.holder._pending_set_model["change"][1], _LONG_MODEL)
 
     def test_pending_failed_and_overlapping_switches_keep_the_larger_amount(self):
+        self.use_mixed_windows()
         for action in ("unanswered", "failure", "overlap"):
             with self.subTest(action=action):
                 self.start(_SHORT_MODEL)
@@ -1504,6 +1518,7 @@ class TestClaudeTurnReservations(_ModelFixture):
                 self.finish()
 
     def test_unrelated_and_duplicate_ids_keep_their_original_requests(self):
+        self.use_mixed_windows()
         self.start(_SHORT_MODEL)
         self.send(self.user(), self.switch(_PEER_MODEL, "other"))
         with self.assertRaisesRegex(t2c_launch.T2cRefusal, "duplicate_sandbox_request_id"):
@@ -1515,6 +1530,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.finish()
 
     def test_discovery_and_missing_budgeted_claim_are_distinct(self):
+        self.use_mixed_windows()
         self.start(_SHORT_MODEL, discovery=True)
         self.send(self.user(), self.switch(_LONG_MODEL))
         self.send(self.tool_reply())
@@ -1552,6 +1568,20 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertEqual(self.budget._inflight, 0)
         self.assertIsNone(self.accountant._active)
 
+    def test_46_default_output_requires_the_full_window(self):
+        for model in (_SHORT_MODEL, _PEER_MODEL):
+            with self.subTest(model=model):
+                for spent in (817_232, 17_233):
+                    self.start(model, cap="5h", spent=spent)
+                    self.assert_cap_refusal(self.user(), "rolling_5h_cap_reached", spent)
+                self.start(model, cap="5h", spent=17_232)
+                self.send(self.user())
+                entry, = self.pending()
+                self.assertEqual((entry.model, entry.worst_case_input, entry.worst_case_units),
+                                 (model, 1_000_000, 1_032_768))
+                self.assertEqual(self.ledger.check_headroom(0), (1_050_000, 1_050_000))
+                self.finish()
+
     def test_minimum_cap_boundary_on_user_and_tool(self):
         for cap in ("instance", "launch", "5h", "7d"):
             for tool in (False, True):
@@ -1580,6 +1610,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (used, used))
 
     def test_pending_increase_cannot_dispatch_with_only_standard_headroom(self):
+        self.use_mixed_windows()
         self.start(_SHORT_MODEL, cap="5h", spent=817_232)
         self.send(self.switch(_LONG_MODEL))
         self.assert_cap_refusal(self.user(), "rolling_5h_cap_reached", 817_232)
@@ -1599,6 +1630,7 @@ class TestClaudeTurnReservations(_ModelFixture):
             self.assertEqual(len(self.writes), int(tool))
 
     def test_hold_lookup_fails_after_admission_with_and_without_claim(self):
+        self.use_mixed_windows()
         for claimed in (False, True):
             with self.subTest(claimed=claimed):
                 self.start(_SHORT_MODEL, requested=1024)

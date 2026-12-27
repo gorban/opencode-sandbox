@@ -74,7 +74,6 @@ class ClaudeModelLimits:
 # Checked 2026-12-26. Advertise the full window only after verifying subscription access.
 _VERIFIED_LONG_CONTEXT = 200_000
 _LONG = ClaudeModelLimits(1_000_000, 128_000, _VERIFIED_LONG_CONTEXT, 1_000_000, 32_768)
-_STANDARD = ClaudeModelLimits(1_000_000, 128_000, 200_000, 200_000, 32_768)
 _CLAUDE_MODELS = MappingProxyType({
     "claude-fable-5-2": _LONG,
     "claude-fable-5-1": _LONG,
@@ -84,11 +83,11 @@ _CLAUDE_MODELS = MappingProxyType({
     "claude-opus-5": _LONG,
     "claude-opus-4-8": _LONG,
     "claude-opus-4-7": _LONG,
-    "claude-opus-4-6": _STANDARD,
+    "claude-opus-4-6": _LONG,
     "claude-sonnet-5-6": _LONG,
     "claude-sonnet-5-5": _LONG,
     "claude-sonnet-5": _LONG,
-    "claude-sonnet-4-6": _STANDARD,
+    "claude-sonnet-4-6": _LONG,
     "claude-haiku-5-5": _LONG,
 })
 APPROVED_CLAUDE_MODELS = tuple(_CLAUDE_MODELS)

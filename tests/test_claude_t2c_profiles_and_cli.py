@@ -195,7 +195,7 @@ class TestClaudeProfileModels(unittest.TestCase):
         self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
                          (1_000_000, 32_768, 1_032_768))
 
-    def test_synthetic_holds_use_the_explicit_standard_row(self):
+    def test_synthetic_holds_use_the_explicit_sonnet_row(self):
         key = self.connect(self.expected).account_hold_key
         store = self.manager._make_hold_store()
         # Reordering the catalogue must never change the evidence for an unfinished run.
@@ -208,7 +208,7 @@ class TestClaudeProfileModels(unittest.TestCase):
         for record in (marker, self.carry(store, "e" * 64)):
             self.assertEqual(record.model, "claude-sonnet-4-6")
             self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
-                             (200_000, 32_768, 232_768))
+                             (1_000_000, 32_768, 1_032_768))
 
 
 class TestClaudeT2cProfilesAndCli(unittest.TestCase):
