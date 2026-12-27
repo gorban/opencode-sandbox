@@ -2578,7 +2578,7 @@ class ClaudeT2cSessionAdapter:
         for rec in records:
             if rec.state != _STATE_READY:
                 reason = rec.damaged_reason or rec.state
-                self._damaged_labels[rec.label] = reason if rec.repairable else (
+                self._damaged_labels[rec.label] = reason if rec.repairable or rec.foreign_owner else (
                     f"Claude profile damaged ({reason}); "
                     f"run `oc-sandbox claude disconnect {rec.label}` before reconnecting."
                 )

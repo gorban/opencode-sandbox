@@ -567,6 +567,53 @@ class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
                 folder.chmod(mode)
         self.assertEqual(self.preflight().readiness, ReadinessState.READY)
 
+    def assert_refused_as_foreign(self, folder):
+        code, text = self.status()
+        refused = self.preflight()
+        self.assertEqual(code, 1)
+        self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+        for shown in (text, refused.route_policy, str(self.refusal(self.attest))):
+            self.assertIn(f"'{folder}' belongs to another user (uid {self.uid + 1})", shown)
+            self.assertNotIn("chmod", shown)
+            self.assertNotIn("disconnect", shown)
+        self.assertEqual(self.probes, [])
+
+    def test_a_folder_of_another_user_is_refused_without_a_command(self):
+        real = os.fstat
+        for folder in (self.state / "profiles" / "work", self.record.config_dir):
+            for mode in (0o700, 0o755):
+                with self.subTest(folder=folder.name[:4], mode=oct(mode)):
+                    folder.chmod(mode)
+                    inode = folder.lstat().st_ino
+
+                    def fstat(fd, inode=inode):
+                        info = real(fd)
+                        return SimpleNamespace(st_mode=info.st_mode, st_uid=self.uid + 1) if info.st_ino == inode else info
+
+                    with patch.object(t2c_profiles.os, "fstat", side_effect=fstat):
+                        self.assert_refused_as_foreign(folder)
+                    self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), mode)
+                    folder.chmod(0o700)
+
+    def test_a_closed_folder_of_another_user_is_refused_without_a_command(self):
+        account, real_open, real_lstat = self.state / "profiles" / "work", os.open, os.lstat
+
+        def opened(path, *args, **kwargs):
+            if Path(path).name == account.name:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *args, **kwargs)
+
+        def lstat(path, **kwargs):
+            info = real_lstat(path, **kwargs)
+            foreign = Path(path).name == account.name
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=self.uid + 1) if foreign else info
+
+        with (
+            patch.object(t2c_profiles.os, "open", side_effect=opened),
+            patch.object(t2c_profiles.os, "lstat", side_effect=lstat),
+        ):
+            self.assert_refused_as_foreign(account)
+
     def test_the_launch_still_advises_to_disconnect_a_damaged_account(self):
         (self.state / "profiles" / "work" / "profile.json").write_text("{", encoding="ascii")
         self.assertIn("run `oc-sandbox claude disconnect work` before reconnecting.", self.preflight().route_policy)

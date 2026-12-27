@@ -377,6 +377,7 @@ class LoadedProfileRecord:
     damaged_reason: str = ""
     # The folder was refused for its permissions only; `damaged_reason` names the command that repairs it.
     repairable: bool = False
+    foreign_owner: bool = False  # no command of this user can repair or remove the folder
     ignored_unlisted_models: bool = False
 
 
@@ -569,7 +570,14 @@ def _ensure_private_dir(path: Path, *, sandbox_root: Path, uid: int, state_root:
     return path
 
 
-_OPEN_TO_OTHERS = "account_folder_open_to_others"
+_OPEN_TO_OTHERS, _OTHER_OWNER = "account_folder_open_to_others", "account_folder_of_another_user"
+
+
+def _other_owner(shown: Path, owner: int) -> ClaudeProfileError:
+    return ClaudeProfileError(
+        _OTHER_OWNER, f"Claude account folder '{shown}' belongs to another user (uid {owner}) and is not used. "
+        "Find out who created it.",
+    )
 
 
 def _require_private_fd(fd: int, shown: Path, *, uid: int) -> int:
@@ -578,10 +586,11 @@ def _require_private_fd(fd: int, shown: Path, *, uid: int) -> int:
     if info.st_uid == uid and not info.st_mode & 0o077:
         return fd
     os.close(fd)
+    if info.st_uid != uid:
+        raise _other_owner(shown, info.st_uid)
     raise ClaudeProfileError(
-        _OPEN_TO_OTHERS, f"Claude account folder '{shown}' has mode {stat.S_IMODE(info.st_mode):04o} and belongs "
-        f"to uid {info.st_uid}; expected are 0700 and uid {uid}. Check what is in it, then run "
-        f"`chmod 700 {shlex.quote(str(shown))}`.",
+        _OPEN_TO_OTHERS, f"Claude account folder '{shown}' has mode {stat.S_IMODE(info.st_mode):04o}; expected is "
+        f"0700. Check what is in it, then run `chmod 700 {shlex.quote(str(shown))}`.",
     )
 
 
@@ -639,6 +648,10 @@ def _open_account_dir(path: Path, shown: Path, *, uid: int) -> int:
     try:
         fd = os.open(path, _OPEN_DIR)
     except OSError as exc:
+        with suppress(OSError):
+            owner = os.lstat(path).st_uid
+            if owner != uid:
+                raise _other_owner(shown, owner) from None
         raise ClaudeProfileError(
             "untrusted_profile_dir", f"Claude account folder '{shown}' is missing, a link or not readable ({exc.strerror}).",
         ) from None
@@ -1403,12 +1416,13 @@ def _stored_models(raw: object, state: object) -> tuple[str, ...]:
 
 
 def _damaged_record(label: str, label_dir: Path, reason: str | ClaudeProfileError) -> LoadedProfileRecord:
+    code = getattr(reason, "code", "")
     return LoadedProfileRecord(
         label=label, state="damaged", account_hold_key="", identity_mode="",
         install_root=label_dir, config_dir=label_dir,
         binary_pin=None,
         observed_claude_version="", models=(), damaged_reason=str(reason),
-        repairable=getattr(reason, "code", "") == _OPEN_TO_OTHERS,
+        repairable=code == _OPEN_TO_OTHERS, foreign_owner=code == _OTHER_OWNER,
     )
 
 
