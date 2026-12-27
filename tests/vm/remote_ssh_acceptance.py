@@ -288,9 +288,11 @@ def render_sshd_cloud_init(*, ssh_user: str, authorized_pubkey: str) -> str:
         "      PasswordAuthentication no",
         "      KbdInteractiveAuthentication no",
         "      PubkeyAuthentication yes",
-        "      AllowStreamLocalForwarding yes",
+        "      AllowStreamLocalForwarding remote",
         "      StreamLocalBindMask 0177",
-        "      AllowTcpForwarding no",
+        "      AllowTcpForwarding remote",  # OpenSSH also checks this bit for reverse Unix sockets.
+        "      PermitListen none",  # No TCP listen ports.
+        "      PermitOpen none",  # No TCP forwarding destinations.
         "      GatewayPorts no",
         "      X11Forwarding no",
         "      AllowAgentForwarding no",
