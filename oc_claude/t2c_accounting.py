@@ -26,7 +26,6 @@ from oc_providers.ordinary_holds import (
 from .t2c_launch import DEFAULT_RESERVED_OUTPUT_TOKENS, T2cRefusal, resolve_effective_output_tokens
 
 
-DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 MAX_CALLS_PER_DISPATCH = 100
 MAX_CALLS_PER_JOB = 1_000
 MAX_LIVE_SPAWNS = 1
@@ -146,7 +145,7 @@ def extract_claude_usage_pair(frame: Mapping[str, object]) -> tuple[int, int] | 
 
 def compute_claude_call_reservation(
     *,
-    context_window: int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+    context_window: int,
     requested_max_output: int | None = None,
     model_max_output: int = DEFAULT_RESERVED_OUTPUT_TOKENS,
     reserved_cap: int = DEFAULT_RESERVED_OUTPUT_TOKENS,
@@ -790,7 +789,7 @@ class ClaudeCallAccountant:
         self,
         *,
         model: str,
-        context_window: int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+        context_window: int,
         requested_max_output: int | None = None,
         model_max_output: int = DEFAULT_RESERVED_OUTPUT_TOKENS,
         is_mid_dispatch: bool = False,

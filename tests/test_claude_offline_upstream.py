@@ -2889,9 +2889,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self.assertEqual(acct1.settle_turn_result(usage_pair=(10, 10), upstream_completed=True), "no_active_call")
                 acct1.reset_dispatch_count()
                 for step_in, step_out in ((60_000, 100), (62_000, 100), (65_000, 100)):
-                    acct1.claim_next_call(model="claude-sonnet-4-6")
+                    acct1.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                     self.assertEqual(acct1.settle_mid_step(usage_pair=(step_in, step_out)), "ok")
-                acct1.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct1.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(
                     acct1.settle_turn_result(
                         usage_pair=(257_000, 300), last_step_usage=(70_000, 0), upstream_completed=True,
@@ -2908,9 +2908,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             acct2, bud2, led2, lock2 = _make_acct("lastonly")
             try:
                 acct2.reset_dispatch_count()
-                acct2.claim_next_call(model="claude-sonnet-4-6")
+                acct2.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(acct2.settle_mid_step(usage_pair=(80, 20)), "ok")
-                acct2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct2.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(
                     acct2.settle_turn_result(
                         usage_pair=(120, 30), last_step_usage=(120, 30), upstream_completed=True,
@@ -2922,9 +2922,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
 
                 # Direct call with smaller-than-settled last-call-only result (clamped >= 0, no negative, no hold)
                 acct2.reset_dispatch_count()
-                acct2.claim_next_call(model="claude-sonnet-4-6")
+                acct2.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(acct2.settle_mid_step(usage_pair=(80, 20)), "ok")
-                acct2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct2.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(acct2.settle_turn_result(usage_pair=(60, 15), upstream_completed=True), "ok")
                 self.assertEqual(bud2._usage_used, 350)
             finally:
@@ -2937,11 +2937,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     bud3.record_settled_output_correction(-1)
                 bud3.record_settled_output_correction(0)
                 acct3.reset_dispatch_count()
-                acct3.claim_next_call(model="claude-sonnet-4-6")
+                acct3.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(acct3.settle_mid_step(usage_pair=(60_000, 1)), "ok")
-                acct3.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct3.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(acct3.settle_mid_step(usage_pair=(62_000, 1)), "ok")
-                acct3.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct3.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(
                     acct3.settle_turn_result(
                         usage_pair=(185_000, 45_000), last_step_usage=(63_000, 1), upstream_completed=True,
@@ -2958,12 +2958,12 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             acct4, _bud4, _led4, lock4 = _make_acct("excess")
             try:
                 acct4.reset_dispatch_count()
-                acct4.claim_next_call(model="claude-sonnet-4-6")
+                acct4.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(acct4.settle_mid_step(usage_pair=(60_000, 100)), "ok")
-                acct4.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct4.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(
                     acct4.settle_turn_result(
-                        usage_pair=(350_000, 200), last_step_usage=(290_000, 100), upstream_completed=True,
+                        usage_pair=(1_350_000, 200), last_step_usage=(1_290_000, 100), upstream_completed=True,
                     ),
                     "overage_hold",
                 )
@@ -2977,9 +2977,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             acct5, _bud5, _led5, lock5 = _make_acct("esc")
             try:
                 acct5.reset_dispatch_count()
-                acct5.claim_next_call(model="claude-sonnet-4-6")
+                acct5.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(acct5.settle_mid_step(usage_pair=(80, 20)), "ok")
-                acct5.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                acct5.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(acct5.settle_turn_result(usage_pair=None, upstream_completed=False), "uncertain_charged")
                 self.assertEqual(store.inspect_account(ak).reason, "ambiguous_send_hold")
             finally:
@@ -3009,17 +3009,17 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     ac_a.claim_next_call(model="claude-sonnet-4-6", context_window=0)
                 # Two concurrent active claims succeed without nested_active_call_claim!
-                ac_a.claim_next_call(model="claude-sonnet-4-6")
-                ac_b.claim_next_call(model="claude-sonnet-4-6")
+                ac_a.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
+                ac_b.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(ac_a.settle_turn_result(usage_pair=(10, 5), upstream_completed=True), "ok")
                 self.assertEqual(ac_b.settle_turn_result(usage_pair=(20, 5), upstream_completed=True), "ok")
                 # reset_dispatch_count allows next turn cleanly, until job cap (3) is reached
                 ac_a.reset_dispatch_count()
-                ac_a.claim_next_call(model="claude-sonnet-4-6")
+                ac_a.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(ac_a.settle_turn_result(usage_pair=(10, 5), upstream_completed=True), "ok")
                 ac_a.reset_dispatch_count()
                 with self.assertRaises(t2c_launch.T2cRefusal) as cap_err:
-                    ac_a.claim_next_call(model="claude-sonnet-4-6")
+                    ac_a.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(cap_err.exception.code, "call_cap_reached")
             finally:
                 store.release_live_slot_clean(lock_c)
@@ -3779,9 +3779,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 )
                 # Multi-step PoC 7B
                 ac_fl.reset_dispatch_count()
-                ac_fl.claim_next_call(model="claude-sonnet-4-6")
+                ac_fl.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(ac_fl.settle_mid_step(usage_pair=(10_000, 50)), "ok")
-                ac_fl.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                ac_fl.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000, is_mid_dispatch=True)
                 self.assertEqual(
                     ac_fl.settle_turn_result(usage_pair=(1_000, 10), last_step_usage=(50_000, 1_000), upstream_completed=True),
                     "ok",
@@ -3789,7 +3789,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self.assertEqual(bud_fl._usage_used, 61_050)
                 # Single-step under-reported result
                 ac_fl.reset_dispatch_count()
-                ac_fl.claim_next_call(model="claude-sonnet-4-6")
+                ac_fl.claim_next_call(model="claude-sonnet-4-6", context_window=1_000_000)
                 self.assertEqual(
                     ac_fl.settle_turn_result(usage_pair=(1_000, 10), last_step_usage=(50_000, 1_000), upstream_completed=True),
                     "ok",
