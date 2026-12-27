@@ -6357,7 +6357,7 @@ try:
     (home / ".config" / "git").mkdir(parents=True)
     (home / ".config" / "git" / "config").write_text("[user]\n\tname = XdgGitUser\n")
 
-    contract = json.loads(Path("/run/contract.json").read_text(encoding="utf-8"))
+    contract = json.loads(sys.argv[1])
     env = {
         "PATH": "/bin:/usr/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color", "HOME": str(home),
         **contract["env"],
@@ -6503,8 +6503,6 @@ class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
         contract = _extract_pinned_opencode_contract(xdg_dir, cfg_placeholder)
         self.assertTrue(contract["xdg_mount_ro"], "XDG_CONFIG_HOME mount from _build_agent_args must be read-only")
         self.assertIsNotNone(contract["xdg_mount_target"])
-        contract_file = root / "contract.json"
-        contract_file.write_text(json.dumps(contract), encoding="utf-8")
         inner = root / "inner.py"
         inner.write_text(_PINNED_INNER_SCRIPT, encoding="utf-8")
 
@@ -6517,10 +6515,9 @@ class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
                 "--ro-bind", str(bin_dir), "/lib",
                 "--ro-bind", str(bin_dir / "opencode"), "/bin/opencode",
                 "--ro-bind", str(xdg_dir), str(contract["xdg_mount_target"]),
-                "--ro-bind", str(contract_file), "/run/contract.json",
                 "--ro-bind", str(inner), "/run/inner.py",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--", sys.executable, "-IBS", "/run/inner.py",
+                "--", sys.executable, "-IBS", "/run/inner.py", json.dumps(contract),
             ],
             capture_output=True, text=True, timeout=60, check=True,
         )

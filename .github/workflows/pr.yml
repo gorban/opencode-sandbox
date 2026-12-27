@@ -131,6 +131,14 @@ jobs:
             printf 'Retrying image pull (attempt %d of 2) after backoff\n' $((attempt + 1)) >&2
             sleep 5
           done
+      # GitHub's machine image makes everything below /usr/share writable for
+      # everyone. The check refuses such a seccomp profile, as oc-sandbox does,
+      # so give this one file its packaged mode back. The machine is used once.
+      - name: Restore the packaged mode of the seccomp profile
+        run: |
+          profile=/usr/share/containers/seccomp.json
+          sudo chmod 0644 -- "$profile"
+          [[ "$(stat --format='%F %a %u' -- "$profile")" == 'regular file 644 0' ]]
       - name: Run offline OpenCode managed-launch smoke check (Full and Mini)
         run: |
           export CONTAINERS_CONF="$RUNNER_TEMP/opencode-smoke/containers.conf"

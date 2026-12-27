@@ -427,9 +427,10 @@ def install_bundle_tar(bundles_root: Path, bundle_hash: str, tar_bytes: bytes) -
             stage_fd = _open_private_dir(stage_name, parent_fd=root_fd)
             try:
                 _extract_tar_to_stage_fd(stage_fd, tar_bytes)
-                _verify_bundle_fd(stage_fd, bundle_hash)
             finally:
                 os.close(stage_fd)
+            # Btrfs can list the directory state from when the handle was opened.
+            _verify_child_dir(root_fd, stage_name, bundle_hash)
             try:
                 os.rename(stage_name, bundle_hash, src_dir_fd=root_fd, dst_dir_fd=root_fd)
             except OSError:
@@ -627,9 +628,10 @@ try:
                                 h.write(data)
                         finally:
                             os.close(pfd)
-                verify_dir_fd(sfd)
             finally:
                 os.close(sfd)
+            # Btrfs can list the directory state from when the handle was opened.
+            verify_child(bfd, sname)
             try:
                 os.rename(sname, BUNDLE_HASH, src_dir_fd=bfd, dst_dir_fd=bfd)
             except OSError:

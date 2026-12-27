@@ -707,6 +707,7 @@ def _communicate_bounded(
     max_stderr: int,
     idle_timeout_s: float | None = None,
     first_byte_timeout_s: float | None = None,
+    check_running: Callable[[], None] | None = None,
 ) -> tuple[bytes, bytes]:
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     in_fd = proc.stdin.fileno()
@@ -728,6 +729,8 @@ def _communicate_bounded(
     last_activity = start
     got_output = False
     while read_fds or write_fds:
+        if check_running is not None:
+            check_running()
         wait_s = _next_exec_wait(
             time.monotonic(),
             total_deadline=total_deadline,
@@ -982,6 +985,7 @@ class HardenedSshClient:
         max_stderr: int = 65_536,
         idle_timeout_s: float | None = None,
         first_byte_timeout_s: float | None = None,
+        check_running: Callable[[], None] | None = None,
     ) -> SshRunResult:
         """Run one bounded non-TTY SSH exec call with non-blocking stdin/stdout/stderr."""
         argv = exec_ssh_argv(self.profile, self.resolved_ip, ssh_bin=self.ssh_bin)
@@ -1002,6 +1006,7 @@ class HardenedSshClient:
                 max_stderr=max_stderr,
                 idle_timeout_s=idle_timeout_s,
                 first_byte_timeout_s=first_byte_timeout_s,
+                check_running=check_running,
             )
             try:
                 rc = proc.wait(timeout=2.0)

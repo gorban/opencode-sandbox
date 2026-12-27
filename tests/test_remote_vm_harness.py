@@ -400,7 +400,12 @@ class TestRemoteVmAcceptanceHarness(unittest.TestCase):
         # Early precedence config (05-*) + StreamLocalBindMask + shell-evaluated getenforce + guarded subuid
         self.assertIn("/etc/ssh/sshd_config.d/05-oc-remote-test.conf", rendered)
         self.assertIn("StreamLocalBindMask 0177", rendered)
-        self.assertIn("AllowStreamLocalForwarding yes", rendered)
+        for directive in (
+            "AllowTcpForwarding remote", "AllowStreamLocalForwarding remote", "PermitListen none",
+            "PermitOpen none", "GatewayPorts no", "AllowAgentForwarding no", "X11Forwarding no",
+        ):
+            self.assertIn(f"      {directive}\n", rendered)
+        self.assertNotIn("AllowTcpForwarding no", rendered)
         self.assertIn("['sh', '-ec', '[ \"$(getenforce)\" = Enforcing ]']", rendered)
         self.assertNotIn("['test', '$(getenforce)'", rendered)
         self.assertIn("grep -q", rendered)
@@ -963,8 +968,12 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
             pid_file=Path("/tmp/sshd.pid"),
         )
         self.assertIn("ListenAddress 10.200.200.2", sshd_cfg)
-        self.assertIn("AllowTcpForwarding no", sshd_cfg)
-        self.assertIn("AllowStreamLocalForwarding yes", sshd_cfg)
+        for directive in (
+            "AllowTcpForwarding remote", "AllowStreamLocalForwarding remote", "PermitListen none",
+            "PermitOpen none", "GatewayPorts no", "AllowAgentForwarding no", "X11Forwarding no",
+        ):
+            self.assertIn(directive, sshd_cfg.splitlines())
+        self.assertNotIn("AllowTcpForwarding no", sshd_cfg)
         env_txt = rpa.build_remote_ssh_profile_env(
             topo,
             known_hosts_file=Path("/tmp/kh"),

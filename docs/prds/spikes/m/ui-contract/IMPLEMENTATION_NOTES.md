@@ -242,10 +242,36 @@ Wave 1 validates shape only. `Addr` and `HostUrl` have no schema character rule 
 so a `target_addr` holding U+202E passes the schema. No consumer may treat wave 1 validation as
 complete until the semantic layer enforces the rules listed under host question 8.
 
+## Exceptions of the schema lint
+
+The operator approved these exceptions, on December 24 and 26, 2026, and no others. Each one names one
+exact field or definition and gives a reason; there are no wildcards. The two rows without a place of
+their own (the ASCII identifiers and `Authored | Withheld`) are limited by what they match.
+
+| Rule | What | Why |
+|---|---|---|
+| L1, L4 | `inbox.resolve` `note` | operator text, cleaned at intake, in no digest, key or card |
+| L3 | `error_code`, `enabled_op` | fixed vocabularies with their own spelling |
+| L4 | `grant.name` | an identifier made by the host |
+| L9 | `start_instance_name`, `start_repo_id`, `start_commit_sha` | counted as one byte per character; a test proves that they allow only plain characters |
+| L12 | `Authored \| Withheld` | told apart by `placeholder`, for that shape only |
+| L2 | six labels: project, quota row, and the metric and sparkline labels of both surfaces | they name a thing, so they have the size of a name |
+| L2 | two timeline texts, one for each surface | they describe a step, so they have the size of a detail |
+| L1 | `Authored`, `OperatorIdent`, `source` in `common.schema.json` | no other schema uses them yet |
+
+- **When one of the three unused definitions comes into use,** its exception is reviewed again or
+  removed. The lint reports an exception that matches nothing as an error, so this cannot be forgotten.
+  The schema and its lint never change in one pull request: first the exception is marked as retiring,
+  then the schema changes, then the exception is deleted. Removing the definition works the same way.
+- **Any further exception** needs the operator's decision before the merge.
+- **Approvals stay Deny-only** in the dashboard until the host enforces the expiry that the card shows.
+- [ ] Follow-up of its own: a basic view of the approval card with collapsible technical details. Risks,
+      cost, access, target and expiry always stay visible.
+
 ## Wave 2
 
-- `contract/lint.ts` (L1 to L12), with the exceptions recorded during wave 1: L1 and L4 for `note`,
-  L3 for `error_code` and `enabled_op`, and L4 for `grant.name`.
+- `contract/lint.ts` (L1 to L12), with the closed list of exceptions under
+  [Exceptions of the schema lint](#exceptions-of-the-schema-lint).
 - Generated validators (Ajv standalone, the vendored `ucs2length`) and the types generator, with
   `--check` modes.
 - The conformance corpus (`fixtures/conformance/`), including a depth-17 parse case.

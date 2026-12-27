@@ -1165,6 +1165,13 @@ class PrWorkflowTests(unittest.TestCase):
             'timeout --kill-after=5s 90 podman --remote=false --default-mounts-file=/dev/null pull --quiet -- "$OPENCODE_IMAGE"',
             smoke_text,
         )
+        # The hosted image makes /usr/share writable for everyone, and the check refuses such a profile.
+        self.assertRegex(
+            smoke_text,
+            r'profile=/usr/share/containers/seccomp\.json\n +sudo chmod 0644 -- "\$profile"\n'
+            r""" +\[\[ "\$\(stat --format='%F %a %u' -- "\$profile"\)" == 'regular file 644 0' \]\]\n"""
+            r'(?s:.)*exec python3 -IB tests/opencode_launch_smoke\.py',
+        )
         self.assertIn('exec python3 -IB tests/opencode_launch_smoke.py', smoke_text)
         self.assertIn('--entrypoint /usr/local/bin/opencode', smoke_text)
         self.assertIn('--no-selinux', smoke_text)
