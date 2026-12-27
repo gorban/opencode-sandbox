@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import io
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -742,13 +744,22 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                 "v": 1, "id": 3, "op": "push-workspace", "params": {"tar_bytes": len(raw_tar)},
             }).encode("utf-8") + b"\n"
 
-            # Feed through a real pipe fd to exercise _FixedLengthRpcStream fd path + serve_session_loop
+            # Feed through a real pipe fd to exercise _FixedLengthRpcStream fd path + serve_session_loop.
+            # A thread writes: a new pipe holds only 8 KiB once the user's open pipes have reserved many pages.
             r_fd, w_fd = os.pipe()
-            with os.fdopen(w_fd, "wb") as wf:
-                wf.write(prep_req + push_req + raw_tar + dup_push_req + raw_tar)
+
+            def feed() -> None:
+                with contextlib.suppress(BrokenPipeError), os.fdopen(w_fd, "wb", buffering=0) as wf:
+                    rest = memoryview(prep_req + push_req + raw_tar + dup_push_req + raw_tar)
+                    while rest:
+                        rest = rest[wf.write(rest):]
+
+            feeder = threading.Thread(target=feed)
             out_buf = io.BytesIO()
             with os.fdopen(r_fd, "rb", buffering=0) as rf:
+                feeder.start()
                 worker.serve_session_loop(sup, rf, out_buf)
+            feeder.join()
 
             replies = [json.loads(line) for line in out_buf.getvalue().splitlines()]
             self.assertEqual(len(replies), 3)
@@ -1455,7 +1466,6 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
 
     def test_worker_validate_agent_cwd_and_session_transfer_cli_wiring(self):
         """Worker validates -C subdirs via O_NOFOLLOW and session.py wires push-workspace, -C, pull-patch, and pull-files."""
-        import contextlib
         from types import SimpleNamespace
         from oc_remote import session as remote_session
         from oc_remote.config import RemoteProfile
@@ -1502,7 +1512,6 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                             break
                         received.extend(ch)
 
-            import threading
             reader = threading.Thread(target=_drain_pipe, daemon=True)
             reader.start()
             fake_proc = SimpleNamespace(
@@ -2010,7 +2019,6 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
 
     def test_local_fail_fast_push_record_cleanup_and_idle_transfer_timeouts(self):
         """Local fail-fast runs before DNS/SSH agent, fatal push clears local record, and SSH exec enforces first-byte/idle timeouts."""
-        import contextlib
         import time
         from types import SimpleNamespace
         from oc_remote import session as remote_session
@@ -2359,7 +2367,6 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
 
     def test_ssh_stderr_banner_first_byte_timeout_and_control_write_hardening(self):
         """SSH stderr banners do not trip idle timeout, stderr trickles do not stretch deadlines, and control writes enforce total cap and surface early worker errors."""
-        import threading
         import time
         from types import SimpleNamespace
         from oc_remote import session as remote_session
