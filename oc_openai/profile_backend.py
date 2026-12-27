@@ -547,7 +547,7 @@ class ProfileBackend:
             try:
                 self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
             except RouteUnavailable as error:
-                if error.reason is not Reason.MANAGED_RETIREMENT:
+                if error.reason not in (Reason.MANAGED_RETIREMENT, Reason.WORKSTATION_UNQUALIFIED):
                     raise
                 # One retry with fresh host proofs. Directories retired by the first pass stay retired.
                 self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)

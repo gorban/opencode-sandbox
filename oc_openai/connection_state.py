@@ -306,6 +306,7 @@ def _write_hold_in_dir(directory: int, token: LeaseHoldToken, data: bytes) -> No
         _regular(fd)
         _write_all_fd(fd, data)
         os.fsync(fd)
+        os.fsync(directory)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(hold_name, dir_fd=directory)
@@ -314,7 +315,6 @@ def _write_hold_in_dir(directory: int, token: LeaseHoldToken, data: bytes) -> No
         raise
     else:
         os.close(fd)
-    os.fsync(directory)
 
 
 def _gc_settled_pair(directory: int, hold_id: str) -> None:

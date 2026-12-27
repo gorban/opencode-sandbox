@@ -5582,11 +5582,17 @@ class RemoteProviderLeaseTests(unittest.TestCase):
                 raise OSError(errno.EIO, "test hold file fsync")
             fsync(fd)
 
+        def fail_hold_directory_fsync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == reg and any(reg.glob(".lease-hold-*")):
+                raise OSError(errno.EIO, "test hold directory fsync")
+            fsync(fd)
+
         faults = (
             ("state-write", Store, "write", fail_release),
             ("broker-close", SessionBroker, "close", fail_close),
             ("hold-write", connection_state, "_write_all_fd", fail_hold_write),
             ("hold-fsync", connection_state.os, "fsync", fail_hold_fsync),
+            ("hold-directory-fsync", connection_state.os, "fsync", fail_hold_directory_fsync),
         )
         for case, owner, method, failure in faults:
             with self.subTest(case=case):
@@ -5617,6 +5623,8 @@ class RemoteProviderLeaseTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("worker_leases", json.loads((reg / "state.json").read_text()))
+                if case.startswith("hold-"):
+                    self.assertEqual(list(reg.glob(".lease-hold-*")), [])
 
     def test_slot_creation_failure_names_the_operation(self):
         _, adapter = self.registration()
@@ -5798,11 +5806,15 @@ class RemoteProviderLeaseTests(unittest.TestCase):
                 self.assertNotIn("worker_leases", record)
         self.assertEqual(len(roots), 2)
 
-    def test_native_disconnect_refuses_unqualified_workstation_with_an_active_lease(self):
+    def test_native_disconnect_marks_retiring_on_unqualified_workstation(self):
         configure_host_mode("local")
+        # The real grant files can be on a devbox tmpfs with a mapped root owner.
+        self.enterContext(mock.patch.object(connection_job, "get_host_mode", return_value="distrobox"))
         proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
         host_probe = mock.Mock(return_value=proof)
         accounts, adapter = self.registration(host_probe=host_probe)
+        backend = adapter._get_backend()
+        _, connection, binding = backend.profile_connection("work")
         plan, ports, tokens = self.plan(adapter)
         with ExitStack() as stack:
             sess_mod._open_workstation_slots(
@@ -5811,12 +5823,40 @@ class RemoteProviderLeaseTests(unittest.TestCase):
                 budget_coord=LaunchBudgetCoordinator(),
             )
             state = accounts["work"] / "state.json"
-            before = state.read_bytes()
+            before = json.loads(state.read_text())
             host_probe.return_value = None
             with self.assertRaises(sess_mod.RouteUnavailable) as caught:
-                adapter._get_backend().disconnect("work")
+                backend.disconnect("work")
             self.assertIs(caught.exception.reason, Reason.WORKSTATION_UNQUALIFIED)
-            self.assertEqual(state.read_bytes(), before)
+            self.assertEqual(json.loads(state.read_text()), {**before, "worker_retiring": True})
+            send = mock.Mock()
+            with self.assertRaises(connection_state.ConnectionError) as denied:
+                connection.fenced_write(binding, contextlib.nullcontext, send)
+            self.assertEqual(denied.exception.code, "connection_retired")
+            send.assert_not_called()
+            host_probe.return_value = proof
+            self.assertTrue(backend.disconnect("work"))
+            retired = json.loads(state.read_text())
+            self.assertNotIn("worker_leases", retired)
+            self.assertNotIn("tokens", retired)
+
+    def test_native_disconnect_retries_workstation_qualification_once(self):
+        configure_host_mode("local")
+        self.enterContext(mock.patch.object(connection_job, "get_host_mode", return_value="distrobox"))
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        host_probe = mock.Mock(return_value=proof)
+        _, adapter = self.registration(host_probe=host_probe)
+        plan, ports, tokens = self.plan(adapter)
+        with ExitStack() as stack:
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+            host_probe.reset_mock()
+            host_probe.side_effect = [None, proof]
+            self.assertTrue(adapter._get_backend().disconnect("work"))
+            self.assertEqual(host_probe.call_count, 2)
 
     def cli_intent(self):
         key = self.root / "host-key"

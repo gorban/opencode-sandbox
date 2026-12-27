@@ -1794,10 +1794,10 @@ class Connection:
         has_multi = bool(record.get("worker_leases"))
         if not (has_single or has_multi):
             return
-        if physical_host is _UNQUALIFIED_RETIREMENT_HOST:
-            raise ConnectionError("workstation_unqualified")
         record["worker_retiring"] = True
         self._store.write(directory, record)
+        if physical_host is _UNQUALIFIED_RETIREMENT_HOST:
+            raise ConnectionError("workstation_unqualified")
         if has_single:
             lease = WorkerLease.parse(record["worker_lease"])
             lease.terminal(self._host_for_lease(physical_host, lease))
