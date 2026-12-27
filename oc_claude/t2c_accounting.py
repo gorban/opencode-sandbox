@@ -13,6 +13,7 @@ import secrets
 import stat
 import threading
 import time
+import weakref
 
 from oc_providers import ordinary_holds
 from oc_providers.launch_limits import BudgetClaim, InstanceRequestBudget
@@ -648,17 +649,19 @@ def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
         chunks.append(chunk)
 
 
-def _ensure_private_dir(path: Path, *, uid: int) -> None:
+def _ensure_private_dir(path: Path, *, uid: int, dir_fd: int | None = None) -> None:
     if not isinstance(path, Path) or not path.is_absolute():
         raise T2cRefusal("untrusted_ledger_dir", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = path.lstat()
+    if dir_fd is None:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = path.lstat() if dir_fd is None else os.fstat(dir_fd)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) & 0o077:
         raise T2cRefusal("untrusted_ledger_dir", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
 
 
 def _fsync_dir(path: Path) -> None:
-    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    # The caller has checked the folder; a path through its open handle is itself a link.
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(dfd)
     finally:
@@ -741,16 +744,22 @@ class DurableRollingLedger:
         cap_5h: int = DEFAULT_5H_TOKEN_CAP,
         cap_7d: int = DEFAULT_7D_TOKEN_CAP,
         wall_clock: Callable[[], int] = lambda: int(time.time()),
+        dir_fd: int | None = None,
     ) -> None:
+        """Take over `dir_fd`, the open handle of `account_dir`, and reach every file of the ledger through it."""
+        if dir_fd is not None:
+            weakref.finalize(self, os.close, dir_fd)
         if type(cap_5h) is not int or cap_5h <= 0 or type(cap_7d) is not int or cap_7d <= 0:
             raise T2cRefusal("invalid_rolling_cap", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
         self._dir = account_dir
+        self._dir_fd = dir_fd
+        self._files = account_dir if dir_fd is None else Path(f"/proc/self/fd/{dir_fd}")
         self._cap_5h = cap_5h
         self._cap_7d = cap_7d
         self._wall_clock = wall_clock
 
     def _read_state_locked(self, uid: int) -> tuple[int, list[list[int]], dict[str, list[int]]]:
-        path = self._dir / _LEDGER_FILENAME
+        path = self._files / _LEDGER_FILENAME
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
@@ -795,8 +804,8 @@ class DurableRollingLedger:
         allow_small_backstep: bool = False,
     ) -> tuple[int, int]:
         uid = os.getuid()
-        _ensure_private_dir(self._dir, uid=uid)
-        lock_path = self._dir / _LEDGER_LOCK_NAME
+        _ensure_private_dir(self._dir, uid=uid, dir_fd=self._dir_fd)
+        lock_path = self._files / _LEDGER_LOCK_NAME
         try:
             lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError:
@@ -845,7 +854,7 @@ class DurableRollingLedger:
 
     def _has_origins_file(self) -> bool:
         try:
-            os.lstat(self._dir / _ORIGINS_FILENAME)
+            os.lstat(self._files / _ORIGINS_FILENAME)
             return True
         except FileNotFoundError:
             return False
@@ -879,7 +888,7 @@ class DurableRollingLedger:
         return out
 
     def _read_origins_locked(self, uid: int, now: int, fallback_pruned: list[list[int]]) -> dict[str, list[list[int]]]:
-        path = self._dir / _ORIGINS_FILENAME
+        path = self._files / _ORIGINS_FILENAME
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
@@ -896,7 +905,7 @@ class DurableRollingLedger:
         return self._parse_origins_bytes(raw, now)
 
     def _write_origins_locked(self, origins: Mapping[str, list[list[int]]]) -> None:
-        _atomic_write_json(self._dir, _ORIGINS_FILENAME, {k: v for k, v in origins.items() if v})
+        _atomic_write_json(self._files, _ORIGINS_FILENAME, {k: v for k, v in origins.items() if v})
 
     def _record_origin_deltas_if_tracked(self, now: int, pruned: list[list[int]], additions: list[tuple[int, int]]) -> None:
         if not self._has_origins_file():
@@ -908,7 +917,7 @@ class DurableRollingLedger:
         self._write_origins_locked(origins)
 
     def _persist(self, now: int, pruned: list[list[int]], reserved: Mapping[str, list[int]]) -> None:
-        _atomic_write_json(self._dir, _LEDGER_FILENAME, {"last_unix_ts": now, "entries": pruned, "reserved": dict(reserved)})
+        _atomic_write_json(self._files, _LEDGER_FILENAME, {"last_unix_ts": now, "entries": pruned, "reserved": dict(reserved)})
 
     def check_headroom(self, reserved_tokens: int) -> tuple[int, int]:
         """Verify 5h and 7d rolling headroom including active durable reservations."""
@@ -1002,7 +1011,7 @@ class DurableRollingLedger:
                 count = len(reserved)
                 reserved.clear()
                 _atomic_write_json(
-                    self._dir, _LEDGER_FILENAME,
+                    self._files, _LEDGER_FILENAME,
                     {"last_unix_ts": now, "entries": pruned, "reserved": {}, "reconciled_orphans": count},
                 )
             used_5h, used_7d, _ = self._totals(now, pruned, reserved)

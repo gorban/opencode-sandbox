@@ -2149,26 +2149,22 @@ class RemoteSessionTests(unittest.TestCase):
         self._stack.callback(shutil.rmtree, str(state_parent), True)
         state_root = state_parent / "claude"
         home_dir = work_dir / "home"
-        inst_root = work_dir / f"inst-{secrets.token_hex(6)}"
-        for d in (cfg_root, sbox_root, state_parent, state_root, state_root / "holds", home_dir, inst_root):
+        for d in (cfg_root, sbox_root, state_parent, state_root, state_root / "holds", state_root / "profiles", home_dir):
             d.mkdir(parents=True, mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
-        exe = inst_root / "claude"
-        exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-        exe.chmod(0o700)
         store = OrdinaryHoldStore(state_root / "holds", "claude", require_scope_key=True, sandbox_root=sbox_root)
         skey = store.load_or_create_scope_key()
-        digest = t2c_pin.compute_tree_digest(inst_root)
-        pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", digest, "claude")
         snaps = {}
         for lbl in labels:
-            cd = work_dir / f"ccfg-{lbl}"
-            cd.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(cd, 0o700)
             pdir = state_root / "profiles" / lbl
-            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            os.chmod(state_root / "profiles", 0o700)
-            os.chmod(pdir, 0o700)
+            cd, inst_root = pdir / "cfg", pdir / "inst"
+            for folder in (pdir, cd, inst_root):
+                folder.mkdir(mode=0o700)
+            exe = inst_root / "claude"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            exe.chmod(0o700)
+            digest = t2c_pin.compute_tree_digest(inst_root)
+            pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", digest, "claude")
             ak = derive_keyed_account_key("claude", skey, f"acct-{lbl}".encode("ascii"))
             from oc_claude import t2c_profiles as _t2c_prof
             _t2c_prof.write_billing_attestation(

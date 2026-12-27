@@ -470,9 +470,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 d.mkdir(mode=0o700)
             (sbox_root / "app").mkdir(mode=0o700)
 
-            install_root, pin = _make_fake_claude_install(base)
-            cfg_personal = base / "claude-cfg-personal"
-            cfg_work = base / "claude-cfg-work"
+            account_personal, account_work = (state_root / "profiles" / label for label in ("personal", "work"))
+            for account in (account_personal, account_work):
+                account.mkdir(parents=True, mode=0o700)
+            (state_root / "profiles").chmod(0o700)
+            install_personal, pin = _make_fake_claude_install(account_personal)
+            install_work, _pin = _make_fake_claude_install(account_work)
+            cfg_personal = account_personal / "claude-cfg-personal"
+            cfg_work = account_work / "claude-cfg-work"
             cfg_personal.mkdir(mode=0o700)
             cfg_work.mkdir(mode=0o700)
 
@@ -481,10 +486,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             scope_key = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root).load_or_create_scope_key()
             ak_personal = derive_keyed_account_key("claude", scope_key, b"acct-personal")
             ak_work = derive_keyed_account_key("claude", scope_key, b"acct-work")
-            for lbl, ak_val in (("personal", ak_personal), ("work", ak_work)):
-                pdir = state_root / "profiles" / lbl
-                pdir.mkdir(parents=True, mode=0o700)
-                (state_root / "profiles").chmod(0o700)
+            for lbl, ak_val, pdir in (("personal", ak_personal, account_personal), ("work", ak_work, account_work)):
                 t2c_profiles.write_billing_attestation(
                     pdir,
                     t2c_profiles.prompt_billing_attestation(
@@ -495,12 +497,12 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
             signed_in = {
                 "personal": t2c_session_adapter.ClaudeProfileSnapshot(
-                    label="personal", account_hold_key=ak_personal, install_root=install_root,
+                    label="personal", account_hold_key=ak_personal, install_root=install_personal,
                     binary_pin=pin, observed_claude_version="2.1.257",
                     models=("claude-sonnet-4-6",), config_dir=cfg_personal,
                 ),
                 "work": t2c_session_adapter.ClaudeProfileSnapshot(
-                    label="work", account_hold_key=ak_work, install_root=install_root,
+                    label="work", account_hold_key=ak_work, install_root=install_work,
                     binary_pin=pin, observed_claude_version="2.1.257",
                     models=("claude-sonnet-4-6", "claude-opus-4-6"), config_dir=cfg_work,
                 ),
@@ -1798,17 +1800,17 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
             skey = hold_store.load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"pkg2-p10-11")
-            inst_dir, pin = _make_fake_claude_install(base)
-            cfg_acct = base / "claude-cfg"
+            pdir_w = state_root / "profiles" / "work"
+            pdir_w.mkdir(parents=True, mode=0o700)
+            (state_root / "profiles").chmod(0o700)
+            inst_dir, pin = _make_fake_claude_install(pdir_w)
+            cfg_acct = pdir_w / "claude-cfg"
             cfg_acct.mkdir(mode=0o700)
             snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=inst_dir,
                 binary_pin=pin, observed_claude_version="2.1.257",
                 models=("claude-sonnet-4-6",), config_dir=cfg_acct,
             )
-            pdir_w = state_root / "profiles" / "work"
-            pdir_w.mkdir(parents=True, mode=0o700)
-            (state_root / "profiles").chmod(0o700)
             t2c_profiles.write_billing_attestation(
                 pdir_w,
                 t2c_profiles.prompt_billing_attestation(
@@ -1989,10 +1991,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     binary_pin=case_pin, observed_claude_version=case_pin.claude_version,
                     models=("claude-sonnet-4-6",), config_dir=cfg_acct,
                 )
-                pdir_case = base / f"pdir-{case}"
-                pdir_case.mkdir(mode=0o700)
                 t2c_profiles.write_billing_attestation(
-                    pdir_case,
+                    pdir_w,
                     t2c_profiles.prompt_billing_attestation(
                         label="work", account_hold_key=ak_case, prompt_fn=lambda _p: "y", ttl_days=30,
                     ),
@@ -2030,7 +2030,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     request_budget=None, tools_enabled=False,
                     options=t2c_session_adapter.ClaudeBrokerOptions(
                         runner_factory=_case_runner,
-                        profile_dir=pdir_case,
+                        profile_dir=pdir_w,
                         locks_dir=base / f"locks-{case}",
                         sandbox_root=sbox,
                         version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
@@ -2117,10 +2117,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     binary_pin=pin, observed_claude_version="2.1.257",
                     models=("claude-sonnet-4-6",), config_dir=cfg_acct,
                 )
-                pdir_m = base / f"pdir-mcp-{end_mode}"
-                pdir_m.mkdir(mode=0o700)
                 t2c_profiles.write_billing_attestation(
-                    pdir_m,
+                    pdir_w,
                     t2c_profiles.prompt_billing_attestation(
                         label="work", account_hold_key=ak_m, prompt_fn=lambda _p: "y", ttl_days=30,
                     ),
@@ -2133,7 +2131,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     request_budget=None, tools_enabled=False,
                     options=t2c_session_adapter.ClaudeBrokerOptions(
                         runner_factory=_mcp_runner,
-                        profile_dir=pdir_m,
+                        profile_dir=pdir_w,
+                        locks_dir=base / "locks",
                         sandbox_root=sbox,
                         version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                     ),
@@ -2498,8 +2497,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     binary_pin=rec.binary_pin, observed_claude_version="2.1.257",
                     models=("claude-sonnet-4-6",), config_dir=rec.config_dir,
                 )
-                pdir_s = base / f"pdir-s-{surface}"
-                pdir_s.mkdir(mode=0o700)
+                pdir_s = rec.config_dir.parent
                 t2c_profiles.write_billing_attestation(
                     pdir_s,
                     t2c_profiles.prompt_billing_attestation(
@@ -2554,6 +2552,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     options=t2c_session_adapter.ClaudeBrokerOptions(
                         runner_factory=_surface_runner,
                         profile_dir=pdir_s,
+                        locks_dir=base / "locks",
                         sandbox_root=sbox,
                         version_probe_fn=_live_probe,
                     ),
@@ -3683,7 +3682,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         self.assertIn("previous run did not finish", BudgetExceededError("previous_run_not_finished", http_status=429, used=0, limit=1, scope_label="claude--work").user_message())
         dest_key = "d" * 64
         t2c_profiles._carry_over_hold_and_rolling(
-            hold_store=hold_store, rolling_root=mgr.rolling_root,
+            hold_store=hold_store, rolling_root=mgr.rolling_root, sandbox_root=mgr.sandbox_root,
             source_key=snap.account_hold_key, dest_key=dest_key,
         )
         self.assertEqual(hold_store.inspect_account(dest_key).reason, "post_run_state_anomaly")
@@ -4392,7 +4391,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             rolling_dir = state / "rolling"
             for d in (sbox, state, pdir, cfg_dir, locks_dir, holds_dir, rolling_dir):
                 d.mkdir(parents=True, mode=0o700, exist_ok=True)
-            inst, pin = _make_fake_claude_install(base)
+            inst, pin = _make_fake_claude_install(pdir)
             hold_store = OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=sbox)
             skey = hold_store.load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"rlf-broker-acct")
@@ -5695,6 +5694,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             t2c_profiles._carry_over_hold_and_rolling(
                 hold_store=hold_store,
                 rolling_root=state / "rolling",
+                sandbox_root=sbox,
                 source_key=snap.account_hold_key,
                 dest_key=dest_key,
             )
@@ -7019,8 +7019,8 @@ for raw in sys.stdin:
             base.chmod(0o700)
             sbox = base / "sbox"
             sbox.mkdir(mode=0o700)
-            inst_root = base / "claude-bin"
-            inst_root.mkdir(mode=0o700)
+            inst_root = base / "profiles" / "work" / "claude-bin"
+            inst_root.mkdir(parents=True, mode=0o700)
             ep = inst_root / "claude"
             ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             ep.chmod(0o500)

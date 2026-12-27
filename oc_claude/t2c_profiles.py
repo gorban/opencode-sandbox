@@ -375,6 +375,8 @@ class LoadedProfileRecord:
     observed_claude_version: str
     models: tuple[str, ...]
     damaged_reason: str = ""
+    # The folder was refused for its permissions only; `damaged_reason` names the command that repairs it.
+    repairable: bool = False
     ignored_unlisted_models: bool = False
 
 
@@ -510,10 +512,10 @@ def _open_state_dir(path: Path, *, state_root: Path, sandbox_root: Path, uid: in
     opened folder. `state_root` and everything below it must belong to the user, and no folder of the user may be
     writable for others. With `create`, missing parts are created from the handle of their parent.
 
-    Callers list, read, create and lock through the handle. Four places need a real path and call
-    `check_state_paths` directly before: the sign-in program, the launch mounts, the copy of the program with
-    its digest and version checks, and the saved account record. A swap by a program of the same user remains
-    possible there; other users cannot write to these folders.
+    Callers list, read, create and lock through the handle. Four places need a real path. The sign-in program and
+    the launch mounts call `check_state_paths` directly before. The copy of the program with its digest and version
+    checks, and the saved account record, rely on the folder of the accounts or of the account opened before. A swap
+    by a program of the same user remains possible there; other users cannot write to these folders.
     """
     _verify_trusted_ancestor_walk(path, sandbox_root=sandbox_root, uid=uid)  # names the exact reason of a refusal
     parts, own_from = path.parts[1:], len(state_root.parts) - 2
@@ -567,6 +569,9 @@ def _ensure_private_dir(path: Path, *, sandbox_root: Path, uid: int, state_root:
     return path
 
 
+_OPEN_TO_OTHERS = "account_folder_open_to_others"
+
+
 def _require_private_fd(fd: int, shown: Path, *, uid: int) -> int:
     """Return the handle if the folder belongs to the user and is closed to others; close it otherwise."""
     info = os.fstat(fd)
@@ -574,7 +579,7 @@ def _require_private_fd(fd: int, shown: Path, *, uid: int) -> int:
         return fd
     os.close(fd)
     raise ClaudeProfileError(
-        "untrusted_profile_dir", f"Claude account folder '{shown}' has mode {stat.S_IMODE(info.st_mode):04o} and belongs "
+        _OPEN_TO_OTHERS, f"Claude account folder '{shown}' has mode {stat.S_IMODE(info.st_mode):04o} and belongs "
         f"to uid {info.st_uid}; expected are 0700 and uid {uid}. Check what is in it, then run "
         f"`chmod 700 {shlex.quote(str(shown))}`.",
     )
@@ -627,6 +632,17 @@ def _open_trusted_profile_dir_fd(profile_dir: Path, *, sandbox_root: Path, uid: 
     if fd is None:
         raise ClaudeProfileError("untrusted_profile_dir", f"Claude account folder '{profile_dir}' is missing.")
     return _require_private_fd(fd, profile_dir, uid=uid)
+
+
+def _open_account_dir(path: Path, shown: Path, *, uid: int) -> int:
+    """Open a folder below an opened one by its last name; `shown` is its real path for messages."""
+    try:
+        fd = os.open(path, _OPEN_DIR)
+    except OSError as exc:
+        raise ClaudeProfileError(
+            "untrusted_profile_dir", f"Claude account folder '{shown}' is missing, a link or not readable ({exc.strerror}).",
+        ) from None
+    return _require_private_fd(fd, shown, uid=uid)
 
 
 def _read_bounded_at_dir_fd(dfd: int, filename: str, *, max_bytes: int, uid: int) -> bytes:
@@ -1252,10 +1268,22 @@ def _latch_previous_run_hold(hold_store: OrdinaryHoldStore, account_key: str) ->
         return False
 
 
+def open_rolling_ledger(
+    rolling_root: Path, account_key: str, *, sandbox_root: Path, existing_only: bool = False, **caps: int,
+) -> DurableRollingLedger | None:
+    """Open the usage ledger of an account; with `existing_only`, return None instead of creating one."""
+    account_dir = rolling_root / account_key
+    uid = os.getuid()
+    root = rolling_root.parent
+    fd = _open_state_dir(account_dir, state_root=root, sandbox_root=sandbox_root, uid=uid, create=not existing_only)
+    return None if fd is None else DurableRollingLedger(account_dir, dir_fd=_require_private_fd(fd, account_dir, uid=uid), **caps)
+
+
 def _carry_over_hold_and_rolling(
     *,
     hold_store: OrdinaryHoldStore,
     rolling_root: Path,
+    sandbox_root: Path,
     source_key: str,
     dest_key: str,
 ) -> None:
@@ -1286,11 +1314,9 @@ def _carry_over_hold_and_rolling(
                 hold_on_ambiguity=True,
                 hold_record=rec,
             )
-    src_ledger_dir = rolling_root / source_key
-    if src_ledger_dir.is_dir():
-        src_ledger = DurableRollingLedger(src_ledger_dir)
-        dst_ledger = DurableRollingLedger(rolling_root / dest_key)
-        dst_ledger.merge_from(src_ledger)
+    src_ledger = open_rolling_ledger(rolling_root, source_key, sandbox_root=sandbox_root, existing_only=True)
+    if src_ledger is not None:
+        open_rolling_ledger(rolling_root, dest_key, sandbox_root=sandbox_root).merge_from(src_ledger)
 
 
 def _open_holds_base_fd(holds_root: Path) -> int | None:
@@ -1376,25 +1402,36 @@ def _stored_models(raw: object, state: object) -> tuple[str, ...]:
     return models
 
 
-def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedProfileRecord:
-    pfile = label_dir / _PROFILE_FILE
+def _damaged_record(label: str, label_dir: Path, reason: str | ClaudeProfileError) -> LoadedProfileRecord:
+    return LoadedProfileRecord(
+        label=label, state="damaged", account_hold_key="", identity_mode="",
+        install_root=label_dir, config_dir=label_dir,
+        binary_pin=None,
+        observed_claude_version="", models=(), damaged_reason=str(reason),
+        repairable=getattr(reason, "code", "") == _OPEN_TO_OTHERS,
+    )
+
+
+def _parse_profile_record(label: str, label_dir: Path, *, uid: int, at: Path | None = None) -> LoadedProfileRecord:
+    """Read the record of an account. `at` reaches its folder through an open handle; the record keeps `label_dir`."""
     try:
-        raw = _read_bounded_file(pfile, max_bytes=_MAX_PROFILE_BYTES, uid=uid)
+        fd = _open_account_dir(label_dir if at is None else at, label_dir, uid=uid)
+    except ClaudeProfileError as exc:
+        return _damaged_record(label, label_dir, exc)
+    try:
+        return _parse_opened_profile(label, label_dir, _fd_path(fd), uid=uid)
+    finally:
+        os.close(fd)
+
+
+def _parse_opened_profile(label: str, label_dir: Path, at: Path, *, uid: int) -> LoadedProfileRecord:
+    try:
+        raw = _read_bounded_file(at / _PROFILE_FILE, max_bytes=_MAX_PROFILE_BYTES, uid=uid)
         obj = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, ClaudeProfileError) as exc:
-        return LoadedProfileRecord(
-            label=label, state="damaged", account_hold_key="", identity_mode="",
-            install_root=label_dir, config_dir=label_dir,
-            binary_pin=None,
-            observed_claude_version="", models=(), damaged_reason=f"profile unreadable ({exc})",
-        )
+        return _damaged_record(label, label_dir, f"profile unreadable ({getattr(exc, 'strerror', None) or exc})")
     if type(obj) is not dict:
-        return LoadedProfileRecord(
-            label=label, state="damaged", account_hold_key="", identity_mode="",
-            install_root=label_dir, config_dir=label_dir,
-            binary_pin=None,
-            observed_claude_version="", models=(), damaged_reason="profile JSON must be an object",
-        )
+        return _damaged_record(label, label_dir, "profile JSON must be an object")
     state = obj.get("state")
     ak = obj.get("account_hold_key")
     id_mode = obj.get("identity_mode")
@@ -1422,12 +1459,13 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
         or not models
         or not flags_ok
     ):
-        return LoadedProfileRecord(
-            label=label, state="damaged", account_hold_key="", identity_mode="",
-            install_root=label_dir, config_dir=label_dir,
-            binary_pin=None,
-            observed_claude_version="", models=(), damaged_reason="profile schema invalid",
-        )
+        return _damaged_record(label, label_dir, "profile schema invalid")
+    try:
+        for name in (cfg_name, bin_name):
+            if os.path.lexists(at / name):
+                os.close(_open_account_dir(at / name, label_dir / name, uid=uid))
+    except ClaudeProfileError as exc:
+        return _damaged_record(label, label_dir, exc)
     pin = ClaudeBinaryPin(
         sdk_version=PINNED_SDK_VERSION,
         claude_version=cver,
@@ -1443,22 +1481,19 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
     )
 
 
-def _scan_profile_records(profiles_root: Path, *, uid: int) -> list[LoadedProfileRecord]:
-    if not profiles_root.is_dir():
+def _scan_profile_records(profiles_root: Path, *, uid: int, at: Path | None = None) -> list[LoadedProfileRecord]:
+    at = profiles_root if at is None else at
+    if not at.is_dir():
         return []
     records: list[LoadedProfileRecord] = []
-    for entry in sorted(profiles_root.iterdir()):
+    for entry in sorted(at.iterdir()):
+        label_dir = profiles_root / entry.name
         if entry.name == _REG_LOCK:
             continue
         if not is_valid_instance_label(entry.name) or not entry.is_dir() or entry.is_symlink():
-            records.append(LoadedProfileRecord(
-                label=entry.name, state="damaged", account_hold_key="", identity_mode="",
-                install_root=entry, config_dir=entry,
-                binary_pin=None,
-                observed_claude_version="", models=(), damaged_reason="invalid profile directory entry",
-            ))
+            records.append(_damaged_record(entry.name, label_dir, "invalid profile directory entry"))
             continue
-        records.append(_parse_profile_record(entry.name, entry, uid=uid))
+        records.append(_parse_profile_record(entry.name, label_dir, uid=uid, at=entry))
     return records
 
 
@@ -1560,9 +1595,36 @@ class ClaudeProfileManager:
     def locks_root(self) -> Path:
         return self._state_root / "locks"
 
+    def _ensure_dir(self, path: Path) -> Path:
+        return _ensure_private_dir(path, state_root=self._state_root, sandbox_root=self._sandbox_root, uid=os.getuid())
+
+    @contextmanager
+    def _state_dir(self, path: Path, *, create: bool = False) -> Iterator[Path | None]:
+        """Yield a folder of the state as a path through its open handle, or None if it is missing."""
+        roots = {"state_root": self._state_root, "sandbox_root": self._sandbox_root}
+        fd = _open_state_dir(path, uid=os.getuid(), create=create, **roots)
+        if fd is None:
+            yield None
+            return
+        try:
+            yield _fd_path(fd)
+        finally:
+            os.close(fd)
+
+    def _has_profiles(self) -> bool:
+        with self._state_dir(self.profiles_root) as profiles:
+            return profiles is not None
+
+    def _live_slot_active(self, account_key: str | None = None) -> bool:
+        """Return whether a live slot exists for the account, or for any account without a key."""
+        with self._state_dir(self.holds_root) as holds:
+            if holds is None:
+                return False
+            return _has_any_live_claude_slot(holds) if account_key is None else _has_live_slot_for_account(holds, account_key)
+
     @contextmanager
     def _hold_profile_lock(self, label: str, *, action: str, uid: int) -> Iterator[Path]:
-        locks_dir = _ensure_private_dir(self.locks_root, sandbox_root=self._sandbox_root, uid=uid)
+        locks_dir = self._ensure_dir(self.locks_root)
         lock_name = profile_refresh_lock_filename(label)
         try:
             cm = shared_config_refresh_lock(locks_dir, lock_filename=lock_name, timeout_s=0.0)
@@ -1634,14 +1696,12 @@ class ClaudeProfileManager:
         return self._state_root / "rolling"
 
     def _make_hold_store(self) -> OrdinaryHoldStore:
-        uid = os.getuid()
-        holds_dir = _ensure_private_dir(self.holds_root, sandbox_root=self._sandbox_root, uid=uid)
+        holds_dir = self._ensure_dir(self.holds_root)
         return OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=self._sandbox_root)
 
     def load_records(self) -> list[LoadedProfileRecord]:
-        uid = os.getuid()
-        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
-        return _scan_profile_records(self.profiles_root, uid=uid)
+        with self._state_dir(self.profiles_root) as profiles:
+            return [] if profiles is None else _scan_profile_records(self.profiles_root, uid=os.getuid(), at=profiles)
 
     @staticmethod
     def _resolve_connect_identity(
@@ -1679,6 +1739,7 @@ class ClaudeProfileManager:
         *,
         hold_store: OrdinaryHoldStore,
         rolling_dir: Path,
+        sandbox_root: Path,
         shared_key: str,
         all_records: list[LoadedProfileRecord],
         history: Mapping[str, Mapping[str, str]],
@@ -1695,6 +1756,7 @@ class ClaudeProfileManager:
                 _carry_over_hold_and_rolling(
                     hold_store=hold_store,
                     rolling_root=rolling_dir,
+                    sandbox_root=sandbox_root,
                     source_key=src_key,
                     dest_key=account_key,
                 )
@@ -1786,12 +1848,15 @@ class ClaudeProfileManager:
             raise ClaudeProfileError("no_approved_models", "No approved Claude models available.")
         return models
 
-    def _inspect_label_dir_for_connect(self, profiles_dir: Path, label: str, *, uid: int) -> tuple[Path, LoadedProfileRecord | None]:
-        label_dir = profiles_dir / label
-        if not label_dir.exists() and not label_dir.is_symlink():
+    def _inspect_label_dir_for_connect(self, profiles: Path, label: str, *, uid: int) -> tuple[Path, LoadedProfileRecord | None]:
+        label_dir = self.profiles_root / label
+        at = profiles / label
+        if not os.path.lexists(at):
             return label_dir, None
-        existing = _parse_profile_record(label, label_dir, uid=uid)
-        self._assert_disconnect_allowed(label, label_dir, existing, action="connect")
+        # A refused folder keeps its sign-in: nothing in it is read or cleared.
+        os.close(_open_account_dir(at, label_dir, uid=uid))
+        existing = _parse_profile_record(label, label_dir, uid=uid, at=at)
+        self._assert_disconnect_allowed(label, at, existing, action="connect")
         return label_dir, existing
 
     @staticmethod
@@ -1854,7 +1919,9 @@ class ClaudeProfileManager:
             "claude_version": "0.0.0",
             "models": list(APPROVED_CLAUDE_MODELS),
         })
+        check_state_paths(bin_dir, cfg_dir, sandbox_root=self._sandbox_root)
         auth_res = auth_runner(bin_dir, cfg_dir)
+        check_state_paths(bin_dir, cfg_dir, sandbox_root=self._sandbox_root)
         models = self._verify_auth_and_models(bin_dir, tree_sha, auth_res)
         prev_hist = target.history.get(target.label)
         identity_mode, account_key = self._resolve_connect_identity(
@@ -1869,7 +1936,7 @@ class ClaudeProfileManager:
         )
         all_records = _scan_profile_records(storage.profiles_dir, uid=storage.uid)
         self._carry_over_prior_keys(
-            hold_store=storage.hold_store, rolling_dir=storage.rolling_dir,
+            hold_store=storage.hold_store, rolling_dir=storage.rolling_dir, sandbox_root=self._sandbox_root,
             shared_key=storage.shared_key, all_records=all_records, history=target.history,
             account_key=account_key, identity_mode=identity_mode,
         )
@@ -1973,21 +2040,22 @@ class ClaudeProfileManager:
         if billing_ttl_days is not None:
             _validate_billing_ttl_days(billing_ttl_days)
         uid = os.getuid()
-        state_dir = _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
-        profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
-        rolling_dir = _ensure_private_dir(self.rolling_root, sandbox_root=self._sandbox_root, uid=uid)
+        state_dir = self._ensure_dir(self._state_root)
+        profiles_dir = self._ensure_dir(self.profiles_root)
+        rolling_dir = self._ensure_dir(self.rolling_root)
         hold_store = self._make_hold_store()
         scope_key = hold_store.load_or_create_scope_key()
         shared_key = derive_keyed_account_key("claude", scope_key, SHARED_UNVERIFIED_ACCOUNT_SEED)
 
         out = sys.stdout if stream is None else stream
         with (
-            _registration_lock(profiles_dir, uid=uid, command="connect", out=out),
+            self._state_dir(self.profiles_root, create=True) as profiles,
+            _registration_lock(profiles, uid=uid, command="connect", out=out),
             self._hold_profile_lock(label, action="connect", uid=uid),
         ):
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
-            label_dir, existing = self._inspect_label_dir_for_connect(profiles_dir, label, uid=uid)
+            label_dir, existing = self._inspect_label_dir_for_connect(profiles, label, uid=uid)
             self._check_run_open_marker_for_profile(
                 label, existing, action="connect", hold_store=hold_store, uid=uid,
             )
@@ -2056,14 +2124,16 @@ class ClaudeProfileManager:
         if ttl_days is not None:
             _validate_billing_ttl_days(ttl_days)
         uid = os.getuid()
-        _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
-        profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
+        self._ensure_dir(self._state_root)
+        profiles_dir = self._ensure_dir(self.profiles_root)
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid, command="attest-billing", out=out):
+        with (
+            self._state_dir(self.profiles_root, create=True) as profiles,
+            _registration_lock(profiles, uid=uid, command="attest-billing", out=out),
+        ):
             label_dir = profiles_dir / label
-            dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
-            os.close(dfd)
-            rec = _parse_profile_record(label, label_dir, uid=uid)
+            os.close(_open_account_dir(profiles / label, label_dir, uid=uid))
+            rec = _parse_profile_record(label, label_dir, uid=uid, at=profiles / label)
             if rec.state != _STATE_READY:
                 raise ClaudeProfileError(
                     "profile_not_ready",
@@ -2107,7 +2177,7 @@ class ClaudeProfileManager:
         if not records:
             out.write("No Claude profiles registered.\n")
             return 0
-        hold_store = self._make_hold_store() if self.holds_root.is_dir() else None
+        hold_store = self._make_hold_store() if os.path.lexists(self.holds_root) else None
         has_damage = False
         for rec in records:
             if rec.state != _STATE_READY:
@@ -2170,23 +2240,24 @@ class ClaudeProfileManager:
     def _recover_hold_locked(
         self,
         label: str,
+        profiles: Path,
         *,
         uid: int,
         confirm_fn: Callable[[str], bool],
         out,
     ) -> tuple[int, tuple[str, ...]]:
-        records = self.load_records()
+        records = _scan_profile_records(self.profiles_root, uid=uid, at=profiles)
         target = next((r for r in records if r.label == label), None)
         if target is None or target.state != _STATE_READY:
             raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
         account_key = target.account_hold_key
-        if _has_live_slot_for_account(self.holds_root, account_key):
+        if self._live_slot_active(account_key):
             raise ClaudeProfileError("live_slot_active", f"Cannot recover hold for '{label}' while a live Claude slot is active.")
         has_marker = self._check_trusted_marker_present(label, uid=uid)
         co_affected = tuple(sorted(r.label for r in records if r.state == _STATE_READY and r.account_hold_key == account_key))
         hold_store = self._make_hold_store()
-        rolling_dir = self.rolling_root / account_key
-        rolling_ledger = DurableRollingLedger(rolling_dir) if rolling_dir.is_dir() else None
+        sandbox = self._sandbox_root
+        rolling_ledger = open_rolling_ledger(self.rolling_root, account_key, sandbox_root=sandbox, existing_only=True)
         plan = self._prepare_recovery_plan(hold_store, account_key, co_affected)
         has_orphans = rolling_ledger is not None and rolling_ledger.has_reservations()
         if plan is None and not has_orphans and not has_marker:
@@ -2222,14 +2293,14 @@ class ClaudeProfileManager:
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         uid = os.getuid()
         out = sys.stdout if stream is None else stream
-        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
-        if not self.profiles_root.is_dir():
+        if not self._has_profiles():
             raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
         with (
-            _registration_lock(self.profiles_root, uid=uid, command="recover-hold", out=out),
+            self._state_dir(self.profiles_root, create=True) as profiles,
+            _registration_lock(profiles, uid=uid, command="recover-hold", out=out),
             self._hold_profile_lock(label, action="recover-hold", uid=uid),
         ):
-            rc, co_affected = self._recover_hold_locked(label, uid=uid, confirm_fn=confirm_fn, out=out)
+            rc, co_affected = self._recover_hold_locked(label, profiles, uid=uid, confirm_fn=confirm_fn, out=out)
         if co_affected:
             out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
         return rc
@@ -2238,9 +2309,9 @@ class ClaudeProfileManager:
         self, label: str, label_dir: Path, rec: LoadedProfileRecord, *, action: str = "disconnect",
     ) -> None:
         if rec.state == _STATE_READY and rec.account_hold_key:
-            if _has_live_slot_for_account(self.holds_root, rec.account_hold_key):
+            if self._live_slot_active(rec.account_hold_key):
                 raise ClaudeProfileError("live_slot_active", f"Cannot {action} '{label}' while a live Claude slot is active.")
-        elif _has_any_live_claude_slot(self.holds_root):
+        elif self._live_slot_active():
             raise ClaudeProfileError(
                 "live_slot_active",
                 f"Profile '{label}' is not ready; refusing {action} while any Claude live slot is active.",
@@ -2275,7 +2346,7 @@ class ClaudeProfileManager:
     ) -> int:
         if not self._check_trusted_marker_present(label, uid=uid):
             raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
-        if _has_any_live_claude_slot(self.holds_root):
+        if self._live_slot_active():
             raise ClaudeProfileError(
                 "live_slot_active",
                 f"Profile '{label}' is not registered; refusing disconnect while any Claude live slot is active.",
@@ -2304,22 +2375,22 @@ class ClaudeProfileManager:
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         uid = os.getuid()
         out = sys.stdout if stream is None else stream
-        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
-        if not self.profiles_root.is_dir():
+        if not self._has_profiles():
             if not self._check_trusted_marker_present(label, uid=uid):
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
-            _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
+            self._ensure_dir(self.profiles_root)
         hold_store = self._make_hold_store()
         with (
-            _registration_lock(self.profiles_root, uid=uid, command="disconnect", out=out),
+            self._state_dir(self.profiles_root, create=True) as profiles,
+            _registration_lock(profiles, uid=uid, command="disconnect", out=out),
             self._hold_profile_lock(label, action="disconnect", uid=uid),
         ):
-            label_dir = self.profiles_root / label
+            label_dir = profiles / label
             if label_dir.is_symlink():
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
             if not label_dir.exists():
                 return self._disconnect_orphan_run_marker(label, uid=uid, confirm_fn=confirm_fn, out=out)
-            rec = _parse_profile_record(label, label_dir, uid=uid)
+            rec = _parse_profile_record(label, self.profiles_root / label, uid=uid, at=label_dir)
             self._assert_disconnect_allowed(label, label_dir, rec)
             damaged_with_marker = self._check_run_open_marker_for_profile(
                 label, rec, action="disconnect", hold_store=hold_store, uid=uid,
@@ -2345,7 +2416,7 @@ class ClaudeProfileManager:
                     "models": list(rec.models),
                 })
             self._wipe_label_dir_credentials_first(label_dir)
-            pdfd = os.open(self.profiles_root, _OPEN_DIR)
+            pdfd = os.open(profiles, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
                 os.rmdir(label, dir_fd=pdfd)
                 os.fsync(pdfd)
