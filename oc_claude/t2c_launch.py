@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import json
 import re
 
+from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, ORDERED_EFFORT_LEVELS, VALID_EFFORT_LEVELS
+
 PINNED_SDK_VERSION = "0.3.301"
 HOST_BWRAP_PATH = "/usr/bin/bwrap"
 SANDBOX_ROOT = "/sandbox"
@@ -35,7 +37,6 @@ _FLAG_SESSION_ID = "--session-id"
 _ENV_MAX_OUTPUT = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
 _ENV_CONFIG_DIR = "CLAUDE_CONFIG_DIR"
 
-VALID_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.ASCII)
 _OPAQUE_MODEL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}\Z", re.ASCII)
 _DECIMAL_INT_RE = re.compile(r"[1-9]\d{0,8}\Z", re.ASCII)
@@ -149,6 +150,15 @@ class T2cRefusal(ValueError):
             "code": self.code, "direction": self.direction, "message_type": self.message_type,
             "subtype": self.subtype, "field": self.field, "refusal_class": self.refusal_class,
         }
+
+
+class T2cEffortLaunchRefusal(T2cRefusal):
+    """Launch refusal with the host-resolved model and its advertised levels."""
+
+    def __init__(self, code: str, model_slug: str | None, allowed: tuple[str, ...] | frozenset[str]):
+        super().__init__(code, field="effort")
+        self.model_slug = model_slug
+        self.allowed_efforts = tuple(level for level in ORDERED_EFFORT_LEVELS if level in allowed)
 
 
 def is_valid_uuid(value: object) -> bool:
@@ -281,7 +291,7 @@ def _validate_flag_values(values: Mapping[str, str]) -> None:
 def _validate_model_and_effort(
     values: Mapping[str, str],
     allowed_opaque_models: Mapping[str, str],
-    model_supported_efforts: Mapping[str, frozenset[str]],
+    model_supported_efforts: Mapping[str, tuple[str, ...] | frozenset[str]],
 ) -> tuple[str | None, str | None, str | None]:
     opaque_model = values.get(_FLAG_MODEL)
     real_slug: str | None = None
@@ -293,10 +303,11 @@ def _validate_model_and_effort(
             raise T2cRefusal("unlisted_model_id", field="model")
     effort = values.get(_FLAG_EFFORT)
     if effort is not None:
+        allowed = model_supported_efforts.get(real_slug, ()) if real_slug is not None else ()
         if effort not in VALID_EFFORT_LEVELS:
-            raise T2cRefusal("invalid_effort_level", field="effort")
-        if real_slug is not None and effort not in model_supported_efforts.get(real_slug, VALID_EFFORT_LEVELS):
-            raise T2cRefusal("unsupported_effort_level", field="effort")
+            raise T2cEffortLaunchRefusal("invalid_effort_level", real_slug, allowed)
+        if effort not in allowed:
+            raise T2cEffortLaunchRefusal("unsupported_effort_level", real_slug, allowed)
     return opaque_model, real_slug, effort
 
 
@@ -354,7 +365,7 @@ def _validate_spawn_env(
 def validate_launch_inputs(
     argv: Sequence[object], cwd: object, env: Mapping[object, object], *,
     expected_derived_cwd: str, allowed_opaque_models: Mapping[str, str],
-    model_supported_efforts: Mapping[str, frozenset[str]] = (),
+    model_supported_efforts: Mapping[str, tuple[str, ...] | frozenset[str]] = CLAUDE_MODEL_EFFORTS,
     model_max_output_tokens: Mapping[str, int] = (),
     default_max_output_cap: int = 64_000, pinned_sdk_version: str = PINNED_SDK_VERSION,
 ) -> LaunchInputs:
@@ -364,7 +375,7 @@ def validate_launch_inputs(
     values, bools = _parse_argv_flags(argv)
     _validate_flag_values(values)
     opaque_model, real_slug, effort = _validate_model_and_effort(
-        values, allowed_opaque_models, dict(model_supported_efforts),
+        values, allowed_opaque_models, model_supported_efforts,
     )
     session_alias = values.get(_FLAG_SESSION_ID)
     if session_alias is not None and not is_valid_uuid(session_alias):

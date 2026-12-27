@@ -1,11 +1,15 @@
 """Full-duplex non-blocking Claude T2c holder supervisor, refusal action, (e0)/(b) policy, and stderr isolation."""
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import os
 import select
 import subprocess
 import time
+
+from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, format_effort_refusal
+from oc_providers.contracts import format_model_name
 
 from .t2c_accounting import extract_claude_usage_pair
 from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
@@ -28,7 +32,7 @@ from .t2c_egress import (
     omit_tool_result_media,
     strip_user_media_blocks,
 )
-from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS
+from .t2c_launch import T2cRefusal
 from .t2c_namespace import T2cNamespacePlan
 from .t2c_profiles import format_signed_out_message
 from .t2c_protocol import (
@@ -36,6 +40,7 @@ from .t2c_protocol import (
     MAX_LINE_BYTES,
     PrivatePathTripwire,
     StreamByteBudget,
+    UnsupportedEffortLevel,
     apply_error_result_message,
     decode_t2c_line,
     encode_control_error_response,
@@ -97,6 +102,7 @@ _TYPE_SYSTEM = "system"
 _TYPE_RESULT = "result"
 _SUB_INITIALIZE = "initialize"
 _SUB_SET_MODEL = "set_model"
+_SUB_APPLY_FLAG = "apply_flag_settings"
 _SUB_INTERRUPT = "interrupt"
 _SUB_CAN_USE_TOOL = "can_use_tool"
 _SUB_MCP_MSG = "mcp_message"
@@ -143,7 +149,6 @@ class HolderConfig:
     exit_after_normal_result: bool
     foreign_model_labels: Mapping[str, str] = field(default_factory=dict)
     private_paths: HolderPrivatePaths = field(default_factory=HolderPrivatePaths)
-    supported_efforts: frozenset[str] = VALID_EFFORT_LEVELS
     first_message_wait_s: float = DEFAULT_FIRST_MESSAGE_WAIT_S
     post_interrupt_wait_s: float = DEFAULT_POST_INTERRUPT_WAIT_S
     idle_between_turns_s: float = DEFAULT_IDLE_BETWEEN_TURNS_S
@@ -202,6 +207,9 @@ class _LoopIO:
     child_stall_since: float | None = None
     sandbox_stall_since: float | None = None
     stop_reason: str | None = None
+    _local_reply_spans: deque[tuple[int, int]] = field(default_factory=deque, init=False)
+    _local_reply_bytes: int = field(default=0, init=False)
+    _sandbox_output_offset: int = field(default=0, init=False)
 
     def enqueue_child(self, data: bytes, now: float) -> None:
         if self.c_in_open and data:
@@ -209,11 +217,50 @@ class _LoopIO:
                 self.child_stall_since = now
             self.to_child.extend(data)
 
-    def enqueue_sandbox(self, data: bytes, now: float) -> None:
+    @property
+    def pending_child_output_bytes(self) -> int:
+        return len(self.to_sandbox) - self._local_reply_bytes
+
+    def enqueue_sandbox(self, data: bytes, now: float, *, local_reply: bool = False) -> None:
         if self.s_w_open and data:
             if not self.to_sandbox:
                 self.sandbox_stall_since = now
+            if local_reply:
+                start = self._sandbox_output_offset + len(self.to_sandbox)
+                end = start + len(data)
+                if self._local_reply_spans and self._local_reply_spans[-1][1] == start:
+                    start, _ = self._local_reply_spans.pop()
+                self._local_reply_spans.append((start, end))
+                self._local_reply_bytes += len(data)
             self.to_sandbox.extend(data)
+
+    def clear_sandbox_output(self) -> None:
+        self.to_sandbox.clear()
+        self._local_reply_spans.clear()
+        self._local_reply_bytes = 0
+        self._sandbox_output_offset = 0
+
+    def flush_sandbox(self) -> tuple[bool, bool]:
+        before = len(self.to_sandbox)
+        alive, progressed = _flush_nonblocking(self.sandbox_wfd, self.to_sandbox)
+        if not alive:
+            self.clear_sandbox_output()
+        elif progressed and self._local_reply_spans:
+            self._advance_sandbox_output(before - len(self.to_sandbox))
+        return alive, progressed
+
+    def _advance_sandbox_output(self, written: int) -> None:
+        # Track local byte ranges in the shared FIFO without moving later ranges on every flush.
+        self._sandbox_output_offset += written
+        offset = self._sandbox_output_offset
+        while self._local_reply_spans and self._local_reply_spans[0][0] < offset:
+            start, end = self._local_reply_spans.popleft()
+            self._local_reply_bytes -= min(end, offset) - start
+            if end > offset:
+                self._local_reply_spans.appendleft((offset, end))
+                break
+        if not self._local_reply_spans:
+            self._sandbox_output_offset = 0
 
 
 def classify_claude_error_message(frame: Mapping[str, object]) -> str:
@@ -559,9 +606,14 @@ class ClaudeT2cHolder:
             return True
         if not self._init_done:
             raise T2cRefusal("sandbox_control_before_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ)
-        req_id, sub, canonical, foreign_opaque = validate_sandbox_control_request(
-            frame, allowed_opaque_models=self._cfg.allowed_opaque_models, supported_efforts=self._cfg.supported_efforts,
-        )
+        possible_models, allowed = self._sandbox_effort_capabilities(req)
+        try:
+            req_id, sub, canonical, foreign_opaque = validate_sandbox_control_request(
+                frame, allowed_opaque_models=self._cfg.allowed_opaque_models, supported_efforts=allowed,
+            )
+        except UnsupportedEffortLevel as refusal:
+            self._write_effort_refusal(refusal.request_id, possible_models, allowed, write_sandbox)
+            return True
         if foreign_opaque is not None:
             write_sandbox(encode_control_error_response(req_id, _foreign_switch_message(foreign_opaque, self._cfg.foreign_model_labels)))
             self._outcome.exit_reason = "foreign_set_model_exit"
@@ -578,6 +630,28 @@ class ClaudeT2cHolder:
                 return True
         write_child(encode_t2c_line(canonical))
         return True
+
+    def _sandbox_effort_capabilities(self, req: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if not isinstance(req, dict) or type(req) is not dict or req.get(_KEY_SUBTYPE) != _SUB_APPLY_FLAG:
+            return (), ()
+        possible_models = tuple(dict.fromkeys(self.reservation_models))
+        possible_efforts = tuple(CLAUDE_MODEL_EFFORTS.get(model, ()) for model in possible_models)
+        allowed = tuple(
+            effort for effort in CLAUDE_MODEL_EFFORTS.get(self._active_real_model, ())
+            if all(effort in levels for levels in possible_efforts)
+        )
+        return possible_models, allowed
+
+    def _write_effort_refusal(
+        self, req_id: str, possible_models: tuple[str, ...], allowed: tuple[str, ...],
+        write_sandbox: Callable[[bytes], None],
+    ) -> None:
+        self._correlator.register_sandbox_request(req_id, _SUB_APPLY_FLAG)
+        self._correlator.consume_sandbox_request(req_id)
+        model_name = None
+        if len(possible_models) == 1 and allowed:
+            model_name = format_model_name("claude", possible_models[0])
+        write_sandbox(encode_control_error_response(req_id, format_effort_refusal(allowed, model_name)))
 
     def _interrupt_turn(self, now: float) -> None:
         if self._turn_claim_open:
@@ -1557,15 +1631,19 @@ class ClaudeT2cHolder:
         pending = self._verdict_pending_token is not None
         if io.c_err_open:
             rlist.append(io.c_err_fd)
-        if io.c_out_open and (pending or len(io.to_sandbox) < hw):
+        if io.c_out_open and (pending or io.pending_child_output_bytes < hw):
             rlist.append(io.c_out_fd)
-        if io.s_r_open and not pending and len(io.to_child) < hw:
+        if self._can_read_sandbox(io):
             rlist.append(io.sandbox_rfd)
         if io.c_in_open and not pending and io.to_child:
             wlist.append(io.c_in_fd)
         if io.s_w_open and io.to_sandbox:
             wlist.append(io.sandbox_wfd)
         return rlist, wlist
+
+    def _can_read_sandbox(self, io: _LoopIO) -> bool:
+        hw = self._cfg.out_buf_high_water
+        return io.s_r_open and self._verdict_pending_token is None and len(io.to_child) < hw and io._local_reply_bytes < hw
 
     def _check_idle_clock(self, io: _LoopIO, now: float) -> str | None:
         if (
@@ -1603,7 +1681,7 @@ class ClaudeT2cHolder:
     def _check_write_stalls(self, io: _LoopIO, now: float) -> str | None:
         if io.to_sandbox and io.sandbox_stall_since is not None and (now - io.sandbox_stall_since) > self._cfg.write_stall_s:
             if self._verdict_pending_token is not None:
-                io.to_sandbox.clear()
+                io.clear_sandbox_output()
                 io.sandbox_stall_since = None
             else:
                 return "sandbox_write_stall"
@@ -1648,12 +1726,11 @@ class ClaudeT2cHolder:
         return True
 
     def _flush_sandbox_pipe(self, io: _LoopIO, now: float) -> None:
-        alive, progressed = _flush_nonblocking(io.sandbox_wfd, io.to_sandbox)
+        alive, progressed = io.flush_sandbox()
         if not alive:
             io.s_w_open = False
             io.sandbox_stall_since = None
             if self._verdict_pending_token is not None:
-                io.to_sandbox.clear()
                 return
             io.stop_reason = "sandbox_closed"
             self._outcome.exit_reason = "sandbox_closed"
@@ -1682,7 +1759,7 @@ class ClaudeT2cHolder:
                 io.c_err_open = False
         if io.c_out_fd in r_ready and not self._read_child_stdout(io):
             return False
-        if self._verdict_pending_token is None and io.sandbox_rfd in r_ready and not self._read_sandbox_stdin(io):
+        if io.sandbox_rfd in r_ready and self._can_read_sandbox(io) and not self._read_sandbox_stdin(io):
             return False
         return True
 
@@ -1741,7 +1818,7 @@ class ClaudeT2cHolder:
         keep = self.process_sandbox_line(
             raw_line,
             write_child=lambda b: io.enqueue_child(b, now),
-            write_sandbox=lambda b: io.enqueue_sandbox(b, now),
+            write_sandbox=lambda b: io.enqueue_sandbox(b, now, local_reply=True),
         )
         if not was_open and self._turn_claim_open:
             io.seen_first_turn = True
@@ -1790,7 +1867,7 @@ class ClaudeT2cHolder:
                 return
             _, w_ready, _ = select_fn([], [io.sandbox_wfd], [], min(poll_timeout_s, remaining))
             if io.sandbox_wfd in w_ready:
-                alive, progressed = _flush_nonblocking(io.sandbox_wfd, io.to_sandbox)
+                alive, progressed = io.flush_sandbox()
                 if not alive:
                     io.s_w_open = False
                     return

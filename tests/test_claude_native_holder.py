@@ -1,6 +1,7 @@
 """Offline Claude native fixture protocol and dispatch controls."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 import errno
 import importlib.util
 import json
@@ -1632,6 +1633,294 @@ class TestClaudeT2cHolder(unittest.TestCase):
         self.assertIn("Switched Claude account", t2c_holder._foreign_switch_message("unknown", {}))
         self.assertIn("2 MiB", t2c_holder._format_refusal_user_message(t2c_launch.T2cRefusal("x", refusal_class="compaction"), route_retired=False))
         self.assertIn("retired", t2c_holder._format_refusal_user_message(t2c_launch.T2cRefusal("x"), route_retired=True))
+
+    def test_holder_effort_tracks_acknowledged_and_uncertain_models(self):
+        opaque_next = "oc-work-sonnet-5-6"
+        real_next = "claude-sonnet-5-6"
+        opaque_unlisted = "oc-work-unlisted"
+        cfg = _c2_holder_config()
+        strikes = t2c_correlator.JobStrikeTracker()
+        holder = t2c_holder.ClaudeT2cHolder(
+            replace(cfg, allowed_opaque_models={
+                **cfg.allowed_opaque_models, opaque_next: real_next, opaque_unlisted: "claude-unlisted-model",
+            }),
+            strike_tracker=strikes,
+        )
+        child_out, sandbox_out = [], []
+        _c2_handshake_primary(holder, child_out, sandbox_out)
+
+        def send(request_id, **request):
+            return holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": request_id, "request": request,
+                }),
+                write_child=child_out.append, write_sandbox=sandbox_out.append,
+            )
+
+        def ack(request_id):
+            before = len(child_out)
+            self.assertTrue(holder.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_response", "response": {"subtype": "success", "request_id": request_id, "response": {}},
+                }),
+                write_child=child_out.append, write_sandbox=sandbox_out.append,
+            ))
+            self.assertEqual(len(child_out), before)
+
+        def effort(request_id, level):
+            return send(request_id, subtype="apply_flag_settings", settings={"effortLevel": level})
+
+        def assert_refused(request_id, level, message="Allowed Claude effort levels are low, medium, high, max."):
+            before = len(child_out), len(sandbox_out)
+            self.assertTrue(effort(request_id, level))
+            self.assertEqual((len(child_out), len(sandbox_out)), (before[0], before[1] + 1))
+            self.assertEqual(json.loads(sandbox_out[-1]), {
+                "type": "control_response",
+                "response": {
+                    "subtype": "error", "request_id": request_id,
+                    "error": message,
+                },
+            })
+
+        def assert_forwarded(request_id, level):
+            before = len(child_out)
+            self.assertTrue(effort(request_id, level))
+            self.assertEqual(len(child_out), before + 1)
+            self.assertEqual(json.loads(child_out[-1]), {
+                "type": "control_request", "request_id": request_id,
+                "request": {"subtype": "apply_flag_settings", "settings": {"effortLevel": level}},
+            })
+            ack(request_id)
+
+        self.assertEqual(holder.active_real_model, _C2_REAL_SONNET)
+        sonnet_choices = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
+        opus_choices = "Allowed effort levels for Claude Opus 4.6 are low, medium, high, max."
+        assert_refused("sonnet_effort", "xhigh", sonnet_choices)
+        assert_forwarded("sonnet_effort", "high")  # The refused request left no pending ID.
+        self.assertTrue(send("to_opus", subtype="set_model", model=_C2_OPAQUE_OPUS))
+        self.assertEqual(json.loads(child_out[-1])["request"], {"subtype": "set_model", "model": _C2_REAL_OPUS})
+        ack("to_opus")
+        self.assertEqual(holder.active_real_model, _C2_REAL_OPUS)
+        before_child = len(child_out)
+        assert_refused("opus_effort", "xhigh", opus_choices)
+        assert_refused("opus_repeat", "xhigh", opus_choices)
+        self.assertEqual(strikes.strikes, 0)
+        self.assertTrue(holder.process_sandbox_line(
+            _c2_user_line("Question after two refusals"), write_child=child_out.append, write_sandbox=sandbox_out.append,
+        ))
+        self.assertEqual([json.loads(raw)["type"] for raw in child_out[before_child:]], ["user"])
+        reply = "Answer after two refusals"
+        for response in (
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {
+                "id": "msg_after_effort", "role": "assistant", "model": _C2_REAL_OPUS,
+                "content": [{"type": "text", "text": reply}], "usage": {"input_tokens": 5, "output_tokens": 2},
+            }},
+            {"type": "result", "session_id": _C2_HOLDER_SID, "subtype": "success", "is_error": False,
+             "stop_reason": "end_turn", "result": reply, "usage": {"input_tokens": 5, "output_tokens": 2}},
+        ):
+            self.assertTrue(holder.process_child_line(
+                t2c_protocol.encode_t2c_line(response), write_child=child_out.append, write_sandbox=sandbox_out.append,
+            ))
+        self.assertEqual(json.loads(sandbox_out[-2])["message"]["content"], [{"type": "text", "text": reply}])
+        self.assertEqual(json.loads(sandbox_out[-1])["result"], reply)
+        self.assertEqual(strikes.strikes, 0)
+        assert_forwarded("opus_effort", "max")
+
+        self.assertTrue(send("to_next", subtype="set_model", model=opaque_next))
+        self.assertEqual(holder.active_real_model, _C2_REAL_OPUS)
+        assert_refused("early_xhigh", "xhigh")
+        assert_forwarded("shared_effort", "medium")
+        with self.assertRaises(t2c_launch.T2cRefusal) as duplicate:
+            effort("to_next", "xhigh")
+        self.assertEqual(duplicate.exception.code, "duplicate_sandbox_request_id")
+        ack("to_next")
+        self.assertEqual(holder.active_real_model, real_next)
+        assert_forwarded("new_effort", "xhigh")
+        assert_forwarded("reset_effort", None)
+
+        self.assertTrue(send("to_46", subtype="set_model", model=_C2_OPAQUE_WORK))
+        ack("to_46")
+        assert_refused("late_xhigh", "xhigh", sonnet_choices)
+        self.assertTrue(send("overlap_next", subtype="set_model", model=opaque_next))
+        self.assertTrue(send("overlap_46", subtype="set_model", model=_C2_OPAQUE_OPUS))
+        ack("overlap_46")
+        ack("overlap_next")
+        self.assertEqual(holder.active_real_model, real_next)
+        assert_refused("uncertain_xhigh", "xhigh")
+        assert_forwarded("uncertain_reset", None)
+        self.assertTrue(send("to_unlisted", subtype="set_model", model=opaque_unlisted))
+        ack("to_unlisted")
+        assert_refused("unlisted_effort", "high", "No explicit Claude effort level is available. Choose Default.")
+        assert_forwarded("unlisted_reset", None)
+
+        for request_id, settings, code in (
+            ("malformed_effort", {"effortLevel": 3}, "invalid_effort_level"),
+            ("malformed_settings", {"effortLevel": None, "extra": 1}, "invalid_flag_settings"),
+            ("bad id", {"effortLevel": "xhigh"}, "invalid_control_request_id"),
+        ):
+            with self.subTest(request_id=request_id):
+                with self.assertRaises(t2c_launch.T2cRefusal) as invalid:
+                    send(request_id, subtype="apply_flag_settings", settings=settings)
+                self.assertEqual(invalid.exception.code, code)
+
+        before = len(child_out), len(sandbox_out)
+        with self.assertRaises(t2c_launch.T2cRefusal) as unknown:
+            effort("unknown_effort", "unknown-private-marker")
+        self.assertEqual(unknown.exception.code, "invalid_effort_level")
+        self.assertEqual((len(child_out), len(sandbox_out)), before)
+        kill_child = Mock()
+        outcome = holder.handle_refusal(unknown.exception, kill_child=kill_child, write_sandbox=sandbox_out.append)
+        kill_child.assert_called_once_with()
+        self.assertEqual(strikes.strikes, 1)
+        self.assertEqual(outcome.exit_reason, "refused")
+        self.assertNotIn(b"unknown-private-marker", sandbox_out[-1])
+
+    def test_holder_backpressure_preserves_child_and_fifo_progress_with_local_replies(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(out_buf_high_water=8), clock=lambda: 0.0)
+        holder._init_done = True
+        io = t2c_holder._LoopIO(10, 11, 12, 13, 14, started_at=0.0, last_tick_at=0.0)
+        request = t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "effort",
+            "request": {"subtype": "apply_flag_settings", "settings": {"effortLevel": "xhigh"}},
+        })
+        self.assertTrue(holder._dispatch_sandbox_line(io, request))
+        reply = bytes(io.to_sandbox)
+        self.assertEqual(json.loads(reply)["response"]["request_id"], "effort")
+        self.assertEqual(io.pending_child_output_bytes, 0)
+        io.enqueue_child(b"input", 0.0)
+        self.assertEqual(holder._build_select_sets(io), ([io.c_err_fd, io.c_out_fd], [io.c_in_fd, io.sandbox_wfd]))
+
+        def child_output(target):
+            target.enqueue_sandbox(b"abcdefgh", 1.0)
+            return True
+
+        with (
+            patch.object(t2c_holder, "_read_nonblocking", return_value=(b"safe stderr", False)) as read,
+            patch.object(holder, "_read_child_stdout", side_effect=child_output) as child,
+            patch.object(holder, "_read_sandbox_stdin") as sandbox,
+        ):
+            self.assertTrue(holder._service_reads(io, [io.c_err_fd, io.c_out_fd, io.sandbox_rfd]))
+            read.assert_called_once_with(io.c_err_fd, 4096)
+            child.assert_called_once_with(io)
+            sandbox.assert_not_called()
+        self.assertEqual(holder.stderr_snapshot, b"safe stderr")
+        self.assertEqual(io.pending_child_output_bytes, 8)
+
+        io.enqueue_sandbox(b"x", 1.0, local_reply=True)
+        io.enqueue_sandbox(b"y", 1.0, local_reply=True)
+        sent = bytearray()
+        flush_sizes = iter((len(reply) - 2, 8, 4))
+
+        def partial_write(fd, buf):
+            self.assertEqual(fd, io.sandbox_wfd)
+            written = next(flush_sizes)
+            sent.extend(buf[:written])
+            return written
+
+        with patch.object(t2c_holder.os, "write", side_effect=partial_write):
+            holder._flush_sandbox_pipe(io, 2.0)
+            self.assertEqual(io.pending_child_output_bytes, 8)
+            self.assertEqual(holder._build_select_sets(io)[0], [io.c_err_fd, io.sandbox_rfd])
+            holder._flush_sandbox_pipe(io, 3.0)
+        self.assertEqual(bytes(sent + io.to_sandbox), reply + b"abcdefghxy")
+        self.assertEqual(io.to_sandbox, b"ghxy")
+        self.assertEqual(io.pending_child_output_bytes, 2)
+        self.assertEqual(holder._build_select_sets(io)[0], [io.c_err_fd, io.c_out_fd, io.sandbox_rfd])
+        with patch.object(holder, "_read_sandbox_stdin", return_value=True) as sandbox:
+            self.assertTrue(holder._service_reads(io, [io.sandbox_rfd]))
+            sandbox.assert_called_once_with(io)
+        with patch.object(t2c_holder.os, "write", side_effect=partial_write):
+            holder._flush_sandbox_pipe(io, 4.0)
+        self.assertEqual(bytes(sent), reply + b"abcdefghxy")
+        self.assertFalse(io.to_sandbox)
+        self.assertEqual(io.pending_child_output_bytes, 0)
+        self.assertIsNone(io.sandbox_stall_since)
+
+    def test_holder_rechecks_sandbox_backpressure_and_stops_on_stalled_or_closed_output(self):
+        now = [0.0]
+        holder = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(out_buf_high_water=8, write_stall_s=1.0), clock=lambda: now[0],
+        )
+        io = t2c_holder._LoopIO(10, 11, 12, 13, 14, started_at=0.0, last_tick_at=0.0)
+        ready, _ = holder._build_select_sets(io)
+        self.assertIn(io.sandbox_rfd, ready)
+
+        def child_output(target):
+            target.enqueue_sandbox(b"abcdefgh", now[0])
+            return True
+
+        with (
+            patch.object(holder, "_read_child_stdout", side_effect=child_output),
+            patch.object(holder, "_read_sandbox_stdin", return_value=True) as sandbox,
+        ):
+            self.assertTrue(holder._service_reads(io, [io.c_out_fd, io.sandbox_rfd]))
+            sandbox.assert_called_once_with(io)
+
+        io.enqueue_sandbox(b"reply123", now[0], local_reply=True)
+
+        def stalled_select(reads, writes, _errors, _timeout):
+            self.assertEqual(reads, [io.c_err_fd])
+            self.assertEqual(writes, [io.sandbox_wfd])
+            now[0] = 2.0
+            return [], [], []
+
+        holder._run_io_loop(io, select_fn=stalled_select, poll_timeout_s=0.05)
+        self.assertEqual(holder._outcome.exit_reason, "sandbox_write_stall")
+        with patch.object(t2c_holder.os, "write", side_effect=BrokenPipeError):
+            holder._flush_sandbox_pipe(io, now[0])
+        self.assertEqual(holder._outcome.exit_reason, "sandbox_closed")
+        self.assertFalse(io.s_w_open)
+        self.assertFalse(io.to_sandbox)
+        self.assertEqual(io.pending_child_output_bytes, 0)
+
+    def test_holder_forwards_interrupt_while_slow_client_has_a_full_claude_output_queue(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(), clock=lambda: 0.0)
+        holder._init_done = True
+        holder._turn_claim_open = True
+        io = t2c_holder._LoopIO(10, 11, 12, 13, 14, started_at=0.0, last_tick_at=0.0)
+        backlog_size = t2c_holder.DEFAULT_OUT_BUF_HIGH_WATER + 32
+        io.enqueue_sandbox(b"x" * backlog_size, 0.0)
+        interrupt = t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "stop", "request": {"subtype": "interrupt"},
+        })
+
+        def slow_client_round(reads, writes, _errors, _timeout):
+            self.assertIn(io.sandbox_rfd, reads)
+            self.assertNotIn(io.c_out_fd, reads)
+            self.assertEqual(writes, [io.sandbox_wfd])
+            return [io.sandbox_rfd], [io.sandbox_wfd], []
+
+        def forward_interrupt_round(reads, writes, _errors, _timeout):
+            self.assertTrue(holder._interrupt_in_flight)
+            self.assertEqual(bytes(io.to_child), interrupt)
+            self.assertEqual(len(io.to_sandbox), backlog_size - 1)
+            self.assertIn(io.sandbox_rfd, reads)
+            self.assertIn(io.c_in_fd, writes)
+            return [io.sandbox_rfd], [io.c_in_fd], []
+
+        rounds = iter((slow_client_round, forward_interrupt_round))
+
+        def select_ready(*args):
+            return next(rounds)(*args)
+
+        def write_ready(fd, buf):
+            if fd == io.sandbox_wfd:
+                self.assertEqual(len(buf), backlog_size)
+                return 1
+            self.assertEqual(fd, io.c_in_fd)
+            self.assertEqual(bytes(buf), interrupt)
+            return len(buf)
+
+        with (
+            patch.object(t2c_holder, "_read_nonblocking", side_effect=[(interrupt, False), (b"", True)]) as read,
+            patch.object(t2c_holder.os, "write", side_effect=write_ready) as write,
+        ):
+            holder._run_io_loop(io, select_fn=select_ready, poll_timeout_s=0.05)
+        self.assertEqual(read.call_args_list, [call(io.sandbox_rfd, 65_536)] * 2)
+        self.assertEqual([written.args[0] for written in write.call_args_list], [io.sandbox_wfd, io.c_in_fd])
+        self.assertFalse(io.to_child)
+        self.assertEqual(len(io.to_sandbox), backlog_size - 1)
+        self.assertEqual(io.stop_reason, "sandbox_closed")
 
     def test_m1d_e0_normal_same_foreign_and_shell_esc_foreign(self):
         # 1. Long-lived mode (exit_after_normal_result=False): Esc -> result(interrupted) stays alive -> next user + late reply dropped.
@@ -3956,7 +4245,7 @@ for line in sys.stdin:
         with self.assertRaises(t2c_launch.T2cRefusal) as s2h_err:
             t2c_protocol.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "int_1", "flush": True, "request": {"subtype": "interrupt"}},
-                allowed_opaque_models={_C2_OPAQUE_WORK: _C2_REAL_SONNET},
+                allowed_opaque_models={_C2_OPAQUE_WORK: _C2_REAL_SONNET}, supported_efforts=(),
             )
         self.assertEqual(s2h_err.exception.code, "invalid_control_request")
 

@@ -437,6 +437,7 @@ PYTHON_FILES = (
     'oc_orchestrator/runtime.py',
     'oc_providers/__init__.py',
     'oc_providers/catalog.py',
+    'oc_providers/claude_effort.py',
     'oc_providers/signin_ui.py',
     'oc_providers/config.py',
     'oc_providers/contracts.py',

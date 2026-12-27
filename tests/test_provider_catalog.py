@@ -273,12 +273,16 @@ class _FakeAdapter:
         label = display_label or preflight.spec.label
         if getattr(self, "uses_claude_agent_provider", False) is True:
             from oc_providers.catalog import claude_opaque_model_id
+            from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS
+
             return {
                 "models": {
                     claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): {
                         "name": f"{slug} - {label}",
                         "capabilities": {"tools": preflight.spec.tools == "on", "input": ["text"], "output": ["text"]},
                         "limit": {"context": 200000, "output": 32768},
+                        **({"variants": [{"id": level, "settings": {"effort": level}} for level in efforts]}
+                           if (efforts := CLAUDE_MODEL_EFFORTS.get(slug)) else {}),
                     }
                     for slug in preflight.models
                 },
@@ -4913,6 +4917,7 @@ class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
 class ClaudeCatalogIntegrationTests(unittest.TestCase):
     def test_claude_multi_instance_merge_validation_and_tamper_refusal(self):
         import copy
+        from oc_providers import claude_effort
         from oc_providers.catalog import (
             ResolvedLaunchPlan,
             claude_opaque_model_id,
@@ -4997,6 +5002,8 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
         self.assertEqual(set(oc_cfg["providers"]["claude-agent"]["models"]), {oid_p, oid_w})
         self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["name"], "Claude Sonnet 4.6 - personal")
         self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_w]["name"], "Claude Sonnet 4.6 - work")
+        sonnet_variants = [{"id": level, "settings": {"effort": level}} for level in ("low", "medium", "high", "max")]
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["variants"], sonnet_variants)
         allow_policies = [p["resource"] for p in oc_cfg["policies"] if p["action"] == "provider.use" and p["effect"] == "allow"]
         self.assertEqual(allow_policies, ["claude-agent"])
 
@@ -5060,6 +5067,31 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
         bad_mod["providers"]["claude-agent"]["models"][oid_p]["capabilities"]["input"] = ["text", "image"]
         with self.assertRaises(ProviderIntegrityError):
             validate_opencode_config(bad_mod, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        invalid_effort_rows = (
+            ("missing", lambda row: row.pop("variants")),
+            ("empty", lambda row: row["variants"].clear()),
+            ("partial", lambda row: row["variants"].pop()),
+            ("wrong_order", lambda row: row["variants"].reverse()),
+            ("unsupported", lambda row: row["variants"].insert(3, {"id": "xhigh", "settings": {"effort": "xhigh"}})),
+            ("wrong_settings_key", lambda row: row["variants"][0]["settings"].update(reasoningEffort="low")),
+            ("duplicate", lambda row: row["variants"].append(row["variants"][0])),
+            ("generated", lambda row: row["capabilities"].update(reasoning={"supported": True, "effort": ["xhigh"]})),
+        )
+        for case, mutate in invalid_effort_rows:
+            with self.subTest(case=case):
+                tampered = copy.deepcopy(oc_cfg)
+                mutate(tampered["providers"]["claude-agent"]["models"][oid_p])
+                with self.assertRaises(ProviderIntegrityError) as exc:
+                    validate_opencode_config(tampered, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+                self.assertNotIn("claude-sonnet-4-6", str(exc.exception))
+
+        with patch.object(claude_effort, "CLAUDE_MODEL_EFFORTS", {}):
+            no_effort_config = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
+            for row in no_effort_config["providers"]["claude-agent"]["models"].values():
+                self.assertNotIn("variants", row)
+            with self.assertRaises(ProviderIntegrityError):
+                validate_opencode_config(oc_cfg, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
 
         # Reject adapter returning malformed claude models dict in build_multi_provider_opencode_config
         class _BadClaudeAdapter(_FakeAdapter):

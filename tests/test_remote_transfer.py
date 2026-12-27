@@ -1881,6 +1881,10 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                                     "name": f"Claude - {display_label or self._label}",
                                     "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
                                     "limit": {"context": 200_000, "output": 16_384},
+                                    "variants": [
+                                        {"id": level, "settings": {"effort": level}}
+                                        for level in ("low", "medium", "high", "max")
+                                    ],
                                 }
                             }
                         }

@@ -10,6 +10,7 @@ import re
 import time
 from typing import Protocol
 
+from . import claude_effort
 from .config import (
     CLAUDE_ROLLING_5H_DEFAULT,
     CLAUDE_ROLLING_7D_DEFAULT,
@@ -827,7 +828,7 @@ def _validate_reasoning_capability(slug: str, reasoning: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning effort list for '{slug}'.")
 
 
-def _validate_model_variants(slug: str, variants: object) -> None:
+def _validate_model_variants(slug: str, variants: object, *, claude_efforts: tuple[str, ...] | None = None) -> None:
     if (
         not isinstance(variants, list)
         or type(variants) is not list
@@ -835,6 +836,8 @@ def _validate_model_variants(slug: str, variants: object) -> None:
         or len(variants) > len(VALID_REASONING_EFFORTS)
     ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variants for '{slug}'.")
+    setting = "reasoningEffort" if claude_efforts is None else "effort"
+    allowed_variants = _VALID_REASONING_EFFORT_SET if claude_efforts is None else claude_efforts
     seen: set[str] = set()
     for entry in variants:
         if type(entry) is not dict or set(entry) != {"id", "settings"}:
@@ -843,14 +846,16 @@ def _validate_model_variants(slug: str, variants: object) -> None:
         settings = entry["settings"]
         if (
             type(vid) is not str
-            or vid not in _VALID_REASONING_EFFORT_SET
+            or vid not in allowed_variants
             or vid in seen
             or type(settings) is not dict
-            or set(settings) != {"reasoningEffort"}
-            or settings["reasoningEffort"] != vid
+            or set(settings) != {setting}
+            or settings[setting] != vid
         ):
             raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variant setting for '{slug}'.")
         seen.add(vid)
+    if claude_efforts is not None and tuple(variant["id"] for variant in variants) != claude_efforts:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude effort variants mismatch for '{slug}'.")
 
 
 def _validate_model_limits(slug: str, lim: object) -> None:
@@ -863,8 +868,14 @@ def _validate_model_limits(slug: str, lim: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limit relation for '{slug}'.")
 
 
-def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
-    if type(defn) is not dict or not _MODEL_DEF_REQUIRED_KEYS <= set(defn) <= _MODEL_DEF_KEYS:
+def _validate_model_definition(
+    slug: str, defn: object, *, row_name: str, proof_hardened: bool, claude_efforts: tuple[str, ...] | None = None,
+) -> None:
+    if (
+        not isinstance(defn, dict)
+        or type(defn) is not dict
+        or not _MODEL_DEF_REQUIRED_KEYS <= set(defn) <= _MODEL_DEF_KEYS
+    ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
     if type(defn["name"]) is not str or defn["name"] != row_name:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
@@ -880,10 +891,14 @@ def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_
     _validate_modalities(caps["input"])
     _validate_modalities(caps["output"])
     if "reasoning" in caps:
+        if claude_efforts is not None:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model '{slug}' must use explicit effort variants.")
         _validate_reasoning_capability(slug, caps["reasoning"])
     _validate_model_limits(slug, defn["limit"])
     if "variants" in defn:
-        _validate_model_variants(slug, defn["variants"])
+        _validate_model_variants(slug, defn["variants"], claude_efforts=claude_efforts)
+    elif claude_efforts:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Missing effort variants for Claude model '{slug}'.")
 
 
 def _validate_provider_settings(settings: object, *, assigned_port: int, assigned_token: str) -> None:
@@ -980,17 +995,19 @@ def _validate_claude_agent_entry(
     if not isinstance(entry, dict) or type(entry) is not dict or set(entry) != {"models"}:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Unexpected claude-agent provider entry schema.")
     models = entry["models"]
-    expected_rows: dict[str, str] = {}
+    expected_rows: dict[str, tuple[str, tuple[str, ...]]] = {}
     for item in claude_items:
         sid = item.spec.scoped_id
         rows = model_row_names(item, display_labels[sid])
         for slug, row_name in rows.items():
-            expected_rows[claude_opaque_model_id(sid, slug, slot_tokens[sid])] = row_name
+            expected_rows[claude_opaque_model_id(sid, slug, slot_tokens[sid])] = (
+                row_name, claude_effort.CLAUDE_MODEL_EFFORTS.get(slug, ()),
+            )
     if not isinstance(models, dict) or type(models) is not dict or set(models) != set(expected_rows):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "claude-agent model map mismatch.")
-    for opaque_id, row_name in expected_rows.items():
+    for opaque_id, (row_name, efforts) in expected_rows.items():
         defn = models[opaque_id]
-        _validate_model_definition(opaque_id, defn, row_name=row_name, proof_hardened=proof_hardened)
+        _validate_model_definition(opaque_id, defn, row_name=row_name, proof_hardened=proof_hardened, claude_efforts=efforts)
         if defn["capabilities"]["input"] != ["text"] or defn["capabilities"]["output"] != ["text"]:
             raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model '{opaque_id}' must advertise text-only modalities.")
 

@@ -23,6 +23,7 @@ import uuid
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
 from oc_openai.session_broker import _SessionJob, _build_relay_args
 from oc_providers.catalog import CLAUDE_MODEL_REQUIRED, claude_opaque_model_id
+from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, format_effort_refusal
 from oc_providers.contracts import (
     InstancePreflight,
     OrdinaryHoldSummary,
@@ -82,6 +83,7 @@ from .t2c_profiles import (
 from .t2c_launch import (
     DEFAULT_RESERVED_OUTPUT_TOKENS,
     PINNED_SDK_VERSION,
+    T2cEffortLaunchRefusal,
     T2cRefusal,
     build_holder_argv,
     build_holder_env,
@@ -158,6 +160,17 @@ def _valid_models(models: Sequence[str]) -> bool:
 
 def _admitted_models(models: Sequence[str], profile: Sequence[str]) -> bool:
     return _valid_models(profile) and _valid_models(models) and set(models).issubset(profile)
+
+
+def _project_sdk_models(allowed_opaque: Mapping[str, str]) -> tuple[dict[str, object], ...]:
+    rows = []
+    for opaque_id, slug in allowed_opaque.items():
+        name = format_model_name("claude", slug)
+        row: dict[str, object] = {"value": opaque_id, "displayName": name, "description": name}
+        if efforts := CLAUDE_MODEL_EFFORTS.get(slug):
+            row["supportedEffortLevels"] = list(efforts)
+        rows.append(row)
+    return tuple(rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,6 +566,10 @@ def _try_read_pending_init_request_id(
 
 
 def _format_authenticated_refusal_message(ref: T2cRefusal) -> str:
+    if isinstance(ref, T2cEffortLaunchRefusal):
+        slug = ref.model_slug
+        name = format_model_name("claude", slug) if slug is not None and slug in CLAUDE_MODEL_EFFORTS else None
+        return format_effort_refusal(ref.allowed_efforts, name)
     if ref.code == "disallowed_ambient_env_var":
         return str(ref)
     return f"Claude launch refused ({ref.code}); inspect launch arguments or start a fresh `oc-sandbox` launch."
@@ -2110,6 +2127,8 @@ class ClaudeT2cSessionAdapter:
                 },
                 "limit": {"context": ctx_window, "output": max_out},
             }
+            if efforts := CLAUDE_MODEL_EFFORTS.get(slug):
+                models_block[opaque_id]["variants"] = [{"id": level, "settings": {"effort": level}} for level in efforts]
         return {"models": models_block}
 
     @contextmanager
@@ -2163,10 +2182,6 @@ class ClaudeT2cSessionAdapter:
             claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): slug
             for slug in preflight.models
         }
-        projected = tuple(
-            {"value": oid, "displayName": format_model_name("claude", slug), "description": format_model_name("claude", slug)}
-            for oid, slug in allowed_opaque.items()
-        )
         release = _SlotReleaseGate()
         broker = ClaudeT2cBroker(
             snapshot=snap,
@@ -2174,7 +2189,7 @@ class ClaudeT2cSessionAdapter:
             relay_proof=job.relay_proof,
             worker_token=worker_token,
             allowed_opaque_models=allowed_opaque,
-            projected_models=projected,
+            projected_models=_project_sdk_models(allowed_opaque),
             hold_store=hold_store,
             rolling_ledger=rolling_ledger,
             request_budget=request_budget,

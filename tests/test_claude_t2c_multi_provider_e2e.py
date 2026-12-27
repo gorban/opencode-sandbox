@@ -97,6 +97,7 @@ for raw in sys.stdin:
                     "response": {
                         "commands": [], "agents": [],
                         "account": {"email": "holder-secret@example.invalid", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
+                        "models": [{"value": model, "supportedEffortLevels": ["unknown"]}],
                         "claude_code_version": "2.1.257",
                         "remote_control_available": False,
                         "remote_control_auto_enable": False,
@@ -407,6 +408,55 @@ def _run_shim_turn(*, routes_path: Path, opaque_model: str, cwd: str, prompt: st
 
 
 class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
+    def test_exact_claude_effort_picker_roster_and_missing_map_entry(self):
+        from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS
+
+        all_efforts = ("low", "medium", "high", "xhigh", "max")
+        efforts_4_6 = ("low", "medium", "high", "max")
+        expected = {
+            "claude-fable-5-2": all_efforts,
+            "claude-fable-5-1": all_efforts,
+            "claude-fable-5": all_efforts,
+            "claude-opus-5-6": all_efforts,
+            "claude-opus-5-5": all_efforts,
+            "claude-opus-5": all_efforts,
+            "claude-opus-4-8": all_efforts,
+            "claude-opus-4-7": all_efforts,
+            "claude-opus-4-6": efforts_4_6,
+            "claude-sonnet-5-6": all_efforts,
+            "claude-sonnet-5-5": all_efforts,
+            "claude-sonnet-5": all_efforts,
+            "claude-sonnet-4-6": efforts_4_6,
+            "claude-haiku-5-5": all_efforts,
+        }
+        self.assertEqual(dict(CLAUDE_MODEL_EFFORTS), expected)
+        self.assertEqual(set(t2c_profiles.APPROVED_CLAUDE_MODELS), set(expected))
+        with self.assertRaises(TypeError):
+            CLAUDE_MODEL_EFFORTS["claude-sonnet-4-6"] = all_efforts
+
+        spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        preflight = InstancePreflight(spec, ReadinessState.READY, tuple(expected))
+        adapter = t2c_session_adapter.ClaudeT2cSessionAdapter()
+        allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug, "worker"): slug for slug in expected}
+        stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
+        sdk = {row["value"]: row for row in t2c_session_adapter._project_sdk_models(allowed_opaque)}
+        self.assertEqual(set(stock), set(allowed_opaque))
+        self.assertEqual(set(sdk), set(allowed_opaque))
+        for opaque_id, slug in allowed_opaque.items():
+            with self.subTest(slug=slug):
+                efforts = expected[slug]
+                self.assertEqual(stock[opaque_id]["variants"], [{"id": level, "settings": {"effort": level}} for level in efforts])
+                self.assertEqual(sdk[opaque_id]["supportedEffortLevels"], list(efforts))
+                self.assertNotIn(slug, json.dumps(sdk[opaque_id]))
+
+        missing = "claude-sonnet-4-6"
+        opaque_id = t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, missing, "worker")
+        with patch.object(t2c_session_adapter, "CLAUDE_MODEL_EFFORTS", {k: v for k, v in expected.items() if k != missing}):
+            stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
+            (sdk_row,) = t2c_session_adapter._project_sdk_models({opaque_id: missing})
+        self.assertNotIn("variants", stock[opaque_id])
+        self.assertNotIn("supportedEffortLevels", sdk_row)
+
     def test_two_claude_instances_plus_gpt_and_gemini_unified_picker_isolation_and_narrowing(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -567,6 +617,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
                     # Turn 1 on claude/personal -> reaches ONLY personal's config_dir, budget, and rolling ledger!
                     frames_p = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_p, cwd="/sandbox/app", prompt="hello-personal")
+                    (init_p,) = [
+                        f["response"]["response"] for f in frames_p
+                        if f.get("type") == "control_response" and f["response"].get("request_id") == "init1"
+                    ]
+                    self.assertEqual(init_p["models"], [{
+                        "value": oid_p, "displayName": "Claude Sonnet 4.6", "description": "Claude Sonnet 4.6",
+                        "supportedEffortLevels": ["low", "medium", "high", "max"],
+                    }])
                     res_p = [f for f in frames_p if f.get("type") == "result"]
                     self.assertEqual(len(res_p), 1, frames_p)
                     self.assertFalse(res_p[0]["is_error"], frames_p)
@@ -5084,7 +5142,9 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 buf.extend(chunk)
             return json.loads(buf.decode("utf-8"))
 
-        def _open_conn(sock_path: Path, proof: bytes, token: str, model: str, session_id: str) -> socket.socket:
+        def _open_conn(
+            sock_path: Path, proof: bytes, token: str, model: str, session_id: str, *, effort: str | None = None,
+        ) -> socket.socket:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(5.0)
             s.connect(str(sock_path))
@@ -5096,17 +5156,34 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
                     "--verbose", "--strict-mcp-config", "--no-session-persistence",
                     f"--model={model}", f"--session-id={session_id}",
+                    *([f"--effort={effort}"] if effort is not None else []),
                 ],
                 "cwd": "/sandbox",
                 "env": dict(t2c_launch.EXPECTED_SDK_ENV_CONSTANTS),
             })
             return s
 
+        def _title_initialize(request_id: str) -> dict:
+            return {
+                "type": "control_request", "request_id": request_id,
+                "request": {
+                    "subtype": "initialize", "systemPrompt": ["Generate a short conversation title."], "skills": [],
+                    "hooks": {"PreToolUse": [{"hookCallbackIds": ["pre-title"]}],
+                              "PostToolUse": [{"hookCallbackIds": ["post-title"]}]},
+                },
+            }
+
         def _run_turn_keep_open(sock_path: Path, proof: bytes, token: str, model: str, session_id: str, text: str) -> tuple[socket.socket, dict]:
             """Run one turn and intentionally keep the client socket open (mimicking OpenCode's 5-min idle hold)."""
-            s = _open_conn(sock_path, proof, token, model, session_id)
+            is_title = text == "title"
+            s = _open_conn(sock_path, proof, token, model, session_id, effort="high" if is_title else None)
             try:
-                _write_frame(s, {"type": "control_request", "request_id": f"i-{session_id}", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                request_id = f"i-{session_id}"
+                initialize = _title_initialize(request_id) if is_title else {
+                    "type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
+                }
+                _write_frame(s, initialize)
                 init_resp = _read_frame(s)
                 if init_resp.get("type") != "control_response":
                     return s, init_resp
@@ -5193,6 +5270,27 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     handle.activate_route()
                     sock_path = handle.relay_paths.provider_socket
                     proof = handle.relay_paths.proof_file.read_bytes()
+
+                    # The authenticated title side call gets actionable guidance before a holder can spawn.
+                    with _open_conn(
+                        sock_path, proof, tok, opaque, "00000000-0000-4000-8000-000000000001", effort="xhigh",
+                    ) as refused_title:
+                        _write_frame(refused_title, _title_initialize("init-refused-title"))
+                        frame = _read_frame(refused_title)
+                        self.assertEqual(frame["type"], "control_response")
+                        refusal = frame["response"]
+                        self.assertEqual(refusal["request_id"], "init-refused-title")
+                        self.assertEqual(refusal["subtype"], "error")
+                        guidance = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
+                        self.assertIn(guidance, refusal["error"])
+                        self.assertNotIn("fresh", refusal["error"].lower())
+                        self.assertNotIn("claude-sonnet-4-6", refusal["error"])
+                        failure = _read_frame(refused_title)
+                        self.assertEqual(failure["type"], "result")
+                        self.assertTrue(failure["is_error"])
+                        self.assertIn(guidance, failure["result"])
+                        self.assertNotIn("fresh", failure["result"].lower())
+                    self.assertEqual(spawned_pids, [])
 
                     # 1. Single slot: turn 1 finishes normally (client keeps socket open like OpenCode 5m idle),
                     #    yet holder exits immediately so turn 2 with a new session_id starts WITHOUT waiting!
