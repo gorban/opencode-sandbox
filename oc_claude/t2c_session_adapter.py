@@ -1665,23 +1665,38 @@ class ClaudeT2cBroker:
 
     def _charge_unreserved_holder_call(
         self, holder: ClaudeT2cHolder | None, accountant: ClaudeCallAccountant | None, max_output: int | None,
+        *, report_hold: Callable[[str], None] | None = None,
     ) -> bool:
-        if accountant is None or holder is None or (not holder.unreserved_call_seen and holder.unreserved_retry_free is None):
+        if accountant is None or holder is None:
+            return True
+        if holder.unreserved_wire_attempts is not None:
+            attempts, free = holder.unreserved_wire_attempts
+        elif holder.unreserved_retry_free is True:
+            attempts, free = 0, 1
+        elif holder.unreserved_call_seen or holder.unreserved_retry_free is False:
+            attempts, free = (CLAUDE_STEP_CALLS if holder.unreserved_call_seen else 1), 0
+        else:
             return True
         try:
             with self._acct_lock:
-                if holder.unreserved_retry_free is True:
+                if free:
                     accountant.record_unreserved_free_request()
-                else:
+                if attempts:
                     current = _largest_reservation(holder.reservation_models, max_output)
-                    attempts = CLAUDE_STEP_CALLS if holder.unreserved_call_seen else 1
                     accountant.charge_unreserved_call(
                         model=current.model, reserved_input=current.inputs * attempts,
                         reserved_output=current.outputs * attempts, attempts=attempts,
                     )
-        except (OSError, ValueError, OrdinaryHoldError):
+        except (OSError, ValueError, OrdinaryHoldError, ProviderIntegrityError):
             self._record_unsaved_hold("accounting_storage_failure")
+            if holder.unreserved_wire_attempts is not None:
+                self.revoke("accounting_storage_failure")
             return False
+        if attempts and holder.unreserved_wire_attempts is not None:
+            notice = format_hold_message(self._snapshot.label, "ambiguous_send_hold")
+            self.revoke("account_hold", hold_notice=notice)
+            if report_hold is not None:
+                report_hold(notice)
         return True
 
     def _finalize_spawned_holder(
@@ -1693,7 +1708,9 @@ class ClaudeT2cBroker:
         report_hold: Callable[[str], None] | None = None,
     ) -> bool:
         try:
-            accounted = self._charge_unreserved_holder_call(next(iter(holder_ref), None), accountant, max_output)
+            accounted = self._charge_unreserved_holder_call(
+                next(iter(holder_ref), None), accountant, max_output, report_hold=report_hold,
+            )
             return self._finalize_holder_post_run(
                 spawned, out_w=-1, model=model, leak_unpersisted=leak_unpersisted or not accounted,
                 accountant=accountant, child_stop_confirmed=child_stop_confirmed, report_hold=report_hold,
@@ -2007,7 +2024,6 @@ class ClaudeT2cBroker:
         Callable[[Mapping[str, object], bool], None] | None,
         Callable[[T2cRefusal], None],
         Callable[[], str],
-        Callable[[str], bool] | None,
     ]:
         reservations = _TurnReservations(max_output_tokens)
 
@@ -2050,7 +2066,7 @@ class ClaudeT2cBroker:
 
         return (
             _claim_turn, _recheck_mid, _settle_turn if accountant is not None else None,
-            _on_cred_leak, _active_model, reservations.fits if accountant is not None else None,
+            _on_cred_leak, _active_model,
         )
 
     def _validate_holder_claim(self, *, mid: bool, billing_deadline_mono: float) -> None:
@@ -2195,7 +2211,7 @@ class ClaudeT2cBroker:
             holder_ref: list[ClaudeT2cHolder] = []
             leak_unpersisted = [False]
             own_accounting_holds: list[str] = []
-            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb, fits_cb = self._build_turn_callbacks(
+            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb = self._build_turn_callbacks(
                 accountant=accountant,
                 billing_deadline_mono=billing_deadline_mono,
                 holder_ref=holder_ref,
@@ -2221,7 +2237,6 @@ class ClaudeT2cBroker:
                 email_exemption=self._email_exemption,
                 on_email_filter_inactive=self._emit_email_filter_inactive_once,
                 profile_label=self._snapshot.label,
-                switch_fits_claim=fits_cb,
                 defer_closing_result=True,
                 explicit_output_limit=launch.max_output_tokens is not None,
                 forward_partial_messages=launch.include_partial_messages,

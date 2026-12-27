@@ -176,7 +176,7 @@ _ALLOWED_ASSISTANT_MSG_KEYS = frozenset({"id", _KEY_TYPE, "role", _KEY_MODEL, _K
 _ALLOWED_USER_ECHO_TOP_KEYS = frozenset({_KEY_TYPE, _KEY_SESSION_ID, _KEY_MESSAGE, "uuid", "parent_tool_use_id"})
 _ALLOWED_RESULT_KEYS = frozenset({
     _KEY_TYPE, _KEY_SUBTYPE, "is_error", _KEY_RESULT, "stop_reason", "usage", "num_turns",
-    "modelUsage", "permission_denials", "errors", _KEY_SESSION_ID, "uuid",
+    "modelUsage", "errors", _KEY_SESSION_ID, "uuid",
     "duration_ms", "duration_api_ms", "total_cost_usd",
 })
 
@@ -1337,14 +1337,14 @@ def validate_stream_or_result_frame(
     if frame.get(_KEY_SESSION_ID) != expected_holder_session:
         _refuse("session_id_mismatch", direction=_DIR_H2S, message_type=kind, field=_KEY_SESSION_ID, refusal_class=_REFUSAL_UPSTREAM)
     raw_len = len(encode_t2c_line(frame))
-    paths, tw = _resolve_paths_and_tripwire(tripwire, private_paths)
+    _, tw = _resolve_paths_and_tripwire(tripwire, private_paths)
     if kind == _TYPE_STREAM_EVENT:
         return _validate_stream_event(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, allowed_tools=allowed_tools, tripwire=tw)
     if kind == _TYPE_ASSISTANT:
         return _validate_assistant_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, allowed_tools=allowed_tools, tripwire=tw)
     if kind == _TYPE_USER:
         return _validate_user_echo_frame(frame, raw_len=raw_len, session_alias=session_alias, tripwire=tw)
-    return _validate_result_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, tripwire=tw, paths=paths)
+    return _validate_result_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, tripwire=tw)
 
 
 def _copy_optional_frame_meta(frame: Mapping[str, object], out: dict[str, object], *, message_type: str) -> None:
@@ -1570,16 +1570,6 @@ def _normalize_result_errors(out: dict[str, object], *, require_list: bool) -> N
         out["errors"] = ["api_error"]
 
 
-def _scrub_metadata_tree(obj: object, paths: HolderPrivatePaths) -> object:
-    if isinstance(obj, str):
-        return paths.scrub_metadata(obj)
-    if isinstance(obj, dict):
-        return {(paths.scrub_metadata(k) if type(k) is str else k): _scrub_metadata_tree(v, paths) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub_metadata_tree(item, paths) for item in obj]
-    return obj
-
-
 def _rebuild_model_usage_entry(raw_entry: object) -> dict[str, int | float]:
     if not isinstance(raw_entry, dict):
         _refuse("invalid_model_usage", direction=_DIR_H2S, message_type=_TYPE_RESULT, field="modelUsage", refusal_class=_REFUSAL_UPSTREAM)
@@ -1594,14 +1584,13 @@ def _rebuild_model_usage_entry(raw_entry: object) -> dict[str, int | float]:
 
 
 def _validate_result_extras(
-    frame: Mapping[str, object], out: dict[str, object], *, opaque_model_id: str, real_model_slug: str, paths: HolderPrivatePaths,
+    frame: Mapping[str, object], out: dict[str, object], *, opaque_model_id: str, real_model_slug: str,
 ) -> None:
     if "usage" in frame:
         out["usage"] = _rebuild_known_usage(frame["usage"], message_type=_TYPE_RESULT)
     if "permission_denials" in frame:
         if type(frame["permission_denials"]) is not list:
             _refuse("invalid_permission_denials", direction=_DIR_H2S, message_type=_TYPE_RESULT, field="permission_denials", refusal_class=_REFUSAL_UPSTREAM)
-        out["permission_denials"] = _scrub_metadata_tree(frame["permission_denials"], paths)
     if "modelUsage" in frame:
         mu = frame["modelUsage"]
         if type(mu) is not dict:
@@ -1611,7 +1600,7 @@ def _validate_result_extras(
 
 def _validate_result_frame(
     frame: Mapping[str, object], *, raw_len: int, session_alias: str, opaque_model_id: str,
-    real_model_slug: str, tripwire: PrivatePathTripwire, paths: HolderPrivatePaths,
+    real_model_slug: str, tripwire: PrivatePathTripwire,
 ) -> dict[str, object]:
     if raw_len > MAX_RESULT_FRAME_BYTES:
         _refuse("invalid_result_frame", direction=_DIR_H2S, message_type=_TYPE_RESULT, refusal_class=_REFUSAL_UPSTREAM)
@@ -1628,7 +1617,7 @@ def _validate_result_frame(
         if type(out[_KEY_RESULT]) is not str:
             _refuse("invalid_result_value", direction=_DIR_H2S, message_type=_TYPE_RESULT, field=_KEY_RESULT, refusal_class=_REFUSAL_UPSTREAM)
         tripwire.check_text(out[_KEY_RESULT], message_type=_TYPE_RESULT, field=_KEY_RESULT)
-    _validate_result_extras(frame, out, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, paths=paths)
+    _validate_result_extras(frame, out, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug)
     return out
 
 

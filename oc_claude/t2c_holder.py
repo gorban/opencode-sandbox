@@ -50,6 +50,7 @@ from .t2c_protocol import (
     PrivatePathTripwire,
     StreamByteBudget,
     UnsupportedEffortLevel,
+    _HOLDER_CONTROL_ERROR_MESSAGES,
     _KEY_NOTIF_CANCEL,
     _KEY_SESSION_ID,
     apply_error_result_message,
@@ -127,6 +128,7 @@ _HOLDER_TRANSPORT_ENDS = {
     "sandbox_closed": True,
     "sandbox_echoed_token_shape": True,
     "sandbox_write_stall": True,
+    "set_model_refused": True,
     "tool_call_expired": True,
     "turn_output_buffer_full": False,
     "turn_wall_timeout": True,
@@ -245,7 +247,6 @@ class HolderConfig:
     email_exemption: LaunchEmailExemptionState | None = None
     on_email_filter_inactive: Callable[[], None] | None = None
     profile_label: str = ""
-    switch_fits_claim: Callable[[str], bool] | None = None
     query_dispatch_egress: Callable[[bool], EgressActivitySnapshot | None] | None = None
     begin_tool_wait_dispatch: Callable[[], EgressActivitySnapshot | None] | None = None
     defer_closing_result: bool = False
@@ -639,14 +640,13 @@ class ClaudeT2cHolder:
         self._wire_settlement: ClaudeStepUsage | None = None
         self._wire_settlement_at: int | None = None
         self._wire_safe_point: str | None = None
+        self._wire_stop_reconciled = False
         self._tool_request_messages: dict[str, str] = {}
         self._next_wire_watchdog_poll = 0.0
         self._drained_terminal_refusal = False
 
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
-        self._pending_set_model: dict[str, tuple[str, str]] = {}
-        self._uncertain_models: set[str] = set()
         self._init_req_id: str | None = None
         self._init_done = False
         self._init_mode: str = ""
@@ -682,6 +682,7 @@ class ClaudeT2cHolder:
         self._overload_notice_sent = False
         self.unreserved_call_seen = False
         self.unreserved_retry_free: bool | None = None
+        self.unreserved_wire_attempts: tuple[int, int] | None = None  # Paid and free attempts.
         self._finished_tool_step = False
         self._drained_telemetry_fault = False
         self._step_stream_started = False
@@ -708,9 +709,7 @@ class ClaudeT2cHolder:
 
     @property
     def reservation_models(self) -> tuple[str, ...]:
-        """Pending targets win ties. Keep uncertain choices for this session."""
-        pending = (real for _, real in self._pending_set_model.values())
-        return (*pending, self._active_real_model, *sorted(self._uncertain_models))
+        return (self._active_real_model,)
 
     @property
     def stderr_snapshot(self) -> bytes:
@@ -932,12 +931,16 @@ class ClaudeT2cHolder:
         if sub == _SUB_INTERRUPT and self._turn_claim_open:
             self._pending_turn_interrupts.add(req_id)
         if sub == _SUB_SET_MODEL:
-            opaque = frame[_KEY_REQUEST]["model"]
-            if not self._admit_switch(req_id, opaque):
-                write_sandbox(encode_control_error_response(
-                    req_id, "Wait until Claude has finished this answer, then change the model.",
-                ))
+            self._correlator.consume_sandbox_request(req_id)
+            if canonical[_KEY_REQUEST]["model"] == self._active_real_model:
+                write_sandbox(encode_t2c_line({
+                    _KEY_TYPE: _TYPE_CTRL_RESP,
+                    _KEY_RESPONSE: {_KEY_SUBTYPE: "success", _KEY_REQUEST_ID: req_id, _KEY_RESPONSE: {}},
+                }))
                 return True
+            write_sandbox(encode_control_error_response(req_id, _HOLDER_CONTROL_ERROR_MESSAGES[_SUB_SET_MODEL]))
+            self._outcome.exit_reason = "set_model_refused"
+            return False
         write_child(encode_t2c_line(canonical))
         return True
 
@@ -959,13 +962,7 @@ class ClaudeT2cHolder:
     def _sandbox_effort_capabilities(self, req: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if not isinstance(req, dict) or type(req) is not dict or req.get(_KEY_SUBTYPE) != _SUB_APPLY_FLAG:
             return (), ()
-        possible_models = tuple(dict.fromkeys(self.reservation_models))
-        possible_efforts = tuple(CLAUDE_MODEL_EFFORTS.get(model, ()) for model in possible_models)
-        allowed = tuple(
-            effort for effort in CLAUDE_MODEL_EFFORTS.get(self._active_real_model, ())
-            if all(effort in levels for levels in possible_efforts)
-        )
-        return possible_models, allowed
+        return self.reservation_models, CLAUDE_MODEL_EFFORTS.get(self._active_real_model, ())
 
     def _write_effort_refusal(
         self, req_id: str, possible_models: tuple[str, ...], allowed: tuple[str, ...],
@@ -987,19 +984,6 @@ class ClaudeT2cHolder:
         self._tool_step_next_count = 0
         self._reset_tool_wait_state(handed_tool_result=True)
         self._correlator.cancel_all_in_flight(now=now)
-
-    def _admit_switch(self, req_id: str, opaque: str) -> bool:
-        real = self._cfg.allowed_opaque_models[opaque]
-        fits = self._cfg.switch_fits_claim
-        if self._turn_claim_open and fits is not None and not fits(real):
-            self._correlator.consume_sandbox_request(req_id)
-            return False
-        if self._pending_set_model:
-            # With overlapping requests, reply order does not prove application order.
-            self._uncertain_models.update(self.reservation_models)
-            self._uncertain_models.add(real)
-        self._pending_set_model[req_id] = (opaque, real)
-        return True
 
     def _handle_active_turn_user(
         self, clean: Mapping[str, object], *, is_next: bool, now: float,
@@ -1637,7 +1621,6 @@ class ClaudeT2cHolder:
         )
         self._check_outbound_email_frame(clean, message_type=_TYPE_CTRL_RESP)
         success = clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success"
-        self._resolve_switch(req_id, success=success)
         write_sandbox(encode_t2c_line(clean))
         if expected_sub == _SUB_INTERRUPT and req_id in self._pending_turn_interrupts:
             self._pending_turn_interrupts.remove(req_id)
@@ -1665,15 +1648,6 @@ class ClaudeT2cHolder:
         self._check_outbound_email_frame(redacted, message_type=_TYPE_CTRL_RESP)
         self._init_done = True
         write_sandbox(encode_t2c_line(redacted))
-
-    def _resolve_switch(self, req_id: str, *, success: bool) -> None:
-        pending = self._pending_set_model.pop(req_id, None)
-        if pending is None:
-            return
-        if success:
-            self._active_opaque_model, self._active_real_model = pending
-        else:
-            self._uncertain_models.update((self._active_real_model, pending[1]))
 
     def _expected_init_tools(self) -> frozenset[str]:
         if not self._expect_opencode_mcp:
@@ -2614,12 +2588,30 @@ class ClaudeT2cHolder:
                 self._settle_final_claim(
                     io, reaped=reaped, tool_wait_usage=tool_wait_usage, normal_transport_end=normal_transport_end,
                 )
+            self._reconcile_idle_wire_stop(reaped=reaped)
             if self._outcome.exit_reason != "sandbox_write_stall":
                 self._bounded_flush_sandbox(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
         finally:
             self._outcome.closing_output_complete = not io.to_sandbox and io.s_w_open
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 stream.close()
+
+    def _reconcile_idle_wire_stop(self, *, reaped: bool) -> None:
+        if self._lifetime_usage is None or self._wire_stop_reconciled:
+            return
+        snap = self._post_stop_egress
+        wire = None if snap is None else snap.message_connections
+        paid = self._wire_unexplained(wire, ClaudeStepUsage(completed=(), incomplete=0))
+        if paid is None:
+            if reaped:
+                _LOG.warning("Claude message connection counter unavailable at confirmed idle holder stop.")
+                self.unreserved_wire_attempts = (CLAUDE_STEP_CALLS, 0)
+            return
+        free = int(bool(paid) and self.unreserved_retry_free is True and not self.unreserved_call_seen)
+        paid -= free
+        if paid == 0 and (self.unreserved_call_seen or self.unreserved_retry_free is False):
+            paid = CLAUDE_STEP_CALLS if self.unreserved_call_seen else 1
+        self.unreserved_wire_attempts = (paid, free)
 
     def _settle_final_claim(
         self, io: _LoopIO, *, reaped: bool, tool_wait_usage: tuple[int, int] | None, normal_transport_end: bool,
@@ -3020,8 +3012,14 @@ class ClaudeT2cHolder:
     def _settle_wire_after_stop(
         self, io: _LoopIO, *, reaped: bool, fault: bool, terminal: _NativeTerminalAccounting | None,
     ) -> bool:
+        self._wire_stop_reconciled = True
         if not self._drain_confirmed_child(io, reaped=reaped):
-            self._settle_failed_stop()
+            counts = self._lifetime_usage
+            assert counts is not None
+            observed = self._step_usage_records.snapshot()
+            snap = self._post_stop_egress
+            paid = self._wire_unexplained(None if snap is None else snap.message_connections, observed)
+            self._settle_failed_stop(None if paid is None else counts.settlement(observed, paid=paid))
             return False
         return self._settle_frozen_wire_claim(terminal, force_hold=fault or self._drained_telemetry_fault)
 

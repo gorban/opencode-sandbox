@@ -3917,6 +3917,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             observed_bridge = SimpleNamespace(
                 begin_turn=begin_turn, end_turn=end_turn, close=bridge.close,
                 revoke_all=bridge.revoke_all, start_listeners=bridge.start_listeners,
+                revoke_and_snapshot=bridge.revoke_and_snapshot,
             )
 
             def drive_turn_and_stop():
@@ -4094,6 +4095,84 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 client.close()
                 broker.close()
 
+
+    def test_pre_auth_cut_prevents_a_late_starter_from_opening_egress(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            path = Path(directory) / "control.sock"
+            nonce = "ab" * 32
+            broker = t2c_egress_bridge.BrokerControlServer(path, nonce)
+            broker.start()
+            self.addCleanup(broker.close)
+
+            cut = broker.revoke_for_holder()
+            self.assertIsNotNone(cut)
+            self.assertTrue(cut.workers_drained)
+            self.assertEqual(cut.message_connections, 0)
+            self.assertIs(broker.revoke_for_holder(), cut)
+
+            starter = t2c_egress_bridge.StarterControlClient(
+                path, nonce, on_turn_state=lambda _: None, on_revoke=lambda: None,
+            )
+            self.addCleanup(starter.close)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "control_auth_eof"):
+                starter.connect()
+            self.assertFalse(broker._connected.is_set())
+
+    def test_early_cut_leaves_another_authenticated_session_running(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            root = Path(directory)
+            first = t2c_egress_bridge.BrokerControlServer(root / "one.sock", "ab" * 32)
+            second = t2c_egress_bridge.BrokerControlServer(root / "two.sock", "cd" * 32)
+            for broker in (first, second):
+                broker.start()
+                self.addCleanup(broker.close)
+            client = t2c_egress_bridge.StarterControlClient(
+                second.sock_path, "cd" * 32, on_turn_state=lambda _: None, on_revoke=self.fail,
+                on_snapshot_egress=lambda revoke: t2c_egress_bridge.EgressActivitySnapshot(
+                    0, 0, 0, 0, 0, 0, workers_drained=revoke, message_connections=0,
+                ).to_dict(),
+            )
+            client.connect()
+            self.addCleanup(client.close)
+            self.assertEqual(first.revoke_for_holder().message_connections, 0)
+            self.assertFalse(second.query_egress_snapshot().workers_drained)
+            self.assertEqual(second.revoke_for_holder().message_connections, 0)
+
+    def test_starter_publishes_final_count_on_natural_exit(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            path = Path(directory) / "control.sock"
+            nonce = "ab" * 32
+            broker = t2c_egress_bridge.BrokerControlServer(path, nonce)
+            broker.start()
+            self.addCleanup(broker.close)
+            bwrap = unittest.mock.Mock()
+            bwrap.poll.return_value = None
+            bwrap.wait.return_value = 0
+
+            def spawn(_argv, **kwargs):
+                self.addCleanup(os.close, os.dup(kwargs["pass_fds"][1]))
+                return bwrap
+
+            with (
+                patch.object(t2c_egress_bridge, "_verify_host_bwrap_before_start", return_value=["/usr/bin/bwrap"]),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=spawn),
+                patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                patch.object(t2c_egress_bridge, "_open_verified_child_netns",
+                             side_effect=lambda *_: os.open(os.devnull, os.O_RDONLY)),
+            ):
+                result = t2c_egress_bridge.run_starter_session(
+                    bwrap_argv=["/usr/bin/bwrap"], control_sock=path, control_nonce=nonce,
+                    bridge_factory=lambda **kw: t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView(), **kw),
+                    bind_fn=lambda _: [],
+                )
+            self.assertEqual(result, 0)
+            broker._thread.join(timeout=2.0)
+            self.assertFalse(broker._thread.is_alive())
+            cut = broker.revoke_for_holder()
+            self.assertIsNotNone(cut)
+            self.assertTrue(cut.workers_drained)
+            self.assertEqual(cut.message_connections, 0)
+            bwrap.kill.assert_not_called()
 
     def test_control_starter_checks_peer_uid_before_authentication(self):
         with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:

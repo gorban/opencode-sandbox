@@ -1158,6 +1158,8 @@ class BrokerControlServer:
         self._cut_lock = threading.Lock()
         self._cut_finished = False
         self._cut_snapshot: EgressActivitySnapshot | None = None
+        self._cut_before_auth = False
+        self._final_snapshot: EgressActivitySnapshot | None = None
 
     def start(self) -> None:
         if self.sock_path.is_symlink():
@@ -1202,13 +1204,15 @@ class BrokerControlServer:
                 frame = _parse_json_line(raw)
                 if frame.get(_KEY_TYPE) != _TYPE_AUTH or not hmac.compare_digest(str(frame.get(_KEY_NONCE, "")), self._nonce):
                     return
-                _send_json_line(conn, {_KEY_TYPE: _TYPE_AUTH_OK, _KEY_NONCE: self._nonce})
                 with self._send_lock:
+                    if self._cut_before_auth:
+                        return
                     self._conn = conn
+                    self._connected.set()
+                    _send_json_line(conn, {_KEY_TYPE: _TYPE_AUTH_OK, _KEY_NONCE: self._nonce})
                     for cmd in self._pending_cmds:
                         _send_json_line(conn, cmd)
                     self._pending_cmds.clear()
-                self._connected.set()
                 self._read_events(conn, buf)
             except (OSError, ValueError):
                 pass
@@ -1235,12 +1239,13 @@ class BrokerControlServer:
         elif ftype == _TYPE_EGRESS_SNAPSHOT:
             req_id = frame.get(_KEY_REQ_ID)
             snap = EgressActivitySnapshot.from_dict(frame.get("snapshot"))
-            if type(req_id) is str:
-                with self._lock:
-                    waiter = self._pending_snapshots.pop(req_id, None)
-                if waiter is not None:
-                    waiter[1].append(snap)
-                    waiter[0].set()
+            with self._lock:
+                if frame.get("final") is True and snap is not None and snap.workers_drained:
+                    self._final_snapshot = snap
+                waiter = self._pending_snapshots.pop(req_id, None) if type(req_id) is str else None
+            if waiter is not None:
+                waiter[1].append(snap)
+                waiter[0].set()
 
     def _read_events(self, conn: socket.socket, buf: bytearray) -> None:
         while not self._stop.is_set():
@@ -1307,11 +1312,25 @@ class BrokerControlServer:
     def revoke_for_holder(self) -> EgressActivitySnapshot | None:
         """Cut this holder's egress once and share the evidence with its reaper."""
         with self._cut_lock:
-            if not self._cut_finished:
+            if self._cut_finished:
+                return self._cut_snapshot
+            with self._send_lock:
+                if not self._connected.is_set():
+                    # The starter cannot release bwrap without our authentication reply.
+                    self._cut_before_auth = True
+                    self._cut_snapshot = EgressActivitySnapshot(0, 0, 0, 0, 0, 0, workers_drained=True, message_connections=0)
+                    self._cut_finished = True
+                    return self._cut_snapshot
+            with self._lock:
+                self._cut_snapshot = self._final_snapshot
+            if self._cut_snapshot is None:
                 self._cut_snapshot = self.query_egress_snapshot(revoke=True)
                 if self._cut_snapshot is None or not self._cut_snapshot.workers_drained:
-                    self.send_revoke()
-                self._cut_finished = True
+                    with self._lock:
+                        self._cut_snapshot = self._final_snapshot or self._cut_snapshot
+            if self._cut_snapshot is None or not self._cut_snapshot.workers_drained:
+                self.send_revoke()
+            self._cut_finished = True
             return self._cut_snapshot
 
     def consume_egress_refusal(self) -> tuple[str, str] | None:
@@ -1361,6 +1380,8 @@ class StarterControlClient:
         self._expected_uid = os.getuid() if expected_uid is None else expected_uid
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
+        self._final_egress_lock = threading.Lock()
+        self._final_egress_sent = False
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
 
@@ -1393,13 +1414,32 @@ class StarterControlClient:
             snapshot = self._on_tool_wait_dispatch
         if type(req_id) is not str or snapshot is None:
             return
-        snap = snapshot(revoke if dispatch_begin is None else dispatch_begin)
+        if revoke:
+            self.publish_final_egress(req_id)
+            if self._on_after_revoke_snapshot is not None:
+                self._on_after_revoke_snapshot()
+            return
+        snap = snapshot(False if dispatch_begin is None else dispatch_begin)
         with self._send_lock:
             if self._sock is not None and not self._stop.is_set():
                 with suppress(OSError):
                     _send_json_line(self._sock, {_KEY_TYPE: _TYPE_EGRESS_SNAPSHOT, _KEY_REQ_ID: req_id, "snapshot": dict(snap)})
-        if revoke and self._on_after_revoke_snapshot is not None:
-            self._on_after_revoke_snapshot()
+
+    def publish_final_egress(self, req_id: str | None = None) -> None:
+        """Publish drained evidence before a normal starter disconnect, or reply before killing bwrap."""
+        with self._final_egress_lock:
+            if self._sock is None or self._on_snapshot_egress is None:
+                return
+            if self._final_egress_sent and req_id is None:
+                return
+            snap = self._on_snapshot_egress(True)
+            with self._send_lock:
+                if not self._stop.is_set():
+                    with suppress(OSError):
+                        _send_json_line(self._sock, {
+                            _KEY_TYPE: _TYPE_EGRESS_SNAPSHOT, _KEY_REQ_ID: req_id, "final": True, "snapshot": dict(snap),
+                        })
+                        self._final_egress_sent = snap.get("workers_drained") is True
 
     def _dispatch_control_frame(self, frame: Mapping[str, object]) -> bool:
         ftype = frame.get(_KEY_TYPE)
@@ -1913,12 +1953,12 @@ def run_starter_session(
             on_after_revoke_snapshot=_on_after_revoke_snapshot,
         )
         bridge = bridge_factory(on_egress_refusal=control.report_egress_refusal)
-        control.connect()
         bridge.start_listeners(listeners)
         listeners = []
+        control.connect()
         os.write(block_w, b"1")
-        os.close(block_w)
         released = True
+        os.close(block_w)
         return bwrap_proc.wait()
     finally:
         if not released:
@@ -1929,10 +1969,15 @@ def run_starter_session(
         for _h, sock in listeners:
             with suppress(OSError):
                 sock.close()
-        if control is not None:
-            control.close()
-        if bridge is not None:
-            bridge.close()
+        try:
+            if control is not None:
+                try:
+                    control.publish_final_egress()
+                finally:
+                    control.close()
+        finally:
+            if bridge is not None:
+                bridge.close()
 
 
 def _split_systemd_and_bwrap(plan_argv: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
