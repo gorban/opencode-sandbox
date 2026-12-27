@@ -191,6 +191,7 @@ _REMOTE_CLAUDE_DISCLOSURE = (
     "and tools policy until exit or revocation."
 )
 _NEXT_CLEANUP = "inspect remote instances with --remote -l or clean up with --remote -i <INST> -d"
+_NEXT_STATE_DIR = "check that the folders on this path belong to you or root and that nobody else can write to them, then run the command again"
 _STATE_DISCONNECTED = "disconnected"
 _SESSIONS_SUBDIR = "remote-sessions"
 _FATAL_PUSH_RETIRED_CODES = frozenset({"workspace_push_failed", "workspace_push_desync", "invalid_tar_bytes"})
@@ -465,24 +466,53 @@ def _atomic_write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None
         raise
 
 
-def _mkdir_trusted_private(parent: Path, name: str, *, sandbox_root: Path) -> Path:
-    target = parent / name
+def _open_state_folder(name: str | Path, *, parent_fd: int | None = None) -> int:
+    """Open one folder of the state path without following a link; only the user or root may write to it."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
     try:
-        os.mkdir(target, 0o700)
-    except FileExistsError:
-        pass
-    trusted = walk_trusted_path(target, forbid_under=sandbox_root)
-    info = os.lstat(trusted)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise RemoteConfigError("Remote session state directory is not a user-owned directory")
-    os.chmod(trusted, 0o700)
-    return trusted
+        info = os.fstat(fd)
+        if parent_fd is not None and info.st_uid == os.geteuid():
+            os.fchmod(fd, 0o700)
+        elif parent_fd is not None or info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
+            raise RemoteConfigError(f"Folder {Path(name).name} has another owner or is writable by others")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
-def _ensure_session_dir(state_dir: Path, profile_key: str, *, sandbox_root: Path) -> Path:
-    trusted_state = walk_trusted_path(state_dir, forbid_under=sandbox_root)
-    base = _mkdir_trusted_private(trusted_state, _SESSIONS_SUBDIR, sandbox_root=sandbox_root)
-    return _mkdir_trusted_private(base, profile_key, sandbox_root=sandbox_root)
+def _create_private_folders(parent: Path, names: Sequence[str]) -> None:
+    """Create each folder with mode 0700 inside the one before it; all stay open and checked until the end."""
+    with ExitStack() as opened:
+        fd = _open_state_folder(parent)
+        opened.callback(os.close, fd)
+        for name in names:
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=fd)
+            fd = _open_state_folder(name, parent_fd=fd)
+            opened.callback(os.close, fd)
+
+
+def _ensure_state_dir(state_dir: Path, *subdirs: str, sandbox_root: Path) -> Path:
+    """Create what is missing of the workstation state folder and return its checked subfolder."""
+    try:
+        if ".." in state_dir.parts or state_dir.is_relative_to(sandbox_root):
+            raise RemoteConfigError("Trusted path must be a clean path outside the sandbox home")
+        missing: list[str] = []
+        existing = state_dir
+        while not os.path.lexists(existing):
+            missing.append(existing.name)
+            existing = existing.parent
+        trusted = walk_trusted_path(existing, forbid_under=sandbox_root)
+        names = (*reversed(missing), *subdirs)
+        _create_private_folders(trusted, names)
+        return walk_trusted_path(trusted.joinpath(*names), forbid_under=sandbox_root)
+    except (RemoteConfigError, OSError) as exc:
+        raise RemoteSessionError(
+            "state_dir_unusable",
+            f"Cannot use the state folder {state_dir} on this computer ({exc})",
+            _NEXT_STATE_DIR,
+        ) from exc
 
 
 @contextmanager
@@ -495,7 +525,7 @@ def acquire_local_instance_lock(
 ) -> Iterator[Path]:
     """Hold a non-blocking exclusive flock for (profile_key, instance) outside sandbox_root."""
     inst = validate_instance_name(instance)
-    prof_dir = _ensure_session_dir(state_dir, profile_key, sandbox_root=sandbox_root)
+    prof_dir = _ensure_state_dir(state_dir, _SESSIONS_SUBDIR, profile_key, sandbox_root=sandbox_root)
     lock_path = prof_dir / f"{inst}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -1890,12 +1920,7 @@ def _run_pull_patch_action(
         first_byte_timeout_s=_PULL_PATCH_FIRST_BYTE_TIMEOUT_S,
     )
     patch_bytes, untracked_bytes = decode_pull_patch_frame(raw)
-    if not state_dir.exists() and not state_dir.is_symlink():
-        trusted_parent = walk_trusted_path(state_dir.parent, forbid_under=sandbox_root)
-        trusted_state = _mkdir_trusted_private(trusted_parent, state_dir.name, sandbox_root=sandbox_root)
-    else:
-        trusted_state = walk_trusted_path(state_dir, forbid_under=sandbox_root)
-    imports_root = _mkdir_trusted_private(trusted_state, "remote-imports", sandbox_root=sandbox_root)
+    imports_root = _ensure_state_dir(state_dir, "remote-imports", sandbox_root=sandbox_root)
     pull_id = secrets.token_hex(16)
     rec = validate_and_store_patch(
         patch_bytes,

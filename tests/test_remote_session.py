@@ -14,6 +14,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -891,6 +892,51 @@ class RemoteSessionTests(unittest.TestCase):
             "sup": sup,
         }
 
+    def test_state_folder_is_created_or_refused_with_its_path(self) -> None:
+        data = self.state_dir.parent
+        data.parent.chmod(0o755)
+        fresh = data / "fresh" / "oc-sandbox"
+        made = sess_mod._ensure_state_dir(fresh, "remote-imports", sandbox_root=self.sb_dir)
+        self.assertEqual(made, (fresh / "remote-imports").resolve())
+        self.assertEqual(stat.S_IMODE(data.parent.lstat().st_mode), 0o755, "an existing folder above keeps its mode")
+
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (data / "linked").symlink_to(elsewhere)
+        shared = data / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        (data / "plain").write_text("", encoding="utf-8")
+        for path in (
+            data / "linked", data / "linked" / "oc-sandbox", shared / "a" / "oc-sandbox", data / "plain" / "oc-sandbox",
+            self.sb_dir / "xdg" / "oc-sandbox", data / "gone" / ".." / "oc-sandbox",
+        ):
+            with self.subTest(path.name, path=path), self.assertRaises(RemoteSessionError) as refused:
+                sess_mod._ensure_state_dir(path, "remote-imports", sandbox_root=self.sb_dir)
+            message = format_remote_error(refused.exception)
+            self.assertEqual(refused.exception.code, "state_dir_unusable")
+            self.assertIn(f"state folder {path} on this computer", message)
+            self.assertNotIn("remote-ssh.env", message)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertFalse((self.sb_dir / "xdg").exists())
+        self.assertFalse((data / "gone").exists())
+        self.assertEqual(list(shared.iterdir()), [], "nothing is created inside a folder that others can write to")
+
+        me, real_fstat = os.geteuid(), os.fstat
+        for owners, created in (([me + 1], False), ([me, me + 1], True)):
+            left = iter(owners)
+
+            def owned_by(fd: int, left: Iterator[int] = left) -> mock.Mock:
+                return mock.Mock(st_uid=next(left), st_mode=real_fstat(fd).st_mode)
+
+            with (
+                self.subTest(created=created),
+                mock.patch.object(sess_mod.os, "fstat", owned_by),
+                self.assertRaisesRegex(RemoteConfigError, "has another owner"),
+            ):
+                sess_mod._create_private_folders(elsewhere, ["first", "second"])
+            self.assertEqual([entry.name for entry in elsewhere.iterdir()], ["first"] * created)
+
     def test_multi_provider_e2e_picker_model_switching_tool_calls_and_tunnel_cut(self) -> None:
         res = self._run_multi_provider_e2e()
         self.assertEqual(res["agent_errors"], [])
@@ -920,7 +966,12 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertTrue(b.closed)
         self.assertTrue(res["sup"].retired)  # type: ignore[union-attr]
 
+        # The first remote launch on a workstation that has never started a local sandbox.
+        shutil.rmtree(self.home / ".local")
         narrowed = self._run_multi_provider_e2e(provider_filter="google/research")
+        self.assertEqual(narrowed["err"], [])
+        for folder in (self.state_dir.parent.parent, self.state_dir.parent, self.state_dir, self.state_dir / "remote-sessions"):
+            self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), 0o700, folder)
         self.assertEqual(narrowed["rc"], 0)
         self.assertEqual(list(narrowed["opencode_cfg"]["providers"]), ["google--research"])  # type: ignore[index]
         self.assertEqual(narrowed["tool_results"], ["google/research observed ok:gemini-2.5-pro"])
@@ -1137,8 +1188,8 @@ class RemoteSessionTests(unittest.TestCase):
             clear_session_record(rec_p)
         bad_dir_file = self.state_dir / "notadir"
         bad_dir_file.write_text("x", encoding="utf-8")
-        with self.assertRaises(RemoteConfigError):
-            sess_mod._mkdir_trusted_private(self.state_dir, "notadir", sandbox_root=self.sb_dir)
+        with self.assertRaises(RemoteSessionError):
+            sess_mod._ensure_state_dir(self.state_dir, "notadir", sandbox_root=self.sb_dir)
 
         self.assertEqual(read_local_session_records(self.state_dir, "absent"), {})
         pdir = self.state_dir / "remote-sessions" / "default"
