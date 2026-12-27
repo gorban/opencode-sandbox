@@ -790,6 +790,29 @@ class ConnectionStateStoreTests(unittest.TestCase):
             self.assertEqual((self.path / 'state.json').read_bytes(), before)
             self.assertFalse(any(name.startswith(state._HOLD_PREFIX) for name in os.listdir(self.path)))
 
+    def test_discard_unpublished_hold_preserves_unconfirmed_markers(self):
+        original = {"incarnation": "original", "generation": 1}
+        with self.store.locked(create=True) as directory:
+            for case in ("lease-changed", "malformed-hold", "different-hold"):
+                with self.subTest(case=case):
+                    leases = {case: original}
+                    self.store.write(directory, {"worker_leases": leases})
+                    token = self.store.write_lease_hold(case, "original", directory=directory)
+                    marker = self.path / (state._HOLD_PREFIX + token.hold_id)
+                    if case == "lease-changed":
+                        self.store.write(directory, {"worker_leases": {case: {**original, "generation": 2}}})
+                    elif case == "malformed-hold":
+                        marker.write_bytes(b"incomplete\n")
+                    else:
+                        other = state.LeaseHoldToken(token.hold_id, case, "different")
+                        marker.write_bytes(state._encode_marker_payload("hold", other))
+                    before = marker.read_bytes()
+
+                    self.store.discard_unpublished_lease_hold(directory, token, original)
+
+                    self.assertEqual(marker.read_bytes(), before)
+                    self.assertTrue(self.store.has_lease_holds(directory, {case}))
+
     def test_settlement_needs_the_exact_hold_and_room_for_its_receipt(self):
         with self.assertRaisesRegex(state.ConnectionError, 'connection_storage_unavailable'):
             self.store.settle_lease_hold(state.LeaseHoldToken('a' * 32, 'root', 'inc'))

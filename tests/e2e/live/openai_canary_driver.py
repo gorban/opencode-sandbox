@@ -89,6 +89,7 @@ def snapshot_digest(root: Path, *, require_readonly: bool = False) -> tuple[str,
             _check_dir_node(cur, mode_mask=mode_mask)
     files: list[Path] = [DRIVER, Path("oc-openai.py")]
     _collect_package_files(root, Path("oc_openai"), mode_mask=mode_mask, files=files)
+    _collect_package_files(root, Path("oc_orchestrator"), mode_mask=mode_mask, files=files)
     providers = root / "oc_providers"
     if providers.exists() or providers.is_symlink():
         _collect_package_files(root, Path("oc_providers"), mode_mask=mode_mask, files=files)

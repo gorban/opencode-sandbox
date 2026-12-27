@@ -5640,6 +5640,68 @@ class RemoteProviderLeaseTests(unittest.TestCase):
         self.assertIn("create a private workstation slot directory", str(caught.exception))
         self.assertIn("check free space and permissions in /tmp", str(caught.exception))
 
+    def test_slot_pin_failure_refuses_before_opening_provider(self):
+        accounts, adapter = self.registration()
+        plan, ports, tokens = self.plan(adapter)
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            mock.patch.object(sess_mod, "_open_owned_dir_pin", return_value=None) as pin,
+            mock.patch.object(adapter, "open_slot") as open_slot,
+            ExitStack() as stack,
+            self.assertRaises(sess_mod.RemoteSessionError) as caught,
+        ):
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+
+        self.assertEqual(caught.exception.code, "slot_directory_unavailable")
+        open_slot.assert_not_called()
+        root = Path(pin.call_args.args[0])
+        self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertNotIn("worker_leases", json.loads((accounts["work"] / "state.json").read_text()))
+
+    def test_provider_refusal_before_enter_preserves_error_and_removes_slot(self):
+        accounts, adapter = self.registration()
+        plan, ports, tokens = self.plan(adapter)
+        refusal = sess_mod.RouteUnavailable(Reason.PROFILE_BUSY, label="work")
+        slot_cm = mock.MagicMock()
+        slot_cm.__enter__.side_effect = refusal
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            mock.patch.object(adapter, "open_slot", return_value=slot_cm) as open_slot,
+            self.assertRaises(sess_mod.RouteUnavailable) as caught,
+            ExitStack() as stack,
+        ):
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+
+        self.assertIs(caught.exception, refusal)
+        slot_cm.__exit__.assert_not_called()
+        self.assertFalse(open_slot.call_args.kwargs["slot_root"].exists())
+        self.assertNotIn("worker_leases", json.loads((accounts["work"] / "state.json").read_text()))
+
+    def test_clean_slot_close_requires_positive_release_confirmation(self):
+        handle = mock.Mock(lease_release_confirmed=mock.Mock(return_value=False))
+        spec = mock.Mock(kind="openai", label="work")
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            self.assertRaises(sess_mod.RemoteSessionError) as caught,
+            sess_mod._workstation_slot_root() as root,
+            sess_mod._workstation_slot_handle(contextlib.nullcontext(handle), root, spec) as opened,
+        ):
+            self.assertIs(opened, handle)
+            (root.path / "lease-evidence").write_bytes(b"fixture")
+
+        self.assertEqual(caught.exception.code, "slot_cleanup_incomplete")
+        self.assertIn("oc-sandbox openai disconnect work", sess_mod.format_remote_error(caught.exception))
+        self.assertEqual((root.path / "lease-evidence").read_bytes(), b"fixture")
+
     def native_process(self, code, *args):
         repo = str(Path(__file__).resolve().parents[1])
         if get_host_mode() == "distrobox":

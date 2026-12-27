@@ -1042,18 +1042,32 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
         sup_next.session_id = _SESSION_ID
         sup_next.workspace_dir = Path("/nonexistent/x/ws")
         sup_next.workspace_pushed = True
-        sup_next.revoke_relays_fail_closed = lambda **_kw: None  # type: ignore[method-assign]
         follow_stream = (
             json.dumps({"v": 1, "id": 1, "op": "push-workspace", "params": {"tar_bytes": len(hostile_tar)}}).encode() + b"\n"
             + hostile_tar
             + json.dumps({"v": 1, "id": 2, "op": "retire", "params": {"purge_workspace": False}}).encode() + b"\n"
         )
-        follow_out = io.BytesIO()
-        worker.serve_session_loop(sup_next, io.BytesIO(follow_stream), follow_out)
+        order = []
+        revoke = sup_next.revoke_relays_fail_closed
+
+        def record_retirement(*, remove_pod, purge_workspace=False):
+            result = revoke(remove_pod=remove_pod, purge_workspace=purge_workspace)
+            order.append(("retire", remove_pod, purge_workspace))
+            return result
+
+        class ReplyRecorder(io.BytesIO):
+            def write(self, data):
+                order.append(("reply", json.loads(data)["id"]))
+                return super().write(data)
+
+        follow_out = ReplyRecorder()
+        with patch.object(sup_next, "revoke_relays_fail_closed", side_effect=record_retirement):
+            worker.serve_session_loop(sup_next, io.BytesIO(follow_stream), follow_out)
         follow_replies = [json.loads(line) for line in follow_out.getvalue().splitlines()]
         self.assertEqual(len(follow_replies), 2)
         self.assertEqual((follow_replies[0]["id"], follow_replies[0]["ok"], follow_replies[0]["error"]["code"]), (1, False, "invalid_phase"))
         self.assertEqual((follow_replies[1]["id"], follow_replies[1]["ok"]), (2, True))
+        self.assertEqual(order, [("reply", 1), ("retire", True, False), ("reply", 2), ("retire", False, False)])
 
         # Truncated stream during phase-refusal drain revokes session and exits the loop cleanly
         revoked: list[bool] = []
