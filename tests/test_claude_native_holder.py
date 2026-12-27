@@ -2105,6 +2105,23 @@ class TestClaudeT2cHolder(unittest.TestCase):
         sonnet_choices = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
         opus_choices = "Allowed effort levels for Claude Opus 4.6 are low, medium, high, max."
         assert_refused("sonnet_effort", "xhigh", sonnet_choices)
+        self.assertTrue(effort("native_effort", "high"))
+        native_error = "synthetic provider thinking refusal"
+        self.assertTrue(holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "error", "request_id": "native_effort", "error": native_error},
+            }),
+            write_child=child_out.append, write_sandbox=sandbox_out.append,
+        ))
+        self.assertEqual(json.loads(sandbox_out[-1]), {
+            "type": "control_response",
+            "response": {
+                "subtype": "error", "request_id": "native_effort",
+                "error": "Claude could not change the thinking level. If your question was not answered, send it again.",
+            },
+        })
+        self.assertNotIn(native_error.encode(), b"".join(sandbox_out))
         assert_forwarded("sonnet_effort", "high")  # The refused request left no pending ID.
         self.assertTrue(send("to_opus", subtype="set_model", model=_C2_OPAQUE_OPUS))
         self.assertEqual(json.loads(child_out[-1])["request"], {"subtype": "set_model", "model": _C2_REAL_OPUS})
@@ -6162,6 +6179,27 @@ for line in sys.stdin:
                 self.assertFalse(native_error["_normal_success"])
                 self.assertEqual(native_error["stop_reason"], reason)
                 self.assertEqual(holder._outcome.exit_reason, "e0_normal_result_exit")
+
+    def test_refused_stop_keeps_the_turn_open_for_a_fresh_stop(self):
+        holder, send, receive, sandbox, settle = self._measured_stop_fixture()
+        self._send_stop_request(send)
+        self._receive_stop_ack(receive, accepted=False)
+        self.assertEqual(json.loads(sandbox[-1])["response"], {
+            "subtype": "error", "request_id": "stop-1",
+            "error": "Claude could not confirm the stop and may still be working.",
+        })
+        self.assertTrue(holder._turn_claim_open)
+        self.assertTrue(holder._interrupt_in_flight)
+        self.assertFalse(holder._turn_interrupt_accepted)
+        settle.assert_not_called()
+
+        self._send_stop_request(send, "stop-2")
+        self._receive_stop_ack(receive, request_id="stop-2")
+        self.assertFalse(receive(self._native_stop_result()))
+        result = json.loads(sandbox[-1])
+        self.assertEqual((result["subtype"], result["is_error"], result["stop_reason"]),
+                         ("success", False, "interrupted"))
+        settle.assert_called_once()
 
     def test_measured_stop_requires_a_successful_ack_for_this_request(self):
         for ack in ("missing", "denied", "different", "before turn"):

@@ -1594,13 +1594,13 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             )["response"]["response"],
             {"totalTokens": 5},
         )
-        self.assertIn(
-            "<redacted-path>",
+        self.assertEqual(
             t2c_proto.validate_holder_control_response(
                 {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "fail /home/alice/x"}},
-                expected_subtype="set_model",
+                expected_subtype="get_context_usage",
                 private_paths=priv_paths,
-            )["response"]["error"],
+            )["response"],
+            {"subtype": "error", "request_id": "r1", "error": "Claude could not report how much context is used."},
         )
         for bad_hresp, exp_sub in (
             ({"type": "other"}, "set_model"),

@@ -69,6 +69,12 @@ _SUB_HOOK_CB = "hook_callback"
 _SUB_SUCCESS = "success"
 _SUB_ERROR = "error"
 _SUB_INIT = "init"
+_HOLDER_CONTROL_ERROR_MESSAGES = {
+    _SUB_SET_MODEL: "Claude could not change the model. If your question was not answered, send it again.",
+    _SUB_APPLY_FLAG: "Claude could not change the thinking level. If your question was not answered, send it again.",
+    _SUB_CONTEXT_USAGE: "Claude could not report how much context is used.",
+    _SUB_INTERRUPT: "Claude could not confirm the stop and may still be working.",
+}
 _KEY_TYPE = "type"
 _KEY_SUBTYPE = "subtype"
 _KEY_REQUEST = "request"
@@ -1685,7 +1691,13 @@ def validate_holder_control_response(
         err = resp.get(_KEY_ERROR)
         if type(err) is not str or len(err.encode("utf-8")) > MAX_ERROR_TEXT_BYTES:
             _refuse("invalid_holder_response_error", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)
-        return {_KEY_TYPE: _TYPE_CTRL_RESP, _KEY_RESPONSE: {_KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id, _KEY_ERROR: paths.scrub_metadata(err)}}
+        return {
+            _KEY_TYPE: _TYPE_CTRL_RESP,
+            _KEY_RESPONSE: {
+                _KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id,
+                _KEY_ERROR: _HOLDER_CONTROL_ERROR_MESSAGES[expected_subtype],
+            },
+        }
     body = resp.get(_KEY_RESPONSE, {})
     if sub != _SUB_SUCCESS or type(body) is not dict:
         _refuse("invalid_holder_response_body", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)

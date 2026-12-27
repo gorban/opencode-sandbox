@@ -5914,7 +5914,24 @@ time.sleep(10)
                 self.check_write(_LONG_MODEL)
                 tool = self.tool_reply()
                 self.send(self.switch(_SHORT_MODEL))
+                reservation_before = self.pending()
+                candidates_before = set(self.holder.reservation_models)
                 self.child(self.response("change", success=success))
+                if not success:
+                    self.assertEqual(json.loads(self.io.to_sandbox), {
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error", "request_id": "change",
+                            "error": "Claude could not change the model. If your question was not answered, send it again.",
+                        },
+                    })
+                    self.assertNotIn(b"busy", self.io.to_sandbox)
+                    self.assertEqual(self.holder.active_real_model, _LONG_MODEL)
+                    self.assertEqual(set(self.holder.reservation_models), candidates_before)
+                    self.assertEqual(candidates_before, {_SHORT_MODEL, _LONG_MODEL})
+                    self.assertEqual(self.pending(), reservation_before)
+                    self.assertEqual(self.holder._strikes.strikes, 0)
+                    self.assertFalse(self.store.inspect_account(self.key).held)
                 self.send(self.user(priority="next"))
                 self.assertEqual(self.budget._used, 2)
                 self.send(tool)
