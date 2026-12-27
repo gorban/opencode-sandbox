@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import io
 import json
 import os
@@ -15,20 +16,22 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_namespace, t2c_pin, t2c_profiles, t2c_protocol, t2c_session_adapter
 from oc_claude.t2c_launch import T2cRefusal
-from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
 from oc_providers.launch_limits import LaunchBudgetCoordinator
-from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_keyed_account_key
+from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_keyed_account_key
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -157,7 +160,8 @@ class TestClaudeProfileModels(unittest.TestCase):
     def carry(self, store, source):
         dest = "d" * 64
         t2c_profiles._carry_over_hold_and_rolling(
-            hold_store=store, rolling_root=self.manager.rolling_root, source_key=source, dest_key=dest,
+            hold_store=store, rolling_root=self.manager.rolling_root, sandbox_root=self.manager.sandbox_root,
+            source_key=source, dest_key=dest,
         )
         record = store.inspect_account(dest).record
         self.assertEqual(record.account_key, dest)
@@ -209,6 +213,621 @@ class TestClaudeProfileModels(unittest.TestCase):
             self.assertEqual(record.model, "claude-sonnet-4-6")
             self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
                              (1_000_000, 32_768, 1_032_768))
+
+
+class ClaudeStateFolderCase(unittest.TestCase):
+    """A Claude state in a scratch folder. Every path the product derives is injected."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-state-"))).resolve()
+        self.sandbox = self.home / "opencode-sandbox"
+        self.sandbox.mkdir(mode=0o700)
+        self.state = self.home / ".local" / "state" / "oc-sandbox" / "claude"
+        self.uid = os.getuid()
+
+    def make(self, path):
+        """Create a folder like the product does, whatever the umask is."""
+        for folder in (*reversed(path.parents), path):
+            if not folder.exists():
+                folder.mkdir()
+                folder.chmod(0o700)
+        return path
+
+    def open_dir(self, path, **options):
+        return t2c_profiles._open_state_dir(
+            path, state_root=self.state, sandbox_root=self.sandbox, uid=self.uid, **options,
+        )
+
+    def refusal(self, call, *args, **kwargs):
+        with self.assertRaises(t2c_profiles.ClaudeProfileError) as caught:
+            call(*args, **kwargs)
+        return caught.exception
+
+
+class TestClaudeStateFolder(ClaudeStateFolderCase):
+    def test_a_missing_folder_is_reported_and_only_created_on_request(self):
+        self.assertIsNone(self.open_dir(self.state / "profiles"))
+        self.assertFalse((self.home / ".local").exists())
+        fd = self.open_dir(self.state / "profiles", create=True)
+        self.addCleanup(os.close, fd)
+        for folder in (self.state / "profiles", *list((self.state / "profiles").parents)[:4]):
+            self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), 0o700, folder)
+
+    def test_a_writable_state_folder_is_refused_with_and_without_the_sticky_bit(self):
+        self.make(self.state / "profiles")
+        for folder in (self.state, self.state / "profiles"):
+            for mode in (0o770, 0o1770, 0o777, 0o1777, 0o3770):
+                with self.subTest(folder=folder.name, mode=oct(mode)):
+                    folder.chmod(mode)
+                    for target in (self.state / "profiles", self.state / "missing"):
+                        if folder == target or folder in target.parents:
+                            refused = self.refusal(self.open_dir, target, create=True)
+                            self.assertEqual(refused.code, "writable_ancestor")
+                            self.assertIn(f"chmod go-w {folder}", str(refused))
+                    self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), mode)
+                    self.assertFalse((self.state / "missing").exists())
+                    folder.chmod(0o700)
+
+    def test_a_writable_folder_of_the_user_above_the_state_is_refused(self):
+        self.make(self.state)
+        (self.home / ".local").chmod(0o1770 if self.uid else 0o770)
+        self.assertEqual(self.refusal(self.open_dir, self.state).code, "writable_ancestor")
+
+    def test_only_a_system_folder_above_may_be_sticky_and_writable(self):
+        def info(mode, uid):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=uid)
+        check = functools.partial(t2c_profiles._check_dir_stat_trusted, cur=Path("/x"), uid=1000)
+        check(info(0o1777, 0), own=False)
+        check(info(0o755, 0), own=False)
+        check(info(0o700, 1000), own=True)
+        for own, mode, uid, code in (
+            (True, 0o1777, 0, "untrusted_owner"), (True, 0o755, 0, "untrusted_owner"),
+            (True, 0o1770, 1000, "writable_ancestor"), (False, 0o1770, 1000, "writable_ancestor"),
+            (False, 0o770, 1000, "writable_ancestor"), (False, 0o777, 0, "writable_ancestor"),
+            (False, 0o700, 1001, "untrusted_owner"),
+        ):
+            with self.subTest(own=own, mode=oct(mode), uid=uid):
+                self.assertEqual(self.refusal(check, info(mode, uid), own=own).code, code)
+
+    def test_links_and_files_are_refused_at_every_step(self):
+        target = self.home / "elsewhere"
+        self.make(target / "oc-sandbox" / "claude" / "profiles")
+        (self.home / ".local").mkdir(mode=0o700)
+        (self.home / ".local" / "state").symlink_to(target)
+        self.assertEqual(self.refusal(self.open_dir, self.state / "profiles").code, "symlink_in_path")
+        (self.home / ".local" / "state").unlink()
+        self.make(self.state)
+        (self.state / "profiles").write_text("x", encoding="ascii")
+        self.assertIn("Not a directory", str(self.refusal(self.open_dir, self.state / "profiles", create=True)))
+
+    def test_the_opening_itself_does_not_follow_a_link(self):
+        """The path walk only names the reason; the opened folder decides."""
+        target = self.home / "elsewhere"
+        target.mkdir(mode=0o700)
+        self.make(self.state)
+        (self.state / "profiles").symlink_to(target)
+        with patch.object(t2c_profiles, "_verify_trusted_ancestor_walk"):
+            self.assertEqual(self.refusal(self.open_dir, self.state / "profiles").code, "untrusted_dir")
+            (self.state / "profiles").unlink()
+            (self.state / "profiles").mkdir(mode=0o700)
+            (self.state / "profiles").chmod(0o1770)
+            self.assertEqual(self.refusal(self.open_dir, self.state / "profiles").code, "writable_ancestor")
+
+    def test_the_system_link_at_home_is_the_only_one_that_is_replaced(self):
+        for link, expected in (("/var/home", ["var", "home"]), ("/home", ["home"])):
+            seen = []
+
+            def part(_parent, name, **_options):
+                seen.append(name)
+                if len(seen) == len(expected):
+                    raise FileNotFoundError(name)
+                return os.open(self.home, os.O_PATH)
+
+            with (
+                self.subTest(link=link), patch.object(t2c_profiles, "_verify_trusted_ancestor_walk"),
+                patch.object(t2c_profiles.os.path, "realpath", return_value=link),
+                patch.object(t2c_profiles, "_open_state_part", side_effect=part),
+            ):
+                state = Path("/home/user/state")
+                self.assertIsNone(t2c_profiles._open_state_dir(
+                    state, state_root=state, sandbox_root=self.sandbox, uid=self.uid,
+                ))
+                self.assertEqual(seen, expected)
+
+    def test_an_account_folder_must_exist_and_be_closed_to_others(self):
+        account = self.state / "profiles" / "work"
+        open_account = functools.partial(
+            t2c_profiles._open_trusted_profile_dir_fd, account, sandbox_root=self.sandbox, uid=self.uid,
+        )
+        self.assertIn("is missing", str(self.refusal(open_account)))
+        self.make(account).chmod(0o755)
+        refused = str(self.refusal(open_account))
+        self.assertIn("mode 0755", refused)
+        self.assertIn(f"chmod 700 {account}", refused)
+        self.assertEqual(stat.S_IMODE(account.lstat().st_mode), 0o755)
+
+    def test_the_handle_stays_with_the_checked_folder(self):
+        self.make(self.state / "profiles" / "work")
+        fd = self.open_dir(self.state / "profiles")
+        self.addCleanup(os.close, fd)
+        (self.state / "profiles").rename(self.state / "moved")
+        (self.state / "profiles").mkdir(mode=0o700)
+        self.assertEqual(os.listdir(t2c_profiles._fd_path(fd)), ["work"])
+
+    def test_no_handle_is_left_open_after_a_refusal(self):
+        self.make(self.state)
+        (self.state / "profiles").write_text("x", encoding="ascii")
+        before = sorted(os.listdir("/proc/self/fd"))
+        for call in range(3):
+            self.refusal(self.open_dir, self.state / "profiles")
+            self.assertIsNone(self.open_dir(self.state / "missing"))
+        self.state.chmod(0o1770)
+        self.refusal(self.open_dir, self.state)
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
+
+    def test_a_folder_named_profiles_above_the_state_is_not_taken_for_ours(self):
+        root = Path("/srv/profiles/home/.local/state/oc-sandbox/claude")
+        for path, expected in (
+            (root, root), (root / "locks", root / "locks"),
+            (root / "profiles" / "work", root), (root / "profiles" / "work" / "cfg-0123456789abcdef", root),
+        ):
+            self.assertEqual(t2c_profiles._account_state_root(path), expected)
+
+    def test_paths_are_checked_before_another_program_gets_them(self):
+        account = self.state / "profiles" / "work"
+        self.make(account)
+        folder, missing = account / "cfg-0123456789abcdef", account / "bin-0123456789abcdef"
+        folder.mkdir(mode=0o700)
+        t2c_profiles.check_state_paths(folder, missing, sandbox_root=self.sandbox)
+        missing.symlink_to(folder)
+        refused = self.refusal(t2c_profiles.check_state_paths, folder, missing, sandbox_root=self.sandbox)
+        self.assertEqual(refused.code, "symlink_in_path")
+
+
+class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
+    """Every command and the launch use the checked folder and leave a refused one alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.manager = t2c_profiles.ClaudeProfileManager(
+            home_dir=self.home, config_root=self.home / ".config" / "oc-sandbox", sandbox_root=self.sandbox,
+            state_root=self.state, allow_closed_live_route_for_testing=True,
+        )
+        self.install = _make_fake_install(self.home)
+        self.record = self.connect()
+        self.key = self.record.account_hold_key
+        self.outside = self.make(self.home / "outside")
+        self.probes = []
+
+    def sign_in(self, _bin_dir, cfg_dir):
+        (cfg_dir / ".credentials.json").write_text("{}", encoding="ascii")
+        (cfg_dir / ".credentials.json").chmod(0o600)
+        return t2c_profiles.AuthStatusResult("2.1.257", "claude", models=TestClaudeProfileModels.expected)
+
+    def connect(self, label="work", auth_runner=None):
+        return self.manager.connect(
+            label, install_root=self.install, stream=io.StringIO(), billing_prompt_fn=lambda _: "y",
+            auth_runner=auth_runner or self.sign_in,
+        )
+
+    def recover(self):
+        return self.manager.recover_hold("work", confirm_fn=lambda _: True, stream=io.StringIO())
+
+    def disconnect(self):
+        return self.manager.disconnect("work", confirm_fn=lambda _: True, stream=io.StringIO())
+
+    def attest(self):
+        return self.manager.attest_billing("work", prompt_fn=lambda _: "y", stream=io.StringIO())
+
+    def status(self):
+        out = io.StringIO()
+        return self.manager.status(stream=out), out.getvalue()
+
+    def adapter(self):
+        def probe(root, pin):
+            self.probes.append(root)
+            return pin.claude_version, t2c_pin.compute_tree_digest(root)
+        return t2c_session_adapter.ClaudeT2cSessionAdapter(
+            home_dir=self.home, config_root=self.home / ".config" / "oc-sandbox", sandbox_root=self.sandbox,
+            state_root=self.state, scan_credentials=False, allow_closed_live_route_for_testing=True,
+            version_probe_fn=probe,
+        )
+
+    def preflight(self):
+        spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        return self.adapter().preflight_instance(spec)
+
+    def open_slot(self, preflight):
+        return self.adapter().open_discovery_slot(
+            preflight, slot_index=0, slot_root=self.home / "slot", port=18080, worker_token="w" * 32,
+            acknowledged_exposure_digest="", on_revoke=lambda _index: None,
+        )
+
+    def contents(self, root):
+        return {
+            str(path.relative_to(root)): (path.lstat().st_mode, path.read_bytes() if path.is_file() else b"")
+            for path in sorted(root.rglob("*"))
+        }
+
+    def replace_by_link(self, folder, target):
+        """Move the folder to `target` and leave a link at its old name."""
+        folder.rename(target)
+        folder.symlink_to(target)
+
+    # The usage ledger.
+
+    def ledger_faults(self):
+        rolling = self.state / "rolling"
+
+        def link(folder, target):
+            return lambda: self.replace_by_link(folder, target), lambda: (folder.unlink(), target.rename(folder))
+
+        def mode(folder, value):
+            return lambda: folder.chmod(value), lambda: folder.chmod(0o700)
+
+        return {
+            "link": link(rolling, self.outside / "rolling"),
+            "link into the sandbox": link(rolling, self.sandbox / "rolling"),
+            "link at the account": link(rolling / self.key, self.outside / "account"),
+            "writable": mode(rolling, 0o770),
+            "writable and sticky": mode(rolling, 0o1770),
+            "account open to others": mode(rolling / self.key, 0o750),
+        }
+
+    def test_the_launch_and_recover_hold_refuse_an_unsafe_ledger_folder(self):
+        ledger = t2c_accounting.DurableRollingLedger(self.state / "rolling" / self.key)
+        ledger.reserve("orphan", 1_000)
+        ready = self.preflight()
+        self.assertEqual(ready.readiness, ReadinessState.READY, ready.route_policy)
+        for name, (spoil, restore) in self.ledger_faults().items():
+            with self.subTest(fault=name):
+                spoil()
+                before = [self.contents(root) for root in (self.outside, self.sandbox, self.state / "rolling")]
+                self.refusal(self.recover)
+                refused = self.preflight()
+                self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertIn("Claude state unavailable", refused.route_policy)
+                with self.assertRaises(ProviderIntegrityError) as caught:
+                    with self.open_slot(ready):
+                        self.fail("a slot was opened")
+                self.assertEqual(caught.exception.code, "claude_slot_invalid")
+                self.assertFalse((self.home / "slot").exists())
+                after = [self.contents(root) for root in (self.outside, self.sandbox, self.state / "rolling")]
+                self.assertEqual(after, before)
+                restore()
+        self.assertEqual(self.recover(), 0)
+
+    def test_an_open_ledger_stays_with_the_checked_folder(self):
+        rolling = self.state / "rolling"
+        ledger = t2c_profiles.open_rolling_ledger(rolling, self.key, sandbox_root=self.sandbox)
+        ledger.record_tokens(1_000)
+        rolling.rename(self.home / "moved")
+        rolling.symlink_to(self.outside)
+        self.assertEqual(ledger.record_tokens(500), (1_500, 1_500))
+        self.assertEqual(self.contents(self.outside), {})
+        rolling.unlink()
+        (self.home / "moved").rename(rolling)
+        (rolling / self.key).chmod(0o755)
+        with self.assertRaises(T2cRefusal) as caught:
+            ledger.record_tokens(1)
+        self.assertEqual(caught.exception.code, "untrusted_ledger_dir")
+
+    def test_ledger_handles_are_closed_and_origins_keep_the_account_key(self):
+        before = sorted(os.listdir("/proc/self/fd"))
+        rolling, other = self.state / "rolling", "d" * 64
+        self.assertIsNone(t2c_profiles.open_rolling_ledger(rolling, other, sandbox_root=self.sandbox, existing_only=True))
+        self.assertFalse((rolling / other).exists())
+        t2c_profiles.open_rolling_ledger(rolling, self.key, sandbox_root=self.sandbox).record_tokens(1_000)
+        t2c_profiles._carry_over_hold_and_rolling(
+            hold_store=self.manager._make_hold_store(), rolling_root=rolling, sandbox_root=self.sandbox,
+            source_key=self.key, dest_key=other,
+        )
+        origins = json.loads((rolling / other / "rolling-origins.json").read_text(encoding="ascii"))
+        self.assertEqual(set(origins), {self.key})
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
+
+    # The folder of one account.
+
+    def test_an_account_folder_open_to_others_is_refused_unread(self):
+        account = self.state / "profiles" / "work"
+        for mode in (0o755, 0o750, 0o710, 0o770, 0o1770):
+            with self.subTest(mode=oct(mode)):
+                account.chmod(mode)
+                before = self.contents(account)
+                with patch.object(t2c_profiles, "_read_bounded_file", wraps=t2c_profiles._read_bounded_file) as read:
+                    code, text = self.status()
+                    refused = self.preflight()
+                    self.assertIn("mode", str(self.refusal(self.connect)))
+                    self.assertIn("mode", str(self.refusal(self.attest)))
+                self.assertNotIn("profile.json", [call.args[0].name for call in read.call_args_list])
+                self.assertEqual(code, 1)
+                self.assertNotIn("ready", text)
+                self.assertIn(f"mode {mode:04o}", text)
+                self.assertIn(f"chmod 700 {account}", text)
+                self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertIn(f"chmod 700 {account}", refused.route_policy)
+                self.assertNotIn("disconnect", refused.route_policy + text)
+                self.assertEqual(self.probes, [])
+                self.assertEqual(self.contents(account), before)
+                self.assertEqual(stat.S_IMODE(account.lstat().st_mode), mode)
+        account.chmod(0o700)
+        self.assertEqual(self.status()[0], 0)
+        account.chmod(0o755)
+        self.assertEqual(self.disconnect(), 0)
+        self.assertFalse(account.exists())
+
+    def test_a_folder_inside_the_account_that_is_open_to_others_gets_the_same_advice(self):
+        for folder, mode in ((self.record.config_dir, 0o700), (self.record.install_root, 0o500)):
+            with self.subTest(folder=folder.name[:3]):
+                folder.chmod(0o755)
+                refused = self.preflight()
+                self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertIn(f"chmod 700 {folder}", refused.route_policy)
+                self.assertNotIn("disconnect", refused.route_policy)
+                folder.chmod(mode)
+        self.assertEqual(self.preflight().readiness, ReadinessState.READY)
+
+    def assert_refused_as_foreign(self, folder):
+        code, text = self.status()
+        refused = self.preflight()
+        self.assertEqual(code, 1)
+        self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+        for shown in (text, refused.route_policy, str(self.refusal(self.attest))):
+            self.assertIn(f"'{folder}' belongs to another user (uid {self.uid + 1})", shown)
+            self.assertNotIn("chmod", shown)
+            self.assertNotIn("disconnect", shown)
+        self.assertEqual(self.probes, [])
+
+    def test_a_folder_of_another_user_is_refused_without_a_command(self):
+        real = os.fstat
+        for folder in (self.state / "profiles" / "work", self.record.config_dir):
+            for mode in (0o700, 0o755):
+                with self.subTest(folder=folder.name[:4], mode=oct(mode)):
+                    folder.chmod(mode)
+                    inode = folder.lstat().st_ino
+
+                    def fstat(fd, inode=inode):
+                        info = real(fd)
+                        return SimpleNamespace(st_mode=info.st_mode, st_uid=self.uid + 1) if info.st_ino == inode else info
+
+                    with patch.object(t2c_profiles.os, "fstat", side_effect=fstat):
+                        self.assert_refused_as_foreign(folder)
+                    self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), mode)
+                    folder.chmod(0o700)
+
+    def test_a_closed_folder_of_another_user_is_refused_without_a_command(self):
+        account, real_open, real_lstat = self.state / "profiles" / "work", os.open, os.lstat
+
+        def opened(path, *args, **kwargs):
+            if Path(path).name == account.name:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *args, **kwargs)
+
+        def lstat(path, **kwargs):
+            info = real_lstat(path, **kwargs)
+            foreign = Path(path).name == account.name
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=self.uid + 1) if foreign else info
+
+        with (
+            patch.object(t2c_profiles.os, "open", side_effect=opened),
+            patch.object(t2c_profiles.os, "lstat", side_effect=lstat),
+        ):
+            self.assert_refused_as_foreign(account)
+
+    def test_the_launch_still_advises_to_disconnect_a_damaged_account(self):
+        (self.state / "profiles" / "work" / "profile.json").write_text("{", encoding="ascii")
+        self.assertIn("run `oc-sandbox claude disconnect work` before reconnecting.", self.preflight().route_policy)
+
+    def test_the_program_and_sign_in_folders_are_not_reached_through_a_link(self):
+        self.record.install_root.chmod(0o700)  # a read-only folder cannot be moved
+        for folder in (self.record.install_root, self.record.config_dir):
+            with self.subTest(folder=folder.name[:3]):
+                self.replace_by_link(folder, self.outside / folder.name)
+                code, text = self.status()
+                self.assertEqual(code, 1)
+                self.assertNotIn("ready", text)
+                self.assertEqual(self.preflight().readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertEqual(self.probes, [])
+                folder.unlink()
+                (self.outside / folder.name).rename(folder)
+        self.record.install_root.chmod(0o500)
+        self.assertEqual(self.preflight().readiness, ReadinessState.READY)
+
+    def test_connect_does_not_read_through_a_link_at_the_account(self):
+        account = self.state / "profiles" / "work"
+        self.replace_by_link(account, self.outside / "account")
+        before = self.contents(self.outside)
+        with patch.object(t2c_profiles, "_parse_profile_record", wraps=t2c_profiles._parse_profile_record) as parse:
+            self.refusal(self.connect)
+        parse.assert_not_called()
+        self.assertEqual(self.contents(self.outside), before)
+
+    def test_the_paths_are_checked_right_before_and_after_the_sign_in_program(self):
+        events = []
+
+        def check(*paths, sandbox_root):
+            events.append(tuple(path.name[:4] for path in paths))
+            self.assertEqual(sandbox_root, self.sandbox)
+
+        def sign_in(bin_dir, cfg_dir):
+            events.append("sign-in")
+            return self.sign_in(bin_dir, cfg_dir)
+
+        with patch.object(t2c_profiles, "check_state_paths", side_effect=check):
+            self.connect(auth_runner=sign_in)
+        self.assertEqual(events, [("bin-", "cfg-"), "sign-in", ("bin-", "cfg-")])
+
+    def test_the_launch_checks_the_paths_before_it_probes_the_program(self):
+        broker_type = t2c_session_adapter.ClaudeT2cBroker
+        account = self.state / "profiles" / "work"
+        broker = SimpleNamespace(
+            _sandbox_root=self.sandbox, _profile_dir=account, _version_probe_fn=self.fail,
+            _snapshot=SimpleNamespace(
+                install_root=self.record.install_root, config_dir=self.record.config_dir, binary_pin=None,
+            ),
+        )
+        broker._check_state_paths = functools.partial(broker_type._check_state_paths, broker)
+        broker._check_state_paths(self.state / "locks", *self.record.install_root.parents[:2])
+        self.state.chmod(0o1770 if self.uid else 0o770)
+        for call in (
+            functools.partial(broker_type._verify_installation_for_spawn, broker, "0"),
+            functools.partial(broker._check_state_paths, self.state / "locks"),
+        ):
+            with self.assertRaises(T2cRefusal) as caught:
+                call()
+            self.assertEqual(caught.exception.code, "untrusted_state_dir")
+
+    def test_the_launch_refuses_a_folder_outside_the_account_folder(self):
+        broker_type = t2c_session_adapter.ClaudeT2cBroker
+        inside = {"install_root": self.record.install_root, "config_dir": self.record.config_dir, "binary_pin": None}
+        elsewhere = self.make(self.state / "profiles" / "other" / "cfg-0123456789abcdef")
+        for name, folder in (
+            ("install_root", self.outside), ("config_dir", self.outside), ("config_dir", elsewhere),
+            ("config_dir", self.record.config_dir / "below"), ("install_root", self.record.config_dir.parent),
+        ):
+            broker = SimpleNamespace(
+                _sandbox_root=self.sandbox, _profile_dir=self.state / "profiles" / "work", _version_probe_fn=self.fail,
+                _snapshot=SimpleNamespace(**{**inside, name: folder}),
+            )
+            broker._check_state_paths = functools.partial(broker_type._check_state_paths, broker)
+            with self.subTest(name=name, folder=folder.name), self.assertRaises(T2cRefusal) as caught:
+                broker_type._verify_installation_for_spawn(broker, "0")
+            self.assertEqual(caught.exception.code, "untrusted_state_dir")
+
+    # The hold folder.
+
+    def test_recover_hold_does_not_look_into_a_linked_hold_folder(self):
+        slot = self.manager._make_hold_store().acquire_live_slot(self.key)
+        self.addCleanup(slot.release_without_unlink)
+        self.assertEqual(self.refusal(self.recover).code, "live_slot_active")
+        self.replace_by_link(self.state / "holds", self.outside / "holds")
+        self.assertEqual(self.refusal(self.recover).code, "symlink_in_path")
+
+    def test_an_unusable_hold_folder_is_reported_by_status_and_launch(self):
+        holds = self.state / "holds"
+        holds.rename(self.outside / "holds")
+        for name, spoil in (
+            ("file", lambda: holds.write_text("x", encoding="ascii")),
+            ("broken link", lambda: holds.symlink_to(self.outside / "missing")),
+        ):
+            with self.subTest(fault=name):
+                spoil()
+                self.assertIn(str(holds), str(self.refusal(self.status)))
+                refused = self.preflight()
+                self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertIn("Claude state unavailable (", refused.route_policy)
+                self.assertIn(str(holds), refused.route_policy)
+                self.assertFalse((self.outside / "missing").exists())
+                holds.unlink()
+
+    def test_the_launch_creates_no_hold_folder_in_an_unsafe_state(self):
+        holds = self.state / "holds"
+        holds.rename(self.outside / "holds")
+        self.state.chmod(0o1770)
+        with self.assertRaises(OrdinaryHoldError) as caught:
+            self.adapter()._make_hold_store()
+        self.assertIn(f"chmod go-w {self.state}", str(caught.exception))
+        self.assertFalse(holds.exists())
+
+    def test_recover_hold_and_disconnect_work_before_a_hold_folder_exists(self):
+        holds = self.state / "holds"
+        for call in (self.recover, self.disconnect):
+            holds.rename(self.outside / call.__name__)
+            with self.subTest(command=call.__name__):
+                self.assertIs(self.manager._live_slot_active(), False)
+                self.assertIs(self.manager._live_slot_active(self.key), False)
+                self.assertEqual(call(), 0)
+            holds.mkdir(mode=0o700, exist_ok=True)
+        self.assertEqual(os.listdir(self.state / "profiles"), [".registration.lock"])
+
+    # The folder of all accounts.
+
+    def test_a_writable_state_folder_without_accounts_is_refused_by_every_command(self):
+        (self.state / "profiles").rename(self.outside / "profiles")
+        before = self.contents(self.state)
+        for mode in (0o770, 0o1770):
+            self.state.chmod(mode)
+            for call in (self.status, self.recover, self.disconnect, self.connect, self.attest):
+                with self.subTest(mode=oct(mode), command=call.__name__):
+                    self.assertIn(f"chmod go-w {self.state}", str(self.refusal(call)))
+            refused = self.preflight()
+            self.assertEqual(refused.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn(f"chmod go-w {self.state}", refused.route_policy)
+            self.assertEqual(stat.S_IMODE(self.state.lstat().st_mode), mode)
+        self.assertEqual(self.contents(self.state), before)
+
+    def test_a_file_in_place_of_the_account_list_is_reported(self):
+        profiles = self.state / "profiles"
+        profiles.rename(self.outside / "profiles")
+        profiles.write_text("x", encoding="ascii")
+        for call in (self.status, self.recover, self.disconnect):
+            self.assertIn(str(profiles), str(self.refusal(call)))
+        self.assertIn(str(profiles), self.preflight().route_policy)
+
+    def exchanged(self, name):
+        """Exchange `profiles` for a link after its check, right before the function `name` works with it."""
+        real, profiles = getattr(t2c_profiles, name), self.state / "profiles"
+        self.make(self.outside / "decoy" / "planted")
+
+        def exchange(*args, **kwargs):
+            if not profiles.is_symlink():
+                profiles.rename(self.state / "moved")
+                profiles.symlink_to(self.outside / "decoy")
+            return real(*args, **kwargs)
+        return patch.object(t2c_profiles, name, side_effect=exchange)
+
+    def test_a_missing_accounts_folder_lists_no_account_and_is_not_created(self):
+        profiles = self.state / "profiles"
+        self.assertEqual([r.label for r in t2c_profiles._scan_profile_records(profiles, uid=os.getuid())], ["work"])
+        profiles.rename(self.outside / "profiles")
+        self.assertEqual(t2c_profiles._scan_profile_records(profiles, uid=os.getuid()), [])
+        self.assertEqual(self.manager.load_records(), [])
+        self.assertFalse(profiles.exists())
+
+    def test_accounts_are_listed_from_the_checked_folder(self):
+        with self.exchanged("_scan_profile_records"):
+            records = self.manager.load_records()
+        self.assertEqual([record.label for record in records], ["work"])
+        self.assertEqual(records[0].config_dir, self.record.config_dir)
+        self.assertEqual(records[0].install_root, self.record.install_root)
+
+    def test_commands_lock_and_change_only_the_checked_folder(self):
+        for call in (self.recover, self.disconnect):
+            with self.subTest(command=call.__name__), self.exchanged("_registration_lock"):
+                self.assertEqual(call(), 0)
+            self.assertEqual(sorted(self.contents(self.outside / "decoy")), ["planted"])
+            (self.state / "profiles").unlink()
+            (self.state / "moved").rename(self.state / "profiles")
+        self.assertEqual(os.listdir(self.state / "profiles"), [".registration.lock"])
+
+    # Folders of earlier versions.
+
+    def test_folders_made_by_earlier_versions_keep_working(self):
+        account = self.state / "profiles" / "work"
+        self.make(self.state / "rolling" / self.key)
+        for folder, mode in (
+            *((folder, 0o755) for folder in (self.home / ".local", self.state.parent.parent, self.state.parent)),
+            *((folder, 0o700) for folder in (self.state, account.parent, account, self.record.config_dir)),
+            *((self.state / name, 0o700) for name in ("holds", "locks")),
+            # The launch once created `rolling` with the usual umask when it was missing.
+            (self.state / "rolling", 0o755), (self.state / "rolling" / self.key, 0o700),
+            (self.record.install_root, 0o500),
+        ):
+            folder.chmod(mode)
+        self.assertEqual(self.status()[0], 0)
+        ready = self.preflight()
+        self.assertEqual(ready.readiness, ReadinessState.READY, ready.route_policy)
+        with self.open_slot(ready):
+            pass
+        self.assertEqual(self.recover(), 0)
+        self.assertEqual(self.attest().label, "work")
+        for mask in (0o002, 0o022, 0o077):
+            with self.subTest(umask=oct(mask)):
+                self.addCleanup(os.umask, os.umask(mask))
+                self.assertEqual(self.connect().state, "ready")
+                self.assertEqual(self.preflight().readiness, ReadinessState.READY)
+        self.assertEqual(self.disconnect(), 0)
+        self.assertEqual(self.status(), (0, "No Claude profiles registered.\n"))
 
 
 class TestClaudeT2cProfilesAndCli(unittest.TestCase):
@@ -875,12 +1494,12 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             # _ensure_private_dir creates intermediate dirs 0o700 even under permissive umask & rejects non-dir/wrong-owner
             f_not_dir = base / "file_as_dir"
             f_not_dir.write_text("x", encoding="utf-8")
-            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "trusted directory"):
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "as a folder"):
                 t2c_profiles._ensure_private_dir(f_not_dir, sandbox_root=sbox, uid=uid)
             d_other = base / "other_owner_dir"
             d_other.mkdir(mode=0o700)
             with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=uid + 1)):
-                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "not owned"):
+                with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "owned by uid"):
                     t2c_profiles._ensure_private_dir(d_other, sandbox_root=sbox, uid=uid)
             old_um = os.umask(0o022)
             try:
@@ -962,8 +1581,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             hs.load_or_create_scope_key()
             k1 = "1" * 64
             k2 = "2" * 64
-            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k1)
-            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k2)
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, sandbox_root=sbox, source_key=k1, dest_key=k1)
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, sandbox_root=sbox, source_key=k1, dest_key=k2)
             for kk in (k1, k2):
                 op = secrets.token_hex(16)
                 hs.settle_pending_send(
@@ -975,7 +1594,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         observed_input=None, observed_output=None, consecutive_missing_usage=0,
                     ),
                 )
-            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, source_key=k1, dest_key=k2)
+            t2c_profiles._carry_over_hold_and_rolling(hold_store=hs, rolling_root=mgr.rolling_root, sandbox_root=sbox, source_key=k1, dest_key=k2)
 
             # _has_any_live_claude_slot missing dir & stale lock; _has_live_slot_for_account stale lock
             self.assertFalse(t2c_profiles._has_any_live_claude_slot(base / "no-holds"))
@@ -2692,7 +3311,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             for d in (home, cfg, sbox, state, state / "holds", state / "profiles", pdir, cfg_acct):
                 d.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-            install_root, pin = _make_fake_claude_install(base)
+            install_root, pin = _make_fake_claude_install(pdir)
             hold_store = OrdinaryHoldStore(state / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
             scope_key = hold_store.load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", scope_key, b"p14-acct")

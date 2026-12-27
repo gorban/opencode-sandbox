@@ -80,8 +80,11 @@ from .t2c_profiles import (
     ClaudeProfileError,
     ClaudeProfileManager,
     _STATE_READY,
+    _open_state_dir,
+    check_state_paths,
     format_billing_refusal_message,
     format_signed_out_message,
+    open_rolling_ledger,
     read_profile_signed_out_reason,
     record_profile_signed_out,
     verify_billing_attestation,
@@ -1738,7 +1741,19 @@ class ClaudeT2cBroker:
                 remaining.append(path)
         self._pending_cleanup_paths[:] = remaining
 
+    def _check_state_paths(self, *paths: Path, account_dir: Path | None = None) -> None:
+        """Check folders directly before their use. With `account_dir`, each of them must be in that folder."""
+        try:
+            if account_dir is not None and any(path.parent != account_dir for path in paths):
+                raise ClaudeProfileError("untrusted_path", "Refusing a folder outside the Claude account folder.")
+            check_state_paths(*paths, sandbox_root=self._sandbox_root)
+        except ClaudeProfileError:
+            raise T2cRefusal(
+                "untrusted_state_dir", direction="host", message_type="namespace", refusal_class="upstream",
+            ) from None
+
     def _verify_installation_for_spawn(self, launch_sdk_version: str) -> Path:
+        self._check_state_paths(self._snapshot.install_root, self._snapshot.config_dir, account_dir=self._profile_dir)
         live_version, tree_digest = self._version_probe_fn(self._snapshot.install_root, self._snapshot.binary_pin)
         if self._runner_factory is _default_namespace_runner and live_version != CLAUDE_WIRE_COUNT_VERSION:
             raise T2cVersionRefusal(live_version)
@@ -1874,6 +1889,7 @@ class ClaudeT2cBroker:
             return
         try:
             try:
+                self._check_state_paths(self._locks_dir)
                 lock_cm = shared_config_refresh_lock(
                     self._locks_dir,
                     lock_filename=profile_refresh_lock_filename(self._snapshot.label),
@@ -2533,7 +2549,10 @@ class ClaudeT2cSessionAdapter:
         _home, _cfg, sbox, state = self._resolved_roots()
         holds_root = state / "holds"
         if create:
-            holds_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.close(_open_state_dir(holds_root, state_root=state, sandbox_root=sbox, uid=os.getuid(), create=True))
+            except ClaudeProfileError as exc:
+                raise OrdinaryHoldError("hold_store_untrusted", str(exc)) from None
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
@@ -2558,7 +2577,11 @@ class ClaudeT2cSessionAdapter:
         out: dict[str, ClaudeProfileSnapshot] = {}
         for rec in records:
             if rec.state != _STATE_READY:
-                self._damaged_labels[rec.label] = rec.damaged_reason or rec.state
+                reason = rec.damaged_reason or rec.state
+                self._damaged_labels[rec.label] = reason if rec.repairable or rec.foreign_owner else (
+                    f"Claude profile damaged ({reason}); "
+                    f"run `oc-sandbox claude disconnect {rec.label}` before reconnecting."
+                )
                 continue
             out[rec.label] = ClaudeProfileSnapshot(
                 label=rec.label,
@@ -2590,11 +2613,12 @@ class ClaudeT2cSessionAdapter:
         )
 
     def _inspect_hold(self, instance: ProviderInstanceSpec, account_key: str) -> InstancePreflight | None:
-        store = self._make_hold_store()
         try:
-            insp = store.inspect_account(account_key)
-        except OrdinaryHoldError:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+            insp = self._make_hold_store().inspect_account(account_key)
+        except OrdinaryHoldError as exc:
+            return InstancePreflight(
+                spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy=f"Claude state unavailable ({exc})",
+            )
         if not insp.held:
             return None
         recovery_cmd = f"oc-sandbox claude recover-hold {instance.label}" if insp.recoverable else ""
@@ -2706,10 +2730,7 @@ class ClaudeT2cSessionAdapter:
             return InstancePreflight(
                 spec=instance,
                 readiness=ReadinessState.NEEDS_VERIFY,
-                route_policy=(
-                    f"Claude profile damaged ({self._damaged_labels[instance.label]}); "
-                    f"run `oc-sandbox claude disconnect {instance.label}` before reconnecting."
-                ),
+                route_policy=self._damaged_labels[instance.label],
             )
         snap = profiles.get(instance.label)
         if snap is None:
@@ -2756,6 +2777,12 @@ class ClaudeT2cSessionAdapter:
         competing = self._scan_mounted_homes(instance)
         if competing is not None:
             return competing
+        try:
+            open_rolling_ledger(_state / "rolling", snap.account_hold_key, sandbox_root=_sbox, existing_only=True)
+        except ClaudeProfileError as exc:
+            return InstancePreflight(
+                spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy=f"Claude state unavailable ({exc})",
+            )
         held = self._inspect_hold(instance, snap.account_hold_key)
         if held is not None:
             return held
@@ -2856,16 +2883,21 @@ class ClaudeT2cSessionAdapter:
         if callable(bind):
             bind(snap.account_hold_key)
 
+        _home, _cfg, _sbox, state = self._resolved_roots()
+        try:
+            rolling_ledger = open_rolling_ledger(
+                state / "rolling", snap.account_hold_key, sandbox_root=_sbox,
+                cap_5h=preflight.spec.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP,
+                cap_7d=preflight.spec.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP,
+            )
+        except ClaudeProfileError as exc:
+            raise ProviderIntegrityError(_ERR_INVALID_SLOT, str(exc)) from None
+
         slot_root.mkdir(mode=0o700, exist_ok=True)
         job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
         job.prepare(config_payload=None)
         _write_private_file(job.source_dir / "t2c_relay.py", _RELAY_SOURCE_PATH.read_bytes(), mode=0o444)
 
-        _home, _cfg, _sbox, state = self._resolved_roots()
-        ledger_dir = state / "rolling" / snap.account_hold_key
-        cap_5h = preflight.spec.rolling_5h_tokens or DEFAULT_5H_TOKEN_CAP
-        cap_7d = preflight.spec.rolling_7d_tokens or DEFAULT_7D_TOKEN_CAP
-        rolling_ledger = DurableRollingLedger(ledger_dir, cap_5h=cap_5h, cap_7d=cap_7d)
         allowed_opaque = {
             claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): slug
             for slug in preflight.models

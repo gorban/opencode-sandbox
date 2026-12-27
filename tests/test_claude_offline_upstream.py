@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import select
+from shutil import copytree
 import signal
 import socket
 import struct
@@ -7741,14 +7742,18 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self.assertIn(b"invalid_worker_token", _raw_send(prf + struct.pack("!I", len(b_tok)) + b_tok))
                 # Good handshake but pin mismatch on broker (after route activation)
                 h_d.activate_route()
-                h_d.broker._snapshot = mismatch_snap
+                account = state_root / "profiles" / "work"
+                h_d.broker._snapshot = replace(
+                    mismatch_snap, install_root=copytree(inst_dir, account / "install"),
+                    config_dir=copytree(cfg_acct, account / "cfg"),
+                )
                 b_good_env = json.dumps({
                     "worker_token": "tok-d",
                     "argv": ["shim", "--model=" + next(iter(h_d.broker._allowed_opaque))],
                     "cwd": "/sandbox",
                     "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
                 }).encode("ascii")
-                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                self.assertIn(b"pin mismatch (claude_version_pin_mismatch)", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 h_d.broker._snapshot = snap
                 # Spawn limiter busy
                 h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
@@ -7872,12 +7877,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.READY)
 
             # Live fake-claude full roundtrip via open_slot + 2-strike route retirement triggering broker.revoke()
-            (base / "fake_run").mkdir(mode=0o700)
-            fake_dir, fake_pin = _make_fake_claude_install(base / "fake_run")
+            fake_dir, fake_pin = _make_fake_claude_install(account)
             snap_live = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=fake_dir,
                 binary_pin=fake_pin, observed_claude_version="2.1.257",
-                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+                models=("claude-sonnet-4-6",), config_dir=copytree(cfg_acct, account / cfg_acct.name),
             )
             (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
@@ -7961,7 +7965,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 ok_frames = _uds_session([init_msg])
                 self.assertTrue(any(f.get("type") == "result" and not f.get("is_error") for f in ok_frames))
                 # Trigger 2 sandbox strikes (also with non-hex config_dir path to cover regex False branch) -> calls broker.revoke()!
-                plain_cfg = base / "plain_cfg"
+                plain_cfg = account / "plain_cfg"
                 plain_cfg.mkdir(mode=0o700)
                 h_live.broker._snapshot = t2c_session_adapter.ClaudeProfileSnapshot(
                     label="work", account_hold_key=ak, install_root=fake_dir,
@@ -9095,8 +9099,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             sbox = root / "sandbox"
             state_dir = root / "state"
             slot_root = root / "slot0"
-            inst = root / f"inst-{secrets.token_hex(8)}"
-            for p in (cfg_dir, sbox, state_dir, state_dir / "holds", slot_root, inst):
+            account = state_dir / "profiles" / "personal"
+            inst = account / f"inst-{secrets.token_hex(8)}"
+            for p in (cfg_dir, sbox, state_dir, state_dir / "holds", slot_root, account.parent, account, inst):
                 p.mkdir(mode=0o700)
             # Fake claude child: handles initialize, streams 5-char split of ws_tok, pauses 0.25 s while pending, then sends content_block_stop!
             fake_claude = inst / "claude"
@@ -9129,14 +9134,12 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="personal", account_hold_key=ak, install_root=inst,
                 binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
-                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=root / "claude-cfg",
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=account / "claude-cfg",
             )
-            (root / "claude-cfg").mkdir(mode=0o700)
+            (account / "claude-cfg").mkdir(mode=0o700)
             from oc_claude import t2c_profiles as _t2c_prof_coord
-            (state_dir / "profiles" / "personal").mkdir(parents=True, mode=0o700, exist_ok=True)
-            (state_dir / "profiles").chmod(0o700)
             _t2c_prof_coord.write_billing_attestation(
-                state_dir / "profiles" / "personal",
+                account,
                 _t2c_prof_coord.prompt_billing_attestation(
                     label="personal", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
                 ),
@@ -9478,11 +9481,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root)
             skey = hold_store.load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"leak-acct")
-            cfg_acct = cfg_root / "claude" / "accounts" / ak
-            cfg_acct.mkdir(parents=True, mode=0o700)
-
-            inst_dir = base / "inst"
-            inst_dir.mkdir(mode=0o700)
+            account = state_root / "profiles" / "work"
+            cfg_acct = account / "cfg"
+            inst_dir = account / "inst"
+            for folder in (account.parent, account, cfg_acct, inst_dir):
+                folder.mkdir(mode=0o700)
             exe = inst_dir / "claude"
             exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
             exe.chmod(0o700)
@@ -9524,10 +9527,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             from oc_claude import t2c_profiles as _t2c_prof_leak
-            (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
-            (state_root / "profiles").chmod(0o700)
             _t2c_prof_leak.write_billing_attestation(
-                state_root / "profiles" / "work",
+                account,
                 _t2c_prof_leak.prompt_billing_attestation(
                     label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
                 ),
@@ -9703,9 +9704,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             (sbox / "construct").mkdir(parents=True)
             state = base / "state"
             holds_dir = state / "holds"
-            inst_dir = base / "bin"
-            cfg_dir = base / "cfg"
-            for d in (state, holds_dir, inst_dir, cfg_dir):
+            pdir = state / "profiles" / "work"
+            inst_dir = pdir / "bin"
+            cfg_dir = pdir / "cfg"
+            for d in (state, holds_dir, pdir.parent, pdir, inst_dir, cfg_dir):
                 d.mkdir(parents=True, mode=0o700, exist_ok=True)
             try:
                 ep = inst_dir / "claude"
@@ -9725,10 +9727,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             hold_store = OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=sbox)
             skey = hold_store.load_or_create_scope_key()
             ak = derive_keyed_account_key("claude", skey, b"p16-acct")
-            pdir = state / "profiles" / "work"
-            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            (state / "profiles").chmod(0o700)
-            pdir.chmod(0o700)
             now_u = int(time.time())
             att_file = pdir / "billing-attestation.json"
             att_file.write_text(
