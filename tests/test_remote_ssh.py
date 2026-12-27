@@ -589,7 +589,14 @@ class RemoteSshTransportTests(unittest.TestCase):
         ex = exec_ssh_argv(self.profile, "10.0.0.9")
         self.assertIn("ClearAllForwardings=yes", ex)
         self.assertIn("RequestTTY=no", ex)
-        self.assertEqual(ex[-1], "python3 -IBS -")
+        self.assertIn("exec python3 -IBS -", ex[-1])
+        with tempfile.TemporaryDirectory() as empty_path:
+            missing = subprocess.run(
+                ["/bin/sh", "-c", ex[-1]], env={"PATH": empty_path},
+                capture_output=True, timeout=5,
+            )
+        self.assertEqual(missing.returncode, 127)
+        self.assertEqual(missing.stderr, b"python3_missing\n")
 
         ctrl = control_ssh_argv(self.profile, "10.0.0.9")
         self.assertIn("ClearAllForwardings=yes", ctrl)
@@ -635,6 +642,23 @@ class RemoteSshTransportTests(unittest.TestCase):
             [sys.executable, "-IBS", "-c", "import base64,sys;exec(base64.urlsafe_b64decode(sys.argv[1]))", b64],
             capture_output=True, text=True, check=False, env=run_env, timeout=5.0,
         )
+
+    def test_last_remote_error_line_reads_only_whole_lines_of_the_tail(self) -> None:
+        known = {b"first_marker", b"second_marker"}
+        limit = ssh_mod._MAX_REMOTE_ERROR_BYTES
+        padding = limit - len(b"first_marker\n")
+        for label, stderr, expected in (
+            ("last known line wins", b"first_marker\nsecond_marker\nother text\n", b"second_marker"),
+            ("part of a line does not count", b"banner first_marker\n", None),
+            ("unfinished line does not count", b"banner\nfirst_marker", None),
+            ("tail starts exactly at the marker", b"banner\nfirst_marker\n" + b"x" * padding, b"first_marker"),
+            ("tail starts inside the marker line", b"banner\nfirst_marker\n" + b"x" * (padding + 1), None),
+            ("tail starts inside a longer line", b"y" * 10 + b"first_marker\n" + b"x" * padding, None),
+            ("marker after a cut line", b"y" * limit + b"\nfirst_marker\n", b"first_marker"),
+            ("tail without any line end", b"first_marker\n" + b"x" * (limit + 1), None),
+        ):
+            with self.subTest(label):
+                self.assertEqual(ssh_mod.last_remote_error_line(stderr, known), expected)
 
     def test_attach_loader_validation_hardening_and_real_execution(self) -> None:
         with self.assertRaises(SshTransportError):

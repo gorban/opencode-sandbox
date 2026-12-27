@@ -64,7 +64,13 @@ from oc_providers.contracts import (
 from oc_providers.launch_limits import LaunchBudgetCoordinator, resolve_effective_instance_limits
 from oc_providers.registry import default_session_adapters
 
-from .bundle import BundleError, RemoteBundle, build_remote_bundle, build_stdin_bootstrap
+from .bundle import (
+    BUNDLE_PATH_FAILURES,
+    BundleError,
+    RemoteBundle,
+    build_remote_bundle,
+    build_stdin_bootstrap,
+)
 from .config import (
     RemoteConfigError,
     RemoteProfile,
@@ -95,10 +101,13 @@ from .transfer import (
     validate_pull_files_dest,
 )
 from .ssh import (
+    REMOTE_PYTHON_MISSING,
+    REMOTE_PYTHON_MISSING_REASON,
     HardenedSshClient,
     ManagedAgent,
     SshTransportError,
     attach_ssh_argv,
+    last_remote_error_line,
     managed_ssh_agent,
     resolve_and_pin_host_ip,
     stripped_ssh_env,
@@ -1341,6 +1350,8 @@ def _run_attach_with_watchdog(
 
 
 _BUNDLE_INSTALL_FAILURE_REASONS = {
+    **{marker.encode("ascii"): reason for marker, (reason, _advice) in BUNDLE_PATH_FAILURES.items()},
+    REMOTE_PYTHON_MISSING.encode("ascii"): REMOTE_PYTHON_MISSING_REASON,
     b"bad path": "Invalid bundle path",
     b"non-canonical path": "Non-canonical bundle path",
     b"unsafe dir": "Unsafe bundle directory",
@@ -1361,6 +1372,12 @@ _BUNDLE_INSTALL_FAILURE_REASONS = {
     b"expanded tar too large": "Expanded bundle exceeds the size limit",
     b"unreadable tar member": "Unreadable entry in the bundle archive",
     b"truncated tar member": "Truncated entry in the bundle archive",
+    b"bundle_disk_full": "Disk space is exhausted on the remote host",
+    b"bundle_quota_full": "The remote account's disk quota is exhausted",
+    b"bundle_read_only": "The remote bundle filesystem is read-only",
+    b"bundle_permission_denied": "Permission denied during remote bundle installation",
+    b"bundle_operation_not_permitted": "Permission denied during remote bundle installation",
+    b"bundle_system_error": "The remote computer reported a system error while installing.",
 }
 
 
@@ -1374,13 +1391,17 @@ def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> N
     res = ssh.run_exec(stdin_bytes=bootstrap, timeout_s=60.0)
     if res.returncode != 0:
         cause = f"Remote bundle installation exited {res.returncode}"
-        reason = _BUNDLE_INSTALL_FAILURE_REASONS.get(res.stderr.removesuffix(b"\n"))
+        next_step = _NEXT_PREFLIGHT
+        reason = last_remote_error_line(res.stderr, _BUNDLE_INSTALL_FAILURE_REASONS)
         if reason is not None:
-            cause = f"{cause} ({reason})"
+            cause = f"{cause} ({_BUNDLE_INSTALL_FAILURE_REASONS[reason]})"
+            path_failure = BUNDLE_PATH_FAILURES.get(reason.decode("ascii"))
+            if path_failure:
+                next_step = path_failure[1]
         raise RemoteSessionError(
             "bundle_install_failed",
             cause,
-            _NEXT_PREFLIGHT,
+            next_step,
         )
 
 

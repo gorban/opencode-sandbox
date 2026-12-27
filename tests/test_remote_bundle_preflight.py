@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import errno
 import fcntl
 from dataclasses import dataclass
 import gzip
@@ -33,6 +34,27 @@ if str(ROOT) not in sys.path:
 
 from oc_remote import bundle, image_builder, image_ledger, preflight, session, ssh, templates, worker
 from oc_remote.config import RemoteProfile
+
+_BUNDLE_FOLDER_CASES = (
+    ("home", "", "~", 0o770, "go-w"),
+    ("local", ".local", "~/.local", 0o770, "go-w"),
+    ("share", ".local/share", "~/.local/share", 0o702, "go-w"),
+    ("state", ".local/share/oc-sandbox-remote", "~/.local/share/oc-sandbox-remote", 0o750, "0700"),
+    ("bundles", ".local/share/oc-sandbox-remote/bundles", "~/.local/share/oc-sandbox-remote/bundles", 0o755, "0700"),
+)
+
+
+def _wrong_bundle_owner_prelude(path: Path) -> str:
+    return (
+        "import os, types\n"
+        "original_fstat = os.fstat\n"
+        "def fstat_with_other_owner(fd):\n"
+        "    info = original_fstat(fd)\n"
+        f"    if os.readlink('/proc/self/fd/' + str(fd)) == {str(path.resolve())!r}:\n"
+        "        return types.SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1)\n"
+        "    return info\n"
+        "os.fstat = fstat_with_other_owner\n"
+    )
 
 
 def _btrfs_stage_listing(os_module):
@@ -565,6 +587,74 @@ class RemoteBundleTests(unittest.TestCase):
                     "ok": True, "bundle_hash": built.bundle_hash, "files": len(expected_files),
                 })
 
+    def test_bootstrap_failure_table_matches_the_emitted_markers(self) -> None:
+        bootstrap = bundle.build_stdin_bootstrap(bundle_hash="a" * 64, command="install-bundle", payload={})
+        source = base64.urlsafe_b64decode(bootstrap.split(b"b'", 1)[1].split(b"'", 1)[0])
+        tree = ast.parse(source)
+        assignments = {
+            node.targets[0].id: node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        }
+        reasons = {ssh.REMOTE_PYTHON_MISSING}
+        for name in ("BUNDLE_PATH_ERROR", "INTERNAL_DIR_ERROR", "SYSTEM_FAILURE_REASON"):
+            reasons.add(ast.literal_eval(assignments[name]))
+        rules = ast.literal_eval(assignments["BUNDLE_DIRECTORY_RULES"])
+        for _, owner_error, mode_error in (ast.literal_eval(assignments["BUNDLE_HOME_RULE"]), *(rule for _, rule in rules)):
+            reasons.update((owner_error, mode_error))
+        reasons.update(ast.literal_eval(value) for value in assignments["OS_FAILURE_REASONS"].values)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "req":
+                value = node.args[1]
+                if isinstance(value, ast.Name):
+                    self.assertIn(value.id, {"path_error", "owner_error", "mode_error"})
+                else:
+                    reasons.add(ast.literal_eval(value))
+            elif node.func.id == "SystemExit":
+                arg = node.args[0]
+                if isinstance(arg, ast.Name) and arg.id in assignments:
+                    arg = assignments[arg.id]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    reasons.add(arg.value)
+        self.assertEqual(set(session._BUNDLE_INSTALL_FAILURE_REASONS), {reason.encode("ascii") for reason in reasons})
+
+    def test_bootstrap_reports_errno_failures_without_system_text(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        bootstrap = bundle.build_stdin_bootstrap(
+            bundle_hash=built.bundle_hash, command="install-bundle", payload={}, tar_bytes=built.tar_bytes,
+        )
+        cases = (
+            (errno.ENOSPC, b"bundle_disk_full\n"),
+            (errno.EDQUOT, b"bundle_quota_full\n"),
+            (errno.EROFS, b"bundle_read_only\n"),
+            (errno.EACCES, b"bundle_permission_denied\n"),
+            (errno.EPERM, b"bundle_operation_not_permitted\n"),
+            (errno.EIO, b"bundle_system_error\n"),
+        )
+        with tempfile.TemporaryDirectory(prefix="oc-bootstrap-error-") as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir(mode=0o700)
+            env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+            for error, expected in cases:
+                with self.subTest(errno=error):
+                    prelude = (
+                        "import os\n"
+                        "real_mkdir = os.mkdir\n"
+                        "def mkdir(path, *args, **kwargs):\n"
+                        "    if isinstance(path, str) and path.startswith('.stage-'):\n"
+                        f"        raise OSError({error}, 'private remote detail')\n"
+                        "    return real_mkdir(path, *args, **kwargs)\n"
+                        "os.mkdir = mkdir\n"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-IBS", "-"], input=prelude.encode("ascii") + bootstrap,
+                        env=env, capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr, expected)
+
     def test_stdin_bootstrap_install_and_persistent_control_execution(self) -> None:
         fake_worker = (
             b"import json, sys\n"
@@ -829,6 +919,15 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
                 self.assertLessEqual(len(advice), 240)
                 failure = preflight.PreflightError("streamlocal_forwarding_failed", reason, remediation=advice)
                 self.assertIn(f"); {advice}", session.format_remote_error(failure))
+
+    def test_preflight_reports_missing_python_after_ssh_warning(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        client = _FakeSsh([_FakeRunResult(127, b"", b"SSH warning\npython3_missing\n")])
+        with self.assertRaises(preflight.PreflightError) as failure:
+            preflight.run_remote_preflight(client, built)
+        self.assertEqual(failure.exception.code, "python3_missing")
+        self.assertIn("Python 3 is unavailable on the remote host", str(failure.exception))
+        self.assertNotIn("SSH warning", str(failure.exception))
 
     def test_streamlocal_tunnel_drains_large_stderr_after_exit(self):
         limit = preflight._TUNNEL_STDERR_EXIT_BYTES
@@ -1330,6 +1429,7 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
                 enforcing: int = 1,
                 podman_path: Path = fake_podman,
                 root_fake_paths: bool = True,
+                wrong_owner: Path | None = None,
             ) -> subprocess.CompletedProcess[bytes]:
                 cfg_json = json.dumps(
                     {
@@ -1339,11 +1439,7 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
                     },
                     separators=(",", ":"),
                 )
-                src = preflight._REMOTE_PREFLIGHT_SCRIPT.format(
-                    cfg_json=cfg_json,
-                    max_rt_len=preflight.MAX_RUNTIME_ROOT_LEN,
-                    max_ledger=preflight.MAX_LEDGER_BYTES,
-                )
+                src = preflight._preflight_script(cfg_json)
                 harness = (
                     "import ctypes, os, stat, types\n"
                     f"pod_bin = {str(podman_path)!r}\n"
@@ -1380,8 +1476,10 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
                     "    setsockcreatecon = _Fn(0)\n"
                     "ctypes.CDLL = lambda name: _FakeSelinux()\n"
                     "os.environ['LD_PRELOAD'] = '/nonexistent/evil.so'\n"
-                    f"exec(compile({src!r}, '<remote-preflight>', 'exec'))\n"
                 )
+                if wrong_owner is not None:
+                    harness += _wrong_bundle_owner_prelude(wrong_owner)
+                harness += f"exec(compile({src!r}, '<remote-preflight>', 'exec'))\n"
                 env = {
                     "HOME": str(fake_home),
                     "PATH": "/usr/bin:/bin",
@@ -1414,6 +1512,36 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
             seen_env = json.loads(env_log.read_text(encoding="utf-8"))
             for forbidden in ("CONTAINER_HOST", "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF", "LD_PRELOAD"):
                 self.assertNotIn(forbidden, seen_env)
+
+            bundles = ledger_dir / "bundles"
+            bundles.mkdir(mode=0o700)
+            bootstrap = bundle.build_stdin_bootstrap(
+                bundle_hash=built.bundle_hash, command="install-bundle", payload={}, tar_bytes=built.tar_bytes,
+            )
+
+            def check_folder_error(expected_code, *, wrong_owner=None):
+                probe = _run_preflight_script(wrong_owner=wrong_owner)
+                self.assertEqual(probe.returncode, 1, probe.stderr)
+                self.assertEqual(json.loads(probe.stdout)["code"], expected_code)
+                prefix = _wrong_bundle_owner_prelude(wrong_owner).encode("ascii") if wrong_owner else b""
+                install = subprocess.run(
+                    [sys.executable, "-IBS", "-"], input=prefix + bootstrap,
+                    env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=15,
+                )
+                self.assertEqual(install.returncode, 1)
+                self.assertEqual(install.stderr, f"{expected_code}\n".encode("ascii"))
+
+            for key, relpath, _, unsafe_mode, _ in _BUNDLE_FOLDER_CASES:
+                directory = fake_home / relpath
+                with self.subTest(directory=key, fault="mode"):
+                    original_mode = stat.S_IMODE(directory.stat().st_mode)
+                    directory.chmod(unsafe_mode)
+                    try:
+                        check_folder_error(f"bundle_{key}_mode")
+                    finally:
+                        directory.chmod(original_mode)
+                with self.subTest(directory=key, fault="owner"):
+                    check_folder_error(f"bundle_{key}_owner", wrong_owner=directory)
 
             # 2. SELinux Permissive / disabled fails closed via libselinux directly.
             perm_proc = _run_preflight_script(enforcing=0)
@@ -2342,12 +2470,19 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
     def test_bundle_install_reports_only_exact_bootstrap_reasons(self) -> None:
         built = bundle.build_remote_bundle(ROOT)
         generic = "Remote bundle installation exited 1"
+        drift = generic + " (Bundle contents did not match the manifest)"
+        marker = b"bundle drift\n"
+        limit = ssh._MAX_REMOTE_ERROR_BYTES
         cases = (
-            (b"bundle drift\n", generic + " (Bundle contents did not match the manifest)"),
-            (b"unsafe dir", generic + " (Unsafe bundle directory)"),
+            (marker, drift),
+            (b"Company login banner\nSSH warning\n" + marker, drift),
+            (b"unsafe dir\n" + marker + b"private payload", drift),
+            (b"x" * limit + b"\n" + marker, drift),
+            (b"x" + marker + b"x" * (limit - len(marker)), generic),
             (b" private-host bundle drift\n", generic),
-            (b"bundle drift\nprivate payload", generic),
+            (b"bundle drift", generic),
             (b"bundle drift \n", generic),
+            (b"bundle_system_error\n", generic + " (The remote computer reported a system error while installing.)"),
             (b"remote traceback\x1b[32m", generic),
             (b"", generic),
         )
@@ -2359,6 +2494,35 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
                 self.assertEqual(failure.exception.code, "bundle_install_failed")
                 self.assertEqual(failure.exception.cause, expected)
                 self.assertIn(expected, session.format_remote_error(failure.exception))
+
+    def test_bundle_path_advice_is_specific_and_shared_with_preflight(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        for key, _, path, _, chmod_mode in _BUNDLE_FOLDER_CASES:
+            for kind in ("owner", "mode"):
+                with self.subTest(folder=key, fault=kind):
+                    code = f"bundle_{key}_{kind}"
+                    stderr = f"SSH warning\n{code}\n".encode("ascii")
+                    client = _FakeSsh([_FakeRunResult(1, b"", stderr)])
+                    with self.assertRaises(session.RemoteSessionError) as failure:
+                        session._install_bundle_if_needed(client, built)
+                    cause = failure.exception.cause
+                    if key == "home":
+                        self.assertIn("remote home folder", cause)
+                    else:
+                        self.assertIn(f"{path} ", cause)
+                    advice = failure.exception.next_step
+                    if kind == "owner":
+                        self.assertIn("does not belong to this account", cause)
+                        self.assertNotIn("chmod", advice)
+                    else:
+                        self.assertIn("group or others", cause)
+                        self.assertIn(f"chmod {chmod_mode} {path}'", advice)
+                    payload = json.dumps({"ok": False, "code": code, "detail": "private remote text"}).encode("ascii")
+                    client = _FakeSsh([_FakeRunResult(1, payload)])
+                    with self.assertRaises(preflight.PreflightError) as preflight_failure:
+                        preflight.run_remote_preflight(client, built)
+                    self.assertTrue(cause.endswith(f"({preflight_failure.exception.message})"))
+                    self.assertEqual(preflight_failure.exception.remediation, advice)
 
     def test_intent_defense_in_depth_refuses_assume_yes_and_rebuild_outside_build_images(self) -> None:
         with self.assertRaises(session.RemoteSessionError) as cm:
