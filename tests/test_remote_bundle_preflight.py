@@ -6,6 +6,7 @@ import fcntl
 from dataclasses import dataclass
 import gzip
 from hashlib import sha256
+import inspect
 import io
 import json
 import os
@@ -32,6 +33,27 @@ if str(ROOT) not in sys.path:
 
 from oc_remote import bundle, image_builder, image_ledger, preflight, session, ssh, templates, worker
 from oc_remote.config import RemoteProfile
+
+
+def _btrfs_stage_listing(os_module):
+    """Model the first listing of a staging directory using its state at open."""
+    real_open, real_listdir = os_module.open, os_module.listdir
+    initial_entries = {}
+
+    def snapshot_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        initial_entries.pop(fd, None)
+        if flags & os_module.O_DIRECTORY and isinstance(path, str) and path.startswith(".stage-"):
+            initial_entries[fd] = real_listdir(fd)
+        return fd
+
+    def snapshot_listdir(path):
+        if isinstance(path, int) and path in initial_entries:
+            return initial_entries.pop(path)
+        return real_listdir(path)
+
+    return snapshot_open, snapshot_listdir
+
 
 # Pinned SHA-256 digests of the original inline heredocs in oc-sandbox before template extraction.
 # Proves local builds emit byte-identical Containerfiles, configs, and image hashes.
@@ -509,6 +531,39 @@ class RemoteBundleTests(unittest.TestCase):
                     bundle.install_bundle_tar(broot, h, big_tar)
 
             self.assertEqual(list(broot.iterdir()), [])
+
+    def test_installers_reopen_directory_after_extraction(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        expected_files = {line.split("  ", 1)[1] for line in built.manifest_sha256.splitlines()}
+        with tempfile.TemporaryDirectory(prefix="oc-stage-list-") as tmp:
+            root = Path(tmp)
+            with self.subTest(installer="local"):
+                bundles_root = root / "bundles"
+                bundles_root.mkdir(mode=0o700)
+                fake_open, fake_listdir = _btrfs_stage_listing(os)
+                with patch.object(os, "open", fake_open), patch.object(os, "listdir", fake_listdir):
+                    installed = bundle.install_bundle_tar(bundles_root, built.bundle_hash, built.tar_bytes)
+                self.assertEqual(installed, bundles_root / built.bundle_hash)
+                self.assertEqual(set(bundle.verify_bundle_dir(installed, built.bundle_hash)), expected_files)
+
+            with self.subTest(installer="bootstrap"):
+                home = root / "home"
+                home.mkdir(mode=0o700)
+                prelude = (
+                    "import os\n" + inspect.getsource(_btrfs_stage_listing)
+                    + "\nos.open, os.listdir = _btrfs_stage_listing(os)\n"
+                )
+                bootstrap = bundle.build_stdin_bootstrap(
+                    bundle_hash=built.bundle_hash, command="install-bundle", payload={}, tar_bytes=built.tar_bytes,
+                )
+                result = subprocess.run(
+                    [sys.executable, "-IBS", "-"], input=prelude.encode("ascii") + bootstrap,
+                    env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {
+                    "ok": True, "bundle_hash": built.bundle_hash, "files": len(expected_files),
+                })
 
     def test_stdin_bootstrap_install_and_persistent_control_execution(self) -> None:
         fake_worker = (
@@ -2284,6 +2339,27 @@ class RemoteSshStreamingAndAttachTests(unittest.TestCase):
 
 
 class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
+    def test_bundle_install_reports_only_exact_bootstrap_reasons(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        generic = "Remote bundle installation exited 1"
+        cases = (
+            (b"bundle drift\n", generic + " (Bundle contents did not match the manifest)"),
+            (b"unsafe dir", generic + " (Unsafe bundle directory)"),
+            (b" private-host bundle drift\n", generic),
+            (b"bundle drift\nprivate payload", generic),
+            (b"bundle drift \n", generic),
+            (b"remote traceback\x1b[32m", generic),
+            (b"", generic),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                ssh_client = _FakeSsh([_FakeRunResult(1, b"", stderr)])
+                with self.assertRaises(session.RemoteSessionError) as failure:
+                    session._install_bundle_if_needed(ssh_client, built)
+                self.assertEqual(failure.exception.code, "bundle_install_failed")
+                self.assertEqual(failure.exception.cause, expected)
+                self.assertIn(expected, session.format_remote_error(failure.exception))
+
     def test_intent_defense_in_depth_refuses_assume_yes_and_rebuild_outside_build_images(self) -> None:
         with self.assertRaises(session.RemoteSessionError) as cm:
             session.RemoteLaunchIntent(None, "default", "launch", assume_yes=True)
