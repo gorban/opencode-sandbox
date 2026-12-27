@@ -25,9 +25,13 @@ class OpenAILauncherTests(unittest.TestCase):
         self.package = self.checkout / "oc_openai"
         self.package.mkdir()
         (self.checkout / "oc_providers").mkdir()
+        (self.checkout / "oc_orchestrator").mkdir()
         for name in (
             "oc-sandbox", "oc-openai.py",
             "oc_providers/__init__.py", "oc_providers/contracts.py", "oc_providers/signin_ui.py",
+            "oc_providers/seccomp.py",
+            "oc_orchestrator/__init__.py", "oc_orchestrator/runtime.py",
+            "oc_orchestrator/capture.py", "oc_orchestrator/protocol.py",
             "oc_openai/__init__.py", "oc_openai/cli.py",
             "oc_openai/profiles.py", "oc_openai/connection_state.py", "oc_openai/exposure.py",
         ):
@@ -127,7 +131,7 @@ class OpenAILauncherTests(unittest.TestCase):
             "        return ConnectionStatus((SavedProfile('work', True),), 'work')\n"
             "    def select(self, label):\n"
             "        assert label == 'work'\n"
-            "def make_backend():\n"
+            "def make_backend(*, host_mode=None):\n"
             "    return Backend()\n"
         )
         result = self.launch("openai", "status", path=link)
@@ -136,6 +140,23 @@ class OpenAILauncherTests(unittest.TestCase):
         result = self.launch("openai", "select", "work", path=link)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Selected ChatGPT registration work", result.stdout)
+
+    def test_launcher_carries_explicit_mode_through_cleared_environment(self):
+        (self.package / "live.py").write_text(
+            "from oc_orchestrator.runtime import get_host_mode\n"
+            "from .cli import ConnectionStatus, SavedProfile\n"
+            "class Backend:\n"
+            "    def status(self):\n"
+            "        return ConnectionStatus((SavedProfile(get_host_mode(), True),), get_host_mode())\n"
+            "def make_backend(*, host_mode=None):\n"
+            "    return Backend()\n"
+        )
+        for mode, container_id in (("local", ""), ("distrobox", "fixture")):
+            with self.subTest(mode=mode):
+                self.env["CONTAINER_ID"] = container_id
+                result = self.launch("openai", "status")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{mode} (saved, not checked, active)", result.stdout)
 
     def test_rejects_helper_or_package_links_into_sandbox(self):
         sandbox = self.home / "opencode-sandbox"

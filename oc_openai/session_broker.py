@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 
+from oc_orchestrator.runtime import get_host_mode
 from oc_providers.catalog import (
     CHROME_DEVTOOLS_MCP_COMMAND,
     LaunchRefusedError,
@@ -4992,6 +4993,8 @@ def _qualify_session(terminal: StreamTerminal) -> int:
         terminal.error("An attended foreground workstation terminal is required for managed provider sessions.")
         return 2
     try:
+        if get_host_mode() != "distrobox":
+            raise JobRuntimeError("Managed provider sessions require devbox mode")
         check_devbox()
         check_host()
     except Exception:

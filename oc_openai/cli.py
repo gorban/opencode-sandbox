@@ -125,6 +125,7 @@ class Reason(Enum):
     PROFILE_NOT_FOUND = "profile_not_found"
     PROFILE_CONFLICT = "profile_conflict"
     MANAGED_RETIREMENT = "managed_retirement"
+    WORKSTATION_UNQUALIFIED = "workstation_unqualified"
 
 
 _UNAVAILABLE_MESSAGES = {
@@ -173,6 +174,10 @@ _UNAVAILABLE_MESSAGES = {
     Reason.PROFILE_NOT_FOUND: "That saved ChatGPT registration is unavailable.",
     Reason.PROFILE_CONFLICT: "OpenAI returned a registration that conflicts with the saved labels.",
     Reason.MANAGED_RETIREMENT: "The selected registration still has a pending disconnection or worker retirement.",
+    Reason.WORKSTATION_UNQUALIFIED: (
+        "This computer could not be confirmed as a supported workstation. "
+        "Use a regular non-root Fedora login with SELinux enforcing or the supported devbox."
+    ),
 }
 
 _PROFILE_REASONS = {
@@ -377,14 +382,14 @@ class StreamTerminal:
             return None
 
 
-def _production_backend() -> Backend:
+def _production_backend(host_mode=None) -> Backend:
     try:
         from .live import make_backend
     except ModuleNotFoundError as error:
         if error.name == "oc_openai.live":
             raise RouteUnavailable from None
         raise
-    return make_backend()
+    return make_backend() if host_mode is None else make_backend(host_mode=host_mode)
 
 
 def _local_status(backend: Backend) -> ConnectionStatus:
@@ -613,6 +618,7 @@ def _run_recover_hold(terminal: Terminal, backend: Backend, label: str) -> int:
 
 def run(
     argv: Sequence[str], *, terminal: Terminal, backend_factory: Callable[[], Backend] = _production_backend,
+    host_mode: str | None = None,
 ) -> int:
     command = argv[0] if argv else ""
     labelled = command in _LABEL_COMMANDS
@@ -624,7 +630,7 @@ def run(
         terminal.error("An attended workstation terminal in the foreground is required.")
         return 2
     try:
-        backend = backend_factory()
+        backend = _production_backend(host_mode) if backend_factory is _production_backend else backend_factory()
         if command == "connect":
             return _run_connect(terminal, backend, argv[1], manual=manual)
         if command == "select":

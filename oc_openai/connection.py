@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from oc_orchestrator.runtime import get_host_mode
 from oc_providers.signin_ui import (
     ATTEMPT_CANCELLED_LINE,
     OPENER_FALLBACK_LINE,
@@ -918,7 +919,10 @@ class Connection:
     @contextlib.contextmanager
     def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
         """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
-        lease = WorkerLease.capture(job, self._host_probe())
+        physical_host = self._host_probe()
+        if physical_host is None and get_host_mode() == "local":
+            raise ConnectionError("workstation_unqualified")
+        lease = WorkerLease.capture(job, physical_host)
         lease_record = lease.record()
         self._register_session_lease(binding, lease, lease_record, release_gate)
         hold_box: list[LeaseHoldToken | None] = [None]

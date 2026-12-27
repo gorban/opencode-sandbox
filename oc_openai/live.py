@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
 import pwd
@@ -20,7 +21,8 @@ from .cli import (
     Stage,
     WorkerEvidence,
 )
-from .connection import Binding, ConnectionError
+from .connection import Binding, Connection, ConnectionError
+from .connection_job import PhysicalHost
 from .exposure import Diagnostic, ExposureError, Phase, RecoveryMode, Slot, binding_digest
 from .responses import MAX_EVENTS, StreamFailure, response_error
 
@@ -29,6 +31,7 @@ _CONNECTION_REASONS = {
     "chatgpt_plan_scope_missing": Reason.ROUTE_SCOPE,
     "connection_retired": Reason.CONNECTION_CHANGED,
     "managed_retirement_incomplete": Reason.MANAGED_RETIREMENT,
+    "workstation_unqualified": Reason.WORKSTATION_UNQUALIFIED,
     "host_browser_unavailable": Reason.BROWSER_REQUIRED,
     "host_browser_placement_unavailable": Reason.BROWSER_REQUIRED,
     "openai_connection_required": Reason.SIGN_IN_EXPIRED,
@@ -496,10 +499,14 @@ def _state_directory(home, caller_home):
     return state
 
 
-def make_backend():
+def make_backend(*, host_mode=None):
     try:
         state = _state_directory(Path(pwd.getpwuid(os.getuid()).pw_dir), Path(os.environ.get("HOME", "")))
     except (OSError, RuntimeError, ValueError):
         raise RouteUnavailable(Reason.PROOF_FAILED) from None
     from .profile_backend import ProfileBackend
+    if host_mode is not None:
+        return ProfileBackend(state, connection=partial(
+            Connection, host_probe=partial(PhysicalHost.observe, host_mode),
+        ))
     return ProfileBackend(state)
