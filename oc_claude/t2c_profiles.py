@@ -1146,12 +1146,12 @@ def _hold_amounts(source: AccountHoldInspection | None = None) -> dict:
     # Historical evidence is independent of today's dispatch permissions.
     record = source.record if source else None
     if record is not None:
-        return dict(
-            model=record.model, worst_case_input=record.worst_case_input,
-            worst_case_output=record.worst_case_output, worst_case_units=record.worst_case_units,
-            observed_input=record.observed_input, observed_output=record.observed_output,
-            consecutive_missing_usage=record.consecutive_missing_usage, finding_kind=record.finding_kind,
-        )
+        return {
+            "model": record.model, "worst_case_input": record.worst_case_input,
+            "worst_case_output": record.worst_case_output, "worst_case_units": record.worst_case_units,
+            "observed_input": record.observed_input, "observed_output": record.observed_output,
+            "consecutive_missing_usage": record.consecutive_missing_usage, "finding_kind": record.finding_kind,
+        }
     if source and source.dead_pending:
         entry = min(source.dead_pending, key=lambda e: (e.created_at_unix, e.operation_id))
         model, w_in, w_out, units = entry.model, entry.worst_case_input, entry.worst_case_output, entry.worst_case_units
@@ -1159,10 +1159,10 @@ def _hold_amounts(source: AccountHoldInspection | None = None) -> dict:
         model = "claude-sonnet-4-6"
         w_in, w_out = claude_reservation_limits(model)
         units = w_in + w_out
-    return dict(
-        model=model, worst_case_input=w_in, worst_case_output=w_out, worst_case_units=units,
-        observed_input=None, observed_output=None, consecutive_missing_usage=0,
-    )
+    return {
+        "model": model, "worst_case_input": w_in, "worst_case_output": w_out, "worst_case_units": units,
+        "observed_input": None, "observed_output": None, "consecutive_missing_usage": 0,
+    }
 
 
 def _latch_previous_run_hold(hold_store: OrdinaryHoldStore, account_key: str) -> bool:
