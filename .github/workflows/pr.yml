@@ -95,9 +95,63 @@ jobs:
             printf '### Dashboard tool tests (%ss)\n\n| Suite | Path | Seconds |\n| --- | --- | ---: |\n| Dashboard tool tests | `tools/dashboard/tests` | %s |\n\n' "$elapsed" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  opencode-launch-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      OPENCODE_IMAGE: ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # GitHub-hosted ubuntu-24.04 runners do not run enforcing SELinux and run
+      # the digest-pinned OpenCode 2.3.0 base image directly (--no-selinux and
+      # --entrypoint /usr/local/bin/opencode). SELinux MCS relabelling and the
+      # oc-agent wrapper (oc-opencode-run) remain verified locally by tests/security.sh.
+      - name: Pull digest-pinned OpenCode image with one bounded retry
+        run: |
+          checked_sha=$(git rev-parse --verify HEAD)
+          [[ "$checked_sha" == "$GITHUB_SHA" ]]
+          printf 'Checked commit SHA %s\n' "$checked_sha"
+          mkdir -m 700 "$RUNNER_TEMP/opencode-smoke"
+          conf="$RUNNER_TEMP/opencode-smoke/containers.conf"
+          printf '[engine]\nlock_type="file"\ncgroup_manager="cgroupfs"\nevents_logger="file"\n' > "$conf"
+          export CONTAINERS_CONF="$conf"
+          for attempt in 1 2; do
+            if timeout --kill-after=5s 90 podman --remote=false --default-mounts-file=/dev/null pull --quiet -- "$OPENCODE_IMAGE"; then
+              exit 0
+            fi
+            if (( attempt == 2 )); then
+              printf 'Failed to pull %s after %d attempts\n' "$OPENCODE_IMAGE" "$attempt" >&2
+              exit 1
+            fi
+            printf 'Retrying image pull (attempt %d of 2) after backoff\n' $((attempt + 1)) >&2
+            sleep 5
+          done
+      # GitHub's machine image makes everything below /usr/share writable for
+      # everyone. The check refuses such a seccomp profile, as oc-sandbox does,
+      # so give this one file its packaged mode back. The machine is used once.
+      - name: Restore the packaged mode of the seccomp profile
+        run: |
+          profile=/usr/share/containers/seccomp.json
+          sudo chmod 0644 -- "$profile"
+          [[ "$(stat --format='%F %a %u' -- "$profile")" == 'regular file 644 0' ]]
+      - name: Run offline OpenCode managed-launch smoke check (Full and Mini)
+        run: |
+          export CONTAINERS_CONF="$RUNNER_TEMP/opencode-smoke/containers.conf"
+          exec python3 -IB tests/opencode_launch_smoke.py \
+            --image "$OPENCODE_IMAGE" \
+            --entrypoint /usr/local/bin/opencode \
+            --no-selinux \
+            --startup-timeout 10 \
+            </dev/null
+
   required:
     name: oc-sandbox / required
-    needs: [invariants, tests, quality, dashboard-tool-tests]
+    needs: [invariants, tests, quality, dashboard-tool-tests, opencode-launch-smoke]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -109,11 +163,12 @@ jobs:
           INVARIANTS_RESULT: ${{ needs.invariants.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
+          OPENCODE_SMOKE_RESULT: ${{ needs.opencode-launch-smoke.result }}
           DASHBOARD_TESTS_RESULT: ${{ needs.dashboard-tool-tests.result }}
         run: |
-          printf 'Event %s: invariants=%s tests=%s quality=%s dashboard-tool-tests=%s\n' \
-            "$EVENT_NAME" "$INVARIANTS_RESULT" "$TESTS_RESULT" "$QUALITY_RESULT" "$DASHBOARD_TESTS_RESULT"
-          [[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]
+          printf 'Event %s: invariants=%s tests=%s quality=%s opencode-launch-smoke=%s dashboard-tool-tests=%s\n' \
+            "$EVENT_NAME" "$INVARIANTS_RESULT" "$TESTS_RESULT" "$QUALITY_RESULT" "$OPENCODE_SMOKE_RESULT" "$DASHBOARD_TESTS_RESULT"
+          [[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success && "$OPENCODE_SMOKE_RESULT" == success ]]
           if [[ "$EVENT_NAME" == push ]]; then
             [[ "$DASHBOARD_TESTS_RESULT" == success ]]
           elif [[ "$EVENT_NAME" == pull_request ]]; then

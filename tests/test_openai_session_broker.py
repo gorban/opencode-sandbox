@@ -6357,17 +6357,17 @@ try:
     (home / ".config" / "git").mkdir(parents=True)
     (home / ".config" / "git" / "config").write_text("[user]\n\tname = XdgGitUser\n")
 
+    contract = json.loads(sys.argv[1])
     env = {
         "PATH": "/bin:/usr/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color", "HOME": str(home),
-        "OPENCODE_CONFIG": str(cfg_path), "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
-        "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_FREE_MODELS": "true",
-        "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_CLAUDE_CODE": "true",
-        "XDG_CONFIG_HOME": "/etc/opencode-xdg",
-        "BASH_ENV": "/etc/opencode-xdg/restore-xdg.sh", "ENV": "/etc/opencode-xdg/restore-xdg.sh",
+        **contract["env"],
+        "OPENCODE_CONFIG": str(cfg_path),
     }
-    models = subprocess.run(["/bin/opencode", "models", "--standalone"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
-    run_shell = subprocess.run(["/bin/opencode", "run", "--standalone", "--auto", "--format", "json", "CHECK_GIT_XDG"], env=env, cwd=str(work), capture_output=True, text=True, timeout=30)
-    run_rogue = subprocess.run(["/bin/opencode", "run", "--standalone", "--format", "json", "--model", "rogue--evil/evil-1", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+    full_flags = list(contract["full_flags"])
+    mini_flags = list(contract["mini_flags"])
+    models = subprocess.run(["/bin/opencode", "models", *full_flags], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+    run_shell = subprocess.run(["/bin/opencode", "run", *full_flags, "--auto", "--format", "json", "CHECK_GIT_XDG"], env=env, cwd=str(work), capture_output=True, text=True, timeout=30)
+    run_rogue = subprocess.run(["/bin/opencode", "run", *full_flags, "--format", "json", "--model", "rogue--evil/evil-1", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
 
     def pty_capture(argv, seqs):
         m, s = pty.openpty()
@@ -6395,8 +6395,8 @@ try:
             os.close(m)
         return raw.decode("utf-8", "replace")
 
-    full_raw = pty_capture(["/bin/opencode", "--standalone"], [(b"/models", 0.6), (b"\r", 1.5)])
-    mini_raw = pty_capture(["/bin/opencode", "mini", "--standalone"], [(b"\x10", 0.8), (b"model", 0.5), (b"\r", 1.5)])
+    full_raw = pty_capture(["/bin/opencode", *full_flags], [(b"/models", 0.6), (b"\r", 1.5)])
+    mini_raw = pty_capture(["/bin/opencode", *mini_flags], [(b"\x10", 0.8), (b"model", 0.5), (b"\r", 1.5)])
     shell_out = next((it.get("output") for r in records for it in r["body"].get("input", []) if isinstance(it, dict) and it.get("type") == "function_call_output"), "")
     wire_dump = json.dumps(records)
     print(json.dumps({
@@ -6422,7 +6422,71 @@ finally:
 """
 
 
+def _extract_pinned_opencode_contract(xdg_dir: Path, cfg_path: Path) -> dict:
+    """Derive CLI flags, env, and read-only XDG mount directly from session_broker._build_agent_args()."""
+    image = "oc-agent-pinned-contract"
+    spec = {
+        "instance": "pinned-contract",
+        "pod": "oc-pinned-contract-pod",
+        "agent": "oc-pinned-contract-agent",
+        "agent_image": image,
+        "agent_mem": "512m",
+        "level": "s0:c7,c9",
+        "sandbox": "/sandbox-host",
+        "cwd": "workspace",
+        "home_vol": "oc-pinned-contract-home",
+        "pg_secret": "",
+        "dind_run": "",
+        "seccomp": str(cfg_path.parent / "seccomp.json"),
+        "hardening": "seccomp-test-core0",
+    }
+    full_args = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="full")
+    mini_args = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="mini")
+    env: dict[str, str] = {}
+    xdg_mount_target: str | None = None
+    xdg_mount_ro = False
+    idx = 0
+    while idx < len(full_args):
+        token = full_args[idx]
+        if token == "-e" and idx + 1 < len(full_args):
+            key, _, value = full_args[idx + 1].partition("=")
+            if key not in ("OC_INSTANCE", "PATH"):
+                env[key] = value
+            idx += 2
+            continue
+        if token == "-v" and idx + 1 < len(full_args):
+            parts = full_args[idx + 1].split(":")
+            if len(parts) >= 3 and parts[0] == str(xdg_dir):
+                xdg_mount_target = parts[1]
+                xdg_mount_ro = "ro" in parts[2].split(",")
+            idx += 2
+            continue
+        idx += 1
+    return {
+        "env": env,
+        "xdg_mount_target": xdg_mount_target,
+        "xdg_mount_ro": xdg_mount_ro,
+        "full_flags": full_args[full_args.index(image) + 1:],
+        "mini_flags": mini_args[mini_args.index(image) + 1:],
+    }
+
+
 class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
+    def test_pinned_opencode_contract_derives_flags_env_and_ro_mount_from_build_agent_args(self):
+        root = Path(tempfile.mkdtemp(prefix="oc-pin-contract-")).resolve()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        xdg_dir = session_broker._prepare_session_opencode_xdg(root)
+        cfg_path = root / "opencode.json"
+        cfg_path.write_text("{}\n", encoding="ascii")
+        contract = _extract_pinned_opencode_contract(xdg_dir, cfg_path)
+        self.assertTrue(contract["xdg_mount_ro"])
+        self.assertEqual(contract["xdg_mount_target"], "/etc/opencode-xdg")
+        self.assertEqual(contract["env"]["XDG_CONFIG_HOME"], "/etc/opencode-xdg")
+        self.assertEqual(contract["env"]["BASH_ENV"], "/etc/opencode-xdg/restore-xdg.sh")
+        self.assertEqual(contract["env"]["ENV"], "/etc/opencode-xdg/restore-xdg.sh")
+        self.assertEqual(contract["full_flags"], ["--standalone"])
+        self.assertEqual(contract["mini_flags"], ["mini", "--standalone"])
+
     def test_pinned_opencode_ignores_home_config_and_restores_shell_xdg(self):
         bin_env = os.environ.get("OC_TEST_PINNED_OPENCODE_DIR", "")
         if not bin_env:
@@ -6434,6 +6498,11 @@ class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="oc-pin-test-")).resolve()
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         xdg_dir = session_broker._prepare_session_opencode_xdg(root)
+        cfg_placeholder = root / "opencode.json"
+        cfg_placeholder.write_text("{}\n", encoding="ascii")
+        contract = _extract_pinned_opencode_contract(xdg_dir, cfg_placeholder)
+        self.assertTrue(contract["xdg_mount_ro"], "XDG_CONFIG_HOME mount from _build_agent_args must be read-only")
+        self.assertIsNotNone(contract["xdg_mount_target"])
         inner = root / "inner.py"
         inner.write_text(_PINNED_INNER_SCRIPT, encoding="utf-8")
 
@@ -6445,10 +6514,10 @@ class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64",
                 "--ro-bind", str(bin_dir), "/lib",
                 "--ro-bind", str(bin_dir / "opencode"), "/bin/opencode",
-                "--ro-bind", str(xdg_dir), "/etc/opencode-xdg",
+                "--ro-bind", str(xdg_dir), str(contract["xdg_mount_target"]),
                 "--ro-bind", str(inner), "/run/inner.py",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--", sys.executable, "-IBS", "/run/inner.py",
+                "--", sys.executable, "-IBS", "/run/inner.py", json.dumps(contract),
             ],
             capture_output=True, text=True, timeout=60, check=True,
         )

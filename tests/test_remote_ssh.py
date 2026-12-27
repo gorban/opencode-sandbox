@@ -606,6 +606,17 @@ class RemoteSshTransportTests(unittest.TestCase):
         self.assertIn("GatewayPorts=no", tun)
         self.assertIn(f"/run/user/1000/oc-rs/abc/ssh-in/s0.sock:{self.sock_path}", tun)
 
+        attach = attach_ssh_argv(
+            self.profile, "10.0.0.9", bundle_hash=_HASH_64, subcmd="attach-tui", target_id=_SESS_32,
+        )
+        for builder, argv in (("exec", ex), ("control", ctrl), ("tunnel", tun), ("attach", attach)):
+            with self.subTest(builder=builder):
+                keepalive_options = [
+                    value for flag, value in zip(argv, argv[1:])
+                    if flag == "-o" and value.startswith("ServerAlive")
+                ]
+                self.assertCountEqual(keepalive_options, ["ServerAliveInterval=10", "ServerAliveCountMax=3"])
+
         with self.assertRaises(SshTransportError):
             tunnel_ssh_argv(self.profile, "10.0.0.9", [])
         with self.assertRaises(SshTransportError):

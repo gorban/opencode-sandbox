@@ -639,53 +639,68 @@ describe('the validators generator', () => {
     }
   });
 
-  it('decides the pinned assignment and call patterns in under 50 ms on a 100,000 character adversarial input', () => {
+  /**
+   * How much more work one text of 100,000 characters is than eight texts of an eighth of that: about 1 when the work grows with the length,
+   * and about 8 when it grows with the square of it. It counts the processor time of this thread, so waiting on a busy computer does not
+   * count. It repeats both until the pieces take 5 ms, because the clock and a single pause of the engine would decide a shorter reading.
+   * A high reading is measured again, up to three times.
+   */
+  function growth(text: (length: number) => string): number {
     const want = new Set<string>();
     const long = 100_000;
-    const inputs = [
-      `validate9${' '.repeat(long)}= Object.keys;`, // a pinned target, a long gap, a form Ajv does not write: the message names the target without scanning back over the gap
-      `validate9${' '.repeat(long)}+= 1;`,
-      `${'validate9 '.repeat(long / 10)}= 1;`,
-      `${'len0 '.repeat(long / 5)}`,
-      `func0${' '.repeat(long)}.call(data, 0 );`,
-      `func0.call(${'a'.repeat(long)}, 0 );`,
-      `${'func0.call(data, 0 ) '.repeat(long / 20)}`,
-      `${'func0 '.repeat(long / 6)}`,
-      ' '.repeat(long),
-      `x = ${'.'.repeat(long)}`,
-      `x = ${'?.('.repeat(long / 3)}`,
-      `x = ${'new '.repeat(long / 4)}`
-    ];
-    for (const input of inputs) {
-      const started = performance.now();
-      const problems = emittedProblems(input, want);
-      const took = performance.now() - started;
-      expect(Array.isArray(problems), input.slice(0, 30)).toBe(true);
-      expect(took, `${input.slice(0, 30)}: ${took} ms`).toBeLessThan(50);
+    const [whole, piece] = [text(long), text(long / 8)];
+    const work = (code: string, times: number): number => {
+      const before = process.threadCpuUsage();
+      for (let n = 0; n < times; n++) emittedProblems(code, want);
+      const { user, system } = process.threadCpuUsage(before);
+      return user + system;
+    };
+    expect(Array.isArray(emittedProblems(piece, want)), text(60)).toBe(true); // This first call costs more, so it is not measured.
+    let least = Infinity;
+    for (let n = 0; n < 3 && !(least < 2); n++) {
+      let times = 1;
+      let pieces = work(piece, 8);
+      while (pieces < 5000 && times < 32) {
+        times *= 2;
+        pieces = work(piece, 8 * times);
+      }
+      if (pieces > 0) least = Math.min(least, work(whole, times) / pieces);
     }
+    return least;
+  }
+
+  it('decides the pinned assignment and call patterns of a long adversarial input in work that grows with its length', () => {
+    const inputs: ((long: number) => string)[] = [
+      (long) => `validate9${' '.repeat(long)}= Object.keys;`, // a pinned target, a long gap, a form Ajv does not write: the message names the target without scanning back over the gap
+      (long) => `validate9${' '.repeat(long)}+= 1;`,
+      (long) => `${'validate9 '.repeat(long / 10)}= 1;`,
+      (long) => `${'len0 '.repeat(long / 5)}`,
+      (long) => `func0${' '.repeat(long)}.call(data, 0 );`,
+      (long) => `func0.call(${'a'.repeat(long)}, 0 );`,
+      (long) => `${'func0.call(data, 0 ) '.repeat(long / 20)}`,
+      (long) => `${'func0 '.repeat(long / 6)}`,
+      (long) => ' '.repeat(long),
+      (long) => `x = ${'.'.repeat(long)}`,
+      (long) => `x = ${'?.('.repeat(long / 3)}`,
+      (long) => `x = ${'new '.repeat(long / 4)}`
+    ];
+    for (const input of inputs) expect(growth(input), input(60)).toBeLessThan(2);
     // and the message for a gap still names the target, not the gap
-    const named = emittedProblems(`validate9${' '.repeat(40)}= Object.keys;`, want).find((p) => p.startsWith('an assignment to validate9 of a form'));
+    const named = emittedProblems(`validate9${' '.repeat(40)}= Object.keys;`, new Set()).find((p) => p.startsWith('an assignment to validate9 of a form'));
     expect(named).toBeDefined();
-  });
+  }, 60_000);
 
   it('walks back over the brackets of a long text once, not once per bracket', () => {
-    const want = new Set<string>();
-    const long = 100_000;
-    // tens of thousands of brackets, each with a name or a chain before it: a walk back over the whole text from each would take seconds
-    const inputs = [
-      `func0.call(${'[]'.repeat(long / 2)}, 0 );`,
-      `x = data${'[0]'.repeat(long / 3)}`,
-      `${'f(schema1.oneOf[0].a.oneOf[1]) '.repeat(long / 30)}`,
-      `${'x[0]\n'.repeat(long / 5)}`,
-      `${'schema1.oneOf [0].a.oneOf[1];\n'.repeat(long / 30)}`
+    // tens of thousands of brackets, each with a name or a chain before it: a walk back over the whole text from each grows with the square of the length
+    const inputs: ((long: number) => string)[] = [
+      (long) => `func0.call(${'[]'.repeat(long / 2)}, 0 );`,
+      (long) => `x = data${'[0]'.repeat(long / 3)}`,
+      (long) => `${'f(schema1.oneOf[0].a.oneOf[1]) '.repeat(long / 30)}`,
+      (long) => `${'x[0]\n'.repeat(long / 5)}`,
+      (long) => `${'schema1.oneOf [0].a.oneOf[1];\n'.repeat(long / 30)}`
     ];
-    for (const input of inputs) {
-      const started = performance.now();
-      expect(Array.isArray(emittedProblems(input, want)), input.slice(0, 30)).toBe(true);
-      const took = performance.now() - started;
-      expect(took, `${input.slice(0, 30)}: ${took} ms`).toBeLessThan(1000);
-    }
-  });
+    for (const input of inputs) expect(growth(input), input(60)).toBeLessThan(2);
+  }, 60_000);
 
   it('requires the one import of the length function exactly when a module calls it, under the name it calls', () => {
     const line = 'import func63 from "../ucs2length";';

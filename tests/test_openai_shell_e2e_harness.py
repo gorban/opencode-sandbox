@@ -4578,7 +4578,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                             shell_driver, "verify_reviewed_role_image", side_effect=lambda **kw: kw["image_id"],
                         ))
                         stack.enter_context(patch.object(
-                            shell_driver, "load_provider_config_with_digest", return_value=(object(), TEST_HEX_A),
+                            shell_driver, "load_managed_provider_config_with_digest", return_value=(object(), TEST_HEX_A),
                         ))
                         stack.enter_context(patch.object(
                             shell_driver, "make_backend", return_value=SimpleNamespace(_state=exp),
@@ -4622,6 +4622,60 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                     else:
                         self.assertTrue(res.ok)
                         self.assertEqual(res.unexpected_refusals, 0)
+
+    def test_preflight_plan_forwards_non_default_launch_limits_for_broker_validation(self):
+        from oc_openai.session_broker import _validate_preconfirmed_plan
+        from oc_providers.config import load_managed_provider_config_with_digest
+        from oc_providers.contracts import InstancePreflight, ReadinessState
+
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            cfg_dir = td / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            os.chmod(cfg_dir, 0o700)
+            (cfg_dir / "providers.toml").write_text(
+                '[providers.openai.personal]\nenabled = true\nauth_mode = "subscription"\n'
+                "[launch]\nmini = true\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "providers.toml").chmod(0o600)
+            provider_config, digest = load_managed_provider_config_with_digest(
+                config_dir=cfg_dir, sandbox_dir=td / "sb",
+            )
+            self.assertIsNotNone(provider_config)
+            self.assertTrue(provider_config.launch.mini)
+            spec = provider_config.instances[0]
+            admitted = InstancePreflight(
+                spec=spec,
+                readiness=ReadinessState.READY,
+                models=("gpt-5.4",),
+            )
+            cfg = shell_driver.ShellLiveConfig(
+                ui_mode="mini",
+                model="gpt-5.4",
+                instance_label="personal",
+                source_sha256=TEST_HEX_A,
+                snapshot_root=td,
+                agent_image_id=TEST_HEX_A,
+                relay_image_id=TEST_HEX_B,
+            )
+            with patch.object(
+                shell_driver, "_preflight_default_catalog", return_value=([admitted], []),
+            ):
+                plan, selected, _holds = shell_driver._build_preflight_plan(
+                    provider_config, object(), "openai--personal", cfg,
+                )
+            self.assertEqual(selected.spec.scoped_id, "openai--personal")
+            self.assertEqual(plan.launch, provider_config.launch)
+            approval = SimpleNamespace(
+                ui_mode="mini",
+                scoped_provider_id="openai--personal",
+                approved_model="gpt-5.4",
+                auth_mode=spec.auth_mode,
+                providers_config_digest=digest,
+            )
+            _validate_preconfirmed_plan(plan, SimpleNamespace(approval=approval), provider_config, digest)
 
 
 if __name__ == "__main__":

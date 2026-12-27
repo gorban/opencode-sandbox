@@ -3046,6 +3046,16 @@ if [[ -n ${OC_TEST_NO_PODMAN:-} ]]; then echo "  skip  (OC_TEST_NO_PODMAN)"; els
       [[ $output == 'update image operand accepted' ]]
     }
     check "real Podman accepts the delimited updater image operand" delimited_update_image
+    real_opencode_managed_launch_smoke() {
+      python3 -IB "$REPO/tests/opencode_launch_smoke.py" --image "$TEST_AGENT_IMG" </dev/null
+    }
+    if [[ $TEST_AGENT_IMG == oc-agent ]] || "${H[@]}" podman run --rm --network=none --cap-drop=ALL \
+      --security-opt=no-new-privileges --entrypoint sh -- "$TEST_AGENT_IMG" \
+      -c 'test -x /usr/local/bin/opencode && test -f /usr/local/bin/oc-opencode-run' >/dev/null 2>&1; then
+      check "real: managed-launch OpenCode starts in Full and Mini modes offline" real_opencode_managed_launch_smoke
+    else
+      echo "  skip  (OC_TEST_AGENT_IMAGE lacks OpenCode / oc-opencode-run)"
+    fi
     real_bridge_mcs() {
       local fixture=$T/bridge-mcs
       mkdir -p "$fixture/sandbox" "$fixture/stage"
