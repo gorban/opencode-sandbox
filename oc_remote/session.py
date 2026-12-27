@@ -1340,6 +1340,30 @@ def _run_attach_with_watchdog(
         raise
 
 
+_BUNDLE_INSTALL_FAILURE_REASONS = {
+    b"bad path": "Invalid bundle path",
+    b"non-canonical path": "Non-canonical bundle path",
+    b"unsafe dir": "Unsafe bundle directory",
+    b"unsafe file": "Unsafe bundle file",
+    b"file too large": "Bundle file exceeds the size limit",
+    b"manifest hash mismatch": "Bundle manifest hash mismatch",
+    b"bad manifest line": "Malformed bundle manifest",
+    b"bad manifest entry": "Invalid bundle manifest entry",
+    b"bad manifest count": "Invalid bundle manifest entry count",
+    b"symlink refused": "Symlink refused in bundle",
+    b"bundle drift": "Bundle contents did not match the manifest",
+    b"file hash mismatch": "Bundle file hash mismatch",
+    b"bundle not installed": "Remote bundle is missing",
+    b"tar too large": "Bundle archive exceeds the size limit",
+    b"too many tar members": "Bundle archive exceeds the file limit",
+    b"unsafe tar member": "Unsafe entry in the bundle archive",
+    b"duplicate tar member": "Duplicate entry in the bundle archive",
+    b"expanded tar too large": "Expanded bundle exceeds the size limit",
+    b"unreadable tar member": "Unreadable entry in the bundle archive",
+    b"truncated tar member": "Truncated entry in the bundle archive",
+}
+
+
 def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> None:
     bootstrap = build_stdin_bootstrap(
         bundle_hash=bundle.bundle_hash,
@@ -1349,9 +1373,13 @@ def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> N
     )
     res = ssh.run_exec(stdin_bytes=bootstrap, timeout_s=60.0)
     if res.returncode != 0:
+        cause = f"Remote bundle installation exited {res.returncode}"
+        reason = _BUNDLE_INSTALL_FAILURE_REASONS.get(res.stderr.removesuffix(b"\n"))
+        if reason is not None:
+            cause = f"{cause} ({reason})"
         raise RemoteSessionError(
             "bundle_install_failed",
-            f"Remote bundle installation exited {res.returncode}",
+            cause,
             _NEXT_PREFLIGHT,
         )
 

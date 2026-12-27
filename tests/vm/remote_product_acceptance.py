@@ -153,8 +153,11 @@ def build_hardened_sshd_config(
         "PasswordAuthentication no\n"
         "KbdInteractiveAuthentication no\n"
         "PubkeyAuthentication yes\n"
-        "AllowTcpForwarding no\n"
-        "AllowStreamLocalForwarding yes\n"
+        # OpenSSH requires the remote forwarding bit for reverse Unix sockets.
+        "AllowTcpForwarding remote\n"
+        "AllowStreamLocalForwarding remote\n"
+        "PermitListen none\n"  # No TCP listen ports.
+        "PermitOpen none\n"  # No TCP forwarding destinations.
         "GatewayPorts no\n"
         "X11Forwarding no\n"
         "AllowAgentForwarding no\n"

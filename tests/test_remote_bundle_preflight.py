@@ -6,11 +6,13 @@ import fcntl
 from dataclasses import dataclass
 import gzip
 from hashlib import sha256
+import inspect
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shutil
 import signal
 import socket
@@ -31,6 +33,27 @@ if str(ROOT) not in sys.path:
 
 from oc_remote import bundle, image_builder, image_ledger, preflight, session, ssh, templates, worker
 from oc_remote.config import RemoteProfile
+
+
+def _btrfs_stage_listing(os_module):
+    """Model the first listing of a staging directory using its state at open."""
+    real_open, real_listdir = os_module.open, os_module.listdir
+    initial_entries = {}
+
+    def snapshot_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        initial_entries.pop(fd, None)
+        if flags & os_module.O_DIRECTORY and isinstance(path, str) and path.startswith(".stage-"):
+            initial_entries[fd] = real_listdir(fd)
+        return fd
+
+    def snapshot_listdir(path):
+        if isinstance(path, int) and path in initial_entries:
+            return initial_entries.pop(path)
+        return real_listdir(path)
+
+    return snapshot_open, snapshot_listdir
+
 
 # Pinned SHA-256 digests of the original inline heredocs in oc-sandbox before template extraction.
 # Proves local builds emit byte-identical Containerfiles, configs, and image hashes.
@@ -509,6 +532,39 @@ class RemoteBundleTests(unittest.TestCase):
 
             self.assertEqual(list(broot.iterdir()), [])
 
+    def test_installers_reopen_directory_after_extraction(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        expected_files = {line.split("  ", 1)[1] for line in built.manifest_sha256.splitlines()}
+        with tempfile.TemporaryDirectory(prefix="oc-stage-list-") as tmp:
+            root = Path(tmp)
+            with self.subTest(installer="local"):
+                bundles_root = root / "bundles"
+                bundles_root.mkdir(mode=0o700)
+                fake_open, fake_listdir = _btrfs_stage_listing(os)
+                with patch.object(os, "open", fake_open), patch.object(os, "listdir", fake_listdir):
+                    installed = bundle.install_bundle_tar(bundles_root, built.bundle_hash, built.tar_bytes)
+                self.assertEqual(installed, bundles_root / built.bundle_hash)
+                self.assertEqual(set(bundle.verify_bundle_dir(installed, built.bundle_hash)), expected_files)
+
+            with self.subTest(installer="bootstrap"):
+                home = root / "home"
+                home.mkdir(mode=0o700)
+                prelude = (
+                    "import os\n" + inspect.getsource(_btrfs_stage_listing)
+                    + "\nos.open, os.listdir = _btrfs_stage_listing(os)\n"
+                )
+                bootstrap = bundle.build_stdin_bootstrap(
+                    bundle_hash=built.bundle_hash, command="install-bundle", payload={}, tar_bytes=built.tar_bytes,
+                )
+                result = subprocess.run(
+                    [sys.executable, "-IBS", "-"], input=prelude.encode("ascii") + bootstrap,
+                    env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {
+                    "ok": True, "bundle_hash": built.bundle_hash, "files": len(expected_files),
+                })
+
     def test_stdin_bootstrap_install_and_persistent_control_execution(self) -> None:
         fake_worker = (
             b"import json, sys\n"
@@ -692,7 +748,10 @@ class _FakeSsh:
         timeout_s: float = 30.0,
         max_stdout: int = 1_048_576,
         max_stderr: int = 65_536,
+        check_running=None,
     ):
+        if check_running is not None:
+            check_running()
         if self._responses:
             return self._responses.pop(0)
         if self._bridge_tunnel and self._local_sock_for_probe is not None:
@@ -717,6 +776,156 @@ class _FakeSsh:
 
 
 class RemotePreflightAndLedgerTests(unittest.TestCase):
+    def test_streamlocal_probe_stops_on_tunnel_exit_and_keeps_only_the_reason(self):
+        for already_exited in (True, False):
+            with self.subTest(already_exited=already_exited), tempfile.TemporaryFile() as stderr:
+                stderr.write(b"Private login banner\r\n" * 1024)
+                stderr.write(
+                    b"\x1b[31mprivate-user@private-host\r\n"
+                    b"Error: remote port forwarding failed for listen path /private/runtime.sock\r\n"
+                    b"\x1b[0m"
+                )
+                stderr.seek(0)
+                tunnel = _FakeTunnelProc(already_exited=already_exited)
+                tunnel.stderr = stderr
+                fake = _FakeSsh([])
+                nonce_round_trip = MagicMock(return_value=_FakeRunResult(1, b"{}"))
+
+                def probe(*, stdin_bytes, timeout_s, check_running=None):
+                    tunnel.terminate()
+                    if check_running is not None:
+                        check_running()
+                    return nonce_round_trip()
+
+                with (
+                    patch.object(fake, "start_reverse_tunnel", return_value=tunnel),
+                    patch.object(fake, "run_exec", side_effect=probe) as run,
+                    self.assertRaises(preflight.PreflightError) as failure,
+                ):
+                    preflight._run_streamlocal_probe(
+                        fake, "/run/user/1001", is_rpm_ostree=False, timeout_s=30,
+                    )
+                nonce_round_trip.assert_not_called()
+                self.assertEqual(run.call_count, 0 if already_exited else 1)
+                self.assertTrue(stderr.closed)
+                self.assertEqual(failure.exception.code, "streamlocal_forwarding_failed")
+                detail = str(failure.exception)
+                self.assertIn("Remote port forwarding failed for the Unix listen path", detail)
+                self.assertTrue(detail.isascii() and detail.isprintable())
+                for private in ("Private login banner", "private-user", "private-host", "/private/runtime.sock"):
+                    self.assertNotIn(private, detail)
+                for advice in (
+                    "AllowTcpForwarding remote", "AllowStreamLocalForwarding remote", "Existing yes or all values",
+                    "PermitListen none", "PermitOpen none", "DisableForwarding yes", "restrict", "no-port-forwarding",
+                ):
+                    self.assertIn(advice, failure.exception.remediation)
+
+    def test_streamlocal_remediation_fits_cli_output(self):
+        fallback = preflight.format_remediation("streamlocal_forwarding_failed")
+        advice_by_reason = [(reason, advice) for _, reason, advice in preflight._TUNNEL_FAILURES]
+        advice_by_reason.append(("The forwarding connection ended", fallback))
+        for reason, advice in advice_by_reason:
+            with self.subTest(reason=reason):
+                self.assertLessEqual(len(advice), 240)
+                failure = preflight.PreflightError("streamlocal_forwarding_failed", reason, remediation=advice)
+                self.assertIn(f"); {advice}", session.format_remote_error(failure))
+
+    def test_streamlocal_tunnel_drains_large_stderr_after_exit(self):
+        limit = preflight._TUNNEL_STDERR_EXIT_BYTES
+        stale_reason = b"\nConnection refused\n"
+        cases = (
+            (b"x" * (96 * 1024), "Remote port forwarding failed for the Unix listen path"),
+            (b"x" * (limit - len(stale_reason)) + stale_reason, "The forwarding connection ended"),
+        )
+        for banner, reason in cases:
+            with self.subTest(banner_bytes=len(banner)), tempfile.TemporaryFile() as stderr:
+                stderr.write(banner)
+                stderr.write(b"\nError: remote port forwarding failed for listen path /private/late.sock\n")
+                stderr.seek(0)
+                tunnel = _FakeTunnelProc(already_exited=True)
+                tunnel.stderr = stderr
+                tail = bytearray()
+                with self.assertRaises(preflight.PreflightError) as failure:
+                    preflight._require_tunnel_running(tunnel, tail, remediation="Check remote SSH.")
+                self.assertIn(reason, str(failure.exception))
+                self.assertNotIn("Connection refused", str(failure.exception))
+                self.assertLessEqual(len(tail), 4096)
+                self.assertLessEqual(os.lseek(stderr.fileno(), 0, os.SEEK_CUR), limit + 1)
+
+    def test_streamlocal_tunnel_drains_pipe_while_ssh_is_running(self):
+        script = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'x' * (96 * 1024) + b'\\nError: remote port ')\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.stdin.buffer.read(1)\n"
+            "sys.stderr.buffer.write(b'forwarding failed for listen path /private/live.sock\\n')\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-IBS", "-c", script], stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as tunnel:
+            try:
+                tail = bytearray()
+                deadline = time.monotonic() + 5
+                while not tail.endswith(b"remote port "):
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "the live stderr writer did not make progress")
+                    ready, _, _ = select.select([tunnel.stderr], [], [], remaining)
+                    self.assertTrue(ready, "the live stderr writer stopped producing output")
+                    preflight._require_tunnel_running(tunnel, tail, remediation="Check remote SSH.")
+                self.assertIsNone(tunnel.poll())
+                self.assertEqual(len(tail), 4096)
+                tunnel.stdin.write(b"x")
+                tunnel.stdin.flush()
+                self.assertEqual(tunnel.wait(timeout=5), 0)
+                with self.assertRaises(preflight.PreflightError) as failure:
+                    preflight._require_tunnel_running(tunnel, tail, remediation="Check remote SSH.")
+                self.assertIn("Remote port forwarding failed for the Unix listen path", str(failure.exception))
+                self.assertNotIn("/private/live.sock", str(failure.exception))
+            finally:
+                if tunnel.poll() is None:
+                    tunnel.kill()
+
+    def test_streamlocal_tunnel_gives_failure_specific_remediation(self):
+        cases = (
+            (b"ssh: connect to host private-host port 22: Connection refused",
+             "Connection refused", "Check that sshd is listening"),
+            (b"ssh: connect to host private-host port 22: Connection timed out",
+             "Connection timed out", "Check the network route and firewall"),
+            (b"Host key verification failed.", "Host key verification failed", "known_hosts pin"),
+            (b"private-user@private-host: Permission denied (publickey).",
+             "Public-key authentication was refused", "key loaded in the SSH agent"),
+            (b"Error: remote port forwarding failed for listen path /private/runtime.sock\n"
+             + b"Private banner line\n" * 1024,
+             "The forwarding connection ended", "Check the remote SSH log"),
+        )
+        generic_advice = preflight.format_remediation("streamlocal_forwarding_failed")
+        for diagnostic, reason, advice in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryFile() as stderr:
+                stderr.write(diagnostic)
+                stderr.seek(0)
+                tunnel = _FakeTunnelProc(already_exited=True)
+                tunnel.stderr = stderr
+                with self.assertRaises(preflight.PreflightError) as failure:
+                    preflight._require_tunnel_running(tunnel, bytearray(), remediation=generic_advice)
+                detail = str(failure.exception)
+                self.assertIn(reason, detail)
+                self.assertIn(advice, failure.exception.remediation)
+                for private in ("Private banner line", "private-user", "private-host", "/private/runtime.sock"):
+                    self.assertNotIn(private, detail)
+                self.assertNotIn("AllowTcpForwarding", failure.exception.remediation)
+                self.assertNotIn("AllowStreamLocalForwarding", failure.exception.remediation)
+
+        with self.subTest(stderr=None):
+            tunnel = _FakeTunnelProc()
+            tunnel.stderr = None
+            tail = bytearray()
+            self.assertIsNone(preflight._require_tunnel_running(tunnel, tail, remediation=generic_advice))
+            tunnel.terminate()
+            with self.assertRaises(preflight.PreflightError) as failure:
+                preflight._require_tunnel_running(tunnel, tail, remediation=generic_advice)
+            self.assertIn("The forwarding connection ended", str(failure.exception))
+            self.assertEqual(failure.exception.remediation, generic_advice)
+
     def setUp(self) -> None:
         super().setUp()
         self._signal_calls: list[tuple[str, object, int]] = []
@@ -910,10 +1119,6 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
     def test_remediation_is_os_aware(self) -> None:
         self.assertIn("dnf install", preflight.format_remediation("podman_missing", is_rpm_ostree=False))
         self.assertIn("rpm-ostree install", preflight.format_remediation("podman_missing", is_rpm_ostree=True))
-        self.assertIn(
-            "AllowStreamLocalForwarding yes",
-            preflight.format_remediation("streamlocal_forwarding_failed"),
-        )
         self.assertIn("Verify remote SSH", preflight.format_remediation("unknown_code"))
 
     def test_run_remote_preflight_happy_path_sanitization_and_failures(self) -> None:
@@ -980,7 +1185,7 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
 
         # Delayed failed probe deterministically covers TimeoutError continue + stop_event loop exit.
         class _SlowFailSsh(_FakeSsh):
-            def run_exec(self, *, stdin_bytes, timeout_s=30.0, max_stdout=1_048_576, max_stderr=65_536):
+            def run_exec(self, *, stdin_bytes, timeout_s=30.0, max_stdout=1_048_576, max_stderr=65_536, check_running=None):
                 if self._responses:
                     return self._responses.pop(0)
                 time.sleep(0.15)
@@ -994,7 +1199,8 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
         with self.assertRaises(preflight.PreflightError) as cm:
             preflight.run_remote_preflight(ssh_fail_sl, built)
         self.assertEqual(cm.exception.code, "streamlocal_forwarding_failed")
-        self.assertIn("AllowStreamLocalForwarding", cm.exception.remediation)
+        self.assertIn("Check the remote SSH log", cm.exception.remediation)
+        self.assertNotIn("AllowStreamLocalForwarding", cm.exception.remediation)
 
         # Probe returns rc=0 with bad JSON -> fails closed.
         ssh_bad_sl_json = _FakeSsh([
@@ -1076,7 +1282,7 @@ class RemotePreflightAndLedgerTests(unittest.TestCase):
 
         # Echo thread handles immediate EOF cleanly + OSError on accept exits thread cleanly.
         class _EofSsh(_FakeSsh):
-            def run_exec(self, *, stdin_bytes, timeout_s=30.0, max_stdout=1_048_576, max_stderr=65_536):
+            def run_exec(self, *, stdin_bytes, timeout_s=30.0, max_stdout=1_048_576, max_stderr=65_536, check_running=None):
                 if self._responses:
                     return self._responses.pop(0)
                 assert self._local_sock_for_probe is not None
@@ -1977,6 +2183,46 @@ sys.exit(1)
 
 
 class RemoteSshStreamingAndAttachTests(unittest.TestCase):
+    def test_run_exec_checks_tunnel_during_communication_and_reaps_child(self):
+        home = Path("/tmp")
+        profile = RemoteProfile(
+            profile_key="default",
+            config_path=home / "remote-ssh.env",
+            user="dev",
+            host="10.20.30.40",
+            port=2222,
+            known_hosts_path=home / "known_hosts",
+            podman_bin="/usr/bin/podman",
+            agent_mode="env",
+            keeper_bin=None,
+            keeper_config=None,
+        )
+        agent = ssh.ManagedAgent(ssh_auth_sock=home / "agent.sock", mode="external", pid=None)
+        client = ssh.HardenedSshClient(profile, "10.20.30.40", agent, home=home)
+        cmd = [sys.executable, "-IBS", "-c", "import time; time.sleep(30)"]
+        real_popen = subprocess.Popen
+        children: list[subprocess.Popen[bytes]] = []
+
+        def record_child(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            self.addCleanup(ssh.terminate_process_group, child)
+            children.append(child)
+            return child
+
+        check_running = MagicMock(side_effect=[None, ssh.SshTransportError("test reverse tunnel ended")])
+        with (
+            patch.object(ssh, "exec_ssh_argv", return_value=cmd),
+            patch.object(ssh.subprocess, "Popen", side_effect=record_child),
+            self.assertRaisesRegex(ssh.SshTransportError, "test reverse tunnel ended"),
+        ):
+            client.run_exec(stdin_bytes=b"", timeout_s=2, check_running=check_running)
+
+        self.assertEqual(check_running.call_count, 2)
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertIsNotNone(child.returncode)
+        self.assertTrue(child.stdin.closed and child.stdout.closed and child.stderr.closed)
+
     def test_attach_loader_forwards_quoted_podman_bin_and_rejects_bad_paths(self) -> None:
         h = "a" * 64
         sid = "b" * 32
@@ -2093,6 +2339,27 @@ class RemoteSshStreamingAndAttachTests(unittest.TestCase):
 
 
 class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
+    def test_bundle_install_reports_only_exact_bootstrap_reasons(self) -> None:
+        built = bundle.build_remote_bundle(ROOT)
+        generic = "Remote bundle installation exited 1"
+        cases = (
+            (b"bundle drift\n", generic + " (Bundle contents did not match the manifest)"),
+            (b"unsafe dir", generic + " (Unsafe bundle directory)"),
+            (b" private-host bundle drift\n", generic),
+            (b"bundle drift\nprivate payload", generic),
+            (b"bundle drift \n", generic),
+            (b"remote traceback\x1b[32m", generic),
+            (b"", generic),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                ssh_client = _FakeSsh([_FakeRunResult(1, b"", stderr)])
+                with self.assertRaises(session.RemoteSessionError) as failure:
+                    session._install_bundle_if_needed(ssh_client, built)
+                self.assertEqual(failure.exception.code, "bundle_install_failed")
+                self.assertEqual(failure.exception.cause, expected)
+                self.assertIn(expected, session.format_remote_error(failure.exception))
+
     def test_intent_defense_in_depth_refuses_assume_yes_and_rebuild_outside_build_images(self) -> None:
         with self.assertRaises(session.RemoteSessionError) as cm:
             session.RemoteLaunchIntent(None, "default", "launch", assume_yes=True)

@@ -106,6 +106,7 @@ class SshTransport(Protocol):
         timeout_s: float = 30.0,
         max_stdout: int = 1_048_576,
         max_stderr: int = 65_536,
+        check_running: Callable[[], None] | None = None,
     ) -> _RunResultLike: ...
 
     def start_reverse_tunnel(
@@ -156,7 +157,7 @@ def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
         "setsockcreatecon_failed": "Verify stock SELinux container-selinux policy allows container_t sockets.",
         _ERR_RUNTIME_ROOT: 'Enable user lingering (loginctl enable-linger "$USER") so /run/user/$UID exists.',
         _ERR_DISK_LOW: "Free at least 4 GiB on the remote Podman image store and workspace filesystem.",
-        _ERR_STREAMLOCAL: "Set 'AllowStreamLocalForwarding yes' in /etc/ssh/sshd_config and reload sshd.",
+        _ERR_STREAMLOCAL: "Check the remote SSH log and Unix socket permissions, then retry preflight.",
         _ERR_LEDGER_CORRUPT: (
             "Inspect and fix or remove ~/.local/share/oc-sandbox-remote/image-ledger.json on the remote host, "
             "then re-run 'oc-sandbox --remote --build-images'."
@@ -530,6 +531,81 @@ def _echo_nonce_once(
         return
 
 
+_TUNNEL_STDERR_TAIL_BYTES = 4096
+_TUNNEL_STDERR_READ_BYTES = 64 * 1024
+_TUNNEL_STDERR_EXIT_BYTES = 1024 * 1024
+_TUNNEL_FAILURES = (
+    (
+        b"remote port forwarding failed for listen path",
+        "Remote port forwarding failed for the Unix listen path",
+        "For the SSH account, use AllowTcpForwarding remote and AllowStreamLocalForwarding remote. "
+        "Existing yes or all values work. Set PermitListen none and PermitOpen none. "
+        "Check DisableForwarding yes or key options restrict or no-port-forwarding.",
+    ),
+    (
+        b"host key verification failed",
+        "Host key verification failed",
+        "Verify the server host key against the configured known_hosts pin.",
+    ),
+    (
+        b"permission denied (publickey",
+        "Public-key authentication was refused",
+        "Check the key loaded in the SSH agent and the remote account's authorized keys.",
+    ),
+    (
+        b"connection refused",
+        "Connection refused",
+        "Check that sshd is listening on the configured SSH address and port.",
+    ),
+    (
+        b"connection timed out",
+        "Connection timed out",
+        "Check the network route and firewall for the configured SSH address and port.",
+    ),
+)
+
+
+def _tunnel_failure(stderr_tail: bytearray, fallback: str) -> tuple[str, str]:
+    # OpenSSH can print peer-controlled names, paths or banners.
+    # Report only fixed text for the last recognized diagnostic.
+    for line in reversed(stderr_tail.lower().splitlines()):
+        for marker, reason, advice in _TUNNEL_FAILURES:
+            if marker in line:
+                return reason, advice
+    return "The forwarding connection ended", fallback
+
+
+def _require_tunnel_running(
+    tunnel: subprocess.Popen[bytes], stderr_tail: bytearray, *, remediation: str,
+) -> None:
+    rc = tunnel.poll()
+    # Keep draining while SSH is running so long banners cannot fill the
+    # pipe. After exit, drain all pending output within a larger byte budget.
+    if tunnel.stderr is not None:
+        with suppress(OSError, ValueError):
+            fd = tunnel.stderr.fileno()
+            os.set_blocking(fd, False)
+            remaining = _TUNNEL_STDERR_READ_BYTES if rc is None else _TUNNEL_STDERR_EXIT_BYTES
+            while remaining:
+                chunk = os.read(fd, min(remaining, _TUNNEL_STDERR_READ_BYTES))
+                if not chunk:
+                    break
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-_TUNNEL_STDERR_TAIL_BYTES]
+                remaining -= len(chunk)
+            if rc is not None and not remaining and os.read(fd, 1):
+                # A writer may still hold the pipe. The saved bytes are
+                # incomplete, so use the generic exit diagnostic.
+                stderr_tail.clear()
+    if rc is None:
+        return
+
+    reason, advice = _tunnel_failure(stderr_tail, remediation)
+    raise PreflightError(
+        _ERR_STREAMLOCAL, f"SSH reverse tunnel exited with status {rc}. {reason}.", remediation=advice,
+    )
+
+
 def _run_streamlocal_probe(
     ssh: SshTransport,
     runtime_root: str,
@@ -538,6 +614,7 @@ def _run_streamlocal_probe(
     timeout_s: float,
 ) -> None:
     nonce = secrets.token_bytes(16)
+    remediation = format_remediation(_ERR_STREAMLOCAL, is_rpm_ostree=is_rpm_ostree)
     remote_sock = f"{runtime_root}/oc-rs/probe-{secrets.token_hex(6)}.sock"
     _require(
         len(remote_sock) <= MAX_REMOTE_SOCK_LEN,
@@ -569,6 +646,12 @@ def _run_streamlocal_probe(
             try:
                 tunnel = ssh.start_reverse_tunnel([(remote_sock, str(local_sock))])
                 try:
+                    stderr_tail = bytearray()
+
+                    def check_tunnel() -> None:
+                        _require_tunnel_running(tunnel, stderr_tail, remediation=remediation)
+
+                    check_tunnel()
                     cfg_json = json.dumps(
                         {
                             "remote_sock": remote_sock,
@@ -578,7 +661,8 @@ def _run_streamlocal_probe(
                         separators=(",", ":"),
                     )
                     probe_stdin = _wrap_single_line(_REMOTE_NONCE_PROBE_SCRIPT.format(cfg_json=cfg_json))
-                    res = ssh.run_exec(stdin_bytes=probe_stdin, timeout_s=timeout_s)
+                    res = ssh.run_exec(stdin_bytes=probe_stdin, timeout_s=timeout_s, check_running=check_tunnel)
+                    check_tunnel()
                 finally:
                     _stop_process(tunnel)
             finally:
@@ -595,8 +679,8 @@ def _run_streamlocal_probe(
     _require(
         ok,
         _ERR_STREAMLOCAL,
-        "AllowStreamLocalForwarding nonce round-trip probe failed",
-        remediation=format_remediation(_ERR_STREAMLOCAL, is_rpm_ostree=is_rpm_ostree),
+        "SSH reverse Unix socket nonce round-trip probe failed",
+        remediation=remediation,
     )
 
 
