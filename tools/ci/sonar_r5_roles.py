@@ -1,6 +1,6 @@
 """Run the three disjoint native measurements against a held source."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import sonar_r5_stage as stage
 import sonar_c as c
@@ -50,31 +50,70 @@ def prepare_js(source, read_asset):
     return js.prepare(source.reader(materialized), read_asset)
 
 
-def measure_python_and_c(source, scratch, measure_python, assets, copy_slot):
-    parent = None
-    with copy_slot as copy:
-        def retire_remaining_copy():
-            if not copy.present():
-                return
-            if parent is not None and parent.retired is not True:
-                raise PublishError('Python coverage copy may still be mounted')
-            copy.retire()
+def _retire_copy_guard(copy, store_ref, message):
+    def retire():
+        if not copy.present():
+            return
+        store = store_ref()
+        if store is not None and store.retired is not True:
+            raise PublishError(message)
+        copy.retire()
+    return retire
 
-        with sandbox.preserve_failure(retire_remaining_copy, f'Private Python source copy retained at {scratch}'):
-            python_input = copy.stage()
+
+def measure_python_and_c(source, scratch, measure_python, assets, copy_slot, *, own_copy_slot=None,
+                         own_tooling=None, dashboard_only=False):
+    parent = None
+    own_store = None
+
+    def retire_own_tooling():
+        if own_tooling is None:
+            return
+        if own_store is not None and own_store.retired is not True:
+            raise PublishError('Python own tooling may still be mounted')
+        sandbox.remove_own_tooling(own_tooling)
+
+    with sandbox.preserve_failure(retire_own_tooling, f'Private own tooling retained at {scratch}'), \
+            copy_slot as copy, \
+            sandbox.preserve_failure(
+                _retire_copy_guard(copy, lambda: parent, 'Python coverage copy may still be mounted'),
+                f'Private Python source copy retained at {scratch}',
+            ):
+        python_input = copy.stage()
+        with ExitStack() as own_stack:
+            own_copy = None
+            own_input = None
+            if own_copy_slot is not None:
+                own_copy = own_stack.enter_context(own_copy_slot)
+                own_stack.enter_context(sandbox.preserve_failure(
+                    _retire_copy_guard(own_copy, lambda: own_store, 'Python own coverage copy may still be mounted'),
+                    f'Private Python own source copy retained at {scratch}',
+                ))
+                own_input = own_copy.stage()
             with sandbox.private_store(scratch / sandbox.MEASURE_STORE, generic_measurement=True) as parent:
-                report = measure_python(parent, python_input)
+                if own_copy is not None:
+                    with sandbox.generic_child_store(scratch, 'own') as own_store:
+                        report = measure_python(parent, python_input, own_store=own_store, own_mount_source=own_input)
+                    own_copy.recheck()
+                    own_copy.retire()
+                    if own_tooling is not None:
+                        sandbox.remove_own_tooling(own_tooling)
+                else:
+                    report = measure_python(parent, python_input)
                 copy.recheck()
                 copy.retire(check=parent.check_pins)
+                if dashboard_only:
+                    return report, {}
                 rows = require_owned(
                     c.measure(parent, source.reader(c.PATHS), assets.reader(c.ASSETS),
                               lambda files: stage.staged_inputs(scratch, files, operation=source.operation)), c.PATHS)
     return report, rows
 
 
-def collect_roles(source, scratch, measure_python, assets, copy_slot):
+def collect_roles(source, scratch, measure_python, assets, copy_slot, *, own_copy_slot=None, own_tooling=None):
     """Retire each store before opening the next and accept rows after source verification."""
-    report, rows = measure_python_and_c(source, scratch, measure_python, assets, copy_slot)
+    report, rows = measure_python_and_c(source, scratch, measure_python, assets, copy_slot,
+                                        own_copy_slot=own_copy_slot, own_tooling=own_tooling)
     with sandbox.generic_child_store(scratch, 'go') as child:
         rows = rows | require_owned(go.measure(child, source.reader((go.SOURCE,)), assets.reader(go.ASSETS)),
                                   (go.SOURCE,))

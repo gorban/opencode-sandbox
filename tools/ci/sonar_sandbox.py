@@ -1,5 +1,6 @@
 """Private rootless Podman environments for measuring and publishing coverage."""
 
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager, suppress
 from hashlib import sha256
 import json
@@ -11,13 +12,14 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 import core_coverage as coverage_wheel
 import sonar_cloud as cloud
 import sonar_coverage as coverage
 from sonar_coverage import REPORT_LIMIT, merge_reports
-from sonar_exec import DEFAULT_LIMIT, DEFAULT_TIMEOUT, RETIRE_STEPS, UNKNOWN, PublishError, capture
+from sonar_exec import DEFAULT_LIMIT, DEFAULT_TIMEOUT, RETIRE_STEPS, UNKNOWN, PublishError, capture, timeout_notice
 from sonar_state import owner_directory
 
 
@@ -134,16 +136,20 @@ MEASURE_STORE = 'measure-store'
 MEASUREMENT_SCRATCH = 'measurement'
 SCAN_STORE = 'scan-store'
 PYTHON_COPY = 'python-copy'
-CHILD_STORES = {'go': 'measure-go-store', 'js': 'measure-js-store'}
+PYTHON_COPY_OWN = 'python-copy-own'
+TOOLING_OWN = 'tooling-own'
+CHILD_STORES = {'own': 'measure-own-store', 'go': 'measure-go-store', 'js': 'measure-js-store'}
 # Fixed timeout labels for the two Python measurement images, by image.
 PYTHON_LABELS = {PYTHON: ('pull_py_root', 'run_py_root'), PYTHON_OWN: ('pull_py_own', 'run_py_own')}
-STORE_LEAVES = (MEASURE_STORE, *CHILD_STORES.values(), SCAN_STORE, PYTHON_COPY)
+STORE_LEAVES = (MEASURE_STORE, *CHILD_STORES.values(), SCAN_STORE, PYTHON_COPY, PYTHON_COPY_OWN, TOOLING_OWN)
 # Each fixed store leaf names its role in the retirement labels. Any other leaf keeps the generic ones.
-RETIRE_ROLES = {MEASURE_STORE: 'measure', CHILD_STORES['go']: 'go', CHILD_STORES['js']: 'js', SCAN_STORE: 'scan'}
-# The most distinct images each fixed store can hold. The shared Python and C store has PYTHON (which
-# is also the C image) and PYTHON_OWN; the Go, JavaScript and scanner stores each pull one image. Any
-# other leaf may hold the two of a Python measurement. Anything beyond the bound is refused.
-RETIRE_IMAGES = {MEASURE_STORE: 2, CHILD_STORES['go']: 1, CHILD_STORES['js']: 1, SCAN_STORE: 1}
+RETIRE_ROLES = {MEASURE_STORE: 'measure', CHILD_STORES['own']: 'own', CHILD_STORES['go']: 'go',
+                CHILD_STORES['js']: 'js', SCAN_STORE: 'scan'}
+# The most distinct images each fixed store can hold. Each fixed store pulls at most one image:
+# measure-store holds PYTHON (also used by C), measure-own-store holds PYTHON_OWN, and the Go,
+# JavaScript and scanner stores each hold one image. Any other leaf keeps the two-image bound.
+RETIRE_IMAGES = {MEASURE_STORE: 1, CHILD_STORES['own']: 1, CHILD_STORES['go']: 1,
+                 CHILD_STORES['js']: 1, SCAN_STORE: 1}
 RETIRE_IMAGE_LIMIT = 2
 RETIRE_INVENTORY_LIMIT = 4096
 IMAGE_ID = re.compile(rb'(?:sha256:)?([0-9a-f]{64})')
@@ -151,6 +157,8 @@ EMPTY_STORE_TIMEOUT = 30
 
 
 class Store:
+    serial_pair = False
+
     def __init__(self, root, runtime):
         self.root = root
         self.runtime = runtime
@@ -198,18 +206,26 @@ class Store:
             with suppress(OSError):
                 os.close(fd)
 
-    def invoke(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, payload=None, label=UNKNOWN, origin=None):
+    def invoke(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, payload=None, label=UNKNOWN, origin=None,
+               monitor=None):
         self.check_pins()
         command = [*self.flags, *args]
-        if payload is None:
-            # No stdin channel at all for engine commands that take no input.
-            return capture(command, env=self.env, cwd=self.root, timeout=timeout, limit=limit,
-                           label=label, origin=origin)
-        return capture(command, env=self.env, cwd=self.root, timeout=timeout, limit=limit, payload=payload,
-                       label=label, origin=origin)
+        kwargs = {'env': self.env, 'cwd': self.root, 'timeout': timeout, 'limit': limit,
+                  'label': label, 'origin': origin}
+        if monitor is not None:
+            def check():
+                self.check_pins()
+                monitor()
+            kwargs['monitor'] = check
+        if payload is not None:
+            kwargs['payload'] = payload
+        return capture(command, **kwargs)
 
-    def require(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, label=UNKNOWN, origin=None):
-        status, out, _ = self.invoke(*args, timeout=timeout, limit=limit, label=label, origin=origin)
+    def require(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, label=UNKNOWN, origin=None, monitor=None):
+        kwargs = {'timeout': timeout, 'limit': limit, 'label': label, 'origin': origin}
+        if monitor is not None:
+            kwargs['monitor'] = monitor
+        status, out, _ = self.invoke(*args, **kwargs)
         if status:
             raise PublishError(f'Private Podman {args[0]} failed (exit {status})')
         return out
@@ -232,7 +248,10 @@ class Store:
             # first failure stops retirement here, and the store stays unretired.
             inventory = self.require('images', '--quiet', '--no-trunc', limit=RETIRE_INVENTORY_LIMIT,
                                      label=labels['inventory'])
-            for image in image_inventory(inventory, RETIRE_IMAGES.get(self.root.name, RETIRE_IMAGE_LIMIT)):
+            limit = RETIRE_IMAGES.get(self.root.name, RETIRE_IMAGE_LIMIT)
+            if self.serial_pair is True and self.root.name == MEASURE_STORE:
+                limit = 2  # The original serial control pulls both Python images into this store.
+            for image in image_inventory(inventory, limit):
                 self.require('rmi', '--force', image, timeout=45, label=labels['rmi'])
             if self.require('images', '--quiet', label=labels['images']).strip():
                 raise PublishError('An image remains in the private Podman store')
@@ -256,7 +275,7 @@ class Store:
         if self.require('ps', '--all', '--quiet', label='container_remove').strip():
             raise PublishError('Podman did not confirm that the container was removed')
 
-    def run(self, image, args, entry, *, limit, timeout, payload=None, user='0', label=UNKNOWN):
+    def run(self, image, args, entry, *, limit, timeout, payload=None, user='0', label=UNKNOWN, monitor=None):
         result = None
         try:
             with preserve_failure(self.remove_container, 'Private container removal failed'):
@@ -267,8 +286,10 @@ class Store:
                            '--ulimit=core=0:0', '--entrypoint=/bin/sh']
                 if payload is not None:
                     options.append('--interactive')
-                result = self.invoke(*options, *args, image, *entry, limit=limit, timeout=timeout, payload=payload,
-                                     label=label)
+                invoke_kwargs = {'limit': limit, 'timeout': timeout, 'payload': payload, 'label': label}
+                if monitor is not None:
+                    invoke_kwargs['monitor'] = monitor
+                result = self.invoke(*options, *args, image, *entry, **invoke_kwargs)
         except Exception as cleanup_error:
             # Reached with a result only when the run returned and its removal then failed.
             status = result[0] if type(result) is tuple and len(result) == 3 else None
@@ -424,7 +445,7 @@ def root_wheel():
     return coverage_wheel.WHEEL, coverage_wheel.WHEEL_HASH, None
 
 
-def prepare_tooling(tooling):
+def prepare_tooling(tooling, *, own_tooling=None):
     tooling.mkdir(mode=0o700)
     wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel', label='wheel')
     root_url, _, _ = root_wheel()
@@ -433,46 +454,239 @@ def prepare_tooling(tooling):
         else cloud.download(root_url, 300_000, mode='wheel', label='wheel')
     )
     measurement_inputs(tooling, coverage_wheel, wheel_data, root_wheel_data=root_wheel_data)
+    if own_tooling is not None:
+        own_tooling.mkdir(mode=0o700)
+        measurement_inputs(own_tooling, coverage_wheel, wheel_data)
+
+
+def remove_own_tooling(own_tooling):
+    """Remove private own-tooling directory after verifying owner control and confirming absence."""
+    try:
+        own_tooling.lstat()
+    except FileNotFoundError:
+        return
+    owner_directory(own_tooling, private=True)
+    shutil.rmtree(own_tooling)
+    try:
+        own_tooling.lstat()
+    except FileNotFoundError:
+        return
+    raise PublishError('Private own tooling directory remains after cleanup')
+
+
+def _suite_jobs(source, wheel):
+    try:
+        return wheel.suite_jobs(source)
+    except (OSError, ValueError) as error:
+        raise PublishError(f'Could not list package suites: {error}') from error
 
 
 def measure_checkout(source, tooling, store_path, measured, *, assets=None, trusted_settings=None,
-                     scanner_inputs=(), allow_git_worktree=False):
+                     scanner_inputs=(), allow_git_worktree=False, trial='serial'):
     """Measure and canonicalize one checkout using the common token-free harness."""
     if coverage.GENERIC_COHORTS:
         owners = coverage.generic_paths()
         if owners & (measured[0] | measured[1]):
             raise PublishError('Generic coverage overlaps Python coverage')
         return measure_with_native(source, tooling, store_path.parent, measured, owners, assets, trusted_settings,
-                                   scanner_inputs, allow_git_worktree)
+                                   scanner_inputs, allow_git_worktree, trial=trial)
+    has_own = any(job[1] == '.' for job in _suite_jobs(source, coverage_wheel))
     prepare_tooling(tooling)
     with private_store(store_path) as store:
-        raw = measure(store, source, tooling, coverage_wheel)
+        if has_own and store_path.name == MEASURE_STORE:
+            with generic_child_store(store_path.parent, 'own') as own_store:
+                raw = measure(store, source, tooling, coverage_wheel, own_store=own_store)
+        else:
+            raw = measure(store, source, tooling, coverage_wheel)
         return coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
 
 
-def measure_with_native(source, tooling, scratch, measured, owners, assets, settings, scanner_inputs, allow_git_worktree):
+def measure_with_native(source, tooling, scratch, measured, owners, assets, settings, scanner_inputs,
+                        allow_git_worktree, *, trial='serial'):
     from sonar_r5_python_copy import python_copy_slot
     from sonar_r5_roles import collect_roles, coverage_scope
 
+    started = time.monotonic_ns()
     asset_snapshot = coverage.bound_generic_assets(assets, coverage.generic_asset_digests())
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
 
-    def python_report(parent, mount_source):
-        raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source)
-        return coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
-
     with coverage_scope(source, settings, owners) as held:
-        prepare_tooling(tooling)
-        slot = python_copy_slot(held, scratch, scanner_inputs=scanner_inputs,
-                                sandbox_home=home / 'opencode-sandbox', allow_git_worktree=allow_git_worktree)
-        return collect_roles(held, scratch, python_report, asset_snapshot, slot)
+        has_own = trial == 'shared' and any(job[1] == '.' for job in _suite_jobs(source, coverage_wheel))
+        own_tooling = scratch / TOOLING_OWN if has_own else None
+
+        def python_report(parent, mount_source, *, own_store=None, own_mount_source=None):
+            print_timing('job', 'setup', started)
+            if own_store is not None:
+                raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source,
+                              own_store=own_store, own_mount_source=own_mount_source, own_tooling=own_tooling)
+            else:
+                options = {'trial': trial} if trial in ('core', 'dashboard') else {}
+                raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source, **options)
+            required, empty = measured
+            branched = coverage_wheel.CORES
+            if trial in ('core', 'dashboard'):
+                role = 'root' if trial == 'core' else 'own'
+                required = {path for path in required if coverage_wheel.reported_by(role, path)}
+                empty = {path for path in empty if coverage_wheel.reported_by(role, path)}
+                if trial == 'dashboard':
+                    branched = ()
+            return coverage.canonical_report(raw, source, (required, empty), branched)
+
+        prepare_tooling(tooling, own_tooling=own_tooling)
+        handed_off = False
+
+        def prelaunch_cleanup():
+            if own_tooling is not None and not handed_off:
+                remove_own_tooling(own_tooling)
+
+        with preserve_failure(prelaunch_cleanup, f'Private own tooling retained at {scratch}'):
+            slot = python_copy_slot(held, scratch, scanner_inputs=scanner_inputs,
+                                    sandbox_home=home / 'opencode-sandbox', allow_git_worktree=allow_git_worktree)
+            own_slot = (
+                python_copy_slot(held, scratch, scanner_inputs=scanner_inputs,
+                                 sandbox_home=home / 'opencode-sandbox', allow_git_worktree=allow_git_worktree,
+                                 envelope=PYTHON_COPY_OWN)
+                if has_own else None
+            )
+            handed_off = True
+            if trial == 'dashboard':
+                from sonar_r5_roles import measure_python_and_c
+                report, _ = measure_python_and_c(held, scratch, python_report, asset_snapshot, slot,
+                                                  dashboard_only=True)
+                held.recheck()
+                return report
+            return collect_roles(held, scratch, python_report, asset_snapshot, slot,
+                                 own_copy_slot=own_slot, own_tooling=own_tooling)
 
 
-def measure(store, source, tooling, wheel, *, mount_source=None):
+class _SiblingAborted(BaseException):
+    """Internal signal raised from a worker monitor when the sibling fails or aborts."""
+
+    def __init__(self, role):
+        super().__init__(f'Aborted sibling {role}')
+        self.role = role
+
+
+def _python_options(mount_source, tooling, *, extra=()):
+    return ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
+            f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
+            f'--passwd-entry=measure:*:$UID:$GID:measure:{MEASURE_HOME}:/bin/sh',
+            f'--tmpfs={MEASURE_HOME}:rw,nosuid,nodev,noexec,size=128m,mode=0700,U',
+            f'--tmpfs={MEASURE_SOURCE}:rw,exec,nosuid,nodev,size=256m,mode=0700,U',
+            '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
+            f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
+            '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
+            '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
+            *mounts(mount_source, tooling, '/measure', CONTAINER_TMP), *extra]
+
+
+def _require_disjoint_mounts(store, own_store, root_mount, own_mount, root_tooling, own_tooling):
+    if store is own_store:
+        raise PublishError('Concurrent Python measurement requires distinct Podman stores')
+    resolved = []
+    for path in (root_mount, own_mount, root_tooling, own_tooling):
+        try:
+            resolved.append(Path(path).resolve(strict=True))
+        except OSError as error:
+            raise PublishError('Concurrent Python measurement mounts must exist') from error
+    for index, first in enumerate(resolved):
+        for second in resolved[index + 1:]:
+            if first.is_relative_to(second) or second.is_relative_to(first):
+                raise PublishError('Concurrent Python measurement mounts must be disjoint')
+
+
+_TIMING_LOCK = threading.Lock()
+
+
+def print_timing(role, phase, started):
+    elapsed = time.monotonic_ns() - started
+    with _TIMING_LOCK:
+        print(f'Coverage timing role={role} phase={phase} start_ns={started} elapsed_ns={elapsed}', flush=True)
+
+
+def _run_python_group(group_store, image, group_options, group_jobs, test_script, *, role, monitor=None):
+    pull_label, run_label = PYTHON_LABELS[image]
+    pull_kwargs = {'timeout': PULL_TIMEOUT, 'label': pull_label}
+    run_kwargs = {'limit': REPORT_LIMIT, 'timeout': MEASURE_TIMEOUT,
+                  'user': f'{MEASURE_USER}:{MEASURE_USER}', 'label': run_label}
+    if monitor is not None:
+        pull_kwargs['monitor'] = monitor
+        run_kwargs['monitor'] = monitor
+    started = time.monotonic_ns()
+    try:
+        group_store.require('pull', '--quiet', image, **pull_kwargs)
+    finally:
+        print_timing(role, 'pull', started)
+    entry = ['-ec', test_script, 'measure', *(argument for job in group_jobs for argument in job)]
+    started = time.monotonic_ns()
+    try:
+        status, out, _ = group_store.run(image, group_options, entry, **run_kwargs)
+    finally:
+        print_timing(role, 'run', started)
+    if status:
+        raise PublishError(f'Coverage measurement failed in {role} (container exit {status})')
+    return out
+
+
+def _raise_concurrent_failure(errors):
+    real = [(role, err) for role, err in errors if not isinstance(err, _SiblingAborted)]
+    aborted = [(role, err) for role, err in errors if isinstance(err, _SiblingAborted)]
+    if not real:
+        primary = PublishError('Coverage measurement aborted')
+        others = aborted
+    else:
+        _, primary = real[0]
+        others = [*real[1:], *aborted]
+    for role, secondary in others:
+        if not isinstance(secondary, _SiblingAborted):
+            primary.add_note(f'[{role}] {type(secondary).__name__}: {secondary}')
+            notice = timeout_notice(secondary)
+            if notice is not None:
+                primary.add_note(f'[{role}] {notice}')
+        for note in getattr(secondary, '__notes__', ()):
+            primary.add_note(f'[{role}] {note}')
+    raise primary
+
+
+def _run_python_concurrent(tasks, test_script):
+    abort = threading.Event()
+
+    def run_worker(role, group_store, image, group_options, group_jobs):
+        def check():
+            if abort.is_set():
+                raise _SiblingAborted(role)
+
+        try:
+            return _run_python_group(
+                group_store, image, group_options, group_jobs, test_script, role=role, monitor=check,
+            )
+        except BaseException as error:
+            if not isinstance(error, _SiblingAborted):
+                abort.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {role: pool.submit(run_worker, role, *rest) for role, *rest in tasks}
+        try:
+            wait_futures(futures.values())
+        except BaseException:
+            abort.set()
+            raise
+    errors = [(role, err) for role in ('python_root', 'python_own')
+              if (err := futures[role].exception()) is not None]
+    if errors:
+        _raise_concurrent_failure(errors)
+    return futures['python_root'].result(), futures['python_own'].result()
+
+
+def measure(store, source, tooling, wheel, *, mount_source=None, own_store=None, own_mount_source=None,
+            own_tooling=None, trial='serial'):
     """The report of the measurement: one container for the root suites, one more for a package's own.
 
     The root suites run on PYTHON and the own suites, when the tree has any, on PYTHON_OWN with
-    the settings of their package. The reports are merged, so the callers judge one report.
+    the settings of their package. When separate own store, source copy and tooling directories
+    are provided, both containers run concurrently with exclusive :ro,Z mounts and fail-fast
+    sibling cancellation. Reports are always merged in fixed [root, own] positional order.
     """
     test_script = r'''
 {
@@ -500,6 +714,8 @@ def measure(store, source, tooling, wheel, *, mount_source=None):
 printf 'OC-COVERAGE-XML\n'
 cat /measure/coverage.xml
 '''
+    if (own_mount_source is None) != (own_tooling is None) or (own_mount_source is not None and own_store is None):
+        raise PublishError('Concurrent Python measurement requires distinct store, source and tooling')
     # The suites run as an unprivileged user, as on the hosted runner: the host user maps to
     # MEASURE_USER, which owns nothing outside these private tmpfs mounts. The tree and the
     # inputs stay read-only, and there is no network. Temporary files go to the sticky /tmp, as
@@ -511,43 +727,41 @@ cat /measure/coverage.xml
     # itself is not used: code that pins its own checkout refuses it. The passwd home is a private
     # tmpfs the user owns (U), as the runner's is, rather than the read-only tree that keep-id would
     # otherwise name. Nothing runs from the home, so it is noexec.
-    options = ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
-               f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
-               f'--passwd-entry=measure:*:$UID:$GID:measure:{MEASURE_HOME}:/bin/sh',
-               f'--tmpfs={MEASURE_HOME}:rw,nosuid,nodev,noexec,size=128m,mode=0700,U',
-               f'--tmpfs={MEASURE_SOURCE}:rw,exec,nosuid,nodev,size=256m,mode=0700,U',
-               '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
-               f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
-               '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
-               '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
-               *mounts(source if mount_source is None else mount_source, tooling, '/measure', CONTAINER_TMP)]
-    try:
-        jobs = wheel.suite_jobs(source)
-    except (OSError, ValueError) as error:
-        raise PublishError(f'Could not list package suites: {error}') from error
+    jobs = _suite_jobs(source, wheel)
+    root_jobs = [job for job in jobs if job[1] != '.']
+    own_jobs = [job for job in jobs if job[1] == '.']
+    root_mount = source if mount_source is None else mount_source
     root_url, _, root_tracer = root_wheel()
-    root_options = list(options)
+    root_extra = ()
     if root_url != coverage_wheel.WHEEL:
-        root_options.extend((
+        root_extra = (
             '--env=COVERAGE_REQUIREMENTS=/inputs/requirements-root.txt',
             f'--env=OC_COVERAGE_EXPECT_TRACER={root_tracer}',
-        ))
-    groups = [(PYTHON, root_options, [job for job in jobs if job[1] != '.'])]
-    if any(job[1] == '.' for job in jobs):
-        groups.append((PYTHON_OWN, [*options, '--env=COVERAGE_RCFILE=/inputs/own.ini'],
-                       [job for job in jobs if job[1] == '.']))
-    outputs = []
-    for image, group_options, group_jobs in groups:
-        pull_label, run_label = PYTHON_LABELS[image]
-        store.require('pull', '--quiet', image, timeout=PULL_TIMEOUT, label=pull_label)
-        entry = ['-ec', test_script, 'measure', *(argument for job in group_jobs for argument in job)]
-        status, out, _ = store.run(image, group_options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
-                                   user=f'{MEASURE_USER}:{MEASURE_USER}', label=run_label)
-        if status:
-            raise PublishError(f'Coverage measurement failed (container exit {status})')
-        outputs.append(out)
+        )
+    root_options = _python_options(root_mount, tooling, extra=root_extra)
+    if trial == 'dashboard':
+        own_options = _python_options(root_mount, tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        raw = _run_python_group(store, PYTHON_OWN, own_options, own_jobs, test_script, role='python_own')
+        return merge_reports([raw], [lambda name: wheel.reported_by('own', name)])
+    if trial == 'core':
+        own_jobs = []
+    if own_jobs and own_store is not None and own_mount_source is not None:
+        _require_disjoint_mounts(store, own_store, root_mount, own_mount_source, tooling, own_tooling)
+        own_options = _python_options(own_mount_source, own_tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        root_out, own_out = _run_python_concurrent((
+            ('python_root', store, PYTHON, root_options, root_jobs),
+            ('python_own', own_store, PYTHON_OWN, own_options, own_jobs),
+        ), test_script)
+        return merge_reports([root_out, own_out], [lambda name: wheel.reported_by('root', name),
+                                                   lambda name: wheel.reported_by('own', name)])
+    outputs = [_run_python_group(store, PYTHON, root_options, root_jobs, test_script, role='python_root')]
     accepts = [lambda name: wheel.reported_by('root', name)]
-    if len(outputs) > 1:
+    if own_jobs:
+        own_options = _python_options(root_mount, tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        target_store = store if own_store is None else own_store
+        store.serial_pair = target_store is store
+        outputs.append(_run_python_group(target_store, PYTHON_OWN, own_options, own_jobs, test_script,
+                                         role='python_own'))
         accepts.append(lambda name: wheel.reported_by('own', name))
     return merge_reports(outputs, accepts)
 

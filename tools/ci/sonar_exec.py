@@ -27,7 +27,7 @@ LABELS = frozenset({
 # Store retirement names its fixed store role. The roles and steps are closed tables, so these
 # labels are as fixed as the ones above.
 RETIRE_STEPS = ('rm', 'ps', 'inventory', 'rmi', 'images', 'unshare')
-RETIRE_ROLES = ('measure', 'go', 'js', 'scan')
+RETIRE_ROLES = ('measure', 'own', 'go', 'js', 'scan')
 LABELS = LABELS | {f'retire_{step}_{role}' for step in RETIRE_STEPS for role in RETIRE_ROLES}
 EXPIRIES = ('drain', 'wait')
 CHILD_STATES = ('exited', 'unknown')
@@ -161,6 +161,20 @@ def timeout_notice(error):
         f'{name}={value}' for name, value in zip(NOTICE_FIELDS, rendered, strict=True))
 
 
+def _wait_process(process, command, timeout, deadline, monitor):
+    if monitor is None:
+        return process.wait(timeout=max(0, deadline - time.monotonic()))
+    while True:
+        monitor()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        try:
+            return process.wait(timeout=min(remaining, 0.25))
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def capture(command, *, cwd, env, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, payload=None, monitor=None,
             label=UNKNOWN, origin=None):
     """Read both streams under one byte and time budget. Never print child output.
@@ -182,11 +196,8 @@ def capture(command, *, cwd, env, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, 
                     stream.write(payload)
                 timing.written = time.monotonic()
             stdout, stderr = drain_output(process, deadline, limit, monitor, timing)
-            if monitor is not None:
-                monitor()
-            remaining = max(0, deadline - time.monotonic())
             waiting = True
-            code = process.wait(timeout=remaining)
+            code = _wait_process(process, command, timeout, deadline, monitor)
             waiting = False
         except BaseException as error:
             expired = None

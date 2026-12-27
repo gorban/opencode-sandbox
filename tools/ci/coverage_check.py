@@ -9,6 +9,7 @@ merges whether the consumer can measure it and whether each measured file is ful
 import os
 from pathlib import Path
 import sys
+import time
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))  # `-I` leaves the script's own directory off the path.
@@ -41,25 +42,32 @@ def report_limit_notices(report):
     return notices
 
 
-def measure(root, scratch):
+def measure(root, scratch, trial='serial'):
     measured = wheel.measured_files(root)
     assets = coverage.checkout_generic_assets(root) if coverage.GENERIC_COHORTS else None
     if assets is not None:
         config = (TOOLS / 'sonar-project.properties').read_bytes()
         return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured,
-                                        assets=assets, trusted_settings=config, allow_git_worktree=True)
+                                        assets=assets, trusted_settings=config, allow_git_worktree=True, trial=trial)
     return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured, assets=assets)
 
 
-def main():
+def main(args=()):
     scratch = Path(os.environ['RUNNER_TEMP']) / 'coverage-check'
     scratch.mkdir(mode=0o700)
+    trial = args[0] if args else 'serial'
+    if len(args) > 1 or trial not in ('serial', 'shared', 'core', 'dashboard'):
+        raise SystemExit('Expected shared, core or dashboard, or no argument for serial')
+    print(f'Coverage trial mode={trial}', flush=True)
+    start = time.monotonic_ns()
     try:
-        report = measure(ROOT, scratch)
+        report = measure(ROOT, scratch, trial)
     except PublishError as error:
         print(f'::error::{error}. A measured suite may have failed in the measurement container; '
               'the tests job runs the same suites with their output.')
         return 1
+    finally:
+        sandbox.print_timing('job', 'measure', start)
     for notice in report_limit_notices(report):
         print(notice)
     for name, counts in sorted(report.metrics.items()):
@@ -74,4 +82,4 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
