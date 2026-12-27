@@ -14,6 +14,8 @@ from oc_openai.session_relay import RELAY_MEMORY_LIMIT
 from oc_openai.shell_cleanup_owner import _open_owned_dir_pin
 from oc_providers.contracts import MAX_PROVIDER_SLOTS, RELAY_PORT_MAX, RELAY_PORT_MIN, is_valid_instance_label
 
+from .native_artifacts import _listdir_fresh
+
 
 SCHEMA = "google-relay-ready/v1"
 REVIEW_BASE = "96ae56aeb8b72bdec9bdbba83fbd04303f3651f4"
@@ -410,7 +412,7 @@ def _manifest(members):
 
 
 def _verify_source_artifact(source_fd, control_fd, trusted, staged, ready_marker):
-    if set(os.listdir(source_fd)) != set(_SOURCE_NAMES) or set(os.listdir(control_fd)) != {_READY_RECORD}:
+    if set(_listdir_fresh(source_fd)) != set(_SOURCE_NAMES) or set(_listdir_fresh(control_fd)) != {_READY_RECORD}:
         raise GoogleRelayConstructionError("artifact set changed")
     for name in _SOURCE_NAMES:
         current = _read_file(source_fd, name, mode=0o444, expected=trusted[name].data)
@@ -657,7 +659,7 @@ def _create_control_directory(job_pin, root_path, before_root, control):
             raise GoogleRelayConstructionError("control directory link accounting failed")
         job_pin.identity = changed_root
         _verify_absolute_child(root_path, "google-relay-control", control_id)
-        if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL or os.listdir(control_fd):
+        if set(_listdir_fresh(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL or _listdir_fresh(control_fd):
             raise GoogleRelayConstructionError("control directory is not empty")
         descriptor, path_fd = path_fd, None
         _close_all((descriptor,))
@@ -696,7 +698,7 @@ def _stage_google_entry(source_fd, trusted, existing, custody):
         source_fd, _GOOGLE_ENTRY_SOURCE, mode=0o444,
         expected=trusted[_GOOGLE_ENTRY_SOURCE].data, custody=custody,
     )]
-    if set(os.listdir(source_fd)) != set(_SOURCE_NAMES):
+    if set(_listdir_fresh(source_fd)) != set(_SOURCE_NAMES):
         raise GoogleRelayConstructionError("staged source is not closed")
     return members
 
@@ -727,7 +729,7 @@ def _verify_construction(job_pin, checkout, root_path, directories, source_fd, c
     custody.verify()
     for pin in (job_pin, checkout):
         pin.verify(private=pin is job_pin)
-    if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL:
+    if set(_listdir_fresh(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL:
         raise GoogleRelayConstructionError("job root changed")
     _verify_job_directories(job_pin, root_path, directories)
     _verify_source_artifact(source_fd, control_fd, trusted, staged, marker)
@@ -797,7 +799,7 @@ def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, 
         marker = _read_file(
             control.descriptor, _READY_RECORD, mode=0o400, custody=custody, max_size=_MAX_RECORD,
         )
-        if marker.data != ready or set(os.listdir(control.descriptor)) != {_READY_RECORD}:
+        if marker.data != ready or set(_listdir_fresh(control.descriptor)) != {_READY_RECORD}:
             raise GoogleRelayConstructionError("ready record changed")
         staged = {item.name: item for item in members}
         _verify_construction(job_pin, checkout, root_path, directories, source_fd, control.descriptor,

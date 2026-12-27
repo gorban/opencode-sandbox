@@ -199,6 +199,34 @@ class ConstructionTests(unittest.TestCase):
                             (original.st_dev, original.st_ino))
         os.replace(replacement, target)
 
+    def test_construction_sees_additions_after_each_directory_was_pinned(self):
+        opened, listdir = os.open, os.listdir
+        folders = {path.name: path for path in (self.root, self.job.source_dir, self.root / "google-relay-control")}
+        snapshots = {}
+        pinned = set()
+
+        def remember_open(path, flags, *args, **kwargs):
+            fd = opened(path, flags, *args, **kwargs)
+            snapshots.pop(fd, None)
+            if path in folders and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                folder = folders[path]
+                snapshots[fd] = (folder, listdir(folder))
+                pinned.add(path)
+            return fd
+
+        def listing(fd):
+            if fd not in snapshots:
+                return listdir(fd)
+            # Closing this scan rewinds the old handle for its next use only.
+            folder, names = snapshots[fd]
+            snapshots[fd] = (folder, listdir(folder))
+            return names
+
+        with patch.object(os, "open", remember_open), patch.object(os, "listdir", listing):
+            result = self._construct()
+        self.assertEqual(pinned, set(folders))
+        self.assertIn(text_relay.ENTRY, result)
+
     def test_closed_stage_ready_record_and_one_call_argv_delta(self):
         with patch.object(text_relay.relay_mod, "_build_relay_args", wraps=text_relay.relay_mod._build_relay_args) as build:
             result = self._construct()
