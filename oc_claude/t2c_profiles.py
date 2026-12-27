@@ -16,6 +16,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shlex
 import stat
 import sys
 import termios
@@ -167,6 +168,8 @@ _HEX16_RE = re.compile(r"[0-9a-f]{16}\Z", re.ASCII)
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _VERSION_RE = re.compile(r"[0-9A-Za-z._-]{1,64}\Z", re.ASCII)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_OPEN_ANCESTOR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_HOME, _VAR_HOME = "/home", "/var/home"
 _OPEN_RO = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _ERR_PROFILE = "claude_profile_error"
 _DISCONNECT_REVOCATION_NOTE = (
@@ -377,8 +380,8 @@ class LoadedProfileRecord:
 
 def _normalize_var_home(path: Path) -> Path:
     text = os.fspath(path)
-    if text == "/var/home":
-        return Path("/home")
+    if text == _VAR_HOME:
+        return Path(_HOME)
     if text.startswith("/var/home/"):
         return Path("/home/" + text[len("/var/home/") :])
     return path
@@ -405,7 +408,9 @@ def _check_dir_stat_trusted(
     uid: int,
     is_target: bool = False,
     allow_sticky_tmp_ancestor: bool = False,
+    own: bool = False,
 ) -> None:
+    """Refuse a folder that others can change. With `own` it must belong to the user, not to the system."""
     if (
         allow_sticky_tmp_ancestor
         and not is_target
@@ -414,13 +419,17 @@ def _check_dir_stat_trusted(
         and bool(info.st_mode & stat.S_ISVTX)
     ):
         return
-    if info.st_uid not in (0, uid):
+    if info.st_uid != uid and (own or info.st_uid != 0):
         raise ClaudeProfileError("untrusted_owner", f"Refusing directory '{cur}' owned by uid {info.st_uid}.")
     writable_forbidden = bool(info.st_mode & 0o022) and (
-        allow_sticky_tmp_ancestor or not (info.st_mode & stat.S_ISVTX)
+        # Only a folder of the system, such as /tmp, may be writable for others, and only with the sticky bit.
+        own or info.st_uid != 0 or allow_sticky_tmp_ancestor or not (info.st_mode & stat.S_ISVTX)
     )
     if writable_forbidden:
-        raise ClaudeProfileError("writable_ancestor", f"Refusing group/world-writable directory '{cur}'.")
+        raise ClaudeProfileError(
+            "writable_ancestor", f"Refusing group/world-writable directory '{cur}'. "
+            f"Check what is in it, then run `chmod go-w {shlex.quote(str(cur))}`.",
+        )
 
 
 def _check_ancestor_component(
@@ -438,7 +447,7 @@ def _check_ancestor_component(
     except OSError:
         raise ClaudeProfileError("untrusted_path", f"Cannot inspect path component '{cur}'.") from None
     if stat.S_ISLNK(info.st_mode):
-        if str(cur) == "/home" and cur.resolve() == Path("/var/home"):
+        if str(cur) == _HOME and cur.resolve() == Path(_VAR_HOME):
             return True
         raise ClaudeProfileError("symlink_in_path", f"Refusing symlink component '{cur}'.")
     if stat.S_ISDIR(info.st_mode):
@@ -483,32 +492,92 @@ def _verify_trusted_ancestor_walk(
     return target
 
 
-def _fchmod_owned_dir(cur: Path, *, uid: int) -> None:
+def _open_state_part(parent_fd: int, part: str, *, flags: int, create: bool) -> int:
     try:
-        dfd = os.open(cur, _OPEN_DIR)
-    except OSError:
-        raise ClaudeProfileError("untrusted_dir", f"Directory '{cur}' is not a trusted directory.") from None
-    try:
-        info = os.fstat(dfd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
-            raise ClaudeProfileError("untrusted_dir", f"Directory '{cur}' is not owned by current user.")
-        os.fchmod(dfd, 0o700)
-    finally:
-        os.close(dfd)
+        return os.open(part, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create:
+            raise
+    with suppress(FileExistsError):
+        os.mkdir(part, 0o700, dir_fd=parent_fd)
+    return os.open(part, flags, dir_fd=parent_fd)
 
 
-def _ensure_private_dir(path: Path, *, sandbox_root: Path, uid: int) -> Path:
-    checked = _verify_trusted_ancestor_walk(path, sandbox_root=sandbox_root, uid=uid)
-    cur = Path("/")
-    for part in checked.parts[1:]:
-        cur = cur / part
+def _open_state_dir(path: Path, *, state_root: Path, sandbox_root: Path, uid: int, create: bool = False) -> int | None:
+    """Open a folder of the Claude state; return its handle, or None if the folder is missing.
+
+    Each part of the path is opened from the handle of its parent, without following links, and checked on the
+    opened folder. `state_root` and everything below it must belong to the user, and no folder of the user may be
+    writable for others. With `create`, missing parts are created from the handle of their parent.
+
+    Callers list, read, create and lock through the handle. Four places need a real path and call
+    `check_state_paths` directly before: the sign-in program, the launch mounts, the copy of the program with
+    its digest and version checks, and the saved account record. A swap by a program of the same user remains
+    possible there; other users cannot write to these folders.
+    """
+    _verify_trusted_ancestor_walk(path, sandbox_root=sandbox_root, uid=uid)  # names the exact reason of a refusal
+    parts, own_from = path.parts[1:], len(state_root.parts) - 2
+    if parts[:1] == ("home",) and os.path.realpath(_HOME) == _VAR_HOME:
+        parts, own_from = ("var", *parts), own_from + 1
+    fd = os.open("/", _OPEN_ANCESTOR)
+    for index, part in enumerate(parts):
+        own, cur = index >= own_from, Path("/", *parts[: index + 1])
         try:
-            os.mkdir(cur, 0o700)
-        except FileExistsError:
-            continue
-        _fchmod_owned_dir(cur, uid=uid)
-    _fchmod_owned_dir(checked, uid=uid)
-    return checked
+            child = _open_state_part(fd, part, flags=_OPEN_DIR if own else _OPEN_ANCESTOR, create=create)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ClaudeProfileError("untrusted_dir", f"Cannot use '{cur}' as a folder ({exc.strerror}).") from None
+        finally:
+            os.close(fd)
+        fd = child
+        try:
+            _check_dir_stat_trusted(os.fstat(fd), cur, uid=uid, own=own)
+        except BaseException:
+            os.close(fd)
+            raise
+    return fd
+
+
+def _fd_path(fd: int) -> Path:
+    """Return a path that reaches the opened folder itself, whatever its name points to by now."""
+    return Path(f"/proc/self/fd/{fd}")
+
+
+def _account_state_root(path: Path) -> Path:
+    """Return the state folder of `profiles/<label>` or a folder in it; any other folder counts as its own root."""
+    return next((parent.parent for parent in list(path.parents)[:2] if parent.name == "profiles"), path)
+
+
+def check_state_paths(*paths: Path, sandbox_root: Path) -> None:
+    """Check folders of the state directly before their real path is used; a missing one is left to that use."""
+    for path in paths:
+        fd = _open_state_dir(path, state_root=_account_state_root(path), sandbox_root=sandbox_root, uid=os.getuid())
+        if fd is not None:
+            os.close(fd)
+
+
+def _ensure_private_dir(path: Path, *, sandbox_root: Path, uid: int, state_root: Path | None = None) -> Path:
+    """Create the folder if it is missing and close it to others."""
+    fd = _open_state_dir(path, state_root=state_root or path, sandbox_root=sandbox_root, uid=uid, create=True)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _require_private_fd(fd: int, shown: Path, *, uid: int) -> int:
+    """Return the handle if the folder belongs to the user and is closed to others; close it otherwise."""
+    info = os.fstat(fd)
+    if info.st_uid == uid and not info.st_mode & 0o077:
+        return fd
+    os.close(fd)
+    raise ClaudeProfileError(
+        "untrusted_profile_dir", f"Claude account folder '{shown}' has mode {stat.S_IMODE(info.st_mode):04o} and belongs "
+        f"to uid {info.st_uid}; expected are 0700 and uid {uid}. Check what is in it, then run "
+        f"`chmod 700 {shlex.quote(str(shown))}`.",
+    )
 
 
 def _atomic_write_json(directory: Path, filename: str, payload: Mapping[str, object]) -> None:
@@ -553,19 +622,11 @@ def _read_bounded_file(path: Path, *, max_bytes: int, uid: int) -> bytes:
 
 
 def _open_trusted_profile_dir_fd(profile_dir: Path, *, sandbox_root: Path, uid: int) -> int:
-    _verify_trusted_ancestor_walk(profile_dir, sandbox_root=sandbox_root, uid=uid)
-    try:
-        dfd = os.open(profile_dir, _OPEN_DIR)
-    except OSError:
-        raise ClaudeProfileError("untrusted_profile_dir", "Claude profile directory is missing or untrusted.") from None
-    try:
-        info = os.fstat(dfd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (stat.S_IMODE(info.st_mode) & 0o077):
-            raise ClaudeProfileError("untrusted_profile_dir", "Claude profile directory failed ownership/mode checks.")
-        return dfd
-    except BaseException:
-        os.close(dfd)
-        raise
+    state_root = _account_state_root(profile_dir)
+    fd = _open_state_dir(profile_dir, state_root=state_root, sandbox_root=sandbox_root, uid=uid)
+    if fd is None:
+        raise ClaudeProfileError("untrusted_profile_dir", f"Claude account folder '{profile_dir}' is missing.")
+    return _require_private_fd(fd, profile_dir, uid=uid)
 
 
 def _read_bounded_at_dir_fd(dfd: int, filename: str, *, max_bytes: int, uid: int) -> bytes:
