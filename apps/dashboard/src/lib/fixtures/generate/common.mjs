@@ -2,6 +2,12 @@
 import { createHash } from 'node:crypto';
 import { ok, placeholder, authored } from './lib.mjs';
 
+/** The preview is the complete head, including every list in the scope. */
+export function approvalPreview({ kind_body, format_version, ...preview }) {
+  if (format_version !== 2 || !kind_body) throw new Error('expected a v2 approval detail');
+  return preview;
+}
+
 // Fixture epochs are the lower-case sha256 of the labels dmn-pl-01..03 (fixtures.md, restart runs).
 const h = (s) => createHash('sha256').update(s).digest('hex');
 export const E1 = h('dmn-pl-01');

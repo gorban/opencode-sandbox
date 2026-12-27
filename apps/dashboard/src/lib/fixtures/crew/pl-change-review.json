@@ -133,15 +133,19 @@
               "truncated": false
             },
             "operation": "propose_config_revision",
-            "alias": "user/docs-lint",
+            "alias": "config_store",
             "pin": {
-              "target": "user/docs-lint",
-              "revision": 1,
+              "target": "config_store_target",
+              "revision": "00000000000000003cbe12c7dd100272ef3fee0e30354a297214a90b27532937",
               "alias_generation": 1
             },
-            "scope": {},
+            "scope": {
+              "workflow_id": "user/docs-lint",
+              "before_revision": 3,
+              "after_revision": 4
+            },
             "capability": "config_revision",
-            "reference": "ref-apr-pl-04",
+            "reference": "config_store_apply",
             "expires_at_ms": 1795647000000,
             "expires_at": 1,
             "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
@@ -180,15 +184,19 @@
           "truncated": false
         },
         "operation": "propose_config_revision",
-        "alias": "user/docs-lint",
+        "alias": "config_store",
         "pin": {
-          "target": "user/docs-lint",
-          "revision": 1,
+          "target": "config_store_target",
+          "revision": "00000000000000003cbe12c7dd100272ef3fee0e30354a297214a90b27532937",
           "alias_generation": 1
         },
-        "scope": {},
+        "scope": {
+          "workflow_id": "user/docs-lint",
+          "before_revision": 3,
+          "after_revision": 4
+        },
         "capability": "config_revision",
-        "reference": "ref-apr-pl-04",
+        "reference": "config_store_apply",
         "expires_at_ms": 1795647000000,
         "expires_at": 1,
         "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
@@ -496,8 +504,16 @@
       "label": "crew/approval/apr-pl-04/r1/digest"
     },
     {
+      "path": "/frames/query.approvals.list/data/approvals/0/pin/revision",
+      "label": "crew/change/store_revision"
+    },
+    {
       "path": "/frames/query.approval.get:apr-pl-04/data/digest",
       "label": "crew/approval/apr-pl-04/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-04/data/pin/revision",
+      "label": "crew/change/store_revision"
     },
     {
       "path": "/frames/query.approval.get:apr-pl-04/data/kind_body/before_sha256",

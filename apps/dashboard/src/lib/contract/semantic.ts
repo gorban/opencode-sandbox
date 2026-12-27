@@ -84,6 +84,7 @@ export const RULE = {
   evidenceApproving: 'semantic.evidence.approving_action',
   uniqueProjectId: 'semantic.unique.project_id',
   uniqueNodeRef: 'semantic.unique.node_ref',
+  approval: 'semantic.approval',
   sortedEffects: 'semantic.sorted.reachable_effects',
   invalidateKey: 'semantic.invalidates.key'
 } as const;
@@ -970,6 +971,199 @@ const sortedEffectsRule: Rule = (value, at) => {
   return effects.every((effect, index) => index === 0 || effects[index - 1]! < effect) ? null : fail(RULE.sortedEffects, at.path);
 };
 
+// ---- Tier A (1.3). Check every copy before choosing which one to display. ---------------------------------------------
+
+export type ApprovalTarget = { kind: 'local'; instance: string } | { kind: 'remote'; worker: string; instance: string };
+
+/** Project only canonical addresses. The caller retains the original string for binding and hashing. */
+export function projectApprovalTargets(captured: readonly string[]): ApprovalTarget[] | null {
+  if (captured.length > 16) return null;
+  const rows: ApprovalTarget[] = [];
+  for (const raw of captured) {
+    const parts = parseAddr(raw);
+    if (parts === null || parts.kind === 'peer') return null;
+    const target: ApprovalTarget = parts.kind === 'remote'
+      ? { kind: 'remote', worker: parts.host, instance: parts.name }
+      : { kind: 'local', instance: parts.name };
+    rows.push(target);
+  }
+  return validatedApprovalTargets(captured, rows);
+}
+
+/** Also compare a supplied projection with the host capture before display. Both atoms are ASCII. */
+export function validatedApprovalTargets(captured: readonly string[], rows: ApprovalTarget[]): ApprovalTarget[] | null {
+  if (rows.length > 16 || captured.length !== rows.length) return null;
+  for (const [i, row] of rows.entries()) {
+    if (!isInstanceAtom(row.instance)) return null;
+    if (row.kind === 'local') {
+      if (Object.hasOwn(row, 'worker') || captured[i] !== row.instance) return null;
+    } else if (row.kind !== 'remote' || typeof row.worker !== 'string' ||
+      !isRemoteAtom(row.worker) || captured[i] !== row.worker + ' / ' + row.instance) return null;
+  }
+  return rows;
+}
+
+const isDistinct = (items: readonly JsonValue[]): boolean => new Set(items).size === items.length;
+const ascending = (items: JsonValue[]): boolean => items.every((v, i) => i === 0 || asText(items[i - 1]!) < asText(v));
+const fieldValues = (items: JsonValue, field: string): JsonValue[] => asArray(items).map((row) => asObject(row)[field]!);
+
+function sameValue(a: JsonValue, b: JsonValue): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => sameValue(v, b[i]!));
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameValue(asObject(a)[k]!, asObject(b)[k]!));
+}
+
+/** Compare a validated v2 pair. A list row alone cannot establish that the host included every element. */
+export function approvalPreviewMatches(preview: JsonObject, detail: JsonObject): boolean {
+  const { format_version, kind_body, ...head } = detail;
+  return format_version === 2 && kind_body !== undefined && sameValue(preview, head);
+}
+
+const spendKeys = ['max_decisions_spend_microusd', 'max_blind_check_spend_microusd'];
+const requiredLimits = ['max_turns', 'max_review_rounds', 'max_spawns', 'max_total_nudges_per_run', ...spendKeys];
+
+function unsupportedLeaseSpend(detail: JsonObject): boolean {
+  return spendKeys.some((key) => detail[key] !== 0);
+}
+
+function resumeSupport(entry: JsonObject): string | null {
+  const limits = asArray(entry['remaining_limits']!).map(asObject);
+  const amounts = Object.fromEntries(limits.map((item) => [asText(item['code']!), item['value']!]));
+  if (Object.keys(amounts).some((key) => !requiredLimits.includes(key) && key !== 'max_nudges_per_target_per_hour')) {
+    return 'unsupported_resume_limit';
+  }
+  return unsupportedLeaseSpend(amounts) ? 'unsupported_lease_spend' : null;
+}
+
+/** Presentation only, after schema and semantic validation. A null reason never enables approval.decide. */
+export function approvalUnsupportedReason(card: JsonObject): string | null {
+  if (card['format_version'] !== 2 || !isRecord(card['kind_body'])) return 'unsupported_request';
+  const body = asObject(card['kind_body']);
+  switch (card['kind']) {
+    case 'sandbox_launch_plan': return 'unsupported_launch';
+    case 'calibration_replay_grant': {
+      if (body['route_kind'] !== 'synthetic') return 'unsupported_live_replay';
+      const principal = card['requester_role'] === 'operator' ? card['operator_session'] : 'workflow_orch';
+      return body['requesting_principal'] === principal ? null : 'unsupported_request';
+    }
+    case 'workflow_run_lease':
+      if (card['requester_role'] !== 'operator' || body['requested_by'] !== card['operator_session']) return 'unsupported_request';
+      return unsupportedLeaseSpend(body) ? 'unsupported_lease_spend' : null;
+    case 'workflow_resume_batch':
+      if (card['requester_role'] !== 'operator') return 'unsupported_request';
+      for (const run of asArray(body['runs']!)) {
+        const reason = resumeSupport(asObject(run));
+        if (reason !== null) return reason;
+      }
+      return null;
+    case 'paid_fallback_grant':
+    case 'config_propose_revision':
+    case 'input_lease': return null;
+    default: return 'unsupported_request';
+  }
+}
+
+function duplicateDelta(deltas: JsonObject[]): boolean {
+  const keys = deltas.map((d) => asText(d['code']!) + '/' + (d['server'] ?? d['route'] ?? ''));
+  return !isDistinct(keys);
+}
+
+function deltaMismatch(card: JsonObject, body: JsonObject): boolean {
+  const deltas = asArray(body['security_delta']!).map(asObject);
+  if (duplicateDelta(deltas)) return true;
+  if (card['kind'] === 'paid_fallback_grant') {
+    const spend = deltas.find((delta) => delta['code'] === 'spend_cap');
+    return spend?.['max_spend_microusd'] !== body['max_spend_microusd'];
+  }
+  const caps = asArray(asObject(card['scope']!)['capabilities']!);
+  return caps.includes('cap:browser.chromium@1.0') !== deltas.some((d) => d['code'] === 'browser_capability');
+}
+
+function resumeMismatch(card: JsonObject, body: JsonObject): string | null {
+  const eligible = fieldValues(body['runs']!, 'run_id');
+  if (!isDistinct([...eligible, ...fieldValues(body['held_apart']!, 'run_id')])) return '/kind_body/held_apart';
+  if (!sameValue(eligible, asObject(card['scope']!)['run_ids']!)) return '/scope/run_ids';
+  return body['daemon_incarnation'] === asObject(card['pin']!)['revision'] ? null : '/kind_body/daemon_incarnation';
+}
+
+const resumeLimitsRule: Rule = (value, at) => {
+  const names = fieldValues(value, 'code');
+  return isDistinct(names) && requiredLimits.every((k) => names.includes(k)) ? null : fail(RULE.approval, at.path);
+};
+
+function disclosureMatches(disc: JsonObject, route: JsonValue): boolean {
+  const sources = asArray(disc['sources']!);
+  const routes = asArray(disc['allowed_routes']!);
+  const uses = asArray(disc['permitted_uses']!);
+  if (disc['mode'] === 'none') return sources.length + routes.length + uses.length === 0 && disc['max_bytes'] === 0;
+  return [sources, routes, uses].every(ascending) && sources.length > 0 && routes.includes(route) &&
+    uses.includes('replay') && disc['max_bytes'] !== 0;
+}
+
+function choicesMatch(body: JsonObject): boolean {
+  const choices = asArray(body['choices']!).map(asObject);
+  const labels = fieldValues(body['choices']!, 'choice');
+  return isDistinct(labels) && labels.includes(body['healthy_choice']!) &&
+    choices.every((c) => (c['choice'] === body['healthy_choice']) === (c['choice_class'] === 'none'));
+}
+
+function replayMismatch(body: JsonObject): string | null {
+  const ids = asArray(asObject(body['authorized_sample_scope']!)['sample_ids']!);
+  const disc = asObject(body['excerpt_disclosure']!);
+  if (!ascending(ids) || body['max_replay_samples'] !== ids.length) return '/kind_body/authorized_sample_scope';
+  if (!disclosureMatches(disc, body['approved_decisions_route']!)) return '/kind_body/excerpt_disclosure';
+  if (body['max_calls'] !== ids.length * (disc['mode'] === 'none' ? 1 : 2)) return '/kind_body/max_calls';
+  if ((body['route_kind'] === 'synthetic') !== (body['max_spend_microusd'] === 0)) return '/kind_body/max_spend_microusd';
+  return choicesMatch(body) ? null : '/kind_body/choices';
+}
+
+function headMismatch(card: JsonObject, scope: JsonObject): string | null {
+  const id = scope['card_id'] ?? scope['grant_id'] ?? scope['run_id'];
+  if (id !== undefined && scope['controller_scope'] !== asText(card['kind']!) + ':' + asText(id)) return '/scope/controller_scope';
+  for (const key of ['capabilities', 'allowed_models', 'run_ids']) {
+    if (scope[key] !== undefined && !isDistinct(asArray(scope[key]))) return '/scope/' + key;
+  }
+  if (scope['capabilities'] !== undefined && asArray(scope['capabilities']).some((cap) =>
+    asText(cap).startsWith('cap:browser') && cap !== 'cap:browser.chromium@1.0')) return '/scope/capabilities';
+  return null;
+}
+
+function leaseInputMismatch(body: JsonObject): string | null {
+  const inputs = asObject(body['inputs']!);
+  for (const key of ['task_title', 'task_brief_md']) {
+    const source = asObject(inputs[key]!)['source'];
+    if (source !== undefined && source !== body['owner_role']) return '/kind_body/inputs/' + key + '/source';
+  }
+  return null;
+}
+
+function detailMismatch(card: JsonObject, body: JsonObject, scope: JsonObject): string | null {
+  for (const [key, value] of Object.entries(scope)) {
+    if (key === 'controller_scope' || key === 'run_ids' || key === 'capabilities' || key === 'model') continue;
+    if (!sameValue(value, body[key]!)) return '/scope/' + key;
+  }
+  const target = body['target_addr'] ?? body['addr'];
+  if (target !== undefined && target !== asObject(card['pin']!)['target']) return '/pin/target';
+  const role = body['owner_role'] ?? body['proposer_role'];
+  if (role !== undefined && card['requester_role'] !== role) return '/requester_role';
+  if (card['kind'] === 'workflow_run_lease') return leaseInputMismatch(body);
+  if (body['security_delta'] && deltaMismatch(card, body)) return '/kind_body/security_delta';
+  if (card['kind'] === 'workflow_resume_batch') return resumeMismatch(card, body);
+  if (card['kind'] === 'calibration_replay_grant') return replayMismatch(body);
+  return null;
+}
+
+const approvalRule: Rule = (value, at) => {
+  const card = asObject(value);
+  const scope = asObject(card['scope']!);
+  const mismatch = headMismatch(card, scope) ??
+    (card['kind_body'] === undefined ? null : detailMismatch(card, asObject(card['kind_body']), scope));
+  return mismatch === null ? null : fail(RULE.approval, at.path + mismatch);
+};
+const orderedRule: Rule = (value, at) => ascending(asArray(value)) ? null : fail(RULE.approval, at.path);
+
 const COMMON = 'common.schema.json#/$defs/';
 const COMMANDS = 'commands.schema.json#/$defs/';
 const ENVELOPE = 'envelope.schema.json#/$defs/';
@@ -995,6 +1189,34 @@ export const RULE_TABLE: ReadonlyMap<string, Rule> = new Map<string, Rule>([
   [`${QUERIES}inbox_get_code_review_normal`, evidenceRule], // 1.3 Evidence; V2
   [`${QUERIES}data_workspace_tree/projects`, projectIdRule], // 2.4 ids unique; H19
   [`${QUERIES}data_workflow_definition/stages`, stageNodeRefRule], // 1.3 workflow.definition; stage node_ref unique
+  // 1.3 Tier A. Every detail and preview has its own dispatch key.
+  [`${QUERIES}approval_sandbox_launch_plan`, approvalRule],
+  [`${QUERIES}approval_head_sandbox_launch_plan`, approvalRule],
+  [`${QUERIES}approval_paid_fallback_grant`, approvalRule],
+  [`${QUERIES}approval_head_paid_fallback_grant`, approvalRule],
+  [`${QUERIES}approval_workflow_run_lease`, approvalRule],
+  [`${QUERIES}approval_head_workflow_run_lease`, approvalRule],
+  [`${QUERIES}approval_calibration_replay_grant`, approvalRule],
+  [`${QUERIES}approval_head_calibration_replay_grant`, approvalRule],
+  [`${QUERIES}approval_config_propose_revision`, approvalRule],
+  [`${QUERIES}approval_head_config_propose_revision`, approvalRule],
+  [`${QUERIES}approval_input_lease`, approvalRule],
+  [`${QUERIES}approval_head_input_lease`, approvalRule],
+  [`${QUERIES}approval_workflow_resume_batch`, approvalRule],
+  [`${QUERIES}approval_head_workflow_resume_batch`, approvalRule],
+  [`${QUERIES}target_worker`, stringRule(RULE.addr, isRemoteAtom)],
+  [`${QUERIES}target_instance`, stringRule(RULE.addr, isInstanceAtom)],
+  [`${QUERIES}workflow_subject_id`, stringRule(RULE.approval, (v) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(v))],
+  [`${QUERIES}workflow_name`, stringRule(RULE.approval, (v) => /^(?:builtin|user)\/[a-z0-9][a-z0-9-]{0,63}$/.test(v))],
+  [`${QUERIES}decisions_route`, stringRule(RULE.approval, (v) => /^decisions:[a-z0-9][a-z0-9._-]{0,63}$/.test(v))],
+  [`${QUERIES}disclosure_route`, stringRule(RULE.approval, (v) => /^[a-z][a-z0-9_-]{1,31}:[a-z0-9][a-z0-9._-]{0,63}$/.test(v))],
+  [`${QUERIES}replay_grant_id`, stringRule(RULE.approval, (v) => /^crg_[a-zA-Z0-9_-]{8,96}$/.test(v))],
+  [`${QUERIES}replay_choice`, stringRule(RULE.approval, (v) => /^[a-z][a-z0-9_]{1,47}$/.test(v))],
+  [`${QUERIES}resume_run/remaining_limits`, resumeLimitsRule],
+  [`${QUERIES}resume_run/usage`, uniqueFieldRule('code', RULE.approval)],
+  [`${QUERIES}held_run/exclusion_reasons`, orderedRule],
+  [`${QUERIES}resume_run/allowed_orchestrator_signals`, orderedRule],
+  [`${QUERIES}approval_workflow_run_lease/kind_body/allowed_orchestrator_signals`, orderedRule],
   [`${QUERIES}resume_run/reachable_effects`, sortedEffectsRule], // 5 (prdn-resume-reachable-effects)
   [`${QUERIES}approval_workflow_run_lease/kind_body/reachable_effects`, sortedEffectsRule] // 1.3 lease card; 3.4 (a)
 ]);

@@ -313,7 +313,7 @@ describe('what the corpus must cover (a thinner corpus fails here)', () => {
   });
 
   it('holds a stage-semantic acceptance next to the rejections of each rule, so a rule that rejects everything fails', () => {
-    for (const rule of ['addr', 'host_url', 'git_oid', 'thread_id', 'actions', 'evidence', 'error_fields', 'invalidates', 'sorted', 'unique', 'max_bytes', 'note_bytes', 'start_input', 'operator_ident']) {
+    for (const rule of ['addr', 'host_url', 'git_oid', 'thread_id', 'approval', 'actions', 'evidence', 'error_fields', 'invalidates', 'sorted', 'unique', 'max_bytes', 'note_bytes', 'start_input', 'operator_ident']) {
       expect(cases.some(({ c }) => c['id'].startsWith(`semantic.${rule}`) && c['verdict'] === 'accept'), rule).toBe(true);
     }
   });
@@ -355,7 +355,7 @@ describe('the corpus is the corpus that was reviewed (dropping or renaming a cas
   const PINNED: Record<string, { count: number; sha256: string }> = {
     'parse.json': { count: 150, sha256: '752902c821b7cd3061807b52eaef5d7af51940ea6e87dae7db589061f1902f10' },
     'schema.json': { count: 81, sha256: '11015f74b81419ebd458dae12237794d742eabe503f1bb00939ed5a142af09b3' },
-    'semantic.json': { count: 575, sha256: 'bdf072a89d947c91f20cf3b8c576e66dfff7c9631483b57b514029a3bdee08bf' }
+    'semantic.json': { count: 577, sha256: 'ff8acd4b80300aabc3d3dbd8cf6cc9e6f1388543ccb4283ae72fe2a4e3eb9b2d' }
   };
   it('has the pinned number of cases and the pinned ids in each file', () => {
     for (const { name, doc } of files) {

@@ -105,7 +105,7 @@ export function buildNegatives() {
   neg('approval-scope-unknown-key', 'query.approval.get:apr-a91d', planCard, '/data/scope/extra_limit', 3, schema('FRAME_INVALID', '/data/scope/extra_limit', 'G15: an unknown approval scope key'));
   neg('approval-kind-unknown', 'query.approval.get:apr-a91d', planCard, '/data/kind', 'PaidFallbackGrant', schema('FRAME_INVALID', '/data/kind', 'a locked display text is never a wire code: the code is paid_fallback_grant'));
   const endpoint = clone(planCard);
-  endpoint.data.kind_body.security_delta = [{ code: 'remote_write_granted', server: 'mcp-docs', endpoint: 'https://example.invalid/mcp' }];
+  endpoint.data.kind_body.security_delta[0] = { code: 'remote_write_granted', server: 'mcp-docs', endpoint: 'https://example.invalid/mcp' };
   neg('hosturl-javascript-scheme', 'query.approval.get:apr-a91d', endpoint, '/data/kind_body/security_delta/0/endpoint', 'javascript:alert(1)', semantic('FRAME_INVALID', '/data/kind_body/security_delta/0/endpoint', 'G15: javascript: in a HostUrl (the canonical-URL rule is semantic, not a pattern)'));
   // restart, epoch, events
   const resume = frameOf('pl-restart-paused', 'query.approval.get:apr-pl-02');

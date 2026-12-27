@@ -1,0 +1,984 @@
+{
+  "lease": {
+    "source": {
+      "payload": {
+        "format_version": 2,
+        "incarnation": "66760a7ce8a6f36e38a7b1f20f83c21b",
+        "request_id": "386b5f378284957cfb66a2a4e835e11f13c273b6d1412396f55f607ae396ed46",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "workflow_host",
+          "job_incarnation": "workflow_job_1",
+          "channel": "workflow_proposer"
+        },
+        "operator_session": "op_alice",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "workflow_lease_engine",
+        "pin": {
+          "target": "workflow_lease_engine",
+          "revision": "2b70cb1fec6237d72e43e257bdf11bfaee35d2a58e75a4bfec0ad5537376c051",
+          "alias_generation": 2
+        },
+        "scope": "workflow_run_lease:run_wave1d_1",
+        "reference": "ref_workflow_apply",
+        "capability": "cap_workflow_apply",
+        "expires_at": 500030000,
+        "kind": "workflow_run_lease",
+        "expires_at_ms": 1750000030000,
+        "body_digest": "5afaf428af9b9cfbace4e999fd2e4ed91fa6fd8b482f6ef4cbf5f76866437efe"
+      },
+      "digest": "d3a62e8e2f1e6bd313237d4a8451409b0a11ab9a7b5f9c1e69aa376bb4389e38",
+      "status": {
+        "request_id": "386b5f378284957cfb66a2a4e835e11f13c273b6d1412396f55f607ae396ed46",
+        "target": "workflow_lease_engine",
+        "state": "pending",
+        "reason": "approval_needed",
+        "eligible": false,
+        "revoked": false,
+        "consumed": false,
+        "probe_result": null
+      },
+      "body": {
+        "allowed_orchestrator_signals": [],
+        "autonomy": "nudge_bounded",
+        "blind_check_caps": {
+          "max_spend_microusd": 0
+        },
+        "decisions_caps": {
+          "max_spend_microusd": 0
+        },
+        "expires_at_ms": 1750003600000,
+        "inputs": {
+          "instance_name": "lane-alpha",
+          "repo_id": "oc-sandbox",
+          "base_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "task_title": "Wave 1D test task",
+          "task_brief_md": "Verify controller lease adapter invariants."
+        },
+        "is_resume_batch": false,
+        "lane_caps": {
+          "max_review_rounds": 2,
+          "max_spawns": 4,
+          "max_turns": 12
+        },
+        "nudge_caps": {
+          "max_total": 0
+        },
+        "owner_role": "operator",
+        "reachable_effects": [
+          "acquire_lane_lease",
+          "post_human_gate",
+          "run_safe_verify",
+          "spawn_lane",
+          "terminal_complete",
+          "terminal_fail",
+          "terminal_reject"
+        ],
+        "requested_by": "op_alice",
+        "resume_from_run_id": null,
+        "route_kind": "synthetic",
+        "run_id": "run_wave1d_1",
+        "semantics_version": "wave1-statechart-v1",
+        "spec_digest": "086a55e93cd8699c56f820b557f829dbc32293901b79bc0a1f4d45c9118a08b2",
+        "target_scope": {
+          "allow_remote_workers": true,
+          "bound_targets": [
+            "lane-alpha",
+            "runner-b / lane-alpha"
+          ],
+          "target_selector": "bound_targets"
+        },
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "workflow_plan_digest": "4fac68c40bd3dc81b88148ec044266b01e0cbf49274ca78cfdd9a03047b01877"
+      }
+    },
+    "detail": {
+      "format_version": 2,
+      "incarnation": "66760a7ce8a6f36e38a7b1f20f83c21b",
+      "request_id": "386b5f378284957cfb66a2a4e835e11f13c273b6d1412396f55f607ae396ed46",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op_alice",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "2b70cb1fec6237d72e43e257bdf11bfaee35d2a58e75a4bfec0ad5537376c051",
+        "alias_generation": 2
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 500030000,
+      "kind": "workflow_run_lease",
+      "expires_at_ms": 1750000030000,
+      "body_digest": "5afaf428af9b9cfbace4e999fd2e4ed91fa6fd8b482f6ef4cbf5f76866437efe",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "start_workflow",
+      "capability": "workflow_run",
+      "digest": "d3a62e8e2f1e6bd313237d4a8451409b0a11ab9a7b5f9c1e69aa376bb4389e38",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "workflow_run_lease:run_wave1d_1",
+        "run_id": "run_wave1d_1"
+      },
+      "requester_role": "operator",
+      "kind_body": {
+        "allowed_orchestrator_signals": [],
+        "autonomy": "nudge_bounded",
+        "inputs": {
+          "instance_name": "lane-alpha",
+          "repo_id": "oc-sandbox",
+          "base_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "task_title": {
+            "source": "operator",
+            "text": "Wave 1D test task",
+            "truncated": false
+          },
+          "task_brief_md": {
+            "source": "operator",
+            "text": "Verify controller lease adapter invariants.",
+            "truncated": false
+          }
+        },
+        "is_resume_batch": false,
+        "lane_caps": {
+          "max_review_rounds": 2,
+          "max_spawns": 4,
+          "max_turns": 12
+        },
+        "owner_role": "operator",
+        "reachable_effects": [
+          "acquire_lane_lease",
+          "post_human_gate",
+          "run_safe_verify",
+          "spawn_lane",
+          "terminal_complete",
+          "terminal_fail",
+          "terminal_reject"
+        ],
+        "requested_by": "op_alice",
+        "resume_from_run_id": null,
+        "route_kind": "synthetic",
+        "run_id": "run_wave1d_1",
+        "semantics_version": "wave1-statechart-v1",
+        "spec_digest": "086a55e93cd8699c56f820b557f829dbc32293901b79bc0a1f4d45c9118a08b2",
+        "target_scope": {
+          "allow_remote_workers": true,
+          "bound_targets": [
+            {
+              "kind": "local",
+              "instance": "lane-alpha"
+            },
+            {
+              "kind": "remote",
+              "worker": "runner-b",
+              "instance": "lane-alpha"
+            }
+          ],
+          "target_selector": "bound_targets"
+        },
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "workflow_plan_digest": "4fac68c40bd3dc81b88148ec044266b01e0cbf49274ca78cfdd9a03047b01877",
+        "lease_expires_at_ms": 1750003600000,
+        "max_decisions_spend_microusd": 0,
+        "max_blind_check_spend_microusd": 0,
+        "max_nudges": 0
+      }
+    },
+    "preview": {
+      "incarnation": "66760a7ce8a6f36e38a7b1f20f83c21b",
+      "request_id": "386b5f378284957cfb66a2a4e835e11f13c273b6d1412396f55f607ae396ed46",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op_alice",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "2b70cb1fec6237d72e43e257bdf11bfaee35d2a58e75a4bfec0ad5537376c051",
+        "alias_generation": 2
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 500030000,
+      "kind": "workflow_run_lease",
+      "expires_at_ms": 1750000030000,
+      "body_digest": "5afaf428af9b9cfbace4e999fd2e4ed91fa6fd8b482f6ef4cbf5f76866437efe",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "start_workflow",
+      "capability": "workflow_run",
+      "digest": "d3a62e8e2f1e6bd313237d4a8451409b0a11ab9a7b5f9c1e69aa376bb4389e38",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "workflow_run_lease:run_wave1d_1",
+        "run_id": "run_wave1d_1"
+      },
+      "requester_role": "operator"
+    }
+  },
+  "resume": {
+    "source": {
+      "payload": {
+        "format_version": 2,
+        "incarnation": "a70faccf67e28ba0a53e05cae63d7289",
+        "request_id": "38be9520f081c6a05bd09a40bd19fb457f92f423b498c27860fef368a5258a54",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "workflow_host",
+          "job_incarnation": "workflow_job_1",
+          "channel": "workflow_proposer"
+        },
+        "operator_session": "op_alice",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "workflow_lease_engine",
+        "pin": {
+          "target": "workflow_lease_engine",
+          "revision": "25ae8bc2428ad4889114d4eb671286d4281afef172bba63e5e270aa211959422",
+          "alias_generation": 2
+        },
+        "scope": "workflow_resume_batch:wfbatch_d25da926df62400f43a127a91860f2a8",
+        "reference": "ref_workflow_apply",
+        "capability": "cap_workflow_apply",
+        "expires_at": 500300000,
+        "kind": "workflow_resume_batch",
+        "expires_at_ms": 1750000300000,
+        "body_digest": "a67db5bdc67b4c22e1e2e470a8ba4d758eaebe8f981c61ddef3691850999c9c2"
+      },
+      "digest": "63876837c3ca4968abe450bd6082f4c134c33eac6fa7472b4f7a612b1bfa4fe7",
+      "status": {
+        "request_id": "38be9520f081c6a05bd09a40bd19fb457f92f423b498c27860fef368a5258a54",
+        "target": "workflow_lease_engine",
+        "state": "pending",
+        "reason": "approval_needed",
+        "eligible": false,
+        "revoked": false,
+        "consumed": false,
+        "probe_result": null
+      },
+      "body": {
+        "card_digest": "f37dd75a284482ea27f75f4e2a661598b762b5aac7b059edb926a37f08c07f9f",
+        "card_expires_at_us": 1750000900000000,
+        "card_id": "wfbatch_d25da926df62400f43a127a91860f2a8",
+        "daemon_incarnation": "25ae8bc2428ad4889114d4eb671286d4281afef172bba63e5e270aa211959422",
+        "eligible_entries": [
+          {
+            "allowed_orchestrator_signals": [],
+            "autonomy": "nudge_bounded",
+            "fresh_lease_expires_at_us": 1750003600000000,
+            "head_hash": "de529b0c9b99a43a0285ea9c2d456d23087ff0391333e057f81b4d71e31ccf6a",
+            "instance_name": "first",
+            "last_event_seq": 3,
+            "reachable_effects": [
+              "acquire_lane_lease",
+              "post_human_gate",
+              "run_safe_verify",
+              "spawn_lane",
+              "terminal_complete",
+              "terminal_fail",
+              "terminal_reject"
+            ],
+            "remaining_limits_json": "{\"remaining\":{\"max_blind_check_spend_microusd\":0,\"max_decisions_spend_microusd\":0,\"max_review_rounds\":2,\"max_spawns\":4,\"max_total_nudges_per_run\":0,\"max_turns\":12},\"usage\":{}}",
+            "reserved_grant_generation": 3,
+            "route_kind": "synthetic",
+            "run_id": "first",
+            "spec_digest": "086a55e93cd8699c56f820b557f829dbc32293901b79bc0a1f4d45c9118a08b2",
+            "started_by_role": "operator",
+            "state_version": 2,
+            "target_scope": {
+              "allow_remote_workers": false,
+              "bound_targets": [
+                "first"
+              ],
+              "target_selector": "bound_targets"
+            },
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "workflow_plan_digest": "4fac68c40bd3dc81b88148ec044266b01e0cbf49274ca78cfdd9a03047b01877"
+          }
+        ],
+        "excluded_runs_with_reasons": [
+          {
+            "exclusion_reasons": [
+              "operator_unchecked"
+            ],
+            "run_id": "second",
+            "state_version": 2,
+            "workflow_id": "builtin/prd-delivery-pipeline"
+          }
+        ],
+        "operator_session_id": "session_2"
+      }
+    },
+    "detail": {
+      "format_version": 2,
+      "incarnation": "a70faccf67e28ba0a53e05cae63d7289",
+      "request_id": "38be9520f081c6a05bd09a40bd19fb457f92f423b498c27860fef368a5258a54",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op_alice",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "25ae8bc2428ad4889114d4eb671286d4281afef172bba63e5e270aa211959422",
+        "alias_generation": 2
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 500300000,
+      "kind": "workflow_resume_batch",
+      "expires_at_ms": 1750000300000,
+      "body_digest": "a67db5bdc67b4c22e1e2e470a8ba4d758eaebe8f981c61ddef3691850999c9c2",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "resume_workflows",
+      "capability": "workflow_resume",
+      "digest": "63876837c3ca4968abe450bd6082f4c134c33eac6fa7472b4f7a612b1bfa4fe7",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "workflow_resume_batch:wfbatch_d25da926df62400f43a127a91860f2a8",
+        "card_id": "wfbatch_d25da926df62400f43a127a91860f2a8",
+        "run_ids": [
+          "first"
+        ]
+      },
+      "requester_role": "operator",
+      "kind_body": {
+        "card_digest": "f37dd75a284482ea27f75f4e2a661598b762b5aac7b059edb926a37f08c07f9f",
+        "card_expires_at_us": 1750000900000000,
+        "card_id": "wfbatch_d25da926df62400f43a127a91860f2a8",
+        "daemon_incarnation": "25ae8bc2428ad4889114d4eb671286d4281afef172bba63e5e270aa211959422",
+        "operator_session_id": "session_2",
+        "runs": [
+          {
+            "allowed_orchestrator_signals": [],
+            "autonomy": "nudge_bounded",
+            "fresh_lease_expires_at_us": 1750003600000000,
+            "head_hash": "de529b0c9b99a43a0285ea9c2d456d23087ff0391333e057f81b4d71e31ccf6a",
+            "instance_name": "first",
+            "last_event_seq": 3,
+            "reachable_effects": [
+              "acquire_lane_lease",
+              "post_human_gate",
+              "run_safe_verify",
+              "spawn_lane",
+              "terminal_complete",
+              "terminal_fail",
+              "terminal_reject"
+            ],
+            "route_kind": "synthetic",
+            "run_id": "first",
+            "spec_digest": "086a55e93cd8699c56f820b557f829dbc32293901b79bc0a1f4d45c9118a08b2",
+            "state_version": 2,
+            "target_scope": {
+              "allow_remote_workers": false,
+              "bound_targets": [
+                {
+                  "kind": "local",
+                  "instance": "first"
+                }
+              ],
+              "target_selector": "bound_targets"
+            },
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "workflow_plan_digest": "4fac68c40bd3dc81b88148ec044266b01e0cbf49274ca78cfdd9a03047b01877",
+            "owner_role": "operator",
+            "grant_generation": 3,
+            "remaining_limits": [
+              {
+                "code": "max_blind_check_spend_microusd",
+                "value": 0
+              },
+              {
+                "code": "max_decisions_spend_microusd",
+                "value": 0
+              },
+              {
+                "code": "max_review_rounds",
+                "value": 2
+              },
+              {
+                "code": "max_spawns",
+                "value": 4
+              },
+              {
+                "code": "max_total_nudges_per_run",
+                "value": 0
+              },
+              {
+                "code": "max_turns",
+                "value": 12
+              }
+            ],
+            "usage": []
+          }
+        ],
+        "held_apart": [
+          {
+            "exclusion_reasons": [
+              "operator_unchecked"
+            ],
+            "run_id": "second",
+            "state_version": 2,
+            "workflow_id": "builtin/prd-delivery-pipeline"
+          }
+        ]
+      }
+    },
+    "preview": {
+      "incarnation": "a70faccf67e28ba0a53e05cae63d7289",
+      "request_id": "38be9520f081c6a05bd09a40bd19fb457f92f423b498c27860fef368a5258a54",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op_alice",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "25ae8bc2428ad4889114d4eb671286d4281afef172bba63e5e270aa211959422",
+        "alias_generation": 2
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 500300000,
+      "kind": "workflow_resume_batch",
+      "expires_at_ms": 1750000300000,
+      "body_digest": "a67db5bdc67b4c22e1e2e470a8ba4d758eaebe8f981c61ddef3691850999c9c2",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "resume_workflows",
+      "capability": "workflow_resume",
+      "digest": "63876837c3ca4968abe450bd6082f4c134c33eac6fa7472b4f7a612b1bfa4fe7",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "workflow_resume_batch:wfbatch_d25da926df62400f43a127a91860f2a8",
+        "card_id": "wfbatch_d25da926df62400f43a127a91860f2a8",
+        "run_ids": [
+          "first"
+        ]
+      },
+      "requester_role": "operator"
+    }
+  },
+  "synthetic": {
+    "source": {
+      "payload": {
+        "format_version": 2,
+        "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+        "request_id": "6a9530c421ce6c10fd921d26a98d49f1316d1a5a37675bf1ba93ade706ce123f",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "workflow_host",
+          "job_incarnation": "workflow_job_1",
+          "channel": "workflow_proposer"
+        },
+        "operator_session": "op-w3",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "workflow_lease_engine",
+        "pin": {
+          "target": "workflow_lease_engine",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "alias_generation": 1
+        },
+        "scope": "calibration_replay_grant:crg_101d2bcc4f636f6015da00dd219d85c3",
+        "reference": "ref_workflow_apply",
+        "capability": "cap_workflow_apply",
+        "expires_at": 1030000,
+        "kind": "calibration_replay_grant",
+        "expires_at_ms": 1760000030000,
+        "body_digest": "e4abafab98aa7804b79fc6f085b62be0d52dd289afdfc71e46fbf93396cdbe99"
+      },
+      "digest": "22334ea65e3b1fc112bad2ca79049a870d71816e835258590f498ed138425aa6",
+      "status": {
+        "request_id": "6a9530c421ce6c10fd921d26a98d49f1316d1a5a37675bf1ba93ade706ce123f",
+        "target": "workflow_lease_engine",
+        "state": "pending",
+        "reason": "approval_needed",
+        "eligible": false,
+        "revoked": false,
+        "consumed": false,
+        "probe_result": null
+      },
+      "body": {
+        "active_rubric_digest": "e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba",
+        "active_spec_digest": "cf44fc2536d657a2730b5689087cefade0330a556b7e7aca9f1506a15cb33696",
+        "approved_decisions_route": "decisions:local-rules-v1",
+        "approved_model_effort": "none",
+        "authorized_sample_scope": {
+          "sample_ids": [
+            "rep_s1",
+            "rep_s2"
+          ],
+          "sample_set_digest": "45c6813d9dc14eec00b06b20c40049287d694eb6c5ba91501a4daca8a96a644d"
+        },
+        "candidate_rubric_digest": "cdbc7459869594257fd6ba6237f6d6e8dbcf7b40ab864a18a4c6ab3cb88ed752",
+        "candidate_spec_digest": "54fb80bf9bb72a23899a240863c7d4d73b8051170764674fcc9f3b97819b779d",
+        "diff_flags": {
+          "canary_changed": true,
+          "choice_class_changed": false,
+          "choices_changed": false,
+          "excerpt_disclosure_changed": true,
+          "healthy_choice_changed": false,
+          "rubric_changed": false
+        },
+        "excerpt_disclosure": {
+          "allowed_routes": [],
+          "max_bytes": 0,
+          "mode": "none",
+          "permitted_uses": [],
+          "sources": []
+        },
+        "expires_at_ms": 1760000060000,
+        "grant_id": "crg_101d2bcc4f636f6015da00dd219d85c3",
+        "max_replay_calls": 2,
+        "max_replay_samples": 2,
+        "max_replay_spend_microusd": 0,
+        "outbound_rubric_params": {
+          "canary_enabled": false,
+          "choice_class": {
+            "healthy": "none",
+            "stalled": "check"
+          },
+          "choices": [
+            "healthy",
+            "stalled"
+          ],
+          "decision_type": "choice",
+          "framing_template_id": "system1_lane_health_v1",
+          "healthy_choice": "healthy",
+          "max_output_tokens": 16,
+          "rubric": "Evaluate lane health metrics."
+        },
+        "owner_role": "operator",
+        "requesting_principal": "op-w3",
+        "route_kind": "synthetic",
+        "run_id": "wfrun_c1564fee2c8afd186f44b835d8df0836",
+        "semantics_version": "wave3-calibration-replay-v1",
+        "workflow_id": "user/w3-runtime",
+        "display_summary": "grant_id=crg_101d2bcc4f636f6015da00dd219d85c3 run_id=wfrun_c1564fee2c8afd186f44b835d8df0836 workflow=user/w3-runtime requester=op-w3 owner_role=operator\ndigests: active_rubric=e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba candidate_spec=54fb80bf9bb72a23899a240863c7d4d73b8051170764674fcc9f3b97819b779d candidate_rubric=cdbc7459869594257fd6ba6237f6d6e8dbcf7b40ab864a18a4c6ab3cb88ed752\nroute: decisions=decisions:local-rules-v1 effort=none route_kind=synthetic\nsamples: count=2 max_calls=2 max_spend_microusd=0 sample_set_digest=45c6813d9dc14eec00b06b20c40049287d694eb6c5ba91501a4daca8a96a644d expires_at_ms=1760000060000\nexcerpt_disclosure: mode=none sources=[] routes=[] uses=[] max_bytes=0\ndiff_flags: {\"canary_changed\":true,\"choice_class_changed\":false,\"choices_changed\":false,\"excerpt_disclosure_changed\":true,\"healthy_choice_changed\":false,\"rubric_changed\":false}\noutbound_policy: decision_type=choice healthy_choice=healthy canary=false framing=system1_lane_health_v1 max_output_tokens=16\noutbound_choices: {\"healthy\":\"none\",\"stalled\":\"check\"}\noutbound_rubric_json=\"Evaluate lane health metrics.\"",
+        "display_summary_sha256": "d5fbadbf90611efa5689bdf085a9ebbda2520368e8a4ad59e81ea940b23d29e6"
+      }
+    },
+    "detail": {
+      "format_version": 2,
+      "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+      "request_id": "6a9530c421ce6c10fd921d26a98d49f1316d1a5a37675bf1ba93ade706ce123f",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op-w3",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "alias_generation": 1
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 1030000,
+      "kind": "calibration_replay_grant",
+      "expires_at_ms": 1760000030000,
+      "body_digest": "e4abafab98aa7804b79fc6f085b62be0d52dd289afdfc71e46fbf93396cdbe99",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "replay_calibration",
+      "capability": "calibration_replay",
+      "digest": "22334ea65e3b1fc112bad2ca79049a870d71816e835258590f498ed138425aa6",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "calibration_replay_grant:crg_101d2bcc4f636f6015da00dd219d85c3",
+        "grant_id": "crg_101d2bcc4f636f6015da00dd219d85c3",
+        "approved_decisions_route": "decisions:local-rules-v1",
+        "approved_model_effort": "none",
+        "max_spend_microusd": 0
+      },
+      "requester_role": "operator",
+      "kind_body": {
+        "active_rubric_digest": "e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba",
+        "active_spec_digest": "cf44fc2536d657a2730b5689087cefade0330a556b7e7aca9f1506a15cb33696",
+        "approved_decisions_route": "decisions:local-rules-v1",
+        "approved_model_effort": "none",
+        "authorized_sample_scope": {
+          "sample_ids": [
+            "rep_s1",
+            "rep_s2"
+          ],
+          "sample_set_digest": "45c6813d9dc14eec00b06b20c40049287d694eb6c5ba91501a4daca8a96a644d"
+        },
+        "candidate_rubric_digest": "cdbc7459869594257fd6ba6237f6d6e8dbcf7b40ab864a18a4c6ab3cb88ed752",
+        "candidate_spec_digest": "54fb80bf9bb72a23899a240863c7d4d73b8051170764674fcc9f3b97819b779d",
+        "diff_flags": {
+          "canary_changed": true,
+          "choice_class_changed": false,
+          "choices_changed": false,
+          "excerpt_disclosure_changed": true,
+          "healthy_choice_changed": false,
+          "rubric_changed": false
+        },
+        "excerpt_disclosure": {
+          "allowed_routes": [],
+          "max_bytes": 0,
+          "mode": "none",
+          "permitted_uses": [],
+          "sources": []
+        },
+        "grant_id": "crg_101d2bcc4f636f6015da00dd219d85c3",
+        "max_replay_samples": 2,
+        "owner_role": "operator",
+        "requesting_principal": "op-w3",
+        "route_kind": "synthetic",
+        "run_id": "wfrun_c1564fee2c8afd186f44b835d8df0836",
+        "semantics_version": "wave3-calibration-replay-v1",
+        "workflow_id": "user/w3-runtime",
+        "display_summary": {
+          "source": "operator",
+          "text": "grant_id=crg_101d2bcc4f636f6015da00dd219d85c3 run_id=wfrun_c1564fee2c8afd186f44b835d8df0836 workflow=user/w3-runtime requester=op-w3 owner_role=operator\ndigests: active_rubric=e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba candidate_spec=54fb80bf9bb72a23899a240863c7d4d73b8051170764674fcc9f3b97819b779d candidate_rubric=cdbc7459869594257fd6ba6237f6d6e8dbcf7b40ab864a18a4c6ab3cb88ed752\nroute: decisions=decisions:local-rules-v1 effort=none route_kind=synthetic\nsamples: count=2 max_calls=2 max_spend_microusd=0 sample_set_digest=45c6813d9dc14eec00b06b20c40049287d694eb6c5ba91501a4daca8a96a644d expires_at_ms=1760000060000\nexcerpt_disclosure: mode=none sources=[] routes=[] uses=[] max_bytes=0\ndiff_flags: {\"canary_changed\":true,\"choice_class_changed\":false,\"choices_changed\":false,\"excerpt_disclosure_changed\":true,\"healthy_choice_changed\":false,\"rubric_changed\":false}\noutbound_policy: decision_type=choice healthy_choice=healthy canary=false framing=system1_lane_health_v1 max_output_tokens=16\noutbound_choices: {\"healthy\":\"none\",\"stalled\":\"check\"}\noutbound_rubric_json=\"Evaluate lane health metrics.\"",
+          "truncated": false
+        },
+        "display_summary_sha256": "d5fbadbf90611efa5689bdf085a9ebbda2520368e8a4ad59e81ea940b23d29e6",
+        "grant_expires_at_ms": 1760000060000,
+        "max_spend_microusd": 0,
+        "max_calls": 2,
+        "canary_enabled": false,
+        "choices": [
+          {
+            "choice": "healthy",
+            "choice_class": "none"
+          },
+          {
+            "choice": "stalled",
+            "choice_class": "check"
+          }
+        ],
+        "decision_type": "choice",
+        "framing_template_id": "system1_lane_health_v1",
+        "healthy_choice": "healthy",
+        "max_output_tokens": 16,
+        "rubric": {
+          "source": "operator",
+          "text": "Evaluate lane health metrics.",
+          "truncated": false
+        }
+      }
+    },
+    "preview": {
+      "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+      "request_id": "6a9530c421ce6c10fd921d26a98d49f1316d1a5a37675bf1ba93ade706ce123f",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op-w3",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "alias_generation": 1
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 1030000,
+      "kind": "calibration_replay_grant",
+      "expires_at_ms": 1760000030000,
+      "body_digest": "e4abafab98aa7804b79fc6f085b62be0d52dd289afdfc71e46fbf93396cdbe99",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "replay_calibration",
+      "capability": "calibration_replay",
+      "digest": "22334ea65e3b1fc112bad2ca79049a870d71816e835258590f498ed138425aa6",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "calibration_replay_grant:crg_101d2bcc4f636f6015da00dd219d85c3",
+        "grant_id": "crg_101d2bcc4f636f6015da00dd219d85c3",
+        "approved_decisions_route": "decisions:local-rules-v1",
+        "approved_model_effort": "none",
+        "max_spend_microusd": 0
+      },
+      "requester_role": "operator"
+    }
+  },
+  "live": {
+    "source": {
+      "payload": {
+        "format_version": 2,
+        "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+        "request_id": "1758f669c19bcdbee2fe05e5d5d9cf8cfdab891e39cf598712f31f73e6e95dc6",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "workflow_host",
+          "job_incarnation": "workflow_job_1",
+          "channel": "workflow_proposer"
+        },
+        "operator_session": "op-w3",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "workflow_lease_engine",
+        "pin": {
+          "target": "workflow_lease_engine",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "alias_generation": 1
+        },
+        "scope": "calibration_replay_grant:crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "reference": "ref_workflow_apply",
+        "capability": "cap_workflow_apply",
+        "expires_at": 1030000,
+        "kind": "calibration_replay_grant",
+        "expires_at_ms": 1760000030000,
+        "body_digest": "fb9658f7236d21b4bc2e2290aff53f0592339e89adebfe3f49617695d3218d1d"
+      },
+      "digest": "453fcc78f58ba35a0eeba3b1b032f6febab8dd923b88094b1459c4e6b88de5e8",
+      "status": {
+        "request_id": "1758f669c19bcdbee2fe05e5d5d9cf8cfdab891e39cf598712f31f73e6e95dc6",
+        "target": "workflow_lease_engine",
+        "state": "pending",
+        "reason": "approval_needed",
+        "eligible": false,
+        "revoked": false,
+        "consumed": false,
+        "probe_result": null
+      },
+      "body": {
+        "active_rubric_digest": "e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba",
+        "active_spec_digest": "cf44fc2536d657a2730b5689087cefade0330a556b7e7aca9f1506a15cb33696",
+        "approved_decisions_route": "decisions:haiku-fast",
+        "approved_model_effort": "low",
+        "authorized_sample_scope": {
+          "sample_ids": [
+            "rep_s1",
+            "rep_s2",
+            "rep_s3"
+          ],
+          "sample_set_digest": "d3b4dd9bc532983ce2d859615c8ae1c21bd8339f84ba2c048ec6ce501615ec94"
+        },
+        "candidate_rubric_digest": "b2797a1f96a5e2162f364e332e443f6dfdd24aefae23b373d0c1d18adca7fd50",
+        "candidate_spec_digest": "4e4951a9b462d1c1eb34c9de4e4d50d115ffb8f88b5265cb349019186ccd8cc6",
+        "diff_flags": {
+          "canary_changed": false,
+          "choice_class_changed": false,
+          "choices_changed": false,
+          "excerpt_disclosure_changed": false,
+          "healthy_choice_changed": false,
+          "rubric_changed": true
+        },
+        "excerpt_disclosure": {
+          "allowed_routes": [
+            "decisions:haiku-fast"
+          ],
+          "max_bytes": 256,
+          "mode": "error_excerpt",
+          "permitted_uses": [
+            "live",
+            "orchestrator_wake",
+            "replay"
+          ],
+          "sources": [
+            "broker_error_body",
+            "safe_run_stderr"
+          ]
+        },
+        "expires_at_ms": 1760000060000,
+        "grant_id": "crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "max_replay_calls": 6,
+        "max_replay_samples": 3,
+        "max_replay_spend_microusd": 50000,
+        "outbound_rubric_params": {
+          "canary_enabled": true,
+          "choice_class": {
+            "healthy": "none",
+            "stalled": "check"
+          },
+          "choices": [
+            "healthy",
+            "stalled"
+          ],
+          "decision_type": "choice",
+          "framing_template_id": "system1_lane_health_v1",
+          "healthy_choice": "healthy",
+          "max_output_tokens": 16,
+          "rubric": "Evaluate lane stall risk carefully."
+        },
+        "owner_role": "operator",
+        "requesting_principal": "op-w3",
+        "route_kind": "live",
+        "run_id": "wfrun_c1564fee2c8afd186f44b835d8df0836",
+        "semantics_version": "wave3-calibration-replay-v1",
+        "workflow_id": "user/w3-runtime",
+        "display_summary": "grant_id=crg_8b406652fda9b14ed77d0548cb2ef4a8 run_id=wfrun_c1564fee2c8afd186f44b835d8df0836 workflow=user/w3-runtime requester=op-w3 owner_role=operator\ndigests: active_rubric=e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba candidate_spec=4e4951a9b462d1c1eb34c9de4e4d50d115ffb8f88b5265cb349019186ccd8cc6 candidate_rubric=b2797a1f96a5e2162f364e332e443f6dfdd24aefae23b373d0c1d18adca7fd50\nroute: decisions=decisions:haiku-fast effort=low route_kind=live\nsamples: count=3 max_calls=6 max_spend_microusd=50000 sample_set_digest=d3b4dd9bc532983ce2d859615c8ae1c21bd8339f84ba2c048ec6ce501615ec94 expires_at_ms=1760000060000\nexcerpt_disclosure: mode=error_excerpt sources=[\"broker_error_body\",\"safe_run_stderr\"] routes=[\"decisions:haiku-fast\"] uses=[\"live\",\"orchestrator_wake\",\"replay\"] max_bytes=256\ndiff_flags: {\"canary_changed\":false,\"choice_class_changed\":false,\"choices_changed\":false,\"excerpt_disclosure_changed\":false,\"healthy_choice_changed\":false,\"rubric_changed\":true}\noutbound_policy: decision_type=choice healthy_choice=healthy canary=true framing=system1_lane_health_v1 max_output_tokens=16\noutbound_choices: {\"healthy\":\"none\",\"stalled\":\"check\"}\noutbound_rubric_json=\"Evaluate lane stall risk carefully.\"",
+        "display_summary_sha256": "c5665d41f3012730b8e0101b6be9d1aedbd291bcaefc9dbf76f6060da48de5e9"
+      }
+    },
+    "detail": {
+      "format_version": 2,
+      "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+      "request_id": "1758f669c19bcdbee2fe05e5d5d9cf8cfdab891e39cf598712f31f73e6e95dc6",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op-w3",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "alias_generation": 1
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 1030000,
+      "kind": "calibration_replay_grant",
+      "expires_at_ms": 1760000030000,
+      "body_digest": "fb9658f7236d21b4bc2e2290aff53f0592339e89adebfe3f49617695d3218d1d",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "replay_calibration",
+      "capability": "calibration_replay",
+      "digest": "453fcc78f58ba35a0eeba3b1b032f6febab8dd923b88094b1459c4e6b88de5e8",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "calibration_replay_grant:crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "grant_id": "crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "approved_decisions_route": "decisions:haiku-fast",
+        "approved_model_effort": "low",
+        "max_spend_microusd": 50000
+      },
+      "requester_role": "operator",
+      "kind_body": {
+        "active_rubric_digest": "e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba",
+        "active_spec_digest": "cf44fc2536d657a2730b5689087cefade0330a556b7e7aca9f1506a15cb33696",
+        "approved_decisions_route": "decisions:haiku-fast",
+        "approved_model_effort": "low",
+        "authorized_sample_scope": {
+          "sample_ids": [
+            "rep_s1",
+            "rep_s2",
+            "rep_s3"
+          ],
+          "sample_set_digest": "d3b4dd9bc532983ce2d859615c8ae1c21bd8339f84ba2c048ec6ce501615ec94"
+        },
+        "candidate_rubric_digest": "b2797a1f96a5e2162f364e332e443f6dfdd24aefae23b373d0c1d18adca7fd50",
+        "candidate_spec_digest": "4e4951a9b462d1c1eb34c9de4e4d50d115ffb8f88b5265cb349019186ccd8cc6",
+        "diff_flags": {
+          "canary_changed": false,
+          "choice_class_changed": false,
+          "choices_changed": false,
+          "excerpt_disclosure_changed": false,
+          "healthy_choice_changed": false,
+          "rubric_changed": true
+        },
+        "excerpt_disclosure": {
+          "allowed_routes": [
+            "decisions:haiku-fast"
+          ],
+          "max_bytes": 256,
+          "mode": "error_excerpt",
+          "permitted_uses": [
+            "live",
+            "orchestrator_wake",
+            "replay"
+          ],
+          "sources": [
+            "broker_error_body",
+            "safe_run_stderr"
+          ]
+        },
+        "grant_id": "crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "max_replay_samples": 3,
+        "owner_role": "operator",
+        "requesting_principal": "op-w3",
+        "route_kind": "live",
+        "run_id": "wfrun_c1564fee2c8afd186f44b835d8df0836",
+        "semantics_version": "wave3-calibration-replay-v1",
+        "workflow_id": "user/w3-runtime",
+        "display_summary": {
+          "source": "operator",
+          "text": "grant_id=crg_8b406652fda9b14ed77d0548cb2ef4a8 run_id=wfrun_c1564fee2c8afd186f44b835d8df0836 workflow=user/w3-runtime requester=op-w3 owner_role=operator\ndigests: active_rubric=e92155648d01de7d2fb86e8027a81f9ea6a1ddca70d5fde51d62a70e8cbe84ba candidate_spec=4e4951a9b462d1c1eb34c9de4e4d50d115ffb8f88b5265cb349019186ccd8cc6 candidate_rubric=b2797a1f96a5e2162f364e332e443f6dfdd24aefae23b373d0c1d18adca7fd50\nroute: decisions=decisions:haiku-fast effort=low route_kind=live\nsamples: count=3 max_calls=6 max_spend_microusd=50000 sample_set_digest=d3b4dd9bc532983ce2d859615c8ae1c21bd8339f84ba2c048ec6ce501615ec94 expires_at_ms=1760000060000\nexcerpt_disclosure: mode=error_excerpt sources=[\"broker_error_body\",\"safe_run_stderr\"] routes=[\"decisions:haiku-fast\"] uses=[\"live\",\"orchestrator_wake\",\"replay\"] max_bytes=256\ndiff_flags: {\"canary_changed\":false,\"choice_class_changed\":false,\"choices_changed\":false,\"excerpt_disclosure_changed\":false,\"healthy_choice_changed\":false,\"rubric_changed\":true}\noutbound_policy: decision_type=choice healthy_choice=healthy canary=true framing=system1_lane_health_v1 max_output_tokens=16\noutbound_choices: {\"healthy\":\"none\",\"stalled\":\"check\"}\noutbound_rubric_json=\"Evaluate lane stall risk carefully.\"",
+          "truncated": false
+        },
+        "display_summary_sha256": "c5665d41f3012730b8e0101b6be9d1aedbd291bcaefc9dbf76f6060da48de5e9",
+        "grant_expires_at_ms": 1760000060000,
+        "max_spend_microusd": 50000,
+        "max_calls": 6,
+        "canary_enabled": true,
+        "choices": [
+          {
+            "choice": "healthy",
+            "choice_class": "none"
+          },
+          {
+            "choice": "stalled",
+            "choice_class": "check"
+          }
+        ],
+        "decision_type": "choice",
+        "framing_template_id": "system1_lane_health_v1",
+        "healthy_choice": "healthy",
+        "max_output_tokens": 16,
+        "rubric": {
+          "source": "operator",
+          "text": "Evaluate lane stall risk carefully.",
+          "truncated": false
+        }
+      }
+    },
+    "preview": {
+      "incarnation": "1ddd2478125016142b1aa1b588768d9e",
+      "request_id": "1758f669c19bcdbee2fe05e5d5d9cf8cfdab891e39cf598712f31f73e6e95dc6",
+      "revision": 1,
+      "subject": {
+        "worker_enrollment": "workflow_host",
+        "job_incarnation": "workflow_job_1",
+        "channel": "workflow_proposer"
+      },
+      "operator_session": "op-w3",
+      "intent": "apply_once",
+      "alias": "workflow_lease_engine",
+      "pin": {
+        "target": "workflow_lease_engine",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "alias_generation": 1
+      },
+      "reference": "ref_workflow_apply",
+      "expires_at": 1030000,
+      "kind": "calibration_replay_grant",
+      "expires_at_ms": 1760000030000,
+      "body_digest": "fb9658f7236d21b4bc2e2290aff53f0592339e89adebfe3f49617695d3218d1d",
+      "controller_operation": "apply",
+      "controller_capability": "cap_workflow_apply",
+      "operation": "replay_calibration",
+      "capability": "calibration_replay",
+      "digest": "453fcc78f58ba35a0eeba3b1b032f6febab8dd923b88094b1459c4e6b88de5e8",
+      "status": "pending",
+      "scope": {
+        "controller_scope": "calibration_replay_grant:crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "grant_id": "crg_8b406652fda9b14ed77d0548cb2ef4a8",
+        "approved_decisions_route": "decisions:haiku-fast",
+        "approved_model_effort": "low",
+        "max_spend_microusd": 50000
+      },
+      "requester_role": "operator"
+    }
+  }
+}

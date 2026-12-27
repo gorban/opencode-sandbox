@@ -137,34 +137,16 @@ describe('every frame validates against the schema its op dispatches to', () => 
     expect(Object.keys(counts).length).toBeGreaterThan(20);
   });
 
-  // A frame that follows the design where the semantic layer cannot accept it. The approval `pin.target` is typed `Addr`, but a
-  // config-revision approval pins a workflow id (`user/docs-lint`), which is no address. The schema owner decides the type; until then the frame is valid in shape and fails `semantic.addr` at exactly this path, and the patch
-  // proves that it is the only defect. A use that starts to pass fails the spec.
-  const SEMANTIC_GAPS = [
-    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approvals.list', path: '/data/approvals/0/pin/target' },
-    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approval.get:apr-pl-04', path: '/data/pin/target' }
-  ];
-
-  it('passes the semantic layer as written, or with its gap patch (a start request that its pair refuses for its inputs is checked below)', () => {
+  it('passes the semantic layer including configuration previews and details', () => {
     let n = 0;
-    let gapped = 0;
     for (const it of items) {
       if (requestInvalid(it) || startInputsRefused(it)) continue;
       const list = usesOf(it.file, it.ref_in_file);
       const frame = (list.length === 0 ? it.frame : patched(it.frame, list)) as never;
-      const gap = SEMANTIC_GAPS.find((g) => g.file === it.file && g.frame === it.ref_in_file);
-      if (gap === undefined) {
-        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
-      } else {
-        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${gap.gap} on ${it.id} is not needed`).toEqual({ ok: false, rule: 'semantic.addr', path: gap.path, code: 'FRAME_INVALID' });
-        const fixed = applyPatch(frame, [{ op: 'relabel', path: gap.path, value: 'docs-lint' }]).value;
-        expect(checkSemanticAfterSchema(refOf(it), fixed as never, opOf(it)), `${gap.gap} on ${it.id} with its patch`).toEqual({ ok: true });
-        gapped += 1;
-      }
+      expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
       n += 1;
     }
     expect(n).toBeGreaterThan(300);
-    expect(gapped).toBe(SEMANTIC_GAPS.length);
   });
 
   it('needs every gap use: each frame is invalid without any one of its uses', () => {

@@ -11,39 +11,69 @@
       "why": "DIGEST of the merged schema directory (2.1), recomputed at integration"
     },
     {
+      "label": "crew/approval/apr-hostile-1/body",
+      "value": "0000000000000000a4c2f7131151b85fdb82193b3f7cff663ea5b3441274aae4",
+      "why": "controller digest of kind and canonical body"
+    },
+    {
       "label": "crew/approval/apr-hostile-1/r1/digest",
       "value": "00000000000000006148acfd1c48fa2cb481000b7e12ed4cee40062d04a36bca",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
+    },
+    {
+      "label": "crew/approval/apr-pl-01/body",
+      "value": "00000000000000009aff5a0d81d1e34c477c371f80b141ded3ef75cd764e038c",
+      "why": "controller digest of kind and canonical body"
     },
     {
       "label": "crew/approval/apr-pl-01/r1/digest",
       "value": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
+    },
+    {
+      "label": "crew/approval/apr-pl-02/body",
+      "value": "000000000000000012a029a370077ddcdea11cddd44e40b3f8b2ee0d195fefce",
+      "why": "controller digest of kind and canonical body"
     },
     {
       "label": "crew/approval/apr-pl-02/r1/digest",
       "value": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
+    },
+    {
+      "label": "crew/approval/apr-pl-03/body",
+      "value": "0000000000000000d2f0af2bd618f8a79ea78d8962f97cc8f12ab3b9fa4a3da5",
+      "why": "controller digest of kind and canonical body"
     },
     {
       "label": "crew/approval/apr-pl-03/r1/digest",
       "value": "000000000000000026f82b0d0a7e777f45fe9c1a1bdf612ed754f426d2c701ef",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
     },
     {
       "label": "crew/approval/apr-pl-04/r1/digest",
       "value": "000000000000000062b11bf1036bc8ea47bf657d18b279d6b9b9a18ffd8da69f",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
+    },
+    {
+      "label": "crew/approval/apr-pl-05/body",
+      "value": "0000000000000000d2c3db3030743721188bf6918ade1305bf939bc48f7b698a",
+      "why": "controller digest of kind and canonical body"
     },
     {
       "label": "crew/approval/apr-pl-05/r1/digest",
       "value": "0000000000000000c6b171bd3bbd70d796d0b506c75e0b0b28d13686e699812b",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
+    },
+    {
+      "label": "crew/approval/apr-pl-06/body",
+      "value": "00000000000000005cd119bfc019121d4925492366bbd1b440c54edb05a22afe",
+      "why": "controller digest of kind and canonical body"
     },
     {
       "label": "crew/approval/apr-pl-06/r1/digest",
       "value": "00000000000000002339199bb861d5573f2c506a7f5660ef3448dcfd6da78bd2",
-      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+      "why": "synthetic request digest, replaced by Payload.digest() on host projection"
     },
     {
       "label": "crew/change/after_sha256",
@@ -54,6 +84,11 @@
       "label": "crew/change/before_sha256",
       "value": "00000000000000007e2aea31dbc00ace69a145db9f6262f91d84ba2676c2c35e",
       "why": "recomputed from the frame with the 2.4 canonical JSON; the covered object is not named exactly (3.3)"
+    },
+    {
+      "label": "crew/change/store_revision",
+      "value": "00000000000000003cbe12c7dd100272ef3fee0e30354a297214a90b27532937",
+      "why": "PRD L SHA-256 of the store revision string"
     },
     {
       "label": "crew/gate/expected_artifact_digest",
@@ -109,6 +144,26 @@
       "label": "crew/plan/user/docs-lint/3",
       "value": "00000000000000001ad28865600d0a2470865b7241c91ac49ef17da09596b5b7",
       "why": "workflow_plan_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/resume/apr-pl-02/card",
+      "value": "0000000000000000dd8e49042d99dec0c91d2ad7912adccfa6b1466c4e79a4cd",
+      "why": "restart card digest over eligible and excluded runs"
+    },
+    {
+      "label": "crew/resume/apr-pl-03/card",
+      "value": "000000000000000021d132549f4f7ed68af4957482163ecacfec85bf9d1cdbeb",
+      "why": "restart card digest over eligible and excluded runs"
+    },
+    {
+      "label": "crew/resume/apr-pl-05/card",
+      "value": "00000000000000001fc1a573591d574dd7f6890acb9db734ebd8818e91276cb4",
+      "why": "restart card digest over eligible and excluded runs"
+    },
+    {
+      "label": "crew/resume/apr-pl-06/card",
+      "value": "000000000000000080cf4c9c3ae75836934585139b70722a3258349087d50c08",
+      "why": "restart card digest over eligible and excluded runs"
     },
     {
       "label": "crew/resume/run-pl-01/head_hash",

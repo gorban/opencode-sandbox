@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT, ok, putFile, placeholder, gitId, t, G, pick, schemaKeys } from './lib.mjs';
-import { A, model, msOf, describeFrame, pageCursor } from './common.mjs';
+import { approvalPreview, A, model, msOf, describeFrame, pageCursor } from './common.mjs';
 
 export const REPO = join(ROOT, '..', '..', '..', '..', '..');
 export const DESIGN_SRC = 'docs/prds/spikes/m/dashboard-design/brief/fixtures/workspace.json';
@@ -153,8 +153,7 @@ function approvalCards() {
 
 export function designApprovals() {
   const [pf, sl] = approvalCards();
-  const head = schemaKeys('queries', 'approval_head');
-  const frames = { 'query.approvals.list': ok({ approvals: [pf, sl].map((c) => pick(c, head)) }, o) };
+  const frames = { 'query.approvals.list': ok({ approvals: [pf, sl].map(approvalPreview) }, o) };
   frames['query.approval.get:apr-7f3c'] = ok(pf, o);
   frames['query.approval.get:apr-a91d'] = ok(sl, o);
   return frames;
