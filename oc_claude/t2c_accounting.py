@@ -1499,28 +1499,6 @@ class ClaudeCallAccountant:
             self._budget.record_unreserved_free_request()
         return outcome
 
-    def _settle_missing_turn_usage(
-        self,
-        active: ActiveCallClaim,
-        *,
-        last_step_usage: tuple[int, int] | None,
-        upstream_completed: bool,
-        policy_stop: bool,
-        free_requests: int,
-    ) -> str:
-        if not (policy_stop and upstream_completed):
-            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed, free_requests=free_requests)
-        cons_in = (
-            last_step_usage[0]
-            if (last_step_usage is not None and last_step_usage[0] <= active.claim.worst_case_input)
-            else active.claim.worst_case_input
-        )
-        return self.settle_active_call(
-            usage_pair=(cons_in, active.claim.worst_case_output),
-            upstream_completed=True,
-            free_requests=free_requests,
-        )
-
     def settle_turn_result(
         self,
         *,
@@ -1528,7 +1506,6 @@ class ClaudeCallAccountant:
         last_step_usage: tuple[int, int] | None = None,
         observed_step: ClaudeStepUsage | None = None,
         upstream_completed: bool,
-        policy_stop: bool = False,
         user_interrupted: bool = False,
         failed_attempts_accounted: bool = False,
         normal_success: bool = False,
@@ -1557,9 +1534,8 @@ class ClaudeCallAccountant:
                     usage_pair=last_step_usage, upstream_completed=upstream_completed, observed_calls=observed_calls,
                     free_requests=free_requests,
                 )
-            return self._settle_missing_turn_usage(
-                active, last_step_usage=last_step_usage, upstream_completed=upstream_completed, policy_stop=policy_stop,
-                free_requests=free_requests,
+            return self.settle_active_call(
+                usage_pair=None, upstream_completed=upstream_completed, free_requests=free_requests,
             )
         return self._settle_reported_turn_usage(active.claim, usage_pair, last_step_usage, observed_calls, free_requests)
 

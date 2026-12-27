@@ -6260,6 +6260,73 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
             self.assertEqual(unmanaged, ["-e", "SHELL=/bin/zsh"])
 
 
+    def test_created_claude_agent_requires_read_only_mounts_and_expected_environment(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+
+        cfg_path = session_broker._write_session_opencode_config(self.root, {"update": "disable"})
+        xdg_dir = self.root / "opencode-xdg"
+        staged = self.root / "claude"
+        staged.mkdir(mode=0o700)
+        mounts = ClaudeAgentMounts(staged / "shim", staged / "routes.json", staged / "empty-config")
+        for path, mode in ((mounts.shim_path, 0o500), (mounts.routes_path, 0o400)):
+            path.write_text("offline fixture\n", encoding="ascii")
+            path.chmod(mode)
+        mounts.empty_config_dir.mkdir(mode=0o500)
+
+        spec = _hardening_sample_spec()
+        plan = _hardening_sample_plan()
+        plan.admitted[0].spec.kind = "claude"
+        coordinator = session_broker._SessionSlotCoordinator(threading.Event())
+        self.addCleanup(coordinator.release_slot_root_pins)
+        agent_id = "a" * 64
+        create_result = subprocess.CompletedProcess([], 0, stdout=agent_id.encode("ascii"), stderr=b"")
+
+        bindings = [
+            {"Type": "bind", "Source": str(source), "Destination": target, "RW": False}
+            for source, target in (
+                (xdg_dir, "/etc/opencode-xdg"),
+                (mounts.shim_path, "/run/oc-claude/shim"),
+                (mounts.routes_path, "/etc/oc-claude/routes.json"),
+                (mounts.empty_config_dir, "/run/oc-claude/empty-config"),
+            )
+        ]
+        good_env = [
+            "XDG_CONFIG_HOME=/etc/opencode-xdg",
+            "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+            "ENV=/etc/opencode-xdg/restore-xdg.sh",
+            "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+        ]
+        config = {"Labels": {"oc.hardening": spec["hardening"]}, "Env": good_env}
+        applied = {
+            "HostConfig": {
+                "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+            },
+            "Mounts": bindings,
+            "Config": config,
+        }
+        writable_shim = [
+            {**entry, "RW": True} if entry["Source"] == str(mounts.shim_path) else entry
+            for entry in bindings
+        ]
+
+        def start_agent(inspect_response):
+            with (
+                patch.object(session_broker, "podman", return_value=create_result),
+                patch.object(session_broker, "inspected", return_value=inspect_response),
+            ):
+                return session_broker._start_session_agent(
+                    spec, plan, cfg_path, xdg_dir, coordinator, None, claude_mounts=mounts,
+                )
+
+        self.assertEqual(start_agent(applied), agent_id)
+        with self.assertRaisesRegex(RuntimeError, "hardening verification"):  # writable Claude shim
+            start_agent({**applied, "Mounts": writable_shim})
+        with self.assertRaisesRegex(RuntimeError, "hardening verification"):  # missing Claude config env
+            start_agent({**applied, "Config": {**config, "Env": good_env[:-1]}})
+
+
 _PINNED_INNER_SCRIPT = r"""
 import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

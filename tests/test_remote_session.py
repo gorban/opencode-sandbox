@@ -978,6 +978,33 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(recs["e2e1"]["state"], "disconnected")
         self.assertTrue(cut["sup"].retired)  # type: ignore[union-attr]
 
+    def test_remote_exit_prints_the_launch_budget_summary(self) -> None:
+        open_slot = _FakeProviderAdapter.open_slot
+        expected_summary = []
+
+        @contextmanager
+        def charged_slot(adapter, preflight, *, request_budget, **kwargs):
+            with request_budget.attempt(worst_case_units=30) as attempt:
+                claim = request_budget.claim_before_write(attempt, worst_case_input=20, worst_case_output=10)
+                self.assertEqual(
+                    request_budget.record_completed_usage(claim, actual_usage=None, upstream_completed=False),
+                    "uncertain_charged",
+                )
+            expected_summary.append(
+                f"[budget] google/research: 1/{request_budget.max_requests} requests | "
+                f"30/{request_budget.max_usage_tokens:,} tokens | 1 uncertain charge(s)"
+            )
+            with open_slot(adapter, preflight, request_budget=request_budget, **kwargs) as slot:
+                yield slot
+
+        with mock.patch.object(_FakeProviderAdapter, "open_slot", charged_slot):
+            result = self._run_multi_provider_e2e(provider_filter="google/research")
+
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["err"], [])
+        self.assertEqual(len(expected_summary), 1)
+        self.assertEqual([line for line in result["out"] if line.startswith("[budget] ")], expected_summary)
+
     def test_preflight_list_exec_delete_and_cli_intent(self) -> None:
         out: list[str] = []
         err: list[str] = []
@@ -3344,6 +3371,11 @@ class RemoteSessionTests(unittest.TestCase):
             try:
                 with (
                     mock.patch.object(type(ad_claude), "_build_slot_handle", with_final_notice),
+                    mock.patch.object(
+                        sess_mod, "_configure_remote_claude_context", wraps=sess_mod._configure_remote_claude_context,
+                    ) as configure_claude,
+                    mock.patch.object(sess_mod, "verify_agent_inspection", wraps=sess_mod.verify_agent_inspection) as verify_pre,
+                    mock.patch.object(sess_mod, "verify_agent_poststart", wraps=sess_mod.verify_agent_poststart) as verify_post,
                     mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b'{"instances":[{"instance":"dev1","workspace_count":1}]}', stderr=b"")),
                     mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
                     mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", _fake_tunnel),
@@ -3386,6 +3418,16 @@ class RemoteSessionTests(unittest.TestCase):
                             s.close()
 
             self.assertEqual(rc, 0, msg=f"tools={tools_mode} err={err_lines}")
+            self.assertEqual(configure_claude.call_count, 1)
+            launch_plan, _live_adapters, tokens = configure_claude.call_args.args
+            self.assertEqual(set(tokens), {item.spec.scoped_id for item in launch_plan.admitted})
+            self.assertEqual(configure_claude.call_args.kwargs["derived_cwd"], "/sandbox")
+            self.assertEqual(verify_pre.call_count, 1)
+            self.assertEqual(verify_post.call_count, 1)
+            for verifier in (verify_pre, verify_post):
+                self.assertTrue(verifier.call_args.kwargs["expect_claude"])
+                self.assertEqual(verifier.call_args.kwargs["expected_shim_sha256"], sess_mod._bundle_claude_shim_sha256(bundle_with_shim))
+                self.assertEqual(len(verifier.call_args.kwargs["relay_mcs_levels"]), len(tokens))
             self.assertEqual(out_lines.count(cleanup_notice), int(tools_mode == "on"))
             self.assertFalse(any("was stopped because its route was revoked" in line for line in out_lines))
             self.assertFalse(any("SSH connection lost" in line for line in out_lines))

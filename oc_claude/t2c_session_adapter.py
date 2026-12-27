@@ -1453,6 +1453,7 @@ class ClaudeT2cBroker:
         return bool(persisted)
 
     def _latch_credential_leak_hold(self, model: str, outstanding: _Reservation | None = None) -> bool:
+        self._record_own_finding("credential_leak")
         try:
             persisted = self._hold_store.inspect_account(self._snapshot.account_hold_key)
         except (OSError, OrdinaryHoldError):

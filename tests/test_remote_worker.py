@@ -1559,9 +1559,13 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             sup.read_proc_label = lambda _pid: f"system_u:system_r:container_t:{sup.agent_mcs_level}"
             create_reply = sup.op_create_agent_and_inspect({"opencode_json": valid_oc, "claude_routes": valid_routes})
             self.assertEqual(create_reply["agent_container_id"], _AGENT_CID)
+            self.assertIn("claude_shim_sha256", create_reply)
+            self.assertEqual(create_reply["claude_shim_sha256"], _hashlib.sha256(shim_bytes).hexdigest())
+            self.assertTrue(create_reply["claude_empty_config_empty"])
             self.assertFalse(sup.agent_started_verified)
             ver_reply = sup.op_verify_agent_started({})
             self.assertEqual(ver_reply["status"], "running")
+            self.assertIn("claude_mount_labels", ver_reply)
             self.assertEqual(ver_reply["claude_shim_sha256"], _hashlib.sha256(shim_bytes).hexdigest())
             self.assertTrue(ver_reply["claude_empty_config_empty"])
             expected_lbl = f"system_u:object_r:container_file_t:{sup.agent_mcs_level}"

@@ -362,6 +362,61 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     mgr.connect("bad5", install_root=inst, auth_runner=_auth_shared)
                 self.assertEqual(e_cap.exception.code, "install_tree_too_many_files")
 
+    def test_connect_requires_registration_and_profile_locks(self):
+        self._assert_maintenance_requires_locks("connect")
+
+    def test_recover_hold_requires_registration_and_profile_locks(self):
+        self._assert_maintenance_requires_locks("recover-hold")
+
+    def test_disconnect_requires_registration_and_profile_locks(self):
+        self._assert_maintenance_requires_locks("disconnect")
+
+    def test_lock_refusals_leave_the_profile_ready_with_the_same_account_key(self):
+        self._assert_maintenance_requires_locks("connect", "recover-hold", "disconnect", check_profile=True)
+
+    def _assert_maintenance_requires_locks(self, *commands, check_profile=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sandbox = base / "sandbox"
+            sandbox.mkdir(mode=0o700)
+            manager = t2c_profiles.ClaudeProfileManager(
+                home_dir=base, sandbox_root=sandbox, state_root=base / "state",
+                allow_closed_live_route_for_testing=True,
+            )
+            install = _make_fake_install(base)
+            label = "work"
+
+            def auth(_bin, _cfg):
+                return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude")
+
+            def connect():
+                return manager.connect(label, install_root=install, auth_runner=auth, stream=io.StringIO())
+
+            with patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"):
+                original = connect()
+                operations = {
+                    "connect": connect,
+                    "recover-hold": lambda: manager.recover_hold(label, stream=io.StringIO()),
+                    "disconnect": lambda: manager.disconnect(label, stream=io.StringIO()),
+                }
+                for command in commands:
+                    operation = operations[command]
+                    with (
+                        patch.object(t2c_profiles, "_registration_lock", side_effect=t2c_profiles.ClaudeProfileError(
+                            "untrusted_lock", "registration fixture",
+                        )),
+                        self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "registration fixture"),
+                    ):
+                        operation()
+                    with (
+                        manager._hold_profile_lock(label, action="fixture", uid=os.getuid()),
+                        self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "session or refresh is active"),
+                    ):
+                        operation()
+            if check_profile:
+                current, = manager.load_records()
+                self.assertEqual((current.state, current.account_hold_key), ("ready", original.account_hold_key))
+
     def test_status_recover_hold_toctou_damaged_disconnect_and_adapter_fault_isolation(self):
         """Closed-route status/recover-hold/disconnect, TOCTOU digest check, refresh.lock & live-slot refusals,
         damaged profile disconnect, and per-label NEEDS_VERIFY fault isolation in ClaudeT2cSessionAdapter."""
@@ -410,8 +465,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             _latch_hold(store, rec_a.account_hold_key, reason="overage_hold")
             live = store.acquire_live_slot(rec_a.account_hold_key)
             try:
-                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_live:
+                with (
+                    patch.object(OrdinaryHoldStore, "prepare_recovery", autospec=True,
+                                 side_effect=OrdinaryHoldStore.prepare_recovery) as prepare_while_live,
+                    self.assertRaises(t2c_profiles.ClaudeProfileError) as e_live,
+                ):
                     mgr.recover_hold("alpha", confirm_fn=lambda _p: True, stream=io.StringIO())
+                self.assertEqual(prepare_while_live.call_count, 0)
                 self.assertEqual(e_live.exception.code, "live_slot_active")
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_disc_live:
                     mgr.disconnect("alpha", stream=io.StringIO())
@@ -3005,6 +3065,24 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIn(str(one_gib), err_tree.getvalue())
                 self.assertIn(str(one_gib + 8192), err_tree.getvalue())
 
+    def test_signin_version_guard_refuses_malformed_probe_output(self) -> None:
+        """Second line: probe_pinned_claude_version refuses this earlier."""
+        from oc_claude import t2c_connect
+
+        bin_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        digest = t2c_pin.compute_tree_digest(bin_dir)
+
+        def probe(_bin_dir, _pin, **_kwargs):
+            return "malformed-version", digest
+
+        with self.assertRaises(t2c_profiles.ClaudeProfileError) as refused:
+            t2c_connect.verify_signin_claude_version(
+                bin_dir, tree_sha256=digest, entrypoint_relpath="claude", probe_version_fn=probe,
+            )
+        self.assertEqual(refused.exception.code, "invalid_claude_version")
+        self.assertEqual(str(refused.exception), "Probed Claude version did not match expected format.")
+        self.assertEqual(list(bin_dir.iterdir()), [])
+
     def test_signin_r2_sanitizer_url_tty_custody_auth_status_and_invalid_grant(self) -> None:
         """Unit tests for t2c_connect sanitizer (BiDi/CR/OSC/CSI), Decision 1 URL rules, TTY secret input, lstat-only custody, auth status, version floor, and helpers."""
         import builtins
@@ -4090,7 +4168,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 # Second connect refuses BEFORE mkdir (no empty broken dir!) and names exact working command!
                 rc_ref, _o, e_ref = _run_cli_connect(lbl_u1, mode="ok")
                 self.assertEqual(rc_ref, 1)
-                self.assertIn(f"oc-sandbox claude disconnect {lbl_u1}", e_ref)
+                unfinished_run_message = (
+                    f"Previous run for '{lbl_u1}' did not finish cleanly; "
+                    f"run `oc-sandbox claude disconnect {lbl_u1}` before reconnecting."
+                )
+                self.assertIn(unfinished_run_message, e_ref)
                 self.assertFalse((mgr.profiles_root / lbl_u1).exists())
                 # Helper to answer _default_attended_prompt on a REAL PTY for cli_entry.run disconnect/recover-hold
                 def _run_cli_attended(argv: list[str], *, answer: bytes) -> tuple[int, str, str]:
@@ -4306,6 +4388,62 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertEqual((manager.profiles_root / "work").exists(), rc == 0)
             self.assertEqual(list(runtime_root.iterdir()), [])
 
+    def test_signin_login_scans_scratch_after_reap(self):
+        self._assert_signin_post_run_scan("login", "scratch")
+
+    def test_signin_status_scans_workspace_after_reap(self):
+        self._assert_signin_post_run_scan("status", "workspace")
+
+    def test_signin_status_scans_config_after_reap(self):
+        self._assert_signin_post_run_scan("status", "config")
+
+    def _assert_signin_post_run_scan(self, phase, surface):
+        from oc_claude import t2c_connect
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg, workspace, scratch = (base / name for name in ("config", "workspace", "scratch"))
+        for directory in (cfg, workspace, scratch, scratch / "tmp", scratch / "runtime", scratch / "home"):
+            directory.mkdir(mode=0o700)
+        label = f"{phase}-{surface}"
+        if surface == "workspace":
+            (workspace / "fixture-artifact").touch()
+        else:
+            directory = cfg if surface == "config" else scratch / "tmp"
+            (directory / "fixture-link").symlink_to("missing-target")
+
+        plan = t2c_namespace.T2cNamespacePlan(
+            unit=t2c_namespace.reserve_t2c_unit(), description="fixture", argv=(),
+            workspace_dir=workspace, managed_settings_dir=base, etc_dir=base, scratch_dir=scratch,
+            config_lock_path=cfg / "refresh.lock", post_execve_dumpable_note="fixture",
+        )
+        ctx = t2c_connect._SigninContext(
+            label=label, bin_dir=base, cfg_dir=cfg, locks_dir=base, sandbox_root=base,
+            tree_sha256="a" * 64, entrypoint_relpath="claude", passwd_home=str(base), uid=os.getuid(),
+            allow_closed_live_route_for_testing=True, deps=t2c_connect.SigninRuntimeDeps(),
+        )
+        if phase == "login":
+            payload = ("https://claude.ai/oauth/authorize?fixture=1", b"", b"")
+            run = t2c_connect._run_confined_auth_login
+            kwargs = {"tty_fd": -1, "deadline": 0.0, "progress": t2c_profiles._SigninProgress()}
+        else:
+            payload = (
+                b'{"loggedIn":true,"storedClaudeAiLogin":true,"authMethod":"claude.ai",'
+                b'"apiProvider":"firstParty","apiKeySource":"none"}', b"",
+            )
+            run = t2c_connect._run_confined_auth_status
+            kwargs = {"claude_version": t2c_launch.CLAUDE_WIRE_COUNT_VERSION}
+
+        with (
+            patch.object(t2c_connect, "_run_confined_step_with_marker", return_value=(payload, 0, plan, None)),
+            self.assertRaises(t2c_profiles.ClaudeProfileError) as refused,
+        ):
+            run(ctx, ns_root=base, **kwargs)
+        self.assertEqual(refused.exception.code, "post_run_state_anomaly")
+        self.assertEqual(
+            str(refused.exception),
+            f"Claude sign-in post-run scan detected an unexpected workspace, scratch, or config artifact for '{label}'.",
+        )
+
     def test_signin_r2_interleaved_streams_post_run_scan_tail_invalid_grant_and_edge_branches(self) -> None:
         """Regressions for interleaved stdout/stderr URL relay, F5 post-run scan rollback, tail/stdout invalid_grant, and complete branch coverage."""
         import errno
@@ -4428,7 +4566,15 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     "sys.stdin.readline()\n"
                     "p = pathlib.Path('__CFG__') / '.credentials.json'; p.write_text('{\"t\":1}\\n'); os.chmod(p, 0o600)\n"
                 )
-                rec_il = _run_scenario("interleave", login_script=interleaved_login, status_script=ok_status)
+                with (
+                    patch.object(t2c_connect, "verify_signin_claude_version", wraps=t2c_connect.verify_signin_claude_version) as verify_version,
+                    patch.object(t2c_connect, "_cleanup_oauth_refresh_lock", wraps=t2c_connect._cleanup_oauth_refresh_lock) as clean_lock,
+                    patch.object(t2c_connect, "verify_credentials_file_lstat", wraps=t2c_connect.verify_credentials_file_lstat) as verify_credentials,
+                ):
+                    rec_il = _run_scenario("interleave", login_script=interleaved_login, status_script=ok_status)
+                self.assertEqual(verify_version.call_count, 1)
+                self.assertEqual(clean_lock.call_count, 3)
+                self.assertEqual(verify_credentials.call_count, 2)
                 self.assertEqual(rec_il.state, "ready")
 
                 # 2. F5 post-run state scan anomaly on auth login (symlink & 0000 scratch dir!) AND on auth status -> rolls back before commit & cleans 0000 dir!
@@ -5911,8 +6057,33 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
     def test_signin_refuses_egress_after_status_reader_returns(self) -> None:
         self._check_egress_refusal_after_reader_returns("status")
 
+    def test_signin_requires_confirmed_holder_reap_before_removing_run_marker(self):
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = SimpleNamespace(locks_dir=root, label="reap-test", uid=os.getuid())
+            proc = SimpleNamespace(poll=lambda: 0)
+            control = SimpleNamespace(close=lambda: None, consume_egress_refusal=lambda: None)
+            marker = root / "reap-test.run-open"
+            with (
+                patch.object(t2c_connect, "_open_confined_step", return_value=(proc, object(), control, lambda: None)),
+                patch.object(t2c_connect, "_ensure_step_process_reaped", return_value=None),
+                self.assertRaises(t2c_profiles.ClaudeProfileError) as reap_failure,
+            ):
+                t2c_connect._run_confined_step_with_marker(
+                    ctx, ns_root=root, sub_argv=("auth", "status", "--json"), for_login=False,
+                    runtime_max_sec=1, step_fn=lambda *_: (b"{}", b""),
+                )
+            self.assertEqual(reap_failure.exception.code, "signin_reap_unconfirmed")
+            self.assertTrue(marker.is_file())
+
     def test_signed_out_probe_refuses_egress_after_status_reader_returns(self) -> None:
         self._check_egress_refusal_after_reader_returns("status", signed_out_probe=True)
+
+    def test_signed_out_probe_runs_preflight_and_scans_after_reaping(self) -> None:
+        self._check_egress_refusal_after_reader_returns(None, signed_out_probe=True)
 
     def test_signin_warns_after_code_for_late_login_and_status_egress_refusals(self) -> None:
         for step in ("login", "status"):
@@ -5920,7 +6091,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self._check_egress_refusal_after_reader_returns(step, sent_code=True)
 
     def _check_egress_refusal_after_reader_returns(
-        self, refused_step: str, *, signed_out_probe: bool = False, sent_code: bool = False,
+        self, refused_step: str | None, *, signed_out_probe: bool = False, sent_code: bool = False,
     ) -> None:
         from types import SimpleNamespace
         from oc_claude import t2c_connect
@@ -6010,9 +6181,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                                   b'"apiProvider":"firstParty","apiKeySource":"none"}')
                 return finish_reader("status", control_srv, (raw_status, b""))
 
+            def preflight(_paths, *, sandbox_root):
+                self.assertEqual(sandbox_root, sandbox)
+                events.append(("status", "preflight"))
+
             deps = t2c_connect.SigninRuntimeDeps(
                 open_tty_fn=lambda: os.dup(tty.fileno()),
-                preflight_fn=lambda _paths, *, sandbox_root: None,
+                preflight_fn=preflight if refused_step is None else lambda _paths, *, sandbox_root: None,
                 probe_version_fn=lambda _bin, pin, **_kwargs: ("2.1.355", pin.tree_sha256),
                 start_bridged_fn=start_holder,
                 passwd_home_fn=lambda: str(base),
@@ -6021,6 +6196,30 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             manager = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, sandbox_root=sandbox, state_root=state, allow_closed_live_route_for_testing=True,
             )
+            if refused_step is None:
+                original_scan = t2c_connect._verify_post_run_state
+
+                def record_scan(ctx, plan):
+                    self.assertTrue(all(pipe.closed for pipe in holder_streams))
+                    events.append(("status", "scan"))
+                    return original_scan(ctx, plan)
+
+                with (
+                    patch.object(t2c_connect, "_read_bounded_auth_status_streams", side_effect=read_status),
+                    patch.object(t2c_connect, "_verify_post_run_state", side_effect=record_scan),
+                ):
+                    signed_out = t2c_connect.probe_confined_auth_status_signed_out(
+                        label=label, bin_dir=install, cfg_dir=cfg, state_root=state, sandbox_root=sandbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                self.assertTrue(signed_out)
+                self.assertEqual(events[0], ("status", "preflight"))
+                self.assertEqual(events[-1], ("status", "scan"))
+                self.assertIn(("status", "unit stopped"), events[1:-1])
+                self.assertFalse(marker.exists())
+                self.assertEqual(list(runtime_root.iterdir()), [])
+                return
+
             with (
                 patch.object(t2c_connect, "_run_login_relay_loop", side_effect=read_login),
                 patch.object(t2c_connect, "_read_bounded_auth_status_streams", side_effect=read_status),

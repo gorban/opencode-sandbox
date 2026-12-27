@@ -1624,6 +1624,413 @@ class TestClaudeT2cNamespace(unittest.TestCase):
 
 
 class TestClaudeT2cHolder(unittest.TestCase):
+    def _second_line_holder(self):
+        effects = Mock()
+        holder = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(on_route_retired=effects.retire),
+            on_turn_claim=effects.claim, on_mid_dispatch_recheck=effects.recheck, on_turn_settle=effects.settle,
+        )
+        self.addCleanup(self._assert_second_line_no_charge_or_hold, holder, effects)
+        return holder
+
+    def _assert_second_line_no_charge_or_hold(self, holder, effects):
+        self.assertEqual(effects.mock_calls, [])
+        self.assertEqual(holder._outcome.turns_settled, 0)
+        self.assertFalse(holder._outcome.route_retired)
+        self.assertIsNone(holder._outcome.closing_result)
+        self.assertFalse(holder.has_call_usage)
+
+    def test_second_line_tool_classifier_ignores_non_tool_frame(self):
+        """Second line: _record_current_step_view refuses this earlier."""
+        known = {"toolu_fixture_root"}
+        frame = {"type": "result", "subtype": "success"}
+        self.assertEqual(t2c_holder._classify_frame_tool_uses(frame, known), (False, False))
+        self.assertEqual(known, {"toolu_fixture_root"})
+        self.assertEqual(frame, {"type": "result", "subtype": "success"})
+
+    def test_second_line_child_stream_start_cannot_reset_root_step(self):
+        """Second line: is_current_root_stream refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._last_step_usage = (12, 3)
+        holder._completed_tool_message = "msg_root"
+        holder._step_assistant_complete = True
+        holder._reset_for_stream_start({
+            "type": "stream_event", "parent_tool_use_id": "toolu_fixture_root", "event": {"type": "message_start"},
+        })
+        self.assertTrue(holder._turn_disqualified_tool_wait_eof)
+        self.assertFalse(holder._step_assistant_complete)
+        self.assertEqual(holder._last_step_usage, (12, 3))
+        self.assertEqual(holder._completed_tool_message, "msg_root")
+
+    def test_second_line_assistant_error_drops_tool_wait_evidence(self):
+        """Second line: is_current_root_assistant refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._last_step_usage = (12, 3)
+        holder._step_assistant_complete = True
+        holder._record_assistant_usage({
+            "type": "assistant", "error": "api_error",
+            "message": {"id": "msg_error", "usage": {"input_tokens": 40, "output_tokens": 9}},
+        })
+        self.assertFalse(holder._step_assistant_complete)
+        self.assertTrue(holder._tool_result_handed_to_child)
+        self.assertEqual(holder._last_step_usage, (12, 3))
+        self.assertNotIn("msg_error", holder._seen_assistant_msg_ids)
+
+    def test_second_line_nameless_assistant_cannot_add_a_replay_id(self):
+        """Second line: is_current_root_assistant refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._seen_assistant_msg_ids.add("msg_prior")
+        holder._record_assistant_usage({
+            "type": "assistant", "message": {"usage": {"input_tokens": 12, "output_tokens": 3}},
+        })
+        self.assertEqual(holder._seen_assistant_msg_ids, {"msg_prior"})
+        self.assertIsNone(holder._current_step_msg_id)
+        self.assertEqual(holder._last_step_usage, (12, 3))
+        self.assertFalse(holder._step_assistant_complete)
+
+    def test_second_line_bad_stream_projection_preserves_answer_usage(self):
+        """Second line: validate_stream_or_result_frame refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._answer_message_id = "msg_root"
+        holder._answer_usage = {"input_tokens": 12, "output_tokens": 3}
+        source = {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_bad"}}}
+        holder._record_answer_usage(source, {"type": "stream_event", "event": None})
+        self.assertEqual(holder._answer_message_id, "msg_root")
+        self.assertEqual(holder._answer_usage, {"input_tokens": 12, "output_tokens": 3})
+
+    def test_second_line_child_step_cannot_replace_root_usage(self):
+        """Second line: _record_current_step_view refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._last_step_usage = (12, 3)
+        holder._step_assistant_complete = True
+        holder._observe_post_init_step_frame({
+            "type": "assistant", "parent_tool_use_id": "toolu_fixture_root",
+            "message": {"id": "msg_child", "usage": {"input_tokens": 40, "output_tokens": 9}},
+        })
+        self.assertTrue(holder._turn_disqualified_tool_wait_eof)
+        self.assertFalse(holder._step_assistant_complete)
+        self.assertEqual(holder._last_step_usage, (12, 3))
+        self.assertNotIn("msg_child", holder._seen_assistant_msg_ids)
+
+    def test_second_line_non_step_frame_leaves_root_usage_and_tool_window_unchanged(self):
+        """Second line: _record_current_step_view refuses this earlier."""
+        holder = self._second_line_holder()
+        holder._last_step_usage = (12, 3)
+        holder._tool_step_window = True
+        holder._observe_post_init_step_frame({"type": "result", "usage": {"input_tokens": 40, "output_tokens": 9}})
+        self.assertEqual(holder._last_step_usage, (12, 3))
+        self.assertTrue(holder._tool_step_window)
+        self.assertFalse(holder._turn_disqualified_tool_wait_eof)
+
+    def test_second_ordinary_user_message_refuses_without_forwarding(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        before = len(child)
+        queued = _c2_user_line("unforwarded follow-up")
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            holder.process_sandbox_line(queued, write_child=child.append, write_sandbox=sandbox.append)
+        self.assertEqual(refused.exception.code, "user_while_turn_active")
+        self.assertEqual(len(child), before)
+        killed = Mock()
+        outcome = holder.handle_refusal(refused.exception, kill_child=killed, write_sandbox=sandbox.append)
+        killed.assert_called_once_with()
+        self.assertEqual(outcome.exit_reason, "refused")
+        self.assertIn("user_while_turn_active", json.loads(sandbox[-1])["message"])
+
+    def test_wrong_session_cannot_supply_assistant_usage_or_a_retry(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        before = len(sandbox)
+        for frame in (
+            {"type": "assistant", "message": {"id": "msg_foreign", "usage": {"input_tokens": 12, "output_tokens": 3}}},
+            {"type": "system", "subtype": "api_retry", "error_status": 429},
+        ):
+            payload = line({**frame, "session_id": _C2_ALIAS_SID})
+            with self.subTest(frame_type=frame["type"]):
+                with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+                    holder.process_child_line(payload, write_child=child.append, write_sandbox=sandbox.append)
+                self.assertEqual(refused.exception.code, "session_id_mismatch")
+        self.assertFalse(holder.has_call_usage)
+        self.assertEqual(len(sandbox), before)
+
+    def test_unknown_native_event_is_dropped_without_forwarding(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        before = len(sandbox)
+        payload = line({"type": "fixture_notice", "session_id": _C2_HOLDER_SID, "detail": "private fixture detail"})
+        self.assertTrue(holder.process_child_line(payload, write_child=child.append, write_sandbox=sandbox.append))
+        self.assertEqual(holder._outcome.dropped_info_types[-1], "fixture_notice")
+        self.assertEqual(len(sandbox), before)
+
+    def test_error_result_is_not_an_output_cap(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=True))
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        result = line({
+            "type": "result", "session_id": _C2_HOLDER_SID, "subtype": "error_during_execution",
+            "is_error": True, "stop_reason": "max_tokens", "error": "overloaded_error",
+            "api_error_status": 529,
+        })
+        self.assertFalse(holder.process_child_line(result, write_child=child.append, write_sandbox=sandbox.append))
+        output = json.loads(sandbox[-1])
+        self.assertEqual(holder._outcome.exit_reason, "e0_normal_result_exit")
+        self.assertTrue(output["is_error"])
+        self.assertIsNone(output["stop_reason"])
+        self.assertEqual(output["result"], t2c_holder._ERR_MSG_OVERLOADED)
+
+    def test_result_only_turn_delivers_native_usage(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=True))
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        result = line({
+            "type": "result", "session_id": _C2_HOLDER_SID, "subtype": "success",
+            "is_error": False, "stop_reason": "end_turn", "num_turns": 1, "result": "fixture answer",
+            "usage": {"input_tokens": 12, "output_tokens": 3},
+        })
+        self.assertFalse(holder.process_child_line(result, write_child=child.append, write_sandbox=sandbox.append))
+        output = json.loads(sandbox[-1])
+        self.assertEqual(output["result"], "fixture answer")
+        self.assertEqual(output["num_turns"], 1)
+        self.assertEqual((output["usage"]["input_tokens"], output["usage"]["output_tokens"]), (12, 3))
+
+    def test_child_can_cancel_mcp_initialization_without_withdrawing_a_tool(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        holder.process_sandbox_line(_c2_init_req(), write_child=child.append, write_sandbox=sandbox.append)
+        holder.process_child_line(_c2_init_resp(), write_child=child.append, write_sandbox=sandbox.append)
+        request_id = "fixture-mcp-initialize"
+        request = line({
+            "type": "control_request", "request_id": request_id,
+            "request": {"subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}},
+        })
+        holder.process_child_line(request, write_child=child.append, write_sandbox=sandbox.append)
+        cancellation = {"type": "control_cancel_request", "request_id": request_id}
+        self.assertTrue(holder.process_child_line(line(cancellation), write_child=child.append, write_sandbox=sandbox.append))
+        self.assertEqual(json.loads(sandbox[-1]), cancellation)
+        self.assertFalse(holder.has_call_usage)
+
+    def test_stalled_child_input_stops_with_a_retry_message(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(write_stall_s=1.0), clock=lambda: 2.0)
+        io = t2c_holder._LoopIO(-1, -1, -1, -1, -1, started_at=0.0, last_tick_at=0.0)
+        io.enqueue_child(b"unsent fixture request", 0.0)
+        select_fn = Mock()
+        holder._run_io_loop(io, select_fn=select_fn, poll_timeout_s=0.05)
+        select_fn.assert_not_called()
+        self.assertEqual(holder._outcome.exit_reason, "child_write_stall")
+        self.assertEqual(bytes(io.to_child), b"unsent fixture request")
+        self.assertIn(t2c_holder.WRITE_STALL_MESSAGE, json.loads(io.to_sandbox)["message"])
+
+    def test_provider_revocation_while_idle_sends_no_turn_result(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        io = t2c_holder._LoopIO(-1, -1, -1, -1, -1, started_at=0.0, last_tick_at=0.0)
+        select_fn = Mock()
+        holder._run_io_loop(io, select_fn=select_fn, poll_timeout_s=0.05, stop_requested=lambda: True)
+        select_fn.assert_not_called()
+        self.assertEqual(holder._outcome.exit_reason, "provider_revoked")
+        self.assertFalse(io.to_sandbox)
+        self.assertIsNone(holder._outcome.closing_result)
+
+    def test_subprocess_select_error_propagates_in_immediate_result_mode(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        select_fn = Mock(side_effect=OSError("fixture select failure"))
+        with ExitStack() as stack:
+            streams = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(5)]
+            proc = Mock(stdin=streams[0], stdout=streams[1], stderr=streams[2])
+            proc.poll.return_value = 0
+            sandbox_input, sandbox_output = streams[3].fileno(), streams[4].fileno()
+            with self.assertRaisesRegex(OSError, "fixture select failure"):
+                holder.run_subprocess_session(
+                    proc, sandbox_rfd=sandbox_input, sandbox_wfd=sandbox_output, select_fn=select_fn,
+                )
+            self.assertTrue(all(stream.closed for stream in streams[:3]))
+            self.assertEqual(streams[4].read(), b"")
+        proc.wait.assert_called_once()
+        self.assertFalse(holder._outcome.route_retired)
+
+    def test_subprocess_select_error_retires_route_and_defers_fixed_message(self):
+        for callback in (None, Mock()):
+            with self.subTest(has_callback=callback is not None):
+                holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(defer_closing_result=True, on_route_retired=callback))
+                select_fn = Mock(side_effect=OSError("private fixture select failure"))
+                with ExitStack() as stack:
+                    streams = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(5)]
+                    proc = Mock(stdin=streams[0], stdout=streams[1], stderr=streams[2])
+                    proc.poll.return_value = 0
+                    outcome = holder.run_subprocess_session(
+                        proc, sandbox_rfd=streams[3].fileno(), sandbox_wfd=streams[4].fileno(), select_fn=select_fn,
+                    )
+                    self.assertEqual(streams[4].read(), b"")
+                if callback is not None:
+                    callback.assert_called_once_with("holder_program_error")
+                self.assertTrue(outcome.route_retired)
+                self.assertEqual(json.loads(outcome.closing_result)["result"], t2c_holder.HOLDER_PROGRAM_ERROR_MESSAGE)
+
+    def test_tool_wait_eof_does_not_settle_incomplete_native_usage(self):
+        from oc_claude import t2c_egress_bridge
+
+        def snapshot(revoke):
+            return t2c_egress_bridge.EgressActivitySnapshot(0, 0, 0, 0, 0, 0, workers_drained=revoke)
+
+        for arrives_during_stop in (False, True):
+            with self.subTest(arrives_during_stop=arrives_during_stop):
+                settled = Mock()
+                holder = t2c_holder.ClaudeT2cHolder(
+                    _c2_holder_config(defer_closing_result=True), on_turn_settle=settled,
+                    query_egress_snapshot=snapshot,
+                )
+                child, sandbox = [], []
+                _c2_handshake_primary(holder, child, sandbox)
+                holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+                self._stage_open_tool_with_unfinished_usage(holder, child, sandbox, arrives_during_stop)
+
+                with ExitStack() as stack:
+                    streams = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(5)]
+                    proc = Mock(stdin=streams[0], stdout=streams[1], stderr=streams[2])
+                    proc.poll.return_value = 0
+                    if arrives_during_stop:
+                        streams[1].write(line({
+                            "type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {
+                                "type": "message_start", "message": {
+                                    "id": "msg_late_tool_followup", "role": "assistant", "model": _C2_REAL_SONNET,
+                                    "usage": {"input_tokens": 13, "output_tokens": 0},
+                                },
+                            },
+                        }))
+                        streams[1].seek(0)
+                    sandbox_input = streams[3].fileno()
+                    outcome = holder.run_subprocess_session(
+                        proc, sandbox_rfd=sandbox_input, sandbox_wfd=streams[4].fileno(),
+                        select_fn=lambda *_args: ([sandbox_input], [], []),
+                        kill_fn=lambda: snapshot(True),
+                    )
+                self.assertEqual(outcome.exit_reason, "sandbox_closed")
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertTrue(holder.snapshot_call_usage().incomplete)
+                if arrives_during_stop:
+                    settled.assert_called_once_with({}, False)
+                    self.assertIn("recover-hold", json.loads(outcome.closing_result)["result"])
+                else:
+                    settled.assert_called_once_with({"_failed_attempts_accounted": True}, True)
+
+    def _stage_open_tool_with_unfinished_usage(self, holder, child, sandbox, arrives_during_stop):
+        if not arrives_during_stop:
+            holder.process_child_line(line({
+                "type": "assistant", "session_id": _C2_HOLDER_SID, "message": {
+                    "id": "msg_unfinished_before_tool", "role": "assistant", "model": _C2_REAL_SONNET,
+                    "usage": {"input_tokens": 11, "output_tokens": 1}, "stop_reason": None,
+                },
+            }), write_child=child.append, write_sandbox=sandbox.append)
+        holder.process_child_line(line({
+            "type": "assistant", "session_id": _C2_HOLDER_SID, "message": {
+                "id": "msg_before_waiting_tool", "role": "assistant", "model": _C2_REAL_SONNET,
+                "usage": {"input_tokens": 20, "output_tokens": 10}, "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "toolu_fixture_wait", "name": "mcp__opencode__read", "input": {}}],
+            },
+        }), write_child=child.append, write_sandbox=sandbox.append)
+        holder.process_child_line(line({
+            "type": "control_request", "request_id": "waiting-tool",
+            "request": {"subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read"}}},
+        }), write_child=child.append, write_sandbox=sandbox.append)
+        self.assertTrue(holder._step_assistant_complete)
+        self.assertEqual(json.loads(sandbox[-1])["request_id"], "waiting-tool")
+
+    def test_confirmed_wire_close_settles_without_a_callback(self):
+        from oc_claude import t2c_egress_bridge
+
+        def snapshot(revoke):
+            return t2c_egress_bridge.EgressActivitySnapshot(
+                0, 0, 0, 0, 0, 0, workers_drained=revoke, message_connections=0,
+            )
+
+        config = replace(
+            _c2_holder_config(defer_closing_result=True),
+            pinned_claude_version=t2c_launch.CLAUDE_WIRE_COUNT_VERSION,
+        )
+        holder = t2c_holder.ClaudeT2cHolder(config, query_egress_snapshot=snapshot)
+        # This fixture starts after the already verified initialization handshake.
+        holder._init_done = True
+        holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        child, sandbox = [], []
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        self.assertTrue(holder._turn_claim_open)
+        with ExitStack() as stack:
+            streams = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(5)]
+            proc = Mock(stdin=streams[0], stdout=streams[1], stderr=streams[2])
+            proc.poll.return_value = 0
+            sandbox_input = streams[3].fileno()
+            outcome = holder.run_subprocess_session(
+                proc, sandbox_rfd=sandbox_input, sandbox_wfd=streams[4].fileno(),
+                select_fn=lambda *_args: ([sandbox_input], [], []), kill_fn=lambda: snapshot(True),
+            )
+        self.assertEqual(outcome.exit_reason, "sandbox_closed")
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertFalse(holder._turn_claim_open)
+        self.assertIsNone(outcome.closing_result)
+        self.assertTrue(holder.snapshot_call_usage().wire_counted)
+
+    def test_stderr_credentials_are_checked_before_the_holder_can_continue(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            holder._ingest_stderr_chunk(b"synthetic " + b"sk-ant-oat01-" + b"A" * 40)
+        self.assertEqual(refused.exception.code, "credential_shape_leaked")
+
+    def test_stderr_reader_refuses_a_credential_shape_from_the_child_pipe(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            writer.write(b"synthetic " + b"sk-ant-oat01-" + b"A" * 40)
+            io = t2c_holder._LoopIO(-1, -1, -1, -1, reader.fileno(), started_at=0.0, last_tick_at=0.0)
+            with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+                holder._service_reads(io, [io.c_err_fd])
+        self.assertEqual(refused.exception.code, "credential_shape_leaked")
+
+    def test_holder_refuses_an_unlisted_mcp_tool_before_forwarding(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(_c2_user_line(), write_child=child.append, write_sandbox=sandbox.append)
+        before = len(sandbox)
+        request = t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "fixture-call",
+            "request": {
+                "subtype": "mcp_message", "server_name": "opencode",
+                "message": {
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "unlisted_fixture_tool", "arguments": {}},
+                },
+            },
+        })
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            holder.process_child_line(request, write_child=child.append, write_sandbox=sandbox.append)
+        self.assertEqual(refused.exception.code, "unregistered_mcp_tool_call")
+        self.assertEqual(len(sandbox), before)
+
+    def test_result_frame_with_wrong_holder_session_is_refused_before_output(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        self.assertTrue(holder.process_sandbox_line(
+            _c2_user_line("start"), write_child=child.append, write_sandbox=sandbox.append,
+        ))
+        before = len(sandbox)
+        result = t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": _C2_ALIAS_SID, "subtype": "success",
+            "is_error": False, "result": "synthetic response",
+        })
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            holder.process_child_line(result, write_child=child.append, write_sandbox=sandbox.append)
+        self.assertEqual(refused.exception.code, "session_id_mismatch")
+        self.assertEqual(len(sandbox), before)
+
     def test_stderr_ring_and_messages(self):
         ring = t2c_holder.BoundedStderrRing(max_bytes=6)
         ring.append(b"")
@@ -1923,6 +2330,53 @@ class TestClaudeT2cHolder(unittest.TestCase):
         self.assertFalse(io.to_child)
         self.assertEqual(len(io.to_sandbox), backlog_size - 1)
         self.assertEqual(io.stop_reason, "sandbox_closed")
+
+    def test_full_child_input_and_local_reply_queues_bound_esc_delay_despite_trickle_writes(self):
+        for queue, stop_reason in (("child", "child_write_stall"), ("local", "sandbox_write_stall")):
+            with self.subTest(queue=queue):
+                now = [0.0]
+                holder = t2c_holder.ClaudeT2cHolder(
+                    _c2_holder_config(out_buf_high_water=8, write_stall_s=1.0), clock=lambda: now[0],
+                )
+                holder._init_done = True
+                holder._set_turn_claim_open(True)
+                io = t2c_holder._LoopIO(10, 11, 12, 13, 14, started_at=0.0, last_tick_at=0.0)
+                if queue == "child":
+                    io.enqueue_child(b"x" * 12, now[0])
+                    blocked_fd = io.c_in_fd
+                else:
+                    io.enqueue_sandbox(b"x" * 12, now[0], local_reply=True)
+                    blocked_fd = io.sandbox_wfd
+                ticks = iter((0.75, 1.5))
+
+                def select_trickle(reads, writes, _errors, _timeout):
+                    self.assertNotIn(io.sandbox_rfd, reads)
+                    self.assertIn(blocked_fd, writes)
+                    now[0] = next(ticks)
+                    return [], [blocked_fd], []
+
+                with patch.object(t2c_holder.os, "write", return_value=1) as write:
+                    holder._run_io_loop(io, select_fn=select_trickle, poll_timeout_s=0.05)
+                self.assertEqual(write.call_count, 2)
+                self.assertEqual(holder._outcome.exit_reason, stop_reason)
+
+    def test_pending_credential_verdict_bounds_the_esc_delay(self):
+        now = [1.0]
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(), clock=lambda: now[0])
+        holder._enter_verdict_pending("synthetic-pending-prefix", block_index=0, field="text", now=now[0])
+        io = t2c_holder._LoopIO(10, 11, 12, 13, 14, started_at=now[0], last_tick_at=now[0])
+
+        def select_at_deadline(reads, _writes, _errors, _timeout):
+            self.assertNotIn(io.sandbox_rfd, reads)
+            self.assertIn(io.c_out_fd, reads)
+            now[0] += t2c_holder.VERDICT_PENDING_TIMEOUT_S + 0.01
+            return [], [], []
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as pending_timeout:
+            holder._run_io_loop(io, select_fn=select_at_deadline, poll_timeout_s=0.05)
+        self.assertEqual(pending_timeout.exception.code, "credential_shape_leaked")
+        self.assertEqual(pending_timeout.exception.field, "verdict_pending_timeout")
+        self.assertIsNone(holder._verdict_pending_token)
 
     def test_m1d_e0_normal_same_foreign_and_shell_esc_foreign(self):
         # 1. Long-lived mode (exit_after_normal_result=False): Esc -> result(interrupted) stays alive -> next user + late reply dropped.
@@ -5074,6 +5528,8 @@ for line in sys.stdin:
             ("holder:classify_overloaded", t2c_holder._ERR_MSG_OVERLOADED),
             ("holder:classify_model", t2c_holder._ERR_MSG_MODEL),
             ("holder:classify_other", t2c_holder._ERR_MSG_OTHER),
+            ("holder:classify_server", t2c_holder._ERR_MSG_SERVER),
+            ("holder:output_cap_without_answer", t2c_holder._UNDISPLAYED_CAP_MESSAGE),
             ("holder:plan_limit", t2c_holder._format_plan_limit(None, now=0)),
             ("holder:output_buffer_full", t2c_holder._OUTPUT_BUFFER_FULL_MESSAGE),
             ("broker:route_retired", "Claude route was retired for this launch after repeated protocol violations; start a fresh `oc-sandbox` launch to resume."),
@@ -5109,6 +5565,14 @@ for line in sys.stdin:
                 self.assertIn(" ", rendered, f"{name} must be a readable sentence, not a raw code")
             syn = json.loads(t2c_session_adapter._synthetic_error_line(expected_msg).decode("utf-8"))
             self.assertEqual(_opencode_230_read_error(syn), expected_msg, f"synthetic:{name}")
+
+        nonstreaming_holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(forward_partial_messages=False))
+        capped = json.loads(nonstreaming_holder._encode_cap_result())
+        self.assertEqual(
+            _opencode_230_read_error(capped),
+            "Claude reached the output limit for this answer. Ask for a shorter answer, then send your message again.",
+        )
+        self.assertIsNone(capped["stop_reason"])
 
         # 2. Classified real Claude errors: zero raw upstream text in any field (result, errors, permission_denials)
         raw_secret = "RAW_UPSTREAM_LEAK_XYZ_98765"
@@ -5214,6 +5678,7 @@ for line in sys.stdin:
             ("t2c_holder.py", "_handle_retry_limit_refusal", "encode_error_result_line"),
             ("t2c_holder.py", "_settle_failed_stop", "encode_error_result_line"),
             ("t2c_holder.py", "_write_output_stop_result", "encode_error_result_line"),
+            ("t2c_holder.py", "_encode_cap_result", "apply_error_result_message"),
             ("t2c_holder.py", "_apply_clock_stop", "encode_error_result_line"),
             ("t2c_holder.py", "_finish_refusal", "encode_error_result_line"),
             ("t2c_holder.py", "_run_io_loop", "encode_error_result_line"),
@@ -5319,6 +5784,45 @@ for line in sys.stdin:
             ),
         }
         self.assertEqual(t2c_holder.classify_claude_error_message(native), t2c_holder._ERR_MSG_MODEL)
+
+    def test_final_server_error_statuses_and_request_size_use_fixed_sentences(self):
+        messages = {status: "Claude had a problem and stopped answering." for status in range(500, 600)}
+        messages.update({
+            400: "Claude refused this request. Check your Claude account, then try again.",
+            413: "This message is too large. Shorten it, or compact the conversation, then send it again.",
+            529: "Claude is still busy. Try again in a few minutes.",
+        })
+        for status, expected in messages.items():
+            with self.subTest(status=status):
+                self.assertEqual(t2c_holder.classify_claude_error_message({
+                    "type": "result", "is_error": True, "api_error_status": status, "result": "private diagnostic",
+                }), expected)
+
+    def test_assistant_error_diagnostic_is_never_forwarded_in_either_streaming_mode(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(forward_partial_messages=partial))
+                child, sandbox = [], []
+                _c2_handshake_primary(holder, child, sandbox)
+                self.assertTrue(holder.process_sandbox_line(
+                    _c2_user_line("start"), write_child=child.append, write_sandbox=sandbox.append,
+                ))
+                diagnostic = "invented-diagnostic-zaximor"
+                frame = {
+                    "type": "assistant", "session_id": _C2_HOLDER_SID, "error": diagnostic,
+                    "message": {
+                        "id": "message_diagnostic_1", "role": "assistant", "model": _C2_REAL_SONNET,
+                        "content": [{"type": "text", "text": diagnostic}], "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                }
+                self.assertTrue(holder.process_child_line(
+                    t2c_protocol.encode_t2c_line(frame), write_child=child.append, write_sandbox=sandbox.append,
+                ))
+                result = json.loads(sandbox[-1])
+                self.assertEqual(result["type"], "assistant")
+                self.assertIn("error", result)
+                self.assertEqual(result["message"]["content"], [])
+                self.assertTrue(all(diagnostic.encode("ascii") not in line for line in sandbox))
 
     def test_typed_status_and_closed_error_phrases(self):
         from oc_claude import t2c_holder
@@ -5437,6 +5941,29 @@ for line in sys.stdin:
                     "input_tokens": 12, "output_tokens": 8, "cache_read_input_tokens": 2,
                     "cache_creation_input_tokens": 0,
                 })
+
+    def test_context_usage_reply_refuses_the_account_email(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "fixture-context",
+                "request": {"subtype": "get_context_usage", "detail": "summary"},
+            }),
+            write_child=child.append, write_sandbox=sandbox.append,
+        )
+        before = len(sandbox)
+        reply = t2c_protocol.encode_t2c_line({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": "fixture-context", "response": {
+                "categories": [{"name": "u@example.invalid", "tokens": 1}],
+            }},
+        })
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            holder.process_child_line(reply, write_child=child.append, write_sandbox=sandbox.append)
+        self.assertEqual(refused.exception.code, "account_email_blocked")
+        self.assertEqual(len(sandbox), before)
 
     def test_pkg4_r2_pre_init_control_error_and_non_success_result_regressions(self) -> None:
         """Regressions for Package 4 r2: P2-2 pre-init email/result/exit control_response errors & P3-1 non-success result."""
@@ -5562,6 +6089,168 @@ for line in sys.stdin:
         int_frame = json.loads(int_out[-1].decode("utf-8"))
         self.assertEqual(int_frame["result"], "")
         self.assertNotIn("errors", int_frame)
+
+    def _measured_stop_fixture(self, *, exit_after_result=True, open_turn=True):
+        settle = Mock()
+        holder = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(profile_label="work", exit_after_normal_result=exit_after_result),
+            on_turn_settle=settle,
+        )
+        child, sandbox = [], []
+        _c2_handshake_primary(holder, child, sandbox)
+
+        def send(raw_line):
+            return holder.process_sandbox_line(raw_line, write_child=child.append, write_sandbox=sandbox.append)
+
+        def receive(frame):
+            return holder.process_child_line(
+                t2c_protocol.encode_t2c_line(frame), write_child=child.append, write_sandbox=sandbox.append,
+            )
+
+        if open_turn:
+            self.assertTrue(send(_c2_user_line("start")))
+        return holder, send, receive, sandbox, settle
+
+    def _send_stop_request(self, send, request_id="stop-1"):
+        self.assertTrue(send(t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": request_id, "request": {"subtype": "interrupt"},
+        })))
+
+    def _receive_stop_ack(self, receive, *, request_id="stop-1", accepted=True):
+        response = {"request_id": request_id, **(
+            {"subtype": "success", "response": {}} if accepted else {"subtype": "error", "error": "busy"}
+        )}
+        self.assertTrue(receive({"type": "control_response", "response": response}))
+
+    @staticmethod
+    def _native_stop_result(reason=None):
+        return {
+            "type": "result", "session_id": _C2_HOLDER_SID, "subtype": "error_during_execution",
+            "is_error": True, "stop_reason": reason,
+            "errors": ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason="
+                       + ("null" if reason is None else reason)],
+        }
+
+    def _assert_stop_stayed_error(self, sandbox, *, message=t2c_holder._ERR_MSG_OTHER):
+        result = json.loads(sandbox[-1])
+        self.assertIs(result["is_error"], True)
+        self.assertEqual((result["result"], result["errors"]), (message, [message]))
+        self.assertNotIn(b"ede_diagnostic", sandbox[-1])
+        return result
+
+    def test_accepted_current_turn_stop_displays_both_measured_terminal_forms(self):
+        for reason in (None, "tool_use"):
+            with self.subTest(reason=reason):
+                holder, send, receive, sandbox, settle = self._measured_stop_fixture()
+                self._send_stop_request(send)
+                self._receive_stop_ack(receive)
+                self.assertEqual(json.loads(sandbox[-1])["response"], {
+                    "subtype": "success", "request_id": "stop-1", "response": {},
+                })
+                self.assertFalse(receive(self._native_stop_result(reason)))
+                result = json.loads(sandbox[-1])
+                self.assertEqual(result["session_id"], _C2_ALIAS_SID)
+                self.assertEqual((result["subtype"], result["is_error"], result["stop_reason"], result["result"]),
+                                 ("success", False, "interrupted", ""))
+                self.assertNotIn("errors", result)
+                self.assertEqual(result["usage"], t2c_protocol.complete_token_usage())
+                settle.assert_called_once()
+                native_error, completed = settle.call_args.args
+                self.assertTrue(completed)
+                self.assertTrue(native_error["_user_interrupted"])
+                self.assertTrue(native_error["_failed_attempts_accounted"])
+                self.assertFalse(native_error["_normal_success"])
+                self.assertEqual(native_error["stop_reason"], reason)
+                self.assertEqual(holder._outcome.exit_reason, "e0_normal_result_exit")
+
+    def test_measured_stop_requires_a_successful_ack_for_this_request(self):
+        for ack in ("missing", "denied", "different", "before turn"):
+            with self.subTest(ack=ack):
+                _, send, receive, sandbox, _ = self._measured_stop_fixture(open_turn=ack != "before turn")
+                self._send_stop_request(send)
+                if ack == "denied":
+                    self._receive_stop_ack(receive, accepted=False)
+                elif ack == "different":
+                    self.assertTrue(send(t2c_protocol.encode_t2c_line({
+                        "type": "control_request", "request_id": "switch",
+                        "request": {"subtype": "set_model", "model": _C2_OPAQUE_WORK},
+                    })))
+                    self._receive_stop_ack(receive, request_id="switch")
+                elif ack == "before turn":
+                    self._receive_stop_ack(receive)
+                    self.assertTrue(send(_c2_user_line("new turn")))
+                self.assertFalse(receive(self._native_stop_result()))
+                self._assert_stop_stayed_error(sandbox)
+
+    def test_ack_for_previous_turn_is_inapplicable_before_or_after_new_turn(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                _, send, receive, sandbox, settle = self._measured_stop_fixture(exit_after_result=False)
+                self._send_stop_request(send)
+                if early:
+                    self._receive_stop_ack(receive)
+                self.assertTrue(receive({
+                    "type": "result", "session_id": _C2_HOLDER_SID, "subtype": "success",
+                    "is_error": False, "stop_reason": "end_turn", "result": "completed before stop",
+                }))
+                self.assertTrue(send(_c2_user_line("next turn")))
+                if not early:
+                    self._receive_stop_ack(receive)
+                self.assertTrue(receive(self._native_stop_result()))
+                self._assert_stop_stayed_error(sandbox)
+                self.assertEqual(settle.call_count, 2)
+
+    def test_accepted_stop_preserves_a_different_subtype_or_false_error_flag(self):
+        for change in ({"subtype": "error_max_turns"}, {"is_error": False}):
+            with self.subTest(change=change):
+                _, send, receive, sandbox, _ = self._measured_stop_fixture()
+                self._send_stop_request(send)
+                self._receive_stop_ack(receive)
+                self.assertFalse(receive({**self._native_stop_result(), **change}))
+                result = self._assert_stop_stayed_error(sandbox)
+                self.assertEqual(result["subtype"], change.get("subtype", "error_during_execution"))
+
+    def test_accepted_stop_requires_exact_diagnostic_and_explicit_matching_reason(self):
+        measured = self._native_stop_result()
+        diagnostic, = measured["errors"]
+        malformed = [
+            {key: value for key, value in measured.items() if key != "stop_reason"},
+            {**measured, "stop_reason": "tool_use"},
+            {**measured, "stop_reason": "end_turn"},
+            {**measured, "errors": [diagnostic + " "]},
+            {**measured, "errors": [diagnostic, "Request timed out."]},
+            {**measured, "errors": ["Request timed out."]},
+            {**measured, "errors": []},
+            {**measured, "result": "Request timed out."},
+            {**measured, "api_error": {"type": "provider_error"}},
+            {**measured, "api_error_type": "provider_error"},
+            {**measured, "api_error_origin": "synthetic"},
+            {**measured, "error_status": 429},
+        ]
+        for frame in malformed:
+            with self.subTest(frame=frame):
+                _, send, receive, sandbox, _ = self._measured_stop_fixture()
+                self._send_stop_request(send)
+                self._receive_stop_ack(receive)
+                self.assertFalse(receive(frame))
+                self._assert_stop_stayed_error(sandbox)
+
+    def test_accepted_stop_preserves_typed_api_error_display(self):
+        messages = {
+            401: t2c_profiles.format_signed_out_message("work"),
+            402: t2c_holder._ERR_MSG_LIMIT,
+            403: t2c_holder._ERR_MSG_OTHER,
+            429: t2c_holder._ERR_MSG_OVERLOADED,
+            "401": t2c_holder._ERR_MSG_OTHER,
+        }
+        for status, message in messages.items():
+            with self.subTest(status=status):
+                holder, send, receive, sandbox, _ = self._measured_stop_fixture()
+                self._send_stop_request(send)
+                self._receive_stop_ack(receive)
+                self.assertFalse(receive({**self._native_stop_result(), "api_error_status": status}))
+                self._assert_stop_stayed_error(sandbox, message=message)
+                self.assertEqual(holder._outcome.signed_out_trigger, "auth_error_result" if status == 401 else None)
 
     def test_after_interrupt_exit_tool_wait_settlement_and_adversarial_holds(self) -> None:
         """Settled interrupt exits immediately; tool-wait EOF settles only when all host-proven conditions hold.

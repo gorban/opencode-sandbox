@@ -137,10 +137,28 @@ _ERR_MSG_LIMIT = "Claude ran out of credit. Check your Claude account before try
 _ERR_MSG_OVERLOADED = "Claude is still busy. Try again in a few minutes."
 _ERR_MSG_MODEL = "This account cannot use the selected Claude model. Choose another model."
 _ERR_MSG_OTHER = "Claude refused this request. Check your Claude account, then try again."
+_ERR_MSG_SERVER = "Claude had a problem and stopped answering."
+_STOP_DIAGNOSTICS = {
+    None: "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null",
+    "tool_use": "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
+}
+_STOP_API_ERROR_FIELDS = frozenset({
+    "result", "error", "api_error", "api_error_status", "api_error_type", "api_error_origin",
+    "http_status", "status_code", "http_status_code", "error_status", "status",
+})
 _PLAN_LIMIT_MESSAGE = "Your Claude usage limit is reached."
 _OVERLOAD_RETRY_MESSAGE = "Claude is busy. Trying again."
+_UNDISPLAYED_CAP_MESSAGE = (
+    "Claude reached the output limit for this answer. Ask for a shorter answer, then send your message again."
+)
 _OUTPUT_BUFFER_FULL_MESSAGE = "Claude stopped because OpenCode could not read the answer fast enough. Send your message again."
 _OVERLOAD_STATUSES = frozenset((429, 529))
+_FINAL_STATUS_MESSAGES = {
+    401: _ERR_MSG_SIGN_IN,
+    402: _ERR_MSG_LIMIT,
+    413: MESSAGE_TOO_LARGE,
+    **dict.fromkeys(_OVERLOAD_STATUSES, _ERR_MSG_OVERLOADED),
+}
 _PLAN_LIMIT_TYPE = re.compile(r"[a-z]+(?:_[a-z]+)*\Z", re.ASCII)
 _SIGN_IN_PHRASES = (
     "oauth token has been revoked", "oauth token revoked", "oauth session expired and could not be refreshed",
@@ -296,6 +314,7 @@ class _LoopIO:
     turn_wall_elapsed: float = 0.0
     child_stall_since: float | None = None
     sandbox_stall_since: float | None = None
+    input_backpressure_since: float | None = None
     stop_reason: str | None = None
     _local_reply_spans: deque[tuple[int, int]] = field(default_factory=deque, init=False)
     _local_reply_bytes: int = field(default=0, init=False)
@@ -361,12 +380,11 @@ def classify_claude_error_message(frame: Mapping[str, object]) -> str:
     """Classify numeric statuses and the closed phrases on a final result."""
     status = frame.get("api_error_status")
     if type(status) is int:
-        if status == 401:
-            return _ERR_MSG_SIGN_IN
-        if status == 402:
-            return _ERR_MSG_LIMIT
-        if status in _OVERLOAD_STATUSES:
-            return _ERR_MSG_OVERLOADED
+        message = _FINAL_STATUS_MESSAGES.get(status)
+        if message is not None:
+            return message
+        if 500 <= status <= 599:
+            return _ERR_MSG_SERVER
         if status not in (403, 404):
             return _ERR_MSG_OTHER
     result = frame.get(_TYPE_RESULT)
@@ -637,6 +655,8 @@ class ClaudeT2cHolder:
         self._registered_hooks: dict[str, str] = {}
         self._discovered_tools: frozenset[str] | None = None
         self._interrupt_in_flight = False
+        self._pending_turn_interrupts: set[str] = set()
+        self._turn_interrupt_accepted = False
         self._interrupted_tool_wait_seq: int | None = None
         self._interrupted_message_id: str | None = None
         self._completed_tool_message: str | None = None
@@ -653,6 +673,8 @@ class ClaudeT2cHolder:
         self._step_usage_records = ClaudeStepUsageRecords()
         self._answer_usage: dict[str, int] = {}
         self._answer_message_id: str | None = None
+        self._last_forwarded_stream_id: str | None = None
+        self._delivered_answer_message_id: str | None = None
         self._answering_model: str | None = None
         self._plan_limited = False
         self._plan_reset: int | None = None
@@ -888,17 +910,7 @@ class ClaudeT2cHolder:
     ) -> bool:
         req = frame.get(_KEY_REQUEST)
         if type(req) is dict and req.get(_KEY_SUBTYPE) == _SUB_INITIALIZE:
-            if self._init_req_id is not None or self._init_done:
-                raise T2cRefusal("duplicate_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE)
-            validated = validate_initialize_request(frame, tools_enabled=self._cfg.tools_enabled)
-            self._init_req_id = validated.request_id
-            self._init_mode = validated.mode
-            self._expect_opencode_mcp = validated.has_opencode_mcp
-            self._manifest_tools = validated.manifest_tools
-            if validated.pre_hook_id and validated.post_hook_id:
-                self._registered_hooks = {validated.pre_hook_id: "PreToolUse", validated.post_hook_id: "PostToolUse"}
-            self._email_filter.observe_pre_init_request(validated.frame)
-            write_child(encode_t2c_line(validated.frame))
+            self._handle_initialize_request(frame, write_child=write_child)
             return True
         if not self._init_done:
             raise T2cRefusal("sandbox_control_before_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ)
@@ -917,6 +929,8 @@ class ClaudeT2cHolder:
         if sub == _SUB_INTERRUPT:
             self._interrupt_turn(now)
         self._correlator.register_sandbox_request(req_id, sub)
+        if sub == _SUB_INTERRUPT and self._turn_claim_open:
+            self._pending_turn_interrupts.add(req_id)
         if sub == _SUB_SET_MODEL:
             opaque = frame[_KEY_REQUEST]["model"]
             if not self._admit_switch(req_id, opaque):
@@ -926,6 +940,21 @@ class ClaudeT2cHolder:
                 return True
         write_child(encode_t2c_line(canonical))
         return True
+
+    def _handle_initialize_request(
+        self, frame: Mapping[str, object], *, write_child: Callable[[bytes], None],
+    ) -> None:
+        if self._init_req_id is not None or self._init_done:
+            raise T2cRefusal("duplicate_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE)
+        validated = validate_initialize_request(frame, tools_enabled=self._cfg.tools_enabled)
+        self._init_req_id = validated.request_id
+        self._init_mode = validated.mode
+        self._expect_opencode_mcp = validated.has_opencode_mcp
+        self._manifest_tools = validated.manifest_tools
+        if validated.pre_hook_id and validated.post_hook_id:
+            self._registered_hooks = {validated.pre_hook_id: "PreToolUse", validated.post_hook_id: "PostToolUse"}
+        self._email_filter.observe_pre_init_request(validated.frame)
+        write_child(encode_t2c_line(validated.frame))
 
     def _sandbox_effort_capabilities(self, req: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if not isinstance(req, dict) or type(req) is not dict or req.get(_KEY_SUBTYPE) != _SUB_APPLY_FLAG:
@@ -994,7 +1023,10 @@ class ClaudeT2cHolder:
     def _set_turn_claim_open(self, active: bool) -> None:
         if self._turn_claim_open != active:
             self._turn_claim_open = active
-            if active and self._lifetime_usage is not None:
+            if not active:
+                self._pending_turn_interrupts.clear()
+                self._turn_interrupt_accepted = False
+            elif self._lifetime_usage is not None:
                 self._next_wire_watchdog_poll = self._clock() + CLAUDE_MESSAGE_SILENCE_S
             if self._on_turn_state is not None:
                 self._on_turn_state(active)
@@ -1021,6 +1053,8 @@ class ClaudeT2cHolder:
         self._step_usage_records = ClaudeStepUsageRecords()
         self._answer_usage.clear()
         self._answer_message_id = None
+        self._last_forwarded_stream_id = None
+        self._delivered_answer_message_id = None
         self._answering_model = None
         self._plan_limited = False
         self._plan_reset = None
@@ -1496,7 +1530,7 @@ class ClaudeT2cHolder:
             return
         if self._overload_started is None:
             self._overload_started = now
-        if self._init_mode == "primary" and not self._overload_notice_sent:
+        if self._allows_answer_notices() and not self._overload_notice_sent:
             self._overload_notice_sent = True
             write_sandbox(self._assistant_notice(_OVERLOAD_RETRY_MESSAGE))
 
@@ -1592,23 +1626,7 @@ class ClaudeT2cHolder:
         resp = frame.get(_KEY_RESPONSE)
         req_id = resp.get(_KEY_REQUEST_ID) if type(resp) is dict else None
         if self._init_req_id is not None and not self._init_done and req_id == self._init_req_id:
-            try:
-                redacted = verify_and_redact_initialize_response(
-                    frame, expected_request_id=self._init_req_id,
-                    pinned_claude_version=self._cfg.pinned_claude_version,
-                    projected_models=self._cfg.projected_models,
-                )
-            except T2cRefusal as ref:
-                if ref.code == "missing_subscription_type" and _is_absent_subscription_type(frame):
-                    self._outcome.signed_out_trigger = "initialize_missing_subscription"
-                raise
-            active = self._email_filter.configure_from_initialize_frame(frame)
-            self._outcome.account_email_filter_active = active
-            if not active and self._on_email_filter_inactive is not None:
-                self._on_email_filter_inactive()
-            self._check_outbound_email_frame(redacted, message_type=_TYPE_CTRL_RESP)
-            self._init_done = True
-            write_sandbox(encode_t2c_line(redacted))
+            self._handle_initialize_response(frame, write_sandbox=write_sandbox)
             return True
         if type(req_id) is not str:
             raise T2cRefusal("invalid_holder_response_id", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class="upstream")
@@ -1618,9 +1636,35 @@ class ClaudeT2cHolder:
             opaque_model_id=self._active_opaque_model,
         )
         self._check_outbound_email_frame(clean, message_type=_TYPE_CTRL_RESP)
-        self._resolve_switch(req_id, success=clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success")
+        success = clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success"
+        self._resolve_switch(req_id, success=success)
         write_sandbox(encode_t2c_line(clean))
+        if expected_sub == _SUB_INTERRUPT and req_id in self._pending_turn_interrupts:
+            self._pending_turn_interrupts.remove(req_id)
+            if success:
+                self._turn_interrupt_accepted = True
         return True
+
+    def _handle_initialize_response(
+        self, frame: Mapping[str, object], *, write_sandbox: Callable[[bytes], None],
+    ) -> None:
+        try:
+            redacted = verify_and_redact_initialize_response(
+                frame, expected_request_id=self._init_req_id,
+                pinned_claude_version=self._cfg.pinned_claude_version,
+                projected_models=self._cfg.projected_models,
+            )
+        except T2cRefusal as ref:
+            if ref.code == "missing_subscription_type" and _is_absent_subscription_type(frame):
+                self._outcome.signed_out_trigger = "initialize_missing_subscription"
+            raise
+        active = self._email_filter.configure_from_initialize_frame(frame)
+        self._outcome.account_email_filter_active = active
+        if not active and self._on_email_filter_inactive is not None:
+            self._on_email_filter_inactive()
+        self._check_outbound_email_frame(redacted, message_type=_TYPE_CTRL_RESP)
+        self._init_done = True
+        write_sandbox(encode_t2c_line(redacted))
 
     def _resolve_switch(self, req_id: str, *, success: bool) -> None:
         pending = self._pending_set_model.pop(req_id, None)
@@ -1800,7 +1844,7 @@ class ClaudeT2cHolder:
         self._record_assistant_tool_use_signal(clean, msg)
 
     def _filter_and_write_stream_or_result(
-        self, clean: dict[str, object], *, write_sandbox: Callable[[bytes], None],
+        self, clean: dict[str, object], *, write_sandbox: Callable[[bytes], None], stopped: bool = False,
     ) -> bool:
         if clean[_KEY_TYPE] == "stream_event":
             if not self._apply_email_filter_to_stream_event(clean, write_sandbox=write_sandbox):
@@ -1812,9 +1856,45 @@ class ClaudeT2cHolder:
             if clean[_KEY_TYPE] in ("assistant", _TYPE_RESULT):
                 self._emit_email_flushes(self._email_filter.flush_all(), write_sandbox)
         if clean[_KEY_TYPE] == _TYPE_RESULT:
-            return self._write_native_result(clean, write_sandbox=write_sandbox)
+            return self._write_native_result(clean, write_sandbox=write_sandbox, stopped=stopped)
+        if clean[_KEY_TYPE] == "assistant" and "error" in clean:
+            message = clean["message"]
+            assert isinstance(message, dict)
+            message["content"] = []
         write_sandbox(encode_t2c_line(clean))
+        self._remember_forwarded_child_frame(clean)
         return True
+
+    def _remember_forwarded_child_frame(self, frame: Mapping[str, object]) -> None:
+        if frame[_KEY_TYPE] == "assistant":
+            self._record_delivered_answer(frame)
+            return
+        if frame[_KEY_TYPE] != "stream_event" or "parent_tool_use_id" not in frame or frame["parent_tool_use_id"] is not None:
+            return
+        event = frame["event"]
+        assert isinstance(event, dict)
+        if event[_KEY_TYPE] == "message_start":
+            message = event["message"]
+            assert isinstance(message, dict)
+            stream_id = message.get("id")
+            self._last_forwarded_stream_id = stream_id if isinstance(stream_id, str) else None
+
+    def _record_delivered_answer(self, frame: Mapping[str, object]) -> None:
+        message = frame.get("message")
+        if (
+            not isinstance(message, dict)
+            or self._answer_message_id is None
+            or message.get("id") != self._answer_message_id
+            or frame.get("parent_tool_use_id") is not None
+            or "error" in frame
+            or message.get("stop_reason") not in ("end_turn", "stop_sequence", "max_tokens", "refusal")
+        ):
+            return
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, dict) and block.get(_KEY_TYPE) == "text" and block.get("text") for block in content
+        ):
+            self._delivered_answer_message_id = self._answer_message_id
 
     def _result_answer_usage(self, clean: Mapping[str, object]) -> dict[str, int]:
         native_usage = clean.get("usage")
@@ -1830,20 +1910,29 @@ class ClaudeT2cHolder:
             wire["stop_reason"] = None
         return wire
 
-    def _write_native_result(self, clean: dict[str, object], *, write_sandbox: Callable[[bytes], None]) -> bool:
+    def _write_native_result(
+        self, clean: dict[str, object], *, write_sandbox: Callable[[bytes], None], stopped: bool,
+    ) -> bool:
         if not _is_error_result_frame(clean):
             self._write_answering_model_notice(write_sandbox)
-        line = encode_t2c_line(self._result_for_client(clean))
+        result = self._result_for_client(clean)
+        if stopped:
+            result.update(subtype="success", is_error=False, stop_reason="interrupted", result="")
+            result.pop("errors", None)
+        line = encode_t2c_line(result)
         if self._cfg.exit_after_normal_result:
             self._write_closing_result(line, write_sandbox=write_sandbox)
         else:
             write_sandbox(line)
         return True
 
+    def _allows_answer_notices(self) -> bool:
+        return self._init_mode == "primary" and not self._cfg.explicit_output_limit
+
     def _write_answering_model_notice(self, write_sandbox: Callable[[bytes], None]) -> None:
         model = self._answering_model
         if (
-            self._init_mode != "primary" or self._cfg.explicit_output_limit or model is None
+            not self._allows_answer_notices() or model is None
             or not model.startswith("claude-") or model == self._active_real_model
         ):
             return
@@ -1867,6 +1956,19 @@ class ClaudeT2cHolder:
             return format_signed_out_message(self._cfg.profile_label)
         return err_msg
 
+    def _is_measured_stop_result(self, frame: Mapping[str, object]) -> bool:
+        reason = frame.get("stop_reason")
+        return (
+            self._turn_claim_open
+            and self._turn_interrupt_accepted
+            and frame.get(_KEY_SUBTYPE) == "error_during_execution"
+            and frame.get("is_error") is True
+            and "stop_reason" in frame
+            and reason in (None, "tool_use")
+            and frame.get("errors") == [_STOP_DIAGNOSTICS[reason]]
+            and _STOP_API_ERROR_FIELDS.isdisjoint(frame)
+        )
+
     def _handle_child_stream_or_result(
         self, frame: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
         current_stream: bool = False,
@@ -1886,19 +1988,32 @@ class ClaudeT2cHolder:
         )
         if clean is None:
             return True
+        stopped = False
         if clean[_KEY_TYPE] == _TYPE_RESULT:
-            if _is_error_result_frame(clean):
+            error_result = _is_error_result_frame(clean)
+            if error_result:
+                stopped = init_ready and self._is_measured_stop_result(frame)
+                if stopped:
+                    self._check_outbound_email_frame(clean, message_type=_TYPE_RESULT)
                 apply_error_result_message(clean, self._classify_error_result_message(frame))
-            else:
+            if stopped or not error_result:
                 self._outcome.signed_out_trigger = None
         if not init_ready:
             return self._handle_pre_init_output(clean, native=frame, now=now, write_sandbox=write_sandbox)
+        return self._forward_initialized_child_output(
+            frame, clean, now=now, write_sandbox=write_sandbox, current_stream=current_stream, stopped=stopped,
+        )
+
+    def _forward_initialized_child_output(
+        self, frame: Mapping[str, object], clean: dict[str, object], *, now: float,
+        write_sandbox: Callable[[bytes], None], current_stream: bool, stopped: bool,
+    ) -> bool:
         current_step = self._record_current_step_view(frame, clean, current_stream=current_stream)
         if current_step:
             self._record_answer_usage(frame, clean)
         if self._stop_at_output_cap(frame, clean, current_step=current_step, write_sandbox=write_sandbox):
             return False
-        if not self._filter_and_write_stream_or_result(clean, write_sandbox=write_sandbox):
+        if not self._filter_and_write_stream_or_result(clean, write_sandbox=write_sandbox, stopped=stopped):
             return True
         if clean[_KEY_TYPE] != _TYPE_RESULT:
             if current_step:
@@ -1913,11 +2028,15 @@ class ClaudeT2cHolder:
         result = clean[_KEY_TYPE] == _TYPE_RESULT
         if not self._turn_claim_open or not (current_step or result) or not _is_output_cap_frame(frame):
             return False
-        self._check_outbound_email_frame(clean, message_type=str(clean[_KEY_TYPE]))
-        self._outcome.exit_reason = "output_cap"
+        if clean[_KEY_TYPE] == "assistant":
+            # A complete assistant-only cap frame already carries the answer.
+            self._filter_and_write_stream_or_result(clean, write_sandbox=write_sandbox)
+        else:
+            self._check_outbound_email_frame(clean, message_type=str(clean[_KEY_TYPE]))
+            self._emit_email_flushes(self._email_filter.flush_all(), write_sandbox)
         if result:
             self._answer_usage = self._result_answer_usage(clean)
-        self._emit_email_flushes(self._email_filter.flush_all(), write_sandbox)
+        self._outcome.exit_reason = "output_cap"
         return True
 
     def _record_answer_usage(self, frame: Mapping[str, object], clean: Mapping[str, object]) -> None:
@@ -2281,8 +2400,7 @@ class ClaudeT2cHolder:
             self._settle_policy_refusal(settle_policy_stop)
             self._outcome.exit_reason = refusal.code
             self._outcome.refusal_receipt = refusal.receipt()
-            failure = ("Claude had a problem and stopped answering." if refusal.field == "http_status"
-                       else "The connection to Claude was lost.")
+            failure = _ERR_MSG_SERVER if refusal.field == "http_status" else "The connection to Claude was lost."
             followup = "Send a message to continue." if self._finished_tool_step else "Send your message again."
             with suppress(OSError):
                 write_sandbox(encode_error_result_line(f"{failure} {followup}", session_id=self._cfg.session_alias))
@@ -2520,6 +2638,9 @@ class ClaudeT2cHolder:
             self._write_output_stop_result(io, reason=reason, settled=settled)
 
     def _write_output_stop_result(self, io: _LoopIO, *, reason: str, settled: bool) -> None:
+        def write_sandbox(raw: bytes) -> None:
+            io.enqueue_sandbox(raw, self._clock())
+
         if not settled:
             if self._cfg.defer_closing_result:
                 return  # Settlement prepared the hold error.
@@ -2527,15 +2648,40 @@ class ClaudeT2cHolder:
                 format_hold_message(self._cfg.profile_label, "ambiguous_send_hold"), session_id=self._cfg.session_alias,
             )
         elif reason == "output_cap":
-            line = encode_t2c_line({
-                "type": "result", "subtype": "success", "stop_reason": "max_tokens", "is_error": False,
-                "session_id": self._cfg.session_alias, "result": "", "num_turns": 1,
-                "usage": complete_token_usage(self._answer_usage),
-            })
+            self._write_answering_model_notice(write_sandbox)
+            self._write_cap_usage_update(write_sandbox)
+            line = self._encode_cap_result()
         else:
             line = encode_error_result_line(_OUTPUT_BUFFER_FULL_MESSAGE, session_id=self._cfg.session_alias)
         self._outcome.turns_settled += 1
-        self._write_closing_result(line, write_sandbox=lambda raw: io.enqueue_sandbox(raw, self._clock()))
+        self._write_closing_result(line, write_sandbox=write_sandbox)
+
+    def _write_cap_usage_update(self, write_sandbox: Callable[[bytes], None]) -> None:
+        output_tokens = self._answer_usage.get("output_tokens")
+        if (
+            self._init_mode == "side_call" or output_tokens is None or self._answer_message_id is None
+            or self._last_forwarded_stream_id != self._answer_message_id
+        ):
+            return
+        # OpenCode 2.3.0 applies message_delta usage to the latest root message_start ID.
+        write_sandbox(encode_t2c_line({
+            "type": "stream_event", "session_id": self._cfg.session_alias, "parent_tool_use_id": None,
+            "event": {"type": "message_delta", "delta": {}, "usage": {"output_tokens": output_tokens}},
+        }))
+
+    def _encode_cap_result(self) -> bytes:
+        result: dict[str, object] = {
+            "type": "result", "subtype": "success", "stop_reason": "max_tokens", "is_error": False,
+            "session_id": self._cfg.session_alias, "result": "", "num_turns": 1,
+            "usage": complete_token_usage(self._answer_usage),
+        }
+        answer_delivered = (
+            self._answer_message_id is not None and self._delivered_answer_message_id == self._answer_message_id
+        )
+        if not (self._cfg.forward_partial_messages or answer_delivered):
+            result.update(subtype="error_during_execution", stop_reason=None)
+            apply_error_result_message(result, _UNDISPLAYED_CAP_MESSAGE)
+        return encode_t2c_line(result)
 
     def _build_select_sets(self, io: _LoopIO) -> tuple[list[int], list[int]]:
         rlist: list[int] = []
@@ -2554,9 +2700,29 @@ class ClaudeT2cHolder:
             wlist.append(io.sandbox_wfd)
         return rlist, wlist
 
+    def _sandbox_input_backpressure(self, io: _LoopIO) -> str | None:
+        if len(io.to_child) >= self._cfg.out_buf_high_water:
+            return "child_write_stall"
+        if io._local_reply_bytes >= self._cfg.out_buf_high_water:
+            return "sandbox_write_stall"
+        return None
+
     def _can_read_sandbox(self, io: _LoopIO) -> bool:
-        hw = self._cfg.out_buf_high_water
-        return io.s_r_open and self._verdict_pending_token is None and len(io.to_child) < hw and io._local_reply_bytes < hw
+        return (
+            io.s_r_open
+            and self._verdict_pending_token is None
+            and self._sandbox_input_backpressure(io) is None
+        )
+
+    def _check_sandbox_input_backpressure(self, io: _LoopIO, now: float) -> str | None:
+        reason = self._sandbox_input_backpressure(io) if io.s_r_open else None
+        if reason is None:
+            io.input_backpressure_since = None
+        elif io.input_backpressure_since is None:
+            io.input_backpressure_since = now
+        elif now - io.input_backpressure_since > self._cfg.write_stall_s:
+            return reason
+        return None
 
     def _check_idle_clock(self, io: _LoopIO, now: float) -> str | None:
         if (
@@ -2584,6 +2750,9 @@ class ClaudeT2cHolder:
         if self._verdict_pending_token is not None:
             self._check_write_stalls(io, now)
             return None
+        backpressure = self._check_sandbox_input_backpressure(io, now)
+        if backpressure is not None:
+            return backpressure
         if self._turn_claim_open and self._overload_started is not None and now >= self._overload_started + OVERLOAD_RETRY_WINDOW_S:
             return "claude_overload_timeout"
         if self._wire_retry_would_exceed_reservation(now):
