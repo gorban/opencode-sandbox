@@ -4066,8 +4066,9 @@ time.sleep(10)
 
     def run_host_stop(
         self, reply, frozen, *, confirmed, stop_requested=None, child_output=None,
-        input_eof=False, sandbox_output=None,
+        input_eof=False, sandbox_output=None, holder=None,
     ):
+        holder = self.holder if holder is None else holder
         script = "import time; time.sleep(10)"
         if child_output is not None:
             script = f"import os, sys, time; sys.stdin.buffer.readline(); os.write(1, {child_output!r}); time.sleep(10)"
@@ -4077,7 +4078,7 @@ time.sleep(10)
         )
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
-        stop = self.holder._stop_subprocess
+        stop = holder._stop_subprocess
 
         def stop_child(child, kill_fn):
             if confirmed:
@@ -4094,8 +4095,8 @@ time.sleep(10)
             if input_eof:
                 os.close(in_w)
                 in_w = None
-            with patch.object(self.holder, "_stop_subprocess", side_effect=stop_child):
-                outcome = self.holder.run_subprocess_session(
+            with patch.object(holder, "_stop_subprocess", side_effect=stop_child):
+                outcome = holder.run_subprocess_session(
                     proc, sandbox_rfd=in_r, sandbox_wfd=out_w, kill_fn=cut, stop_requested=stop_requested,
                 )
             if sandbox_output is not None:
@@ -5537,6 +5538,158 @@ time.sleep(10)
         self.assertEqual(self.budget._used, 2)
         self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
 
+    def test_idle_cut_during_slow_dns_has_no_charge(self):
+        self.assert_idle_cut_worker_accounting("dns")
+
+    def test_idle_cut_during_slow_dial_has_no_charge(self):
+        self.assert_idle_cut_worker_accounting("dial")
+
+    def test_idle_cut_with_admitted_or_in_progress_send_stays_unknown(self):
+        for phase in ("admitted", "sending"):
+            with self.subTest(phase=phase):
+                self.assert_idle_cut_worker_accounting(phase)
+
+    def assert_idle_cut_worker_accounting(self, phase):
+        from ipaddress import ip_address
+
+        from test_claude_t2c_egress_bridge import _make_client_hello_handshake, _wrap_tls_records
+
+        host = "api.anthropic.com"
+        ip = ip_address("160.79.104.1")
+        hello = _wrap_tls_records(_make_client_hello_handshake(host))
+        with ExitStack() as cleanup:
+            self.start(_SHORT_MODEL, wire=[0])
+            waiting = threading.Event()
+            release = threading.Event()
+            first_send_started = threading.Event()
+
+            def wait_for_cut(point):
+                if phase == point:
+                    waiting.set()
+                    release.wait(timeout=5.0)
+
+            def resolve(hostname, port):
+                wait_for_cut("dns")
+                return [ip]
+
+            def send(_data):
+                first_send_started.set()
+                wait_for_cut("sending")
+                raise OSError("injected socket shutdown during send")
+
+            def set_send_timeout(_timeout_s):
+                wait_for_cut("admitted")
+                if phase == "admitted":
+                    raise OSError("injected shutdown before the admitted send")
+
+            upstream = unittest.mock.Mock()
+            upstream.sendall.side_effect = send
+            upstream.settimeout.side_effect = set_send_timeout
+            if phase == "admitted":
+                upstream.shutdown.side_effect = lambda _: release.set()
+
+            def dial(ip_address, port, timeout_s):
+                wait_for_cut("dial")
+                return upstream
+
+            bridge = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=unittest.mock.Mock(), dns_resolver=resolve, dial_fn=dial,
+                authorize_fn=lambda *_: (host, str(ip)), filter_dns_fn=lambda *_, **__: ([ip], None),
+            )
+            cleanup.callback(bridge.close)
+            cleanup.callback(release.set)
+            listener = socket.socket()
+            cleanup.enter_context(listener)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            bridge.start_listeners([(host, listener)])
+            client = cleanup.enter_context(socket.create_connection(listener.getsockname(), timeout=2.0))
+            client.sendall(hello)
+            self.assertTrue(waiting.wait(timeout=2.0), phase)
+
+            result = self.run_host_stop(b"", bridge.revoke_and_snapshot, confirmed=True, input_eof=True)
+            self.assertTrue(result.child_stop_confirmed)
+            self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+            release.set()
+            bridge.close()
+            if phase in ("admitted", "sending"):
+                self.assertEqual(first_send_started.is_set(), phase == "sending")
+                self.assertIsNone(self.holder._post_stop_egress)
+                self.assertEqual(self.budget._used, 2)
+                self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+            else:
+                upstream.sendall.assert_not_called()
+                self.assertEqual(self.budget._used, 0, "Idle cut charged attempts before send admission")
+                self.assertFalse(self.store.inspect_account(self.key).held)
+                self.assertIsNotNone(self.holder._post_stop_egress)
+                self.assertTrue(self.holder._post_stop_egress.workers_drained)
+                self.assertEqual(self.holder._post_stop_egress.message_connections, 0)
+
+    def test_unconfirmed_idle_stop_defers_unknown_count_to_retirement(self):
+        self.start(_SHORT_MODEL, wire=[0])
+        with self.assertNoLogs(t2c_holder._LOG.name, level="WARNING"):
+            outcome = self.run_host_stop(b"", None, confirmed=False, input_eof=True)
+        self.assertFalse(outcome.child_stop_confirmed)
+        self.assertIsNone(self.holder.unreserved_wire_attempts)
+        self.assertEqual(self.budget._used, 0)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_idle_stop_keeps_native_send_evidence_when_counter_reports_zero(self):
+        for stream_start, attempts in ((True, 2), (False, 1)):
+            with self.subTest(stream_start=stream_start):
+                self.start(_SHORT_MODEL, wire=[0])
+                native = self.usage_line("msg_idle_without_claim", 1, 0, started=True) if stream_start else self.retry_line(503)
+                code = "start_without_claim" if stream_start else "retry_without_claim"
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, code):
+                    self.child(native)
+                outcome = self.run_host_stop(b"", self.wire_snapshot(0), confirmed=True, input_eof=True)
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertEqual(self.holder.unreserved_wire_attempts, (attempts, 0))
+                self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+                self.assertEqual(self.budget._used, attempts)
+                self.assertTrue(self.store.inspect_account(self.key).held)
+
+    def test_unreserved_wire_hold_save_failure_revokes_running_session(self):
+        self.start(_SHORT_MODEL, wire=[1])
+        result = self.run_host_stop(b"", self.wire_snapshot(1), confirmed=True, input_eof=True)
+        self.assertTrue(result.child_stop_confirmed)
+        self.assertEqual(self.holder.unreserved_wire_attempts, (1, 0))
+        peer_stream = session._HolderStream(_SHORT_MODEL)
+        peer_holder = t2c_holder.ClaudeT2cHolder(self.holder._cfg)
+        running = threading.Event()
+        release = threading.Event()
+
+        def peer_should_stop():
+            running.set()
+            return peer_stream.stop.is_set() or release.is_set()
+
+        host, peer = socket.socketpair()
+        with host, peer, ThreadPoolExecutor(max_workers=1) as worker:
+            self.brk._register_holder_stream(host, peer_stream)
+            try:
+                self.brk._start_holder_spawn(peer_stream)
+                peer_outcome = worker.submit(
+                    self.run_host_stop, b"", None, confirmed=True, stop_requested=peer_should_stop, holder=peer_holder,
+                )
+                self.assertTrue(running.wait(timeout=2.0))
+                self.assertFalse(peer_stream.stop.is_set())
+                spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+                with patch.object(self.store, "settle_pending_send", side_effect=OSError("injected save failure")):
+                    removable = self.brk._finalize_spawned_holder(
+                        spawned, [self.holder], self.accountant, model=_SHORT_MODEL, max_output=32_768,
+                        leak_unpersisted=False, child_stop_confirmed=True,
+                    )
+                self.assertFalse(removable)
+                self.assertTrue(peer_stream.stop.is_set(), "Failed usage persistence left the peer holder running")
+                self.assertTrue(self.brk._revoked.is_set())
+                self.assertEqual(self.brk._retirement_reason, "accounting_storage_failure")
+                stopped = peer_outcome.result(timeout=2.0)
+                self.assertEqual(stopped.exit_reason, "provider_revoked")
+                self.assertTrue(stopped.child_stop_confirmed)
+            finally:
+                release.set()
+                self.brk._finish_holder_stream(host)
+
     def test_idle_stop_after_failed_start_has_no_holder_or_accounting_charge(self):
         self.start(_SHORT_MODEL, wire=[0])
         failure = t2c_launch.T2cRefusal("synthetic_starter_launch_failed")
@@ -6134,6 +6287,34 @@ time.sleep(10)
         self.send(self.tool_reply())
         self.check_write(_LONG_MODEL)
         self.finish()
+
+    def test_r2_measured_context_and_effort_controls_keep_forwarding(self):
+        # Real Claude Code 2.1.355 r2 recorded no extra message request in
+        # r2-before-first-context, r2-before-first-effort, r2-tool-context and r2-tool-effort.
+        self.start(_SHORT_MODEL, wire=[0])
+        requests = (
+            {"subtype": "get_context_usage", "detail": "summary"},
+            {"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}},
+        )
+        for tool_waiting in (False, True):
+            with self.subTest(tool_waiting=tool_waiting):
+                if tool_waiting:
+                    self.send(self.user())
+                    self.tool_reply(hook=False)
+                    self.assertTrue(self.holder._correlator.has_active_tools_call(now=1.0))
+                claim, used = self.pending(), self.budget._used
+                for index in range(32):
+                    for request in requests:
+                        request_id = f"{request['subtype']}-{index}"
+                        frame = {"type": "control_request", "request_id": request_id, "request": request}
+                        self.send(t2c_protocol.encode_t2c_line(frame))
+                        self.assertEqual(self.writes[-1][0], frame)
+                        self.assertFalse(self.io.to_sandbox)
+                        self.child(self.response(request_id))
+                        self.assertEqual(json.loads(self.io.to_sandbox), json.loads(self.response(request_id)))
+                        self.io.to_sandbox.clear()
+                self.assertEqual(self.pending(), claim)
+                self.assertEqual(self.budget._used, used)
 
     def test_duplicate_model_request_id_keeps_the_original_native_request(self):
         self.start(_SHORT_MODEL)

@@ -124,6 +124,7 @@ _KEY_TYPE = "type"
 _KEY_NONCE = "nonce"
 _KEY_REQ_ID = "req_id"
 _SNAPSHOT_TIMEOUT_S = 2.5
+_FINAL_SNAPSHOT_GRACE_S = 0.1
 _REVOKE_JOIN_TIMEOUT_S = 1.5
 _TLS13_CLOSE_NOTIFY_HDR = b"\x17\x03\x03\x00\x13"
 _TLS13_CLOSE_NOTIFY_LEN = 24
@@ -353,6 +354,8 @@ class EgressActivitySnapshot:
     24-byte TLS 1.3 close_notify record right before genuine server EOF on an
     already-idle boundary-aligned connection); it does not inspect encrypted TLS
     payloads for pre-existing multiplexed HTTP/2 streams on an already-open socket.
+    A frozen snapshot can still show a handshake whose worker was stopped before
+    it acquired permission to send.
     """
 
     conns_started_seq: int
@@ -573,6 +576,8 @@ class ClaudeEgressBridge:
         self._conn_threads: set[threading.Thread] = set()
         self._listeners: list[socket.socket] = []
         self._activity_lock = threading.RLock()
+        self._dispatch_drained = threading.Condition(self._activity_lock)
+        self._cut_during_first_write = False
         self._conns_started_seq = 0
         self._c2u_bytes = 0
         self._c2u_discarded_bytes = 0
@@ -682,23 +687,20 @@ class ClaudeEgressBridge:
             )
 
     def revoke_and_snapshot(self, *, join_timeout_s: float = _REVOKE_JOIN_TIMEOUT_S) -> EgressActivitySnapshot:
-        """Revoke all active sockets, join accept & splice workers bounded, and return a frozen snapshot."""
-        self.revoke_all()
+        """Cut egress and wait only for acceptors and connections able to affect the frozen counters."""
         deadline = time.monotonic() + join_timeout_s
+        self.revoke_all()
         for thread in self._accept_threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        with self._conn_threads_lock:
-            workers = list(self._conn_threads)
-        for worker in workers:
-            worker.join(timeout=max(0.0, deadline - time.monotonic()))
-        with self._conn_threads_lock:
-            remaining = list(self._conn_threads)
-        drained = (
-            all(not t.is_alive() for t in self._accept_threads)
-            and all(not t.is_alive() for t in workers)
-            and not remaining
-        )
-        return self.snapshot_dispatch_egress(begin=False, workers_drained=drained)
+        with self._dispatch_drained:
+            sends_drained = self._dispatch_drained.wait_for(
+                lambda: not self._dispatch_connections, timeout=max(0.0, deadline - time.monotonic()),
+            )
+            drained = (
+                sends_drained and not self._cut_during_first_write
+                and all(not thread.is_alive() for thread in self._accept_threads)
+            )
+            return self.snapshot_dispatch_egress(begin=False, workers_drained=drained)
 
     def begin_turn(self) -> None:
         with self._turn_lock:
@@ -732,7 +734,11 @@ class ClaudeEgressBridge:
             thread.start()
 
     def revoke_all(self) -> None:
-        self._stop.set()
+        with self._activity_lock:
+            self._stop.set()
+            if any(dispatch.sent == 0 for dispatch in self._dispatch_connections.values()):
+                # A first write admitted before the cut can race socket shutdown.
+                self._cut_during_first_write = True
         self._registry.revoke_all()
 
     def close(self) -> None:
@@ -826,9 +832,10 @@ class ClaudeEgressBridge:
     ) -> None:
         self._registry.register(upstream, pinned_ip=pinned_ip, hostname=expected_host, port=ANTHROPIC_ALLOWED_PORT)
         try:
-            if self._stop.is_set():
-                return
             with self._activity_lock:
+                if self._stop.is_set():
+                    return
+                # Publishing this dispatch is the first-send boundary shared with revoke_all.
                 self._c2u_bytes += len(raw_records)
                 dispatch = _DispatchConnection(waiting=len(raw_records))
                 self._dispatch_connections[upstream] = dispatch
@@ -852,8 +859,9 @@ class ClaudeEgressBridge:
                 handshake_released=handshake_released,
             )
         finally:
-            with self._activity_lock:
+            with self._dispatch_drained:
                 self._dispatch_connections.pop(upstream, None)
+                self._dispatch_drained.notify_all()
             self._registry.unregister_and_close(upstream)
 
     def handle_connection(
@@ -1324,8 +1332,14 @@ class BrokerControlServer:
             with self._lock:
                 self._cut_snapshot = self._final_snapshot
             if self._cut_snapshot is None:
+                deadline = time.monotonic() + _SNAPSHOT_TIMEOUT_S
                 self._cut_snapshot = self.query_egress_snapshot(revoke=True)
                 if self._cut_snapshot is None or not self._cut_snapshot.workers_drained:
+                    # A naturally exiting starter can leave its final reading queued at EOF.
+                    reader = self._thread
+                    remaining = min(_FINAL_SNAPSHOT_GRACE_S, deadline - time.monotonic())
+                    if reader is not None and remaining > 0:
+                        reader.join(timeout=remaining)
                     with self._lock:
                         self._cut_snapshot = self._final_snapshot or self._cut_snapshot
             if self._cut_snapshot is None or not self._cut_snapshot.workers_drained:

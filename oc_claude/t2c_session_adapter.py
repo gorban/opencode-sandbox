@@ -1663,20 +1663,28 @@ class ClaudeT2cBroker:
             return False
         return True
 
+    @staticmethod
+    def _unreserved_holder_attempts(holder: ClaudeT2cHolder) -> tuple[int, int] | None:
+        if holder.unreserved_wire_attempts is not None:
+            return holder.unreserved_wire_attempts
+        if holder.unreserved_retry_free is True:
+            return 0, 1
+        if holder.unreserved_call_seen:
+            return CLAUDE_STEP_CALLS, 0
+        if holder.unreserved_retry_free is False:
+            return 1, 0
+        return None
+
     def _charge_unreserved_holder_call(
         self, holder: ClaudeT2cHolder | None, accountant: ClaudeCallAccountant | None, max_output: int | None,
         *, report_hold: Callable[[str], None] | None = None,
     ) -> bool:
         if accountant is None or holder is None:
             return True
-        if holder.unreserved_wire_attempts is not None:
-            attempts, free = holder.unreserved_wire_attempts
-        elif holder.unreserved_retry_free is True:
-            attempts, free = 0, 1
-        elif holder.unreserved_call_seen or holder.unreserved_retry_free is False:
-            attempts, free = (CLAUDE_STEP_CALLS if holder.unreserved_call_seen else 1), 0
-        else:
+        unreserved = self._unreserved_holder_attempts(holder)
+        if unreserved is None:
             return True
+        attempts, free = unreserved
         try:
             with self._acct_lock:
                 if free:
