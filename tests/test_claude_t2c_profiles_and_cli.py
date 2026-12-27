@@ -729,6 +729,17 @@ class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
         self.assertIn(f"chmod go-w {self.state}", str(caught.exception))
         self.assertFalse(holds.exists())
 
+    def test_recover_hold_and_disconnect_work_before_a_hold_folder_exists(self):
+        holds = self.state / "holds"
+        for call in (self.recover, self.disconnect):
+            holds.rename(self.outside / call.__name__)
+            with self.subTest(command=call.__name__):
+                self.assertIs(self.manager._live_slot_active(), False)
+                self.assertIs(self.manager._live_slot_active(self.key), False)
+                self.assertEqual(call(), 0)
+            holds.mkdir(mode=0o700, exist_ok=True)
+        self.assertEqual(os.listdir(self.state / "profiles"), [".registration.lock"])
+
     # The folder of all accounts.
 
     def test_a_writable_state_folder_without_accounts_is_refused_by_every_command(self):
@@ -764,6 +775,14 @@ class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
                 profiles.symlink_to(self.outside / "decoy")
             return real(*args, **kwargs)
         return patch.object(t2c_profiles, name, side_effect=exchange)
+
+    def test_a_missing_accounts_folder_lists_no_account_and_is_not_created(self):
+        profiles = self.state / "profiles"
+        self.assertEqual([r.label for r in t2c_profiles._scan_profile_records(profiles, uid=os.getuid())], ["work"])
+        profiles.rename(self.outside / "profiles")
+        self.assertEqual(t2c_profiles._scan_profile_records(profiles, uid=os.getuid()), [])
+        self.assertEqual(self.manager.load_records(), [])
+        self.assertFalse(profiles.exists())
 
     def test_accounts_are_listed_from_the_checked_folder(self):
         with self.exchanged("_scan_profile_records"):
