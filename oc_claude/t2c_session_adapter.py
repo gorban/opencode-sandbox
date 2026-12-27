@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hmac
 import json
 import os
@@ -22,7 +22,8 @@ import uuid
 
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
 from oc_openai.session_broker import _SessionJob, _build_relay_args
-from oc_providers.catalog import claude_opaque_model_id
+from oc_providers.catalog import CLAUDE_MODEL_REQUIRED, claude_opaque_model_id
+from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, format_effort_refusal
 from oc_providers.contracts import (
     InstancePreflight,
     OrdinaryHoldSummary,
@@ -37,14 +38,16 @@ from oc_providers.contracts import (
     format_model_name,
     is_valid_instance_label,
 )
-from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore
+from oc_providers.ordinary_holds import POST_RUN_ANOMALY_FINDING_KINDS, OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore
 
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open, require_live_route_open
 from .t2c_accounting import (
+    CLAUDE_STEP_CALLS,
     ClaudeCallAccountant,
+    ClaudeHoldStoreRefusal,
+    ClaudeStepUsage,
     DEFAULT_5H_TOKEN_CAP,
     DEFAULT_7D_TOKEN_CAP,
-    DEFAULT_CONTEXT_WINDOW_TOKENS,
     DurableRollingLedger,
     SharedJobCallCounter,
     SpawnRateLimiter,
@@ -64,8 +67,15 @@ from .t2c_egress import (
 from .t2c_connect import probe_confined_auth_status_signed_out
 from .t2c_egress_bridge import EgressActivitySnapshot, start_bridged_unit_process
 from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
-from .t2c_holder import ClaudeT2cHolder, HolderConfig
+from .t2c_holder import (
+    ACCOUNT_STOPPED_MESSAGE, HOLDER_PROGRAM_ERROR_MESSAGE, ClaudeT2cHolder, HolderConfig, HolderOutcome,
+    _format_refusal_user_message,
+)
 from .t2c_profiles import (
+    APPROVED_CLAUDE_MODELS,
+    UNLISTED_MODEL_WARNING,
+    claude_display_limits,
+    claude_reservation_limits,
     BillingAttestation,
     ClaudeProfileError,
     ClaudeProfileManager,
@@ -78,11 +88,18 @@ from .t2c_profiles import (
 )
 from .t2c_launch import (
     DEFAULT_RESERVED_OUTPUT_TOKENS,
+    MIN_EXPLICIT_OUTPUT_TOKENS,
+    HOLDER_CONNECTION_CLOSE_HEADER,
+    HOLDER_CUSTOM_HEADERS_ENV,
+    CLAUDE_WIRE_COUNT_VERSION,
     PINNED_SDK_VERSION,
+    T2cEffortLaunchRefusal,
     T2cRefusal,
+    T2cVersionRefusal,
     build_holder_argv,
     build_holder_env,
     derive_host_workspace_path,
+    resolve_effective_output_tokens,
     validate_launch_inputs,
 )
 from .t2c_namespace import (
@@ -130,13 +147,6 @@ PRE_INIT_READ_TIMEOUT_S = 0.5
 PRE_INIT_ABORT_DRAIN_S = 0.02
 _FRAME_HDR = struct.Struct("!I")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_CLAUDE_MODEL_LIMITS: dict[str, tuple[int, int]] = {
-    "claude-sonnet-4-6": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-opus-4-6": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-haiku-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-sonnet-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-opus-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-}
 _SHIM_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_shim.py")
 _RELAY_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_relay.py")
 _ERR_INVALID_SLOT = "claude_slot_invalid"
@@ -148,9 +158,87 @@ _PROBE_HOLD_FINDING_KIND: dict[str, str] = {
 }
 
 
-def claude_model_limits(slug: str) -> tuple[int, int]:
-    """Single source of truth for (context_window, max_output_tokens) across picker config and accounting."""
-    return _CLAUDE_MODEL_LIMITS.get(slug, (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS))
+def _valid_models(models: Sequence[str]) -> bool:
+    if not models:
+        return False
+    try:
+        for name in models:
+            claude_reservation_limits(name)
+    except T2cRefusal:
+        return False
+    return True
+
+
+def _admitted_models(models: Sequence[str], profile: Sequence[str]) -> bool:
+    return _valid_models(profile) and _valid_models(models) and set(models).issubset(profile)
+
+
+def _project_sdk_models(allowed_opaque: Mapping[str, str]) -> tuple[dict[str, object], ...]:
+    rows = []
+    for opaque_id, slug in allowed_opaque.items():
+        name = format_model_name("claude", slug)
+        row: dict[str, object] = {"value": opaque_id, "displayName": name, "description": name}
+        if efforts := CLAUDE_MODEL_EFFORTS.get(slug):
+            row["supportedEffortLevels"] = list(efforts)
+        rows.append(row)
+    return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class _Reservation:
+    model: str
+    inputs: int
+    outputs: int
+
+
+def _reservation(model: str, requested: int | None = None) -> _Reservation:
+    inputs, ceiling = claude_reservation_limits(model)
+    return _Reservation(model, inputs, resolve_effective_output_tokens(requested, model_max_output=ceiling))
+
+
+def _largest_reservation(models: Sequence[str], requested: int | None = None) -> _Reservation:
+    if not models:
+        raise T2cRefusal("missing_reservation_model", direction="host", refusal_class="upstream")
+    return max((_reservation(name, requested) for name in models), key=lambda row: row.inputs)
+
+
+class _TurnReservations:
+    """Retain a successful user claim's maximum across all tool steps."""
+
+    def __init__(self, requested: int | None):
+        self.requested = requested
+        self.peak: _Reservation | None = None
+        self.outstanding: _Reservation | None = None
+
+    def _open_peak(self) -> _Reservation:
+        if self.peak is None or self.outstanding is None:
+            raise T2cRefusal("missing_turn_reservation", direction="host", refusal_class="upstream")
+        return self.peak
+
+    def fits(self, name: str) -> bool:
+        current = self._open_peak()
+        target = _reservation(name, self.requested)
+        return target.inputs <= current.inputs and target.outputs <= current.outputs
+
+    def claim(
+        self, accountant: ClaudeCallAccountant, models: Sequence[str], *, mid: bool,
+        observed_step: ClaudeStepUsage | None = None,
+    ) -> None:
+        row = _largest_reservation(models, self.requested)
+        if mid:
+            peak = self._open_peak()
+            if peak.inputs > row.inputs:
+                row = peak
+        else:
+            accountant.reset_dispatch_count()
+        active = accountant.claim_next_call(
+            model=row.model, context_window=row.inputs, requested_max_output=self.requested,
+            model_max_output=row.outputs, is_mid_dispatch=mid, completed_step=observed_step,
+        )
+        self.peak = row
+        self.outstanding = _Reservation(
+            active.model, active.claim.worst_case_input, active.claim.worst_case_output,
+        )
 
 
 def _is_valid_account_key(value: object) -> bool:
@@ -212,6 +300,7 @@ class ClaudeProfileSnapshot:
     config_dir: Path
     generation: str = "gen1"
     billing_attestation: BillingAttestation | None = None
+    ignored_unlisted_models: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,12 +317,45 @@ class SpawnedClaudeProcess:
     """Spawned child process plus mandatory host kill/stop and control-channel callbacks."""
 
     proc: subprocess.Popen[bytes]
-    kill_fn: Callable[[], None]
+    kill_fn: Callable[[], EgressActivitySnapshot | None]
     namespace_plan: object = None
     on_turn_state: Callable[[bool], None] | None = None
     consume_egress_refusal: Callable[[], tuple[str, str] | None] | None = None
     query_egress_snapshot: Callable[[bool], EgressActivitySnapshot | None] | None = None
+    query_dispatch_egress: Callable[[bool], EgressActivitySnapshot | None] | None = None
+    begin_tool_wait_dispatch: Callable[[], EgressActivitySnapshot | None] | None = None
     close_control: Callable[[], None] | None = None
+    revoke_egress: Callable[[], object] | None = None
+
+
+@dataclass(slots=True)
+class _HolderStream:
+    model: str
+    stop: threading.Event = field(default_factory=threading.Event)
+    spawned: SpawnedClaudeProcess | None = None
+    accountant: ClaudeCallAccountant | None = None
+    spawn_started: bool = False
+    child_stopped: threading.Event = field(default_factory=threading.Event)
+    stop_unconfirmed: threading.Event = field(default_factory=threading.Event)
+
+
+_HOLDER_REVOCATION_TIMEOUT_S = 10.0
+_RETIREMENT_MESSAGES = {
+    "account_hold": None,
+    "session_ended": None,
+    "lease_ended": "its session lease ended",
+    "same_account_stopped": "the same Claude account was stopped under another name",
+    "protocol_violations": "the holder encountered repeated protocol violations",
+    "workspace_token_echo": "a credential-shaped value was echoed from the workspace",
+    "credential_leak": "the holder detected possible credential exposure",
+    "post_run_finding": "the host found an unexpected state after the holder stopped",
+    "unfinished_run": "an earlier holder run did not finish cleanly",
+    "unconfirmed_stop": "the host could not confirm that a holder stopped",
+    "verdict_pending": "the host was checking a possible credential exposure",
+    "egress_refused": "its connection to Claude was refused by the host",
+    "accounting_storage_failure": "the host could not settle its usage",
+    "holder_program_error": "the holder encountered an internal error",
+}
 
 
 def authorize_claude_egress_connection(
@@ -386,7 +508,7 @@ def _read_exact_deadline(sock: socket.socket, length: int, deadline: float) -> b
 
 
 def _send_framed_line(sock: socket.socket, line: bytes) -> None:
-    """Send one framed line on a synchronous pre-pump socket (handshake/refusal replies only)."""
+    """Send one framed line outside the lifetime of the output pump."""
     sock.settimeout(HANDSHAKE_TIMEOUT_S)
     sock.sendall(_FRAME_HDR.pack(len(line)) + line)
 
@@ -488,6 +610,14 @@ def _try_read_pending_init_request_id(
 
 
 def _format_authenticated_refusal_message(ref: T2cRefusal) -> str:
+    if isinstance(ref, T2cVersionRefusal):
+        return ref.user_message
+    if isinstance(ref, T2cEffortLaunchRefusal):
+        slug = ref.model_slug
+        name = format_model_name("claude", slug) if slug is not None and slug in CLAUDE_MODEL_EFFORTS else None
+        return format_effort_refusal(ref.allowed_efforts, name)
+    if ref.code == "claude_output_cap_too_low":
+        return f"Claude requires an explicit output limit of at least {MIN_EXPLICIT_OUTPUT_TOKENS:,} tokens."
     if ref.code == "disallowed_ambient_env_var":
         return str(ref)
     return f"Claude launch refused ({ref.code}); inspect launch arguments or start a fresh `oc-sandbox` launch."
@@ -553,7 +683,9 @@ def _flush_uds_frames_to_pipe(buf: bytearray, pipe_wfd: int) -> bool:
     return True
 
 
-def _pump_pipe_to_uds(pipe_rfd: int, conn: socket.socket, *, stop_event: threading.Event) -> None:
+def _pump_pipe_to_uds(
+    pipe_rfd: int, conn: socket.socket, *, stop_event: threading.Event, drained: threading.Event | None = None,
+) -> None:
     buf = bytearray()
     try:
         conn.setblocking(False)
@@ -563,6 +695,8 @@ def _pump_pipe_to_uds(pipe_rfd: int, conn: socket.socket, *, stop_event: threadi
             except OSError:
                 break
             if not chunk:
+                if drained is not None and not buf:
+                    drained.set()
                 break
             buf.extend(chunk)
             while b"\n" in buf:
@@ -581,8 +715,15 @@ def _pump_pipe_to_uds(pipe_rfd: int, conn: socket.socket, *, stop_event: threadi
 def _build_namespace_holder_env(snapshot: ClaudeProfileSnapshot, host_env: Mapping[str, str]) -> dict[str, str]:
     """Map host holder env into exact in-namespace bwrap mount paths for _default_namespace_runner."""
     ns_entrypoint = Path(f"{_BIN_MOUNT}/{snapshot.binary_pin.entrypoint_relpath}")
+    if host_env.get(HOLDER_CUSTOM_HEADERS_ENV) != HOLDER_CONNECTION_CLOSE_HEADER:
+        raise T2cRefusal("claude_connection_policy_missing", direction="host", field=HOLDER_CUSTOM_HEADERS_ENV)
     max_out_raw = host_env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
-    max_out = int(max_out_raw) if max_out_raw is not None and max_out_raw.isdecimal() else None
+    if (
+        type(max_out_raw) is not str or re.fullmatch(r"\d{1,5}", max_out_raw, re.ASCII) is None
+        or not MIN_EXPLICIT_OUTPUT_TOKENS <= int(max_out_raw) <= DEFAULT_RESERVED_OUTPUT_TOKENS
+    ):
+        raise T2cRefusal("invalid_output_cap", field="CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+    max_out = int(max_out_raw)
     ns_env = build_holder_env(
         pinned_bin_dir=str(ns_entrypoint.parent),
         claude_config_dir=_CFG_MOUNT,
@@ -590,8 +731,9 @@ def _build_namespace_holder_env(snapshot: ClaudeProfileSnapshot, host_env: Mappi
         tmp_dir=os.path.join("/", "tmp"),
         runtime_dir=f"{_SCRATCH_MOUNT}/runtime",
         max_output_tokens=max_out,
-        model_max_output=max_out if max_out is not None else DEFAULT_RESERVED_OUTPUT_TOKENS,
+        model_max_output=max_out,
     )
+    ns_env[HOLDER_CUSTOM_HEADERS_ENV] = HOLDER_CONNECTION_CLOSE_HEADER
     assert_holder_env_no_proxy_or_override(ns_env)
     return ns_env
 
@@ -607,6 +749,8 @@ def _default_namespace_runner(
     allow_closed_live_route_for_testing: bool = False,
 ) -> SpawnedClaudeProcess:
     require_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing)
+    if snapshot.binary_pin.claude_version != CLAUDE_WIRE_COUNT_VERSION:
+        raise T2cVersionRefusal(snapshot.binary_pin.claude_version)
     ns_root = private_root / "ns"
     ns_argv = (f"{_BIN_MOUNT}/{snapshot.binary_pin.entrypoint_relpath}", *holder_argv[1:])
     ns_env = _build_namespace_holder_env(snapshot, holder_env)
@@ -631,7 +775,10 @@ def _default_namespace_runner(
         on_turn_state=control_srv.notify_turn_state,
         consume_egress_refusal=control_srv.consume_egress_refusal,
         query_egress_snapshot=control_srv.query_egress_snapshot,
+        query_dispatch_egress=control_srv.query_dispatch_egress,
+        begin_tool_wait_dispatch=control_srv.begin_tool_wait_dispatch,
         close_control=control_srv.close,
+        revoke_egress=control_srv.revoke_for_holder,
     )
 
 
@@ -749,6 +896,10 @@ class ClaudeT2cBroker:
         self._proof = relay_proof
         self._worker_token = worker_token
         self._allowed_opaque = dict(allowed_opaque_models)
+        if not _admitted_models(tuple(self._allowed_opaque.values()), snapshot.models):
+            raise T2cRefusal("invalid_claude_model", direction="host", refusal_class="upstream")
+        # Persistence only. Never use an emergency row to admit a call.
+        self._emergency_hold = _largest_reservation(APPROVED_CLAUDE_MODELS)
         self._projected_models = tuple(projected_models)
         self._hold_store = hold_store
         self._rolling_ledger = rolling_ledger
@@ -782,6 +933,14 @@ class ClaudeT2cBroker:
         self._strikes = JobStrikeTracker()
         self._lock = threading.Lock()
         self._clients: set[socket.socket] = set()
+        self._holder_streams: dict[socket.socket, _HolderStream] = {}
+        self._revoke_notice_pending = False
+        self._revoke_timer: threading.Timer | None = None
+        self._retirement_reason: str | None = None
+        self._post_exit_hold_notice: str | None = None
+        self._post_exit_unsaved_finding: str | None = None
+        self._post_exit_own_findings: set[str] = set()
+        self._post_exit_stop_unconfirmed = False
         self._threads: list[threading.Thread] = []
         self._pending_cleanup_paths: list[Path] = []
         self._server: socket.socket | None = None
@@ -793,6 +952,7 @@ class ClaudeT2cBroker:
         self._email_exemption = LaunchEmailExemptionState()
         self._email_inactive_noticed = False
         self._auth_status_signed_out_fn = opts.auth_status_signed_out_fn
+        self._unregister_account_stop: Callable[[], None] | None = None
 
     def _emit_email_filter_inactive_once(self) -> None:
         with self._lock:
@@ -821,7 +981,7 @@ class ClaudeT2cBroker:
                 )
                 return None
             if exc.code == "claude_egress_refused":
-                self.revoke()
+                self.revoke("egress_refused")
                 return None
             return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
         except Exception:
@@ -866,9 +1026,15 @@ class ClaudeT2cBroker:
 
     def start(self) -> None:
         """Acquire exclusive live slot lock, reconcile orphan reservations, and bind UDS (0600)."""
-        self._live_lock = self._hold_store.acquire_live_slot(self._snapshot.account_hold_key)
-        self._slot_live_id = self._live_lock.slot_live_id
         try:
+            if self._request_budget is not None:
+                self._unregister_account_stop = self._request_budget.register_account_stop(
+                    self._snapshot.account_hold_key, self._stop_for_shared_account,
+                )
+            if self._account_stop_latched():
+                self._stop_for_shared_account()
+            self._live_lock = self._hold_store.acquire_live_slot(self._snapshot.account_hold_key)
+            self._slot_live_id = self._live_lock.slot_live_id
             reconcile_orphaned_reservations(
                 self._hold_store,
                 self._rolling_ledger,
@@ -886,8 +1052,14 @@ class ClaudeT2cBroker:
             self._accept_thread = threading.Thread(target=self._accept_loop, name="oc-claude-broker", daemon=True)
             self._accept_thread.start()
         except BaseException:
+            self._unregister_account_stop_callback()
             self._release_live_lock(clean=True)
             raise
+
+    def _unregister_account_stop_callback(self) -> None:
+        cancel, self._unregister_account_stop = self._unregister_account_stop, None
+        if cancel is not None:
+            cancel()
 
     def _release_live_lock(self, *, clean: bool) -> None:
         lock = self._live_lock
@@ -909,23 +1081,140 @@ class ClaudeT2cBroker:
         self._wait_abort_event.set()
         self._spawn_limiter.wake_waiters()
 
-    def revoke(self) -> None:
-        if not self._revoked.is_set():
+    def _account_stop_latched(self) -> bool:
+        return self._request_budget is not None and self._request_budget.account_stop_latched(self._snapshot.account_hold_key)
+
+    def _stop_for_shared_account(self) -> None:
+        if self._stopped.is_set():
+            return
+        reason = "account_hold" if self._request_budget.owns_account_hold_notice(
+            self._snapshot.account_hold_key,
+        ) else "same_account_stopped"
+        self.revoke(reason, notify_empty_async=True)
+
+    def _retire_holder_route(self, reason: str) -> None:
+        try:
+            self.revoke(reason)
+        finally:
+            if reason == "credential_leak" and self._request_budget is not None:
+                self._request_budget.latch_hold("ambiguous_send_hold", account_key=self._snapshot.account_hold_key)
+
+    def revoke(
+        self, reason: str, *, hold_notice: str | None = None, notify_empty_async: bool = False,
+    ) -> None:
+        with self._lock:
+            if self._retirement_reason in (None, "session_ended"):
+                self._retirement_reason = reason
+            if hold_notice is not None:
+                if self._post_exit_hold_notice is None or self._post_exit_unsaved_finding is not None:
+                    self._post_exit_hold_notice = hold_notice
+                self._post_exit_unsaved_finding = None
+            if self._revoked.is_set():
+                return
             self._revoked.set()
             self._wait_abort_event.set()
-            self._spawn_limiter.wake_waiters()
-            on_revoke = getattr(self, "_on_revoke", None)
-            if on_revoke is not None:
-                on_revoke()
+            streams = tuple(self._holder_streams.values())
+            self._revoke_notice_pending = bool(streams)
+            for stream in streams:
+                stream.stop.set()
+            if streams:
+                self._revoke_timer = threading.Timer(_HOLDER_REVOCATION_TIMEOUT_S, self._finish_revocation_at_deadline)
+                self._revoke_timer.daemon = True
+                with suppress(RuntimeError):
+                    self._revoke_timer.start()
+        self._spawn_limiter.wake_waiters()
+        for stream in streams:
+            self._revoke_stream_egress(stream)
+        if not streams and self._on_revoke is not None:
+            if notify_empty_async:
+                threading.Thread(target=self._on_revoke, name="oc-claude-account-stop", daemon=True).start()
+            else:
+                self._on_revoke()
+
+    @staticmethod
+    def _revoke_stream_egress(stream: _HolderStream) -> None:
+        spawned = stream.spawned
+        if spawned is not None and spawned.revoke_egress is not None:
+            def revoke_egress() -> None:
+                with suppress(OSError):
+                    spawned.revoke_egress()
+
+            with suppress(RuntimeError):
+                threading.Thread(target=revoke_egress, name="oc-claude-revoke-egress", daemon=True).start()
+
+    def _finish_revocation_at_deadline(self) -> None:
+        with self._lock:
+            if not self._revoke_notice_pending:
+                return
+            self._revoke_notice_pending = False
+            pending = tuple(
+                stream for stream in self._holder_streams.values()
+                if stream.spawn_started and not stream.child_stopped.is_set()
+            )
+            for stream in pending:
+                stream.stop_unconfirmed.set()
+            if pending:
+                self._post_exit_stop_unconfirmed = True
+        if pending:
+            # The expired streams remain under their unfinished-run markers while
+            # this worker settles their durable claims. Disk I/O cannot delay the callback.
+            threading.Thread(target=self._settle_expired_streams, args=(pending,), daemon=True).start()
+        if self._on_revoke is not None:
+            self._on_revoke()
+
+    def _settle_expired_streams(self, streams: Sequence[_HolderStream]) -> None:
+        for stream in streams:
+            self._charge_unconfirmed_retirement(stream.accountant)
+            self._latch_post_run_hold(
+                stream.model, out_w=-1, message="Claude holder termination could not be confirmed.",
+                finding_kind="holder_termination_unconfirmed",
+            )
+
+    def _attach_spawned_holder(self, stream: _HolderStream, spawned: SpawnedClaudeProcess) -> None:
+        if self._account_stop_latched():
+            self._stop_for_shared_account()
+        with self._lock:
+            stream.spawned = spawned
+            stopping = stream.stop.is_set()
+        if stopping:
+            self._revoke_stream_egress(stream)
+
+    def _register_holder_stream(self, conn: socket.socket, stream: _HolderStream) -> None:
+        with self._lock:
+            if self._revoked.is_set():
+                stream.stop.set()
+            self._holder_streams[conn] = stream
+
+    def _start_holder_spawn(self, stream: _HolderStream) -> None:
+        if self._account_stop_latched():
+            self._stop_for_shared_account()
+        with self._lock:
+            if stream.stop.is_set():
+                raise T2cRefusal("claude_route_revoked", direction="host", refusal_class="upstream")
+            stream.spawn_started = True
+
+    def _finish_holder_stream(self, conn: socket.socket) -> None:
+        with self._lock:
+            self._holder_streams.pop(conn, None)
+            if self._holder_streams or not self._revoke_notice_pending:
+                return
+            self._revoke_notice_pending = False
+            if self._revoke_timer is not None:
+                self._revoke_timer.cancel()
+        if self._on_revoke is not None:
+            self._on_revoke()
 
     def close(self) -> None:
         self._stopped.set()
+        self._unregister_account_stop_callback()
         self._wait_abort_event.set()
         self._spawn_limiter.wake_waiters()
         deadline = time.monotonic() + self._close_join_timeout_s
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
+            if self._retirement_reason is None:
+                self._retirement_reason = "session_ended"
             clients = list(self._clients)
             threads = list(self._threads)
         for peer in clients:
@@ -1056,10 +1345,13 @@ class ClaudeT2cBroker:
                 "claude_route_revoked",
                 "Claude route was revoked for this launch; start a fresh `oc-sandbox` launch to resume.",
             )
-        insp = self._hold_store.inspect_account(self._snapshot.account_hold_key)
-        if insp.held:
-            kind = getattr(getattr(insp, "record", None), "finding_kind", None)
-            return (insp.reason, format_hold_message(self._snapshot.label, insp.reason, finding_kind=kind))
+        hold = self._active_account_hold()
+        if hold is not None:
+            reason, notice = hold
+            self.revoke("account_hold", hold_notice=notice)
+            if self._request_budget is not None:
+                self._request_budget.latch_hold(reason, account_key=self._snapshot.account_hold_key)
+            return hold
         if read_profile_signed_out_reason(
             self._profile_dir,
             label=self._snapshot.label,
@@ -1073,17 +1365,47 @@ class ClaudeT2cBroker:
             return (ref.code, format_billing_refusal_message(self._snapshot.label, ref.code))
         return None
 
-    def _latch_durable_slot_hold(self, model: str, *, reason: str, finding_kind: str | None = None) -> bool:
+    def _active_account_hold(self) -> tuple[str, str] | None:
+        inspection = self._hold_store.inspect_account(self._snapshot.account_hold_key)
+        if not inspection.held:
+            return None
+        kind = getattr(getattr(inspection, "record", None), "finding_kind", None)
+        return inspection.reason, format_hold_message(self._snapshot.label, inspection.reason, finding_kind=kind)
+
+    def _record_unsaved_hold(self, finding: str) -> None:
+        with self._lock:
+            self._post_exit_unsaved_finding = finding
+            if finding == "credential_leak":
+                self._post_exit_own_findings.add(finding)
+
+    def _record_own_finding(self, finding: str) -> None:
+        with self._lock:
+            self._post_exit_own_findings.add(finding)
+
+    def _unsaved_hold_message(self, finding: str, *, include_command: bool = True) -> str:
+        text = f"Claude safety hold for '{self._snapshot.label}' could not be saved ({finding})."
+        if include_command:
+            text += f" Run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+        return text
+
+    def _latch_durable_slot_hold(
+        self, model: str, *, reason: str, finding_kind: str | None = None,
+        outstanding: _Reservation | None = None, retirement_reason: str = "account_hold",
+    ) -> bool:
         """Revoke and latch in-memory FIRST, then persist durable ordinary hold; return True iff persisted."""
-        self.revoke()
+        self.revoke(retirement_reason)
         if self._request_budget is not None:
             self._request_budget.latch_hold(reason, account_key=self._snapshot.account_hold_key)
         slot_id = getattr(self, "_slot_live_id", "") or (
             self._live_lock.slot_live_id if self._live_lock is not None else ""
         )
         if not slot_id:
+            self._record_unsaved_hold(finding_kind or retirement_reason)
             return False
-        c_win, m_out = claude_model_limits(model)
+        try:
+            row = outstanding or _reservation(model)
+        except (KeyError, ValueError):
+            row = self._emergency_hold
         op_id = secrets.token_hex(16)
         record_reason = (
             reason
@@ -1103,29 +1425,48 @@ class ClaudeT2cBroker:
             launch_id=self._launch_id,
             slot_live_id=slot_id,
             operation_id=op_id,
-            model=model,
-            worst_case_input=c_win,
-            worst_case_output=m_out,
-            worst_case_units=c_win + m_out,
+            model=row.model,
+            worst_case_input=row.inputs,
+            worst_case_output=row.outputs,
+            worst_case_units=row.inputs + row.outputs,
             observed_input=None,
             observed_output=None,
             consecutive_missing_usage=0,
             finding_kind=finding_kind,
         )
         try:
-            self._hold_store.settle_pending_send(
+            persisted = self._hold_store.settle_pending_send(
                 self._snapshot.account_hold_key,
                 operation_id=op_id,
                 settlement_outcome=settlement_outcome,
                 hold_on_ambiguity=True,
                 hold_record=record,
             )
-            return True
         except (OSError, OrdinaryHoldError):
-            return False
+            persisted = False
+        if persisted:
+            self.revoke(retirement_reason, hold_notice=format_hold_message(
+                self._snapshot.label, record_reason, finding_kind=finding_kind,
+            ))
+        else:
+            self._record_unsaved_hold(finding_kind or retirement_reason)
+        return bool(persisted)
 
-    def _latch_credential_leak_hold(self, model: str) -> bool:
-        return self._latch_durable_slot_hold(model, reason="ambiguous_send_hold")
+    def _latch_credential_leak_hold(self, model: str, outstanding: _Reservation | None = None) -> bool:
+        self._record_own_finding("credential_leak")
+        try:
+            persisted = self._hold_store.inspect_account(self._snapshot.account_hold_key)
+        except (OSError, OrdinaryHoldError):
+            self._record_unsaved_hold("credential_leak")
+            return False
+        if persisted.held and getattr(persisted, "record", None) is not None:
+            self.revoke("credential_leak", hold_notice=format_hold_message(
+                self._snapshot.label, persisted.reason, finding_kind=persisted.record.finding_kind,
+            ))
+            return True
+        return self._latch_durable_slot_hold(
+            model, reason="ambiguous_send_hold", outstanding=outstanding, retirement_reason="credential_leak",
+        )
 
     @staticmethod
     def _ensure_holder_reaped(spawned: SpawnedClaudeProcess) -> bool:
@@ -1151,20 +1492,56 @@ class ClaudeT2cBroker:
         *,
         out_w: int,
         message: str,
-        finding_kind: str,
+        finding_kind: str | None = None,
+        report_hold: Callable[[str], None] | None = None,
     ) -> bool:
-        persisted = self._latch_durable_slot_hold(model, reason="post_run_state_anomaly", finding_kind=finding_kind)
-        emitted_msg = (
-            message
-            if persisted
-            else (
-                f"Claude safety hold could not be written for '{self._snapshot.label}' "
-                f"({finding_kind}; host hold folder may not be writable); unfinished-run marker remains in place."
-            )
+        # A leak has already attempted persistence. Report it without replacing its reason.
+        if finding_kind is not None and finding_kind not in POST_RUN_ANOMALY_FINDING_KINDS:
+            finding_kind = "unknown_anomaly"
+        if finding_kind is not None:
+            self._record_own_finding(finding_kind)
+        persisted = finding_kind is not None and self._latch_durable_slot_hold(
+            model, reason="post_run_state_anomaly", finding_kind=finding_kind,
+            retirement_reason="unconfirmed_stop" if finding_kind == "holder_termination_unconfirmed" else "post_run_finding",
         )
-        with suppress(OSError):
-            os.write(out_w, _synthetic_error_line(emitted_msg))
+        if persisted:
+            notice = format_hold_message(self._snapshot.label, "post_run_state_anomaly", finding_kind=finding_kind)
+            if report_hold is not None:
+                report_hold(notice)
+        emitted_msg = message
+        if finding_kind is not None and not persisted:
+            emitted_msg = f"{self._unsaved_hold_message(finding_kind)} The unfinished-run marker remains."
+        if out_w >= 0:
+            with suppress(OSError):
+                os.write(out_w, _synthetic_error_line(emitted_msg))
         return persisted
+
+    def post_exit_notice(self) -> str | None:
+        with self._lock:
+            reason_key = self._retirement_reason
+            hold_notice = self._post_exit_hold_notice
+            stop_unconfirmed = self._post_exit_stop_unconfirmed
+            unsaved_finding = self._post_exit_unsaved_finding
+            own_findings = tuple(sorted(self._post_exit_own_findings))
+        owns_account_notice = self._request_budget is None or self._request_budget.owns_account_hold_notice(
+            self._snapshot.account_hold_key,
+        )
+        reason = _RETIREMENT_MESSAGES.get(reason_key)
+        details = []
+        if reason is not None:
+            details.append(f"Claude account '{self._snapshot.label}' was stopped because {reason}.")
+        if unsaved_finding is not None:
+            details.append(self._unsaved_hold_message(unsaved_finding, include_command=owns_account_notice))
+        elif owns_account_notice and hold_notice is not None:
+            details.append(hold_notice)
+        elif hold_notice is None and stop_unconfirmed and reason_key != "unconfirmed_stop":
+            details.append("The host could not confirm that a Claude holder stopped.")
+        if not owns_account_notice:
+            details.extend(
+                f"Claude instance '{self._snapshot.label}' has a safety finding ({finding})."
+                for finding in own_findings if finding != unsaved_finding
+            )
+        return " ".join(details) or None
 
     def _finalize_holder_post_run(
         self,
@@ -1173,46 +1550,159 @@ class ClaudeT2cBroker:
         out_w: int,
         model: str,
         leak_unpersisted: bool = False,
+        accountant: ClaudeCallAccountant | None = None,
+        child_stop_confirmed: bool = False,
+        child_stop_unconfirmed: bool = False,
+        holder_program_error: bool = False,
+        report_hold: Callable[[str], None] | None = None,
     ) -> bool:
         """Finalize holder reap + sentinel scan + durable hold; return True iff safe to remove .run-open marker."""
-        if not self._ensure_holder_reaped(spawned):
-            return self._latch_post_run_hold(
+        if leak_unpersisted and out_w >= 0:
+            with self._lock:
+                finding = self._post_exit_unsaved_finding or "credential_leak"
+            with suppress(OSError):
+                os.write(out_w, _synthetic_error_line(self._unsaved_hold_message(finding)))
+        if not child_stop_confirmed and not self._ensure_holder_reaped(spawned):
+            self._charge_unconfirmed_retirement(accountant)
+            self._latch_post_run_hold(
                 model,
                 out_w=out_w,
                 finding_kind="holder_termination_unconfirmed",
+                report_hold=report_hold,
                 message=(
                     f"Claude holder termination could not be confirmed (holder_termination_unconfirmed); "
                     f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
                 ),
             )
-        plan = spawned.namespace_plan
-        if plan is None:
-            if self._runner_factory is not _default_namespace_runner:
-                return not leak_unpersisted
-            anomalies: tuple[str, ...] = ("missing_namespace_plan",)
-        else:
-            try:
-                scan = scan_post_run_state(
-                    workspace_dir=plan.workspace_dir,
-                    scratch_dir=plan.scratch_dir,
-                    config_dir=self._snapshot.config_dir,
-                    allow_known_inbox_socket=True,
-                )
-                anomalies = scan.anomalies
-            except (OSError, T2cRefusal):
-                anomalies = ("post_run_scan_error",)
+            return False
+        if not self._record_holder_stop_fault(
+            model, out_w=out_w, accountant=accountant, child_stop_unconfirmed=child_stop_unconfirmed,
+            holder_program_error=holder_program_error, report_hold=report_hold,
+        ):
+            return False
+        anomalies = self._holder_post_run_anomalies(spawned.namespace_plan)
         if anomalies:
             kinds = classify_post_run_anomalies(anomalies)
             return self._latch_post_run_hold(
                 model,
                 out_w=out_w,
                 finding_kind=kinds[0],
+                report_hold=report_hold,
                 message=(
                     f"Claude post-run sentinel scan detected an unexpected workspace or scratch artifact "
                     f"({', '.join(kinds)}); run `oc-sandbox claude recover-hold {self._snapshot.label}`."
                 ),
-            )
+            ) and not leak_unpersisted
         return not leak_unpersisted
+
+    def _record_holder_stop_fault(
+        self, model: str, *, out_w: int, accountant: ClaudeCallAccountant | None, child_stop_unconfirmed: bool,
+        holder_program_error: bool, report_hold: Callable[[str], None] | None,
+    ) -> bool:
+        if not holder_program_error and not child_stop_unconfirmed:
+            return True
+        with self._lock:
+            if self._post_exit_hold_notice is not None:
+                return True
+        if holder_program_error:
+            return self._record_holder_program_error(model, accountant, report_hold)
+        return self._latch_post_run_hold(
+            model, out_w=out_w, message="Claude holder termination could not be confirmed.",
+            finding_kind="holder_termination_unconfirmed", report_hold=report_hold,
+        )
+
+    def _record_holder_program_error(
+        self,
+        model: str,
+        accountant: ClaudeCallAccountant | None,
+        report_hold: Callable[[str], None] | None,
+    ) -> bool:
+        if accountant is not None:
+            try:
+                with self._acct_lock:
+                    outcome = accountant.settle_active_call(usage_pair=None, upstream_completed=False)
+            except (OSError, OrdinaryHoldError, T2cRefusal):
+                self._record_unsaved_hold("holder_program_error")
+                return False
+            if outcome == "uncertain_charged":
+                notice = format_hold_message(self._snapshot.label, "ambiguous_send_hold")
+                self.revoke("holder_program_error", hold_notice=notice)
+                if report_hold is not None:
+                    report_hold(notice)
+                return True
+        persisted = self._latch_durable_slot_hold(
+            model, reason="ambiguous_send_hold", retirement_reason="holder_program_error",
+        )
+        if persisted and report_hold is not None:
+            report_hold(format_hold_message(self._snapshot.label, "ambiguous_send_hold"))
+        return persisted
+
+    def _holder_post_run_anomalies(self, plan: T2cNamespacePlan | None) -> list[str]:
+        if plan is None:
+            return ["missing_namespace_plan"] if self._missing_default_namespace_plan(plan) else []
+        try:
+            scan = scan_post_run_state(
+                workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir,
+                config_dir=self._snapshot.config_dir, allow_known_inbox_socket=True,
+            )
+            return list(scan.anomalies)
+        except (OSError, T2cRefusal):
+            return ["post_run_scan_error"]
+
+    def _missing_default_namespace_plan(self, plan: object) -> bool:
+        return plan is None and self._runner_factory is _default_namespace_runner
+
+    def _charge_unconfirmed_retirement(self, accountant: ClaudeCallAccountant | None) -> bool:
+        if accountant is None:
+            return True
+        try:
+            with self._acct_lock:
+                accountant.charge_unconfirmed_retirement()
+        except (OSError, ValueError, OrdinaryHoldError):
+            self._record_unsaved_hold("accounting_storage_failure")
+            return False
+        return True
+
+    def _charge_unreserved_holder_call(
+        self, holder: ClaudeT2cHolder | None, accountant: ClaudeCallAccountant | None, max_output: int | None,
+    ) -> bool:
+        if accountant is None or holder is None or (not holder.unreserved_call_seen and holder.unreserved_retry_free is None):
+            return True
+        try:
+            with self._acct_lock:
+                if holder.unreserved_retry_free is True:
+                    accountant.record_unreserved_free_request()
+                else:
+                    current = _largest_reservation(holder.reservation_models, max_output)
+                    attempts = CLAUDE_STEP_CALLS if holder.unreserved_call_seen else 1
+                    accountant.charge_unreserved_call(
+                        model=current.model, reserved_input=current.inputs * attempts,
+                        reserved_output=current.outputs * attempts, attempts=attempts,
+                    )
+        except (OSError, ValueError, OrdinaryHoldError):
+            self._record_unsaved_hold("accounting_storage_failure")
+            return False
+        return True
+
+    def _finalize_spawned_holder(
+        self, spawned: SpawnedClaudeProcess, holder_ref: list[ClaudeT2cHolder],
+        accountant: ClaudeCallAccountant | None, *, model: str, max_output: int | None, leak_unpersisted: bool,
+        child_stop_confirmed: bool,
+        child_stop_unconfirmed: bool = False,
+        holder_program_error: bool = False,
+        report_hold: Callable[[str], None] | None = None,
+    ) -> bool:
+        try:
+            accounted = self._charge_unreserved_holder_call(next(iter(holder_ref), None), accountant, max_output)
+            return self._finalize_holder_post_run(
+                spawned, out_w=-1, model=model, leak_unpersisted=leak_unpersisted or not accounted,
+                accountant=accountant, child_stop_confirmed=child_stop_confirmed, report_hold=report_hold,
+                child_stop_unconfirmed=child_stop_unconfirmed, holder_program_error=holder_program_error,
+            )
+        finally:
+            if spawned.close_control is not None:
+                with suppress(OSError):
+                    spawned.close_control()
 
     def _retry_pending_scratch_cleanup(self) -> None:
         if not self._pending_cleanup_paths:
@@ -1225,6 +1715,8 @@ class ClaudeT2cBroker:
 
     def _verify_installation_for_spawn(self, launch_sdk_version: str) -> Path:
         live_version, tree_digest = self._version_probe_fn(self._snapshot.install_root, self._snapshot.binary_pin)
+        if self._runner_factory is _default_namespace_runner and live_version != CLAUDE_WIRE_COUNT_VERSION:
+            raise T2cVersionRefusal(live_version)
         live_flags = self._feature_flags_fn(self._snapshot.config_dir)
         return verify_pinned_installation(
             self._snapshot.install_root,
@@ -1262,17 +1754,28 @@ class ClaudeT2cBroker:
             return True
         if not has_marker:
             return False
-        persisted = self._latch_durable_slot_hold(initial_real, reason="previous_run_not_finished")
+        self._record_own_finding("unfinished_run")
+        try:
+            existing = self._hold_store.inspect_account(self._snapshot.account_hold_key)
+        except (OSError, OrdinaryHoldError):
+            existing = None
+        if existing is not None and existing.held and existing.record is not None:
+            notice = format_hold_message(self._snapshot.label, existing.reason, finding_kind=existing.record.finding_kind)
+            self.revoke("unfinished_run", hold_notice=notice)
+            if self._request_budget is not None:
+                self._request_budget.latch_hold(existing.reason, account_key=self._snapshot.account_hold_key)
+            self._reply_pre_init_refusal(conn, notice)
+            return True
+        persisted = self._latch_durable_slot_hold(
+            initial_real, reason="previous_run_not_finished", retirement_reason="unfinished_run",
+        )
         if persisted:
             msg = (
                 f"Previous Claude run for '{self._snapshot.label}' did not finish cleanly; "
                 f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
             )
         else:
-            msg = (
-                f"Previous Claude run for '{self._snapshot.label}' did not finish cleanly and host hold storage "
-                f"is not writable; unfinished-run marker remains in place."
-            )
+            msg = f"{self._unsaved_hold_message('unfinished_run')} The unfinished-run marker remains in place."
         self._reply_pre_init_refusal(conn, msg)
         return True
 
@@ -1288,6 +1791,9 @@ class ClaudeT2cBroker:
             return
         try:
             entrypoint = self._verify_installation_for_spawn(launch_sdk_version)
+        except T2cVersionRefusal as ref:
+            self._reply_pre_init_refusal(conn, ref.user_message)
+            return
         except T2cRefusal as ref:
             msg = f"Claude binary pin mismatch ({ref.code}); update or re-verify the pinned installation before launching."
             self._reply_pre_init_refusal(conn, msg)
@@ -1328,8 +1834,13 @@ class ClaudeT2cBroker:
             allowed_opaque_models=self._allowed_opaque,
         )
         launch_sdk_version = str(open_req["env"]["CLAUDE_AGENT_SDK_VERSION"])  # type: ignore[index]
-        initial_opaque = launch.opaque_model_id or next(iter(self._allowed_opaque))
-        initial_real = launch.real_model_slug or self._allowed_opaque[initial_opaque]
+        if launch.opaque_model_id is None or launch.real_model_slug is None:
+            self._reply_pre_init_refusal(conn, CLAUDE_MODEL_REQUIRED)
+            return
+        initial_opaque = launch.opaque_model_id
+        initial_real = launch.real_model_slug
+        if not self._admit_stream_claim_capacity(conn, initial_real, launch.max_output_tokens):
+            return
         wait_deadline = self._monotonic_clock() + max(0.0, self._refresh_lock_timeout_s)
         try:
             self._spawn_limiter.acquire(deadline_monotonic=wait_deadline, is_aborted=self._is_wait_aborted)
@@ -1370,6 +1881,7 @@ class ClaudeT2cBroker:
             launch_id=self._launch_id,
             slot_live_id=self._slot_live_id,
             job_call_counter=self._job_call_counter,
+            calls_per_claim=CLAUDE_STEP_CALLS,
         )
 
     def _build_holder_private_paths(self, private_root: Path) -> HolderPrivatePaths:
@@ -1388,6 +1900,96 @@ class ClaudeT2cBroker:
             host_home=str(self._host_home),
         )
 
+    def _admit_stream_claim_capacity(self, conn: socket.socket, model: str, requested_output: int | None) -> bool:
+        if self._request_budget is None:
+            return True
+        reservation = _reservation(model, requested_output)
+        units = CLAUDE_STEP_CALLS * (reservation.inputs + reservation.outputs)
+        try:
+            self._request_budget.require_capacity_for_claim(worst_case_units=units, attempts=CLAUDE_STEP_CALLS)
+            self._rolling_ledger.require_capacity(units)
+        except ProviderIntegrityError:
+            refusal = T2cRefusal("launch_budget_refused", direction="host", refusal_class="limit")
+            self._reply_pre_init_refusal(conn, _format_refusal_user_message(refusal, route_retired=False))
+            return False
+        except T2cRefusal as exc:
+            refusal = T2cRefusal(exc.code, direction="host", refusal_class="limit")
+            self._reply_pre_init_refusal(conn, _format_refusal_user_message(refusal, route_retired=False))
+            return False
+        return True
+
+    def _claim_accountant_turn(
+        self, reservations: _TurnReservations, accountant: ClaudeCallAccountant,
+        holder: ClaudeT2cHolder | None, initial_real: str, *, mid: bool,
+    ) -> bool:
+        models = holder.reservation_models if holder is not None else (initial_real,)
+        with self._acct_lock:
+            if mid and holder is not None and (not holder.has_call_usage or holder.has_unfinished_call):
+                if not all(reservations.fits(model) for model in models):
+                    raise T2cRefusal("model_exceeds_turn_reservation", direction="host", refusal_class="limit")
+                accountant.recheck_active_call()
+                return False
+            observed = (
+                holder.snapshot_call_usage()
+                if mid and holder is not None else None
+            )
+            previous = accountant._active.claim if accountant._active is not None else None
+            reservations.claim(accountant, models, mid=mid, observed_step=observed)
+            if mid and holder is not None:
+                holder.consume_step_usage()
+                input_bound = previous.worst_case_input // previous.reserved_attempts if previous is not None else None
+                holder.consume_call_usage(input_bound=input_bound)
+            return True
+
+    def _settle_accountant_turn(
+        self, accountant: ClaudeCallAccountant, holder: ClaudeT2cHolder | None,
+        frame: Mapping[str, object], completed: bool, *, stop_unconfirmed: Callable[[], bool],
+    ) -> str | None:
+        if stop_unconfirmed():
+            accountant.charge_unconfirmed_retirement()
+            return None
+        last_step = holder.consume_step_usage() if holder is not None else None
+        observed = holder.consume_call_usage() if holder is not None else None
+        if observed is not None and observed.wire_counted and completed:
+            outcome = accountant.settle_wire_usage(
+                observed, reported=extract_claude_usage_pair(frame), user_interrupted=frame.get("_user_interrupted") is True,
+            )
+        elif frame.get("_policy_stop") is True and observed is not None and completed:
+            outcome = accountant.settle_policy_stop(observed)
+        else:
+            outcome = accountant.settle_turn_result(
+                usage_pair=extract_claude_usage_pair(frame),
+                last_step_usage=last_step,
+                observed_step=observed,
+                upstream_completed=completed,
+                user_interrupted=frame.get("_user_interrupted") is True,
+                failed_attempts_accounted=frame.get("_failed_attempts_accounted") is True,
+                normal_success=frame.get("_normal_success") is True,
+            )
+        if outcome in ("overage_hold", "telemetry_missing_hold", "uncertain_charged"):
+            reason = "ambiguous_send_hold" if outcome == "uncertain_charged" else outcome
+            notice = format_hold_message(self._snapshot.label, reason)
+            self.revoke("account_hold", hold_notice=notice)
+            return notice
+        return None
+
+    def _charge_late_booked_input(
+        self, accountant: ClaudeCallAccountant | None, model: str, extra_input: int,
+        report_hold: Callable[[str], None],
+    ) -> None:
+        if accountant is None:
+            return
+        self.revoke("account_hold")
+        if self._request_budget is not None:
+            self._request_budget.latch_hold("overage_hold", account_key=self._snapshot.account_hold_key)
+        try:
+            with self._acct_lock:
+                accountant.record_late_input_correction(extra_input)
+        except (OSError, OrdinaryHoldError, T2cRefusal):
+            self._record_unsaved_hold("accounting_storage_failure")
+        if self._latch_durable_slot_hold(model, reason="overage_hold"):
+            report_hold(format_hold_message(self._snapshot.label, "overage_hold"))
+
     def _build_turn_callbacks(
         self,
         *,
@@ -1397,67 +1999,79 @@ class ClaudeT2cBroker:
         initial_real: str,
         max_output_tokens: int | None,
         leak_unpersisted: list[bool],
+        stop_unconfirmed: Callable[[], bool] = lambda: False,
+        on_accounting_hold: Callable[[str], None] | None = None,
     ) -> tuple[
         Callable[[str], None],
-        Callable[[str], None],
+        Callable[[str], bool],
         Callable[[Mapping[str, object], bool], None] | None,
         Callable[[T2cRefusal], None],
         Callable[[], str],
+        Callable[[str], bool] | None,
     ]:
+        reservations = _TurnReservations(max_output_tokens)
+
         def _active_model() -> str:
             return holder_ref[0].active_real_model if holder_ref else initial_real
 
-        def _claim_turn(_kind: str) -> None:
-            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+        def _claim(*, mid: bool) -> bool:
+            self._validate_holder_claim(mid=mid, billing_deadline_mono=billing_deadline_mono)
             if accountant is None:
-                return
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
-            with self._acct_lock:
-                accountant.reset_dispatch_count()
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=False,
+                return False
+            try:
+                return self._claim_accountant_turn(
+                    reservations, accountant, holder_ref[0] if holder_ref else None, initial_real, mid=mid,
                 )
+            except ClaudeHoldStoreRefusal:
+                self._record_unsaved_hold("hold_store_unavailable")
+                self.revoke("accounting_storage_failure")
+                raise
 
-        def _recheck_mid(_kind: str) -> None:
-            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
-            if accountant is None:
-                return
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
-            step_usage = holder_ref[0].consume_step_usage() if holder_ref else None
-            with self._acct_lock:
-                accountant.settle_mid_step(usage_pair=step_usage)
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=True,
-                )
+        def _claim_turn(_kind: str) -> None:
+            _claim(mid=False)
+
+        def _recheck_mid(_kind: str) -> bool:
+            return _claim(mid=True)
 
         def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
             assert accountant is not None
-            last_step = holder_ref[0].consume_step_usage() if holder_ref else None
-            policy_stop = frame.get("_policy_stop") is True
-            with self._acct_lock:
-                accountant.settle_turn_result(
-                    usage_pair=extract_claude_usage_pair(frame),
-                    last_step_usage=last_step,
-                    upstream_completed=completed,
-                    policy_stop=policy_stop,
-                )
+            notice = self._settle_holder_claim(
+                accountant, next(iter(holder_ref), None), frame, completed, reservations,
+                stop_unconfirmed=stop_unconfirmed,
+            )
+            if notice is not None and on_accounting_hold is not None:
+                on_accounting_hold(notice)
 
         def _on_cred_leak(_ref: T2cRefusal) -> None:
+            leak_unpersisted[0] = True
             with self._acct_lock:
-                if not self._latch_credential_leak_hold(_active_model()):
-                    leak_unpersisted[0] = True
+                if self._latch_credential_leak_hold(_active_model(), reservations.outstanding):
+                    leak_unpersisted[0] = False
 
-        return _claim_turn, _recheck_mid, (_settle_turn if accountant is not None else None), _on_cred_leak, _active_model
+        return (
+            _claim_turn, _recheck_mid, _settle_turn if accountant is not None else None,
+            _on_cred_leak, _active_model, reservations.fits if accountant is not None else None,
+        )
+
+    def _validate_holder_claim(self, *, mid: bool, billing_deadline_mono: float) -> None:
+        if (self._is_wait_aborted() if mid else self._revoked.is_set()):
+            raise T2cRefusal("claude_route_revoked", direction="host", refusal_class="upstream")
+        self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
+
+    def _settle_holder_claim(
+        self, accountant: ClaudeCallAccountant, holder: ClaudeT2cHolder | None,
+        frame: Mapping[str, object], completed: bool, reservations: _TurnReservations,
+        *, stop_unconfirmed: Callable[[], bool],
+    ) -> str | None:
+        try:
+            with self._acct_lock:
+                notice = self._settle_accountant_turn(accountant, holder, frame, completed, stop_unconfirmed=stop_unconfirmed)
+                reservations.outstanding = None
+            return notice
+        except (OSError, OrdinaryHoldError, T2cRefusal):
+            self._record_unsaved_hold("accounting_storage_failure")
+            self.revoke("accounting_storage_failure")
+            raise
 
     @staticmethod
     def _open_holder_io_channels(conn: socket.socket) -> tuple[int, int, int, int, socket.socket, socket.socket]:
@@ -1490,6 +2104,7 @@ class ClaudeT2cBroker:
         holder_env: Mapping[str, str],
         private_root: Path,
         marker_state: list[bool],
+        stop_requested: Callable[[], bool],
     ) -> SpawnedClaudeProcess:
         """Create .run-open before spawn; mark ordinary pre-spawn Exception (never BaseException) safe to remove."""
         create_profile_run_open_marker(
@@ -1497,6 +2112,8 @@ class ClaudeT2cBroker:
         )
         marker_state[0] = True
         try:
+            if stop_requested():
+                raise T2cRefusal("claude_route_revoked", direction="host", refusal_class="upstream")
             return self._runner_factory(
                 snapshot=self._snapshot,
                 entrypoint=entrypoint,
@@ -1509,6 +2126,37 @@ class ClaudeT2cBroker:
             marker_state[1] = True
             raise
 
+    def _close_holder_stream(
+        self, conn: socket.socket, closing_result: bytes | None, *, marker_removable: bool, session_alias: str,
+        output_complete: bool = True, post_run_hold: str | None = None, revoked_answer: bool = False,
+    ) -> None:
+        try:
+            if not output_complete:
+                return
+            with self._lock:
+                peer_stopped = self._retirement_reason == "same_account_stopped"
+            if not marker_removable:
+                warning = "The unfinished-run marker remains in place."
+                if post_run_hold is None:
+                    with self._lock:
+                        finding = self._post_exit_unsaved_finding or "unfinished_run"
+                    warning = f"{self._unsaved_hold_message(finding)} {warning}"
+                closing_result = encode_error_result_line(
+                    f"{post_run_hold} {warning}" if post_run_hold else warning,
+                    session_id=session_alias,
+                )
+            elif post_run_hold is not None:
+                closing_result = encode_error_result_line(post_run_hold, session_id=session_alias)
+            elif revoked_answer and peer_stopped:
+                closing_result = encode_error_result_line(ACCOUNT_STOPPED_MESSAGE, session_id=session_alias)
+            if closing_result is not None:
+                _send_framed_line(conn, closing_result)
+        except (OSError, OrdinaryHoldError):
+            pass
+        finally:
+            with suppress(OSError):
+                conn.shutdown(socket.SHUT_WR)
+
     def _run_holder_session(
         self,
         conn: socket.socket,
@@ -1519,13 +2167,16 @@ class ClaudeT2cBroker:
     ) -> None:
         holder_sid = str(uuid.uuid4())
         session_alias = launch.session_alias or str(uuid.uuid4())
-        ctx_window, model_max_out = claude_model_limits(initial_real)
-        del ctx_window
+        _, model_max_out = claude_reservation_limits(initial_real)
         private_root = self._work_root / f"spawn-{secrets.token_hex(8)}"
         for sub in ("home", "tmp", "run", "managed-settings", "empty-cwd"):
             (private_root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
         spawned: SpawnedClaudeProcess | None = None
+        stream = _HolderStream(initial_real)
+        self._register_holder_stream(conn, stream)
         try:
+            if stream.stop.is_set():
+                raise T2cRefusal("claude_route_revoked", direction="host", refusal_class="upstream")
             holder_argv = build_holder_argv(launch, executable_path=str(entrypoint), holder_session_id=holder_sid)
             holder_env = build_holder_env(
                 pinned_bin_dir=str(entrypoint.parent),
@@ -1536,18 +2187,23 @@ class ClaudeT2cBroker:
                 max_output_tokens=launch.max_output_tokens,
                 model_max_output=model_max_out,
             )
+            holder_env[HOLDER_CUSTOM_HEADERS_ENV] = HOLDER_CONNECTION_CLOSE_HEADER
             assert_holder_env_no_proxy_or_override(holder_env)
             accountant = self._make_accountant()
+            stream.accountant = accountant
             _, billing_deadline_mono = self._check_billing_attestation()
             holder_ref: list[ClaudeT2cHolder] = []
             leak_unpersisted = [False]
-            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb = self._build_turn_callbacks(
+            own_accounting_holds: list[str] = []
+            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb, fits_cb = self._build_turn_callbacks(
                 accountant=accountant,
                 billing_deadline_mono=billing_deadline_mono,
                 holder_ref=holder_ref,
                 initial_real=initial_real,
                 max_output_tokens=launch.max_output_tokens,
                 leak_unpersisted=leak_unpersisted,
+                stop_unconfirmed=stream.stop_unconfirmed.is_set,
+                on_accounting_hold=own_accounting_holds.append,
             )
             cfg = HolderConfig(
                 holder_session_id=holder_sid,
@@ -1565,6 +2221,14 @@ class ClaudeT2cBroker:
                 email_exemption=self._email_exemption,
                 on_email_filter_inactive=self._emit_email_filter_inactive_once,
                 profile_label=self._snapshot.label,
+                switch_fits_claim=fits_cb,
+                defer_closing_result=True,
+                explicit_output_limit=launch.max_output_tokens is not None,
+                forward_partial_messages=launch.include_partial_messages,
+                on_route_retired=self._retire_holder_route,
+                on_booked_input=lambda extra: self._charge_late_booked_input(
+                    accountant, active_model_cb(), extra, own_accounting_holds.append,
+                ),
             )
             entered_pending = [False]
 
@@ -1575,22 +2239,43 @@ class ClaudeT2cBroker:
             in_r, in_w, out_r, out_w, conn_read, conn_write = self._open_holder_io_channels(conn)
             bridge_stop = threading.Event()
             t_in = threading.Thread(target=_pump_uds_to_pipe, args=(conn_read, in_w), kwargs={"stop_event": bridge_stop}, daemon=True)
-            t_out = threading.Thread(target=_pump_pipe_to_uds, args=(out_r, conn_write), kwargs={"stop_event": bridge_stop}, daemon=True)
+            output_drained = threading.Event()
+            t_out = threading.Thread(
+                target=_pump_pipe_to_uds, args=(out_r, conn_write),
+                kwargs={"stop_event": bridge_stop, "drained": output_drained}, daemon=True,
+            )
             in_started = False
             out_started = False
             retired = False
             signed_out_trigger: str | None = None
+            closing_result: bytes | None = None
+            output_complete = True
+            child_stop_confirmed = False
+            child_stop_unconfirmed = False
+            holder_program_error = False
+            post_run_holds: list[str] = []
+            revoked_answer = False
             marker_state = [False, False]
             try:
+                self._start_holder_spawn(stream)
                 spawned = self._spawn_with_run_marker(
                     entrypoint=entrypoint,
                     holder_argv=holder_argv,
                     holder_env=holder_env,
                     private_root=private_root,
                     marker_state=marker_state,
+                    stop_requested=stream.stop.is_set,
                 )
+                self._attach_spawned_holder(stream, spawned)
+                if self._missing_default_namespace_plan(spawned.namespace_plan):
+                    # Finalization reaps the child and reports the missing plan before closing.
+                    output_drained.set()
+                    return
                 holder = ClaudeT2cHolder(
-                    cfg,
+                    replace(
+                        cfg, query_dispatch_egress=spawned.query_dispatch_egress,
+                        begin_tool_wait_dispatch=spawned.begin_tool_wait_dispatch,
+                    ),
                     strike_tracker=self._strikes,
                     on_turn_claim=claim_cb,
                     on_mid_dispatch_recheck=recheck_cb,
@@ -1610,56 +2295,115 @@ class ClaudeT2cBroker:
                 in_started = True
                 t_out.start()
                 out_started = True
-                outcome = holder.run_subprocess_session(
-                    spawned.proc,
-                    sandbox_rfd=in_r,
-                    sandbox_wfd=out_w,
-                    namespace_plan=spawned.namespace_plan,
-                    kill_fn=spawned.kill_fn,
-                )
+                outcome = self._run_started_holder(holder, spawned, stream, in_r=in_r, out_w=out_w, alias=session_alias)
                 retired = outcome.route_retired
                 signed_out_trigger = outcome.signed_out_trigger
+                closing_result = outcome.closing_result
+                output_complete = outcome.closing_output_complete
+                child_stop_confirmed = outcome.child_stop_confirmed
+                child_stop_unconfirmed = outcome.child_stop_unconfirmed
+                holder_program_error = outcome.exit_reason == "holder_program_error"
+                revoked_answer = outcome.exit_reason == "provider_revoked"
             finally:
                 can_remove_marker = marker_state[1]
                 if spawned is not None:
-                    can_remove_marker = self._finalize_holder_post_run(
-                        spawned,
-                        out_w=out_w,
-                        model=active_model_cb(),
-                        leak_unpersisted=leak_unpersisted[0],
+                    can_remove_marker = self._finalize_spawned_holder(
+                        spawned, holder_ref, accountant, model=active_model_cb(), max_output=launch.max_output_tokens,
+                        leak_unpersisted=leak_unpersisted[0], child_stop_confirmed=child_stop_confirmed,
+                        child_stop_unconfirmed=child_stop_unconfirmed, holder_program_error=holder_program_error,
+                        report_hold=post_run_holds.append,
                     )
-                    if spawned.close_control is not None:
-                        with suppress(OSError):
-                            spawned.close_control()
-                if marker_state[0] and can_remove_marker:
-                    remove_profile_run_open_marker(self._locks_dir, self._snapshot.label)
-                    self._record_signed_out_after_holder(signed_out_trigger, model=active_model_cb(), out_w=out_w)
-                with suppress(OSError):
-                    os.close(out_w)
-                if out_started:
-                    t_out.join(timeout=self._close_join_timeout_s)
-                else:
-                    with suppress(OSError):
-                        os.close(out_r)
-                    with suppress(OSError):
-                        conn_write.close()
+                expired = stream.stop_unconfirmed.is_set()
+                can_remove_marker &= not expired
+                self._finish_run_marker(
+                    created=marker_state[0], removable=can_remove_marker, signed_out_trigger=signed_out_trigger,
+                    model=active_model_cb(),
+                )
+                self._close_holder_output(t_out, out_r, out_w, conn_write, started=out_started)
+                if spawned is not None:
+                    self._close_holder_stream(
+                        conn, closing_result, marker_removable=can_remove_marker, session_alias=session_alias,
+                        output_complete=output_drained.is_set() and output_complete and not expired,
+                        post_run_hold=next(iter(post_run_holds or own_accounting_holds), None),
+                        revoked_answer=revoked_answer,
+                    )
                 if retired or entered_pending[0]:
-                    self.revoke()
-                bridge_stop.set()
-                with suppress(OSError):
-                    os.close(in_r)
-                if in_started:
-                    t_in.join(timeout=2.0)
-                else:
-                    with suppress(OSError):
-                        os.close(in_w)
-                    with suppress(OSError):
-                        conn_read.close()
+                    self.revoke("verdict_pending" if entered_pending[0] else "protocol_violations")
+                self._close_holder_input(bridge_stop, t_in, in_r, in_w, conn_read, started=in_started)
         finally:
-            _cleanup_holder_scratch(
-                private_root,
-                spawned.namespace_plan if spawned is not None else None,
-                pending_cleanup=getattr(self, "_pending_cleanup_paths", None),
+            try:
+                _cleanup_holder_scratch(
+                    private_root,
+                    spawned.namespace_plan if spawned is not None else None,
+                    pending_cleanup=getattr(self, "_pending_cleanup_paths", None),
+                )
+            finally:
+                # The callback can terminate a remote session with only this slot.
+                self._finish_holder_stream(conn)
+
+    def _finish_run_marker(self, *, created: bool, removable: bool, signed_out_trigger: str | None, model: str) -> None:
+        if not created:
+            return
+        if removable:
+            remove_profile_run_open_marker(self._locks_dir, self._snapshot.label)
+            self._record_signed_out_after_holder(signed_out_trigger, model=model, out_w=-1)
+        else:
+            self._record_own_finding("unfinished_run")
+
+    def _close_holder_output(
+        self, worker: threading.Thread, read_fd: int, write_fd: int, conn: socket.socket, *, started: bool,
+    ) -> None:
+        with suppress(OSError):
+            os.close(write_fd)
+        if started:
+            worker.join(timeout=self._close_join_timeout_s)
+            return
+        with suppress(OSError):
+            os.close(read_fd)
+        with suppress(OSError):
+            conn.close()
+
+    @staticmethod
+    def _close_holder_input(
+        stop: threading.Event, worker: threading.Thread, read_fd: int, write_fd: int, conn: socket.socket, *, started: bool,
+    ) -> None:
+        stop.set()
+        with suppress(OSError):
+            os.close(read_fd)
+        if started:
+            worker.join(timeout=2.0)
+            return
+        with suppress(OSError):
+            os.close(write_fd)
+        with suppress(OSError):
+            conn.close()
+
+    def _holder_stop_requested(self, stream: _HolderStream) -> bool:
+        if stream.stop.is_set() or self._stopped.is_set():
+            return True
+        if self._account_stop_latched():
+            self._stop_for_shared_account()
+            return True
+        if self._lease_active():
+            return False
+        self.revoke("lease_ended")
+        return True
+
+    def _run_started_holder(
+        self, holder: ClaudeT2cHolder, spawned: SpawnedClaudeProcess, stream: _HolderStream,
+        *, in_r: int, out_w: int, alias: str,
+    ) -> HolderOutcome:
+        try:
+            return holder.run_subprocess_session(
+                spawned.proc, sandbox_rfd=in_r, sandbox_wfd=out_w, namespace_plan=spawned.namespace_plan,
+                kill_fn=spawned.kill_fn, stop_requested=lambda: self._holder_stop_requested(stream),
+                confirm_child_stop=stream.child_stopped.set,
+            )
+        except Exception:
+            self.revoke("holder_program_error")
+            return HolderOutcome(
+                "holder_program_error", closing_result=encode_error_result_line(HOLDER_PROGRAM_ERROR_MESSAGE, session_id=alias),
+                child_stop_confirmed=stream.child_stopped.is_set(),
             )
 
 
@@ -1710,6 +2454,7 @@ class ClaudeT2cSessionAdapter:
         self._multi_instance = False
         self._foreign_labels: dict[str, str] = {}
         self._damaged_labels: dict[str, str] = {}
+        self._warned_model_labels: set[str] = set()
         self._store_load_error: str = ""
         self._auth_status_probe_fn = probe_confined_auth_status_signed_out
 
@@ -1761,10 +2506,11 @@ class ClaudeT2cSessionAdapter:
         state = self._state_root if self._state_root is not None else (home / ".local" / "state" / "oc-sandbox" / "claude")
         return home, cfg, sbox, state
 
-    def _make_hold_store(self) -> OrdinaryHoldStore:
+    def _make_hold_store(self, *, create: bool = True) -> OrdinaryHoldStore:
         _home, _cfg, sbox, state = self._resolved_roots()
         holds_root = state / "holds"
-        holds_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            holds_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
@@ -1798,6 +2544,7 @@ class ClaudeT2cSessionAdapter:
                 binary_pin=rec.binary_pin,
                 observed_claude_version=rec.observed_claude_version,
                 models=rec.models,
+                ignored_unlisted_models=rec.ignored_unlisted_models,
                 config_dir=rec.config_dir,
             )
         return out
@@ -1944,7 +2691,13 @@ class ClaudeT2cSessionAdapter:
         snap = profiles.get(instance.label)
         if snap is None:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
-        if not snap.models or not _is_valid_account_key(snap.account_hold_key):
+        return self._preflight_snapshot(instance, snap)
+
+    def _preflight_snapshot(self, instance: ProviderInstanceSpec, snap: ClaudeProfileSnapshot) -> InstancePreflight:
+        if snap.ignored_unlisted_models and snap.label not in self._warned_model_labels:
+            self._warned_model_labels.add(snap.label)
+            print(f"{snap.label}: {UNLISTED_MODEL_WARNING}", file=sys.stderr)
+        if not _valid_models(snap.models) or not _is_valid_account_key(snap.account_hold_key):
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy="invalid claude snapshot")
         _home, _cfg, _sbox, _state = self._resolved_roots()
         if read_profile_signed_out_reason(
@@ -2006,11 +2759,13 @@ class ClaudeT2cSessionAdapter:
         del port
         if preflight.readiness != ReadinessState.READY:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not ready.")
+        if not _valid_models(preflight.models):
+            raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Invalid Claude picker models.")
         label = display_label or preflight.spec.label
         models_block: dict[str, dict[str, object]] = {}
         for slug in preflight.models:
             opaque_id = claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token)
-            ctx_window, max_out = claude_model_limits(slug)
+            ctx_window, max_out = claude_display_limits(slug)
             models_block[opaque_id] = {
                 "name": f"{format_model_name('claude', slug)} - {label}",
                 "capabilities": {
@@ -2020,7 +2775,27 @@ class ClaudeT2cSessionAdapter:
                 },
                 "limit": {"context": ctx_window, "output": max_out},
             }
+            if efforts := CLAUDE_MODEL_EFFORTS.get(slug):
+                models_block[opaque_id]["variants"] = [{"id": level, "settings": {"effort": level}} for level in efforts]
         return {"models": models_block}
+
+    @staticmethod
+    def _validate_slot_budget(preflight: InstancePreflight, budget, *, discovery_only: bool) -> None:
+        if budget is None:
+            if not discovery_only:
+                raise ProviderIntegrityError("missing_request_budget", "Interactive Claude slot requires a launch request budget.")
+            return
+        reservation = _largest_reservation(preflight.models, requested=1_024)
+        claim_units = CLAUDE_STEP_CALLS * (reservation.inputs + reservation.outputs)
+        budget.require_capacity_for_claim(worst_case_units=claim_units, attempts=CLAUDE_STEP_CALLS)
+        for setting, limit in (
+            ("rolling_5h_tokens", preflight.spec.rolling_5h_tokens),
+            ("rolling_7d_tokens", preflight.spec.rolling_7d_tokens),
+        ):
+            if limit is not None and limit < claim_units:
+                raise ProviderIntegrityError(
+                    "insufficient_claim_capacity", f"Claude requires {setting} of at least {claim_units:,}.",
+                )
 
     @contextmanager
     def _open_slot_impl(
@@ -2044,13 +2819,16 @@ class ClaudeT2cSessionAdapter:
         snap = preflight.handle
         if not isinstance(snap, ClaudeProfileSnapshot) or preflight.readiness is not ReadinessState.READY:
             raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Missing verified Claude preflight snapshot.")
-        if not discovery_only and request_budget is None:
-            raise ProviderIntegrityError("missing_request_budget", "Interactive Claude slot requires a launch request budget.")
-        hold_store = self._make_hold_store()
+        # An existing safety hold takes diagnostic precedence, even for an empty projection.
+        valid_models = _admitted_models(preflight.models, snap.models)
+        hold_store = self._make_hold_store(create=valid_models)
         insp = hold_store.inspect_account(snap.account_hold_key)
         if insp.held:
             kind = getattr(getattr(insp, "record", None), "finding_kind", None)
             raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason, finding_kind=kind))
+        if not valid_models:
+            raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Invalid Claude slot models.")
+        self._validate_slot_budget(preflight, request_budget, discovery_only=discovery_only)
         bind = getattr(request_budget, "bind_account_key", None)
         if callable(bind):
             bind(snap.account_hold_key)
@@ -2069,10 +2847,6 @@ class ClaudeT2cSessionAdapter:
             claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): slug
             for slug in preflight.models
         }
-        projected = tuple(
-            {"value": oid, "displayName": format_model_name("claude", slug), "description": format_model_name("claude", slug)}
-            for oid, slug in allowed_opaque.items()
-        )
         release = _SlotReleaseGate()
         broker = ClaudeT2cBroker(
             snapshot=snap,
@@ -2080,7 +2854,7 @@ class ClaudeT2cSessionAdapter:
             relay_proof=job.relay_proof,
             worker_token=worker_token,
             allowed_opaque_models=allowed_opaque,
-            projected_models=projected,
+            projected_models=_project_sdk_models(allowed_opaque),
             hold_store=hold_store,
             rolling_ledger=rolling_ledger,
             request_budget=request_budget,
@@ -2152,6 +2926,7 @@ class ClaudeT2cSessionAdapter:
             revoke_grant=job.revoke, close_broker=broker.close, activate_route=job.activate,
             route_state=lambda: OpenAISessionAdapter._job_route_state(job),
             is_revoked=broker._revoked.is_set, has_active_clients=broker.has_active_clients,
+            post_exit_notice=broker.post_exit_notice,
         )
 
     def open_slot(self, preflight: InstancePreflight, **kwargs):

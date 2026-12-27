@@ -5,7 +5,7 @@ from __future__ import annotations
 import codecs
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import hmac
 import json
@@ -23,6 +23,8 @@ import termios
 import time
 import urllib.parse
 
+from oc_providers.signin_ui import SIGNIN_TIMEOUT_SECONDS, format_signin_window
+
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_egress_bridge import (
     CONTROL_SOCK_NAME,
@@ -30,7 +32,7 @@ from .t2c_egress_bridge import (
     EgressBridgeError,
     start_bridged_unit_process,
 )
-from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal, build_holder_env
+from .t2c_launch import CLAUDE_WIRE_COUNT_VERSION, PINNED_SDK_VERSION, T2cRefusal, T2cVersionRefusal, build_holder_env
 from .t2c_namespace import (
     T2cNamespacePlan,
     cleanup_stale_oauth_refresh_lock,
@@ -45,7 +47,9 @@ from .t2c_profiles import (
     APPROVED_CLAUDE_MODELS,
     AuthStatusResult,
     ClaudeProfileError,
+    _SigninProgress,
     _check_dir_stat_trusted,
+    _connect_signin_progress,
     _ensure_private_dir,
     _unlink_tree_fd_relative,
     _verify_trusted_ancestor_walk,
@@ -53,7 +57,6 @@ from .t2c_profiles import (
 )
 
 
-MIN_CLAUDE_VERSION: tuple[int, int, int] = (2, 1, 248)
 MAX_AUTH_URL_LEN = 2048
 MAX_AUTH_STATUS_JSON_BYTES = 64 * 1024
 MAX_AUTH_JSON_DEPTH = 16
@@ -62,7 +65,7 @@ MAX_LOGIN_STDERR_BYTES = 16 * 1024
 MAX_ESC_BUF_CHARS = 64
 MAX_ST_ESC_CHARS = 4096
 MAX_UNIX_SOCKET_PATH_BYTES = 107
-LOGIN_TIMEOUT_S = 300.0
+LOGIN_TIMEOUT_S = float(SIGNIN_TIMEOUT_SECONDS)
 AUTH_STATUS_TIMEOUT_S = 30.0
 RELAY_POLL_INTERVAL_S = 0.05
 URL_SETTLE_DELAY_S = 0.15
@@ -102,7 +105,7 @@ _ERR_SIGNIN_FAILED = "signin_failed"
 _ERR_SIGNIN_TIMEOUT = "signin_timeout"
 _ERR_CODE_ATTEMPTS_EXHAUSTED = "signin_code_attempts_exhausted"
 _MSG_SIGNIN_CANCELLED = "Claude sign-in was cancelled."
-_MSG_SIGNIN_TIMEOUT = "Claude sign-in timed out; staged files were removed."
+_MSG_SIGNIN_TIMEOUT = "Claude sign-in timed out. Staged files were removed."
 _MSG_PASTE_PROMPT = b"Paste the Claude confirmation code (input hidden) and press Enter: "
 _MSG_INVALID_CODE_SHAPE = b"That is not the whole code. Copy all of it, including the # in the middle.\n"
 _MSG_CHECKING_CODE = b"Checking the code with Claude ...\n"
@@ -420,6 +423,16 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         written += n
 
 
+def _signin_clock() -> float:
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _check_login_deadline(deadline: float, on_timeout: Callable[[], None]) -> None:
+    if _signin_clock() >= deadline:
+        on_timeout()
+        raise ClaudeProfileError(_ERR_SIGNIN_TIMEOUT, _MSG_SIGNIN_TIMEOUT)
+
+
 def _check_tty_poll_guards(
     *,
     aborted: list[bool],
@@ -435,9 +448,7 @@ def _check_tty_poll_guards(
     if refusal is not None:
         on_abort()
         _raise_egress_refusal(_SUBJECT_SIGNIN, refusal[0])
-    if time.monotonic() >= deadline:
-        on_abort()
-        raise ClaudeProfileError(_ERR_SIGNIN_TIMEOUT, _MSG_SIGNIN_TIMEOUT)
+    _check_login_deadline(deadline, on_abort)
     if is_child_done():
         raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in exited before confirmation code was entered.")
 
@@ -504,7 +515,7 @@ def read_secret_code_from_tty(
     on_abort: Callable[[], None],
     max_bytes: int = MAX_SECRET_CODE_BYTES,
 ) -> bytearray:
-    """Flush TTY input, disable ECHO, read bounded paste code with refusal polling, and restore termios."""
+    """Read a bounded paste with echo disabled, under a CLOCK_BOOTTIME deadline, then restore termios."""
     saved = termios.tcgetattr(tty_fd)
     no_echo = list(saved)
     no_echo[3] = no_echo[3] & ~termios.ECHO
@@ -762,25 +773,6 @@ def resolve_pinned_entrypoint_relpath(bin_dir: Path) -> str:
     return "claude"
 
 
-def verify_claude_version_floor(
-    version: str,
-    *,
-    min_version: tuple[int, int, int] = MIN_CLAUDE_VERSION,
-) -> str:
-    """Verify numeric semver floor on a probed Claude version string."""
-    match = _SEMVER_PREFIX_RE.fullmatch(version)
-    if match is None:
-        raise ClaudeProfileError("invalid_claude_version", "Probed Claude version did not match expected format.")
-    semver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    if semver < min_version:
-        raise ClaudeProfileError(
-            "claude_version_below_floor",
-            f"Claude version {semver[0]}.{semver[1]}.{semver[2]} is below required minimum "
-            f"{min_version[0]}.{min_version[1]}.{min_version[2]}.",
-        )
-    return version
-
-
 def verify_signin_claude_version(
     bin_dir: Path,
     *,
@@ -789,7 +781,7 @@ def verify_signin_claude_version(
     uid: int | None = None,
     probe_version_fn: Callable[..., tuple[str, str]] = probe_pinned_claude_version,
 ) -> str:
-    """Run zero-network confined version probe, check digest parity, and enforce semver floor."""
+    """Verify the copied binary and require the version used by the counted route."""
     probe_pin = ClaudeBinaryPin(
         sdk_version=PINNED_SDK_VERSION,
         claude_version="0.0.0",
@@ -810,7 +802,12 @@ def verify_signin_claude_version(
     observed_version, observed_digest = result
     if not hmac.compare_digest(observed_digest, tree_sha256):
         raise ClaudeProfileError("binary_tree_digest_mismatch", "Copied Claude binary digest mismatch during version probe.")
-    return verify_claude_version_floor(observed_version)
+    if _SEMVER_PREFIX_RE.fullmatch(observed_version) is None:
+        raise ClaudeProfileError("invalid_claude_version", "Probed Claude version did not match expected format.")
+    if observed_version != CLAUDE_WIRE_COUNT_VERSION:
+        refusal = T2cVersionRefusal(observed_version)
+        raise ClaudeProfileError(refusal.code, refusal.user_message)
+    return observed_version
 
 
 def _cleanup_oauth_refresh_lock(cfg_dir: Path, *, uid: int) -> tuple[str, ...]:
@@ -1109,12 +1106,15 @@ def _send_paste_code_to_child(
     code_buf: bytearray,
     *,
     close_stdin: bool = False,
+    progress: _SigninProgress | None = None,
 ) -> None:
     try:
         assert proc.stdin is not None
         proc.stdin.write(memoryview(code_buf))
         proc.stdin.write(b"\n")
         proc.stdin.flush()
+        if progress is not None:
+            progress.codes_sent += 1
     except OSError:
         raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in closed before accepting confirmation code.") from None
     finally:
@@ -1151,12 +1151,22 @@ def _handle_login_stream_read(fd: int, stream: _StreamLineState) -> bool:
     return True
 
 
+def _report_standalone_signin_failure(exc: BaseException, tty_fd: int, notice: str) -> None:
+    if isinstance(exc, KeyboardInterrupt):
+        with suppress(OSError):
+            _write_all_fd(tty_fd, f"\n{notice}\n".encode("ascii"))
+    elif isinstance(exc, ClaudeProfileError):
+        raise ClaudeProfileError(exc.code, f"{exc} {notice}") from None
+    else:
+        exc.add_note(notice)
+
+
 @dataclass(slots=True)
 class _LoginRelayState:
     out_stream: _StreamLineState
     err_stream: _StreamLineState
     tracker: AuthUrlTracker
-    codes_sent: int = 0
+    progress: _SigninProgress = field(default_factory=_SigninProgress)
     reprompt_requested: bool = False
     url_seen_at: float | None = None
 
@@ -1166,6 +1176,7 @@ def _check_stream_poll_guards(
     control_srv: BrokerControlServer,
     kill_fn: Callable[[], None],
     deadline: float,
+    clock_fn: Callable[[], float],
     subject: str,
     timeout_code: str,
     timeout_msg: str,
@@ -1174,7 +1185,7 @@ def _check_stream_poll_guards(
     if refusal is not None:
         kill_fn()
         _raise_egress_refusal(subject, refusal[0])
-    if time.monotonic() >= deadline:
+    if clock_fn() >= deadline:
         kill_fn()
         raise ClaudeProfileError(timeout_code, timeout_msg)
 
@@ -1266,6 +1277,7 @@ def _drain_pre_send_child_output(
             control_srv=io_ctx.control_srv,
             kill_fn=io_ctx.kill_fn,
             deadline=io_ctx.deadline,
+            clock_fn=_signin_clock,
             subject=_SUBJECT_SIGNIN,
             timeout_code=_ERR_SIGNIN_TIMEOUT,
             timeout_msg=_MSG_SIGNIN_TIMEOUT,
@@ -1344,12 +1356,12 @@ def _maybe_prompt_paste_code(
 ) -> None:
     if state.url_seen_at is None or events:
         return
-    if state.codes_sent == 0:
+    if state.progress.codes_sent == 0:
         if streams_open and time.monotonic() - state.url_seen_at < URL_SETTLE_DELAY_S:
             return
     elif not streams_open or not state.reprompt_requested:
         return
-    elif state.codes_sent >= MAX_PASTE_CODE_ATTEMPTS:
+    elif state.progress.codes_sent >= MAX_PASTE_CODE_ATTEMPTS:
         state.reprompt_requested = False
         io_ctx.kill_fn()
         raise ClaudeProfileError(_ERR_CODE_ATTEMPTS_EXHAUSTED, _MSG_CODE_ATTEMPTS_EXHAUSTED)
@@ -1362,7 +1374,7 @@ def _maybe_prompt_paste_code(
             streams_open=streams_open,
             force_partial=True,
         )
-    allow_child_exit = state.codes_sent > 0
+    allow_child_exit = state.progress.codes_sent > 0
     code_buf = _read_valid_paste_code(io_ctx, allow_child_exit=allow_child_exit)
     if code_buf is None:
         state.reprompt_requested = False
@@ -1374,11 +1386,11 @@ def _maybe_prompt_paste_code(
                 state.reprompt_requested = False
                 return
             raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in closed before accepting confirmation code.")
-        _send_paste_code_to_child(io_ctx.proc, code_buf)
+        _check_login_deadline(io_ctx.deadline, io_ctx.kill_fn)
+        _send_paste_code_to_child(io_ctx.proc, code_buf, progress=state.progress)
     finally:
         zero_bytearray(code_buf)
     _write_all_fd(io_ctx.tty_fd, _MSG_CHECKING_CODE)
-    state.codes_sent += 1
     state.reprompt_requested = False
 
 
@@ -1389,13 +1401,15 @@ def _run_login_relay_loop(
     kill_fn: Callable[[], None],
     tty_fd: int,
     read_secret_fn: Callable[..., bytearray],
-    timeout_s: float = LOGIN_TIMEOUT_S,
+    deadline: float,
+    progress: _SigninProgress | None = None,
 ) -> tuple[str | None, bytes, bytes]:
     assert proc.stdout is not None and proc.stderr is not None
     state = _LoginRelayState(
         out_stream=_StreamLineState(TerminalOutputSanitizer(), bytearray(), [], bytearray()),
         err_stream=_StreamLineState(TerminalOutputSanitizer(), bytearray(), [], bytearray()),
         tracker=AuthUrlTracker(),
+        progress=progress if progress is not None else _SigninProgress(),
     )
     io_ctx = _LoginRelayIO(
         proc=proc,
@@ -1403,11 +1417,11 @@ def _run_login_relay_loop(
         kill_fn=kill_fn,
         tty_fd=tty_fd,
         read_secret_fn=read_secret_fn,
-        deadline=time.monotonic() + timeout_s,
+        deadline=deadline,
     )
 
     def _on_login_text(text: str) -> None:
-        if state.codes_sent > 0 and is_code_prompt_line(text):
+        if state.progress.codes_sent > 0 and is_code_prompt_line(text):
             state.reprompt_requested = True
 
     sel = selectors.DefaultSelector()
@@ -1418,7 +1432,8 @@ def _run_login_relay_loop(
             _check_stream_poll_guards(
                 control_srv=control_srv,
                 kill_fn=kill_fn,
-                deadline=io_ctx.deadline,
+                deadline=deadline,
+                clock_fn=_signin_clock,
                 subject=_SUBJECT_SIGNIN,
                 timeout_code=_ERR_SIGNIN_TIMEOUT,
                 timeout_msg=_MSG_SIGNIN_TIMEOUT,
@@ -1435,7 +1450,7 @@ def _run_login_relay_loop(
                     tty_fd=tty_fd,
                     has_events=bool(events),
                     streams_open=streams_open,
-                    detect_prompt=state.codes_sent > 0,
+                    detect_prompt=state.progress.codes_sent > 0,
                     on_text=_on_login_text,
                 )
             if state.tracker.seen_url is not None and state.url_seen_at is None:
@@ -1447,6 +1462,7 @@ def _run_login_relay_loop(
                 events=events,
                 streams_open=streams_open,
             )
+        _check_login_deadline(deadline, kill_fn)
     finally:
         sel.close()
         if proc.stdin is not None:
@@ -1506,6 +1522,7 @@ def _read_bounded_auth_status_streams(
                 control_srv=control_srv,
                 kill_fn=kill_fn,
                 deadline=deadline,
+                clock_fn=time.monotonic,
                 subject="Claude auth status",
                 timeout_code="auth_status_timeout",
                 timeout_msg="Claude auth status verification timed out.",
@@ -1625,7 +1642,9 @@ def _run_confined_step_with_marker(
                 )
 
 
-def _run_confined_auth_login(ctx: _SigninContext, *, ns_root: Path, tty_fd: int) -> None:
+def _run_confined_auth_login(
+    ctx: _SigninContext, *, ns_root: Path, tty_fd: int, deadline: float, progress: _SigninProgress,
+) -> None:
     payload, rc, plan, refusal = _run_confined_step_with_marker(
         ctx,
         ns_root=ns_root,
@@ -1638,7 +1657,8 @@ def _run_confined_auth_login(ctx: _SigninContext, *, ns_root: Path, tty_fd: int)
             kill_fn=kill_fn,
             tty_fd=tty_fd,
             read_secret_fn=ctx.deps.read_secret_fn,
-            timeout_s=LOGIN_TIMEOUT_S,
+            deadline=deadline,
+            progress=progress,
         ),
     )
     if refusal is not None:
@@ -1687,9 +1707,10 @@ def _run_confined_auth_status(
     )
 
 
-def _build_disclosure_bytes(label: str) -> bytes:
+def _build_disclosure_bytes(label: str, *, wall_start: float | None = None) -> bytes:
     return (
-        f"Starting isolated Claude sign-in for profile '{label}' (timeout {int(LOGIN_TIMEOUT_S)}s; press Ctrl-C to cancel).\n"
+        f"Starting isolated Claude sign-in for profile '{label}'. Press Ctrl-C to cancel.\n"
+        f"Workstation sign-in window: {format_signin_window(int(LOGIN_TIMEOUT_S), now=wall_start)}\n"
         "Host ~/.claude is untouched; oc-sandbox never opens, reads, copies, or logs credentials.\n"
         "Credentials stay in the private host holder profile and never enter the sandbox or any remote computer.\n"
         "Claude Code includes your Anthropic account email in model context; oc-sandbox blocks exact outbound "
@@ -1733,6 +1754,8 @@ def run_interactive_claude_signin(
     tty_fd = rt.open_tty_fn()
     connect_ns_root: Path | None = None
     caught_exc: BaseException | None = None
+    connect_progress = _connect_signin_progress.get()
+    progress = _SigninProgress() if connect_progress is None else connect_progress
     try:
         connect_ns_root = _create_short_connect_ns_root(
             rt.runtime_tmp_root, sandbox_root=sandbox_root, uid=uid,
@@ -1761,11 +1784,13 @@ def run_interactive_claude_signin(
             uid=uid,
             probe_version_fn=rt.probe_version_fn,
         )
-        _write_all_fd(tty_fd, _build_disclosure_bytes(label))
         _cleanup_oauth_refresh_lock(cfg_dir, uid=uid)
         login_ns = connect_ns_root / "login"
         login_ns.mkdir(mode=0o700)
-        _run_confined_auth_login(ctx, ns_root=login_ns, tty_fd=tty_fd)
+        start = _signin_clock()
+        wall_start = time.time()
+        _write_all_fd(tty_fd, _build_disclosure_bytes(label, wall_start=wall_start))
+        _run_confined_auth_login(ctx, ns_root=login_ns, tty_fd=tty_fd, deadline=start + LOGIN_TIMEOUT_S, progress=progress)
         verify_credentials_file_lstat(cfg_dir, uid=uid)
         _write_all_fd(tty_fd, b"Verifying Claude sign-in...\n")
         status_ns = connect_ns_root / "status"
@@ -1775,6 +1800,8 @@ def run_interactive_claude_signin(
         return auth_res
     except BaseException as exc:
         caught_exc = exc
+        if connect_progress is None:
+            progress.warn_on_abort(lambda notice: _report_standalone_signin_failure(exc, tty_fd, notice))
         raise
     finally:
         with suppress(OSError):

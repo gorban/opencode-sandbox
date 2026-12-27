@@ -539,9 +539,9 @@ toward retirement, because the shim is untrusted. Each row has one test.
 |---|---|---|---|
 | Model | `model` option at spawn; `set_model` later | A value from the holder's instance model list, the same list as `set_model`. An unlisted model refuses the spawn; it is never substituted. | Unlisted model refused; listed model reaches the child's `--model` equivalent and the upstream body |
 | Effort | `effort` option at spawn; `apply_flag_settings` later | One of `low`, `medium`, `high`, `xhigh`, `max`, limited to levels the model supports | Out-of-set value refused; valid value reaches the child |
-| Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set from `maxOutputTokens` | A bounded integer from 1 up to the holder's per-model cap. The holder sets the variable itself. Absent means the variable is left unset. | Zero, negative, non-integer and over-cap values refused |
-| System prompt, primary chat | `{type: "preset", preset: "claude_code", snapshot: false, append: <text>}` (P16 `system-prompt.ts` `make`) | Exactly those keys, `preset` equal to `claude_code`, `snapshot` equal to `false`, `append` text up to 512 KiB | Extra key, another preset name and oversize text refused |
-| System prompt, side call | A plain string (P16 `utility`), used for titles, summaries and compaction | A string up to 64 KiB | Oversize string and an object that is not the primary shape refused |
+| Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set from `maxOutputTokens` | An explicit integer from 1,024 up to the holder's per-model cap. The holder sets the variable itself. An omitted value leaves the variable unset. | Values below the minimum, non-integers and over-cap values refused |
+| System prompt, primary chat and compaction | `{type: "preset", preset: "claude_code", snapshot: false, append: <text>}` (P16 `system-prompt.ts` `make`) | Exactly those keys, `preset` equal to `claude_code`, `snapshot` equal to `false`, `append` text up to 512 KiB | Extra key, another preset name and oversize text refused |
+| System prompt, side call | A plain string (P16 `utility`), used for titles and side-call summaries | A string up to 64 KiB | Oversize string and an object that is not the primary shape refused |
 | Session alias | `sessionId` option (UUID) | UUID-validated, kept as an alias, never passed to `claude` (I3) | Non-UUID refused; alias absent from the child's argv |
 | Expected, then replaced by the holder | The options the pinned provider sends besides the honoured ones: `pathToClaudeCodeExecutable`, `spawnClaudeCodeProcess`, `env`, `settingSources`, `settings`, `thinking` (adaptive, summarized), `strictMcpConfig`, `skills`, `tools`, `permissionMode`, `allowedTools`, `verbatimPrompts`, `includePartialMessages`, `persistSession`, `cwd`, `hooks` and `mcpServers` (the last two per the table) | The spawn request must carry the value the replay recorded for the stock provider. The holder then uses its own constant (for `cwd`, the host-derived path of I10) and never passes the sandbox's value on. A different value is tampering, for example `tools` naming `Bash`, `permissionMode` set to `bypassPermissions`, `verbatimPrompts` false, `persistSession` true, or an added `mcpServers` entry: refuse and count. A field the provider omits is accepted. The list is recorded from the replay. | A tampered value of each option is refused and counted, and the child's argv and environment never carry it |
 | Refused | `resume`, `continue`, fork, a non-UUID `sessionId`, any option not named in the groups above, and these environment variables whenever present, other than `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and the provider's isolation variables with the provider's values: any `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `CLAUDE_CODE_EXTRA_BODY`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_EFFORT_LEVEL`, `MCP_TOOL_TIMEOUT`, `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `LD_PRELOAD`, and any other `DISABLE_*` or `ENABLE_*` variable. Proxy, CA and loader variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`, `LD_LIBRARY_PATH`) are ignored and logged by name, not refused: an ordinary sandbox environment may carry them, and none reaches the child. The replay records which of them the stock provider sends. All other environment variables (`HOME`, `PATH`, `LANG`, `TERM` and the like) are ignored, because the holder builds its environment from scratch (I1a) | Refuse the spawn | One test per refused option and per refused variable name, one for an option the replay has never seen, and one showing that each ignored proxy, CA and loader variable is logged by name and absent from the child's environment |
@@ -777,8 +777,8 @@ credits are consumed on the user's account.
   processes at once near a cap, and observe the reservation refusing the excess; kill the holder
   between the reservation and `message_start`, and observe a persisted hold after restart that
   window rollover does not clear.
-- **Units.** A dispatch is one accepted `user` frame. A model call is one `message_start` event from
-  `claude`. A spawn is one launch of a `claude` process, for any reason.
+- **Units.** A dispatch is one accepted `user` frame. Every counted request consumes one attempt
+  from the request budget. A spawn is one launch of a `claude` process, for any reason.
 - **Spawn cap.** The cap counts every spawn, including the conversation process, restarts after an
   idle stop, a tool-list or model change, and the side-call processes OpenCode starts for titles,
   summaries and compaction (the provider runs those in separate, unsaved processes; P16,
@@ -787,13 +787,51 @@ credits are consumed on the user's account.
 - **Turn and call caps.** Proposed starting values: 200 dispatches per conversation, 100 model calls
   per dispatch, 1,000 model calls per job. The holder passes its own maximum-turn option to `claude`
   and discards any sandbox-supplied value. Verify the option name against the pinned binary.
-- **Uncounted work.** A model call is a `message_start` the holder sees. The binary's own retries
-  and background calls are not visible there, so each dispatch also has a wall-clock bound (proposed
-  starting value 30 minutes) and each process a lifetime bound (2 hours). Work the holder cannot
-  count is bounded by those, and the disclosure says so.
+- **Claude 2.1.355 request accounting.** The host sets `ANTHROPIC_CUSTOM_HEADERS` to
+  `Connection: close`. The bridge allows an absent ALPN offer or exactly HTTP/1.1 on the message
+  host. It counts each connection to `api.anthropic.com` once after more than 3,072 bytes leave
+  the holder. The pinned subscription-chain measurements put the profile request at or below
+  2,319 bytes and the smallest measured message request above 6,000 bytes. Writes whose result
+  is unknown contribute their full size when that size is known.
+- **Process lifetime and settlement.** The holder keeps the connection total, calls with final
+  usage, proving refusals and already booked attempts across claim renewals. It settles known
+  usage and charges a full attempt for each unexplained connection, with started unfinished calls
+  as a lower bound. A final refusal counts only if the connection total grew since the last
+  retry line. A refused request can consume one paid attempt against the local limits when the
+  native stream only proves one of two refusals. At a safe point the holder knows the call's
+  final usage and is still holding a tool request from that call. It can settle there before
+  renewing the reservation and releasing the tool reply.
+- **Stop and missing evidence.** At the end the host revokes egress, stops and confirms the child,
+  drains its native frames and settles using the frozen count. An unproven retry can continue
+  if the live count shows no unexplained attempt. The host stops a still-open message connection
+  after 170 seconds with no bytes in either direction when another attempt would exceed the
+  reservation. If the end count is unavailable, the host charges an extra attempt after a
+  measured step or before the first automatic renewal. An automatic renewal that left unknown
+  liabilities since the last usable settlement leads to a hold.
 - **Accounting window.** Per job, and per rolling five-hour window and seven-day window per
   instance, with the caps set by the operator at enablement. At a cap the holder holds the route
   with a typed reason and needs foreground action to resume. It does not retry.
+- **Output cap.** Reserve two full calls for each admitted user or tool dispatch. A holder with an
+  open claim reads native frames even when its client is slow. A full output queue stops the holder
+  with an error. At the first valid length-stop frame, revoke egress, stop and confirm the unit,
+  drain and count buffered usage, settle, and complete the post-run checks. The holder reconciles
+  observed calls and free refusals with the frozen provider message connection count. If that
+  count is unavailable before any claim has renewed, the holder charges one additional possible
+  request. After renewal, an unavailable count triggers a hold. An overshoot or unconfirmed stop
+  also holds the account until `recover-hold`.
+
+  The stop is reactive. In the fallback without a usable message connection count, a request can
+  leave before the holder sees its native evidence. The two-call reservation is a spending
+  allowance. The accepted risk concerns the account's usage limit. When the evidence triggers a
+  hold, the account cannot repeat the episode until the user recovers it.
+
+  A successful closing result reports `max_tokens` and the known usage of the last real call.
+  OpenCode can start up to two continuations with distinct reservations and the full conversation
+  as input. One question can therefore require three full inputs. Compaction uses a primary
+  session with a measured 8,192-token output limit. Raising that limit remains a follow-up since
+  the generated provider configuration currently has no setting for it. Pinned-client
+  qualification must show that a capped summary is rejected and the prior conversation remains
+  available.
 - **Billing recheck.** Before each dispatch the holder's supervisor rechecks the billing state
   against the protected approval, as I4fa requires. T2c has no broker in the model path, so this
   recheck is the holder's, not the broker's. The account's usage-credit setting is part of that

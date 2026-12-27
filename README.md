@@ -87,6 +87,43 @@ initial build and downloads.
 See the [full command reference](docs/operations.md#usage), including working directories, rebuilds,
 security-key options and teardown.
 
+### Choosing a Claude subscription model
+
+The live Claude route is closed. Setting a model does not enable it.
+
+To choose a model, add `default_model` to the existing account table in
+`~/.config/oc-sandbox/providers.toml`. Replace `work` with your label and
+`claude-opus-4-6` with a model listed for that account. Keep the existing
+`enabled` and `auth_mode` settings.
+
+```toml
+[providers.claude.work]
+enabled = true
+auth_mode = "subscription"
+default_model = "claude-opus-4-6"
+```
+
+A `[launch]` default model for the selected account takes precedence.
+An unavailable configured model stops the launch. Without either setting,
+the launcher tries Sonnet 5.6, Sonnet 4.6, then the newest available other
+Sonnet, then Haiku. An account offering only Opus or Fable needs an
+explicit default. Reconnect to refresh the saved list of models.
+
+The picker shows a 200,000-token context window. While Claude works, the
+broker reserves up to two further calls. It renews the reservation as
+calls finish and before dispatching a tool reply that needs a new claim.
+Each call allows up to 1,000,000 input tokens plus the requested output
+limit of up to 32,768 tokens. At the default output limit, the budget
+needs at least 2,065,536 tokens remaining, including for Sonnet 4.6 and
+Opus 4.6.
+
+The smallest explicit output limit is 1,024 tokens. If Claude reaches the
+output limit during chat, OpenCode can ask it to continue twice. Each
+continuation sends the full conversation again and uses a new reservation.
+One question can therefore use three full inputs, and a long task can use
+more. If a summary reaches the output limit, OpenCode keeps the prior
+conversation.
+
 ## Guides
 
 ### Parallel instances

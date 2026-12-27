@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -549,6 +550,48 @@ class LaunchLimitsCoreAndConfigTests(unittest.TestCase):
                 with self.assertRaises(ProviderIntegrityError) as inv_err:
                     b_inv.record_completed_usage(claim, actual_usage=bad_usage, upstream_completed=True)  # type: ignore[arg-type]
                 self.assertEqual(inv_err.exception.code, "invalid_usage_tuple")
+
+    def test_completed_claim_cannot_authorize_a_write_or_fund_a_replacement(self):
+        from oc_providers.contracts import ProviderIntegrityError
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+        claim = budget.claim_before_write({}, worst_case_input=1_000, worst_case_output=1_000, attempts=2)
+        with self.assertRaises(ProviderIntegrityError) as invalid:
+            budget.record_completed_usage(claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=-1)
+        self.assertEqual(invalid.exception.code, "invalid_observed_attempts")
+        budget.recheck_reserved_claim(claim)
+        self.assertEqual(
+            budget.record_completed_usage(claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=1), "ok",
+        )
+
+        with self.assertRaises(ProviderIntegrityError) as recheck:
+            budget.recheck_reserved_claim(claim)
+        self.assertEqual(recheck.exception.code, "unknown_budget_claim")
+        with self.assertRaises(ProviderIntegrityError) as renewal:
+            budget.claim_before_write(
+                {}, worst_case_input=1_000, worst_case_output=1_000, attempts=2, replacing=(claim, 30, 1),
+            )
+        self.assertEqual(renewal.exception.code, "unknown_budget_claim")
+        self.assertEqual((budget._used, budget._usage_used), (1, 30))
+
+    def test_free_requests_are_booked_without_a_token_overage_hold(self):
+        from oc_providers.launch_limits import BudgetExceededError, LaunchBudgetCoordinator
+
+        for paid_calls, outcome in ((2, "ok"), (3, "overage_hold")):
+            with self.subTest(paid_calls=paid_calls):
+                coord = LaunchBudgetCoordinator(max_total_requests=2)
+                budget = coord.budget_for("claude--work", "claude/work", max_requests=2, max_concurrent=2)
+                claim = budget.claim_before_write({}, worst_case_input=1_000, worst_case_output=1_000, attempts=2)
+                result = budget.record_completed_usage(
+                    claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=paid_calls, free_requests=3,
+                )
+                self.assertEqual(result, outcome)
+                self.assertEqual((budget._used, coord._total_used), (paid_calls + 3,) * 2)
+                self.assertEqual((budget._usage_used, coord._total_usage_used), ((30,) * 2) if paid_calls == 2 else ((4_000,) * 2))
+                with self.assertRaises(BudgetExceededError) as refused:
+                    budget.check_claimable(worst_case_units=4_000, attempts=2)
+                self.assertEqual(refused.exception.code, "instance_request_limit_reached" if paid_calls == 2 else outcome)
 
     def test_providers_toml_limit_parsing_and_validation(self):
         from oc_providers.config import _parse_provider_config_bytes
@@ -1148,6 +1191,68 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
         from oc_providers.catalog import _format_ordinary_hold_detail
         self.assertIn("extra", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64, detail="extra")))
         self.assertIn("overage_hold", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64)))
+
+    def test_account_stop_callbacks_are_once_only_and_independent(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        coordinator = LaunchBudgetCoordinator()
+        account = "c" * 64
+        release = threading.Event()
+        hanging = threading.Event()
+        raised = threading.Event()
+        healthy = threading.Event()
+        concurrent = threading.Event()
+        late = threading.Event()
+        recorded = []
+        lock = threading.Lock()
+
+        def note(name, event):
+            with lock:
+                recorded.append(name)
+            event.set()
+
+        def blocks():
+            note("hanging", hanging)
+            release.wait(timeout=4)
+
+        def fails():
+            note("raising", raised)
+            raise RuntimeError("fixture callback failure")
+
+        def republishes():
+            coordinator.latch_account_hold(account, "ambiguous_send_hold", origin="healthy")
+            note("healthy", healthy)
+
+        coordinator.register_account_stop(account, "hanging", blocks)
+        coordinator.register_account_stop(account, "raising", fails)
+        coordinator.register_account_stop(account, "healthy", republishes)
+        coordinator.register_account_stop(account, "cancelled", lambda: note("cancelled", threading.Event()))()
+        barrier = threading.Barrier(3)
+
+        def publish():
+            barrier.wait(timeout=2)
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+
+        def register():
+            barrier.wait(timeout=2)
+            coordinator.register_account_stop(account, "concurrent", lambda: note("concurrent", concurrent))
+
+        threads = [threading.Thread(target=action) for action in (publish, publish, register)]
+        for thread in threads:
+            thread.start()
+        try:
+            for thread in threads:
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+            for event in (hanging, raised, healthy, concurrent):
+                self.assertTrue(event.wait(timeout=2))
+            coordinator.register_account_stop(account, "late", lambda: note("late", late))
+            self.assertTrue(late.wait(timeout=2))
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+            with lock:
+                self.assertCountEqual(recorded, ["hanging", "raising", "healthy", "concurrent", "late"])
+        finally:
+            release.set()
 
     def test_ordinary_holds_full_edge_and_branch_coverage(self):
         from oc_providers import ordinary_holds as oh

@@ -3270,6 +3270,7 @@ class _SessionSlotCoordinator:
         self._verified_creates: dict[str, _PreparedCreateReceipt] = {}
         self._retire_threads: list[threading.Thread] = []
         self._retire_thread_slots: dict[threading.Thread, int] = {}
+        self._post_exit_notices: list[Callable[[], str | None]] = []
         self._cleanup_error: Exception | None = None
         self.guarded_creation = False
         self.prepared_scope = False
@@ -3351,6 +3352,8 @@ class _SessionSlotCoordinator:
                     f"Slot index {handle.slot_index} is already registered.",
                 )
             self._slots[handle.slot_index] = state
+            if handle.post_exit_notice is not None:
+                self._post_exit_notices.append(handle.post_exit_notice)
             self._remember_slot_root_locked(resolved_root)
             should_revoke = handle.slot_index in self._pre_revoked or already_revoked
             self._pre_revoked.discard(handle.slot_index)
@@ -3812,6 +3815,16 @@ class _SessionSlotCoordinator:
     def on_revoke(self, slot_index: int) -> None:
         """Retire only the revoked slot; stop the whole session iff zero active slots remain."""
         self._start_slot_retirement(slot_index, stop_if_last=True)
+
+    def write_post_exit_notices(self, terminal: StreamTerminal) -> None:
+        with self._lock:
+            sources = tuple(self._post_exit_notices)
+        emitted: set[str] = set()
+        for source in sources:
+            notice = source()
+            if notice and notice not in emitted:
+                emitted.add(notice)
+                terminal.write(notice)
 
     def retire_slot_for_cutover(self, slot_index: int) -> None:
         """Retire the discovery slot cleanly during two-phase cutover without stopping the session."""
@@ -4828,6 +4841,7 @@ def _run_multi_slot_session(
                 coordinator, agent_id, cutover, proof_options, cleanup_state, root, terminal,
             ):
                 rc = 1
+        coordinator.write_post_exit_notices(terminal)
         _emit_budget_summary(terminal, budget_coord)
     return rc
 

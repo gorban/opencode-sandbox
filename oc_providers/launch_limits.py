@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import math
 import secrets
@@ -190,6 +190,7 @@ class BudgetClaim:
     worst_case_output: int
     worst_case_units: int
     warnings: tuple[str, ...]
+    reserved_attempts: int = 1
 
 
 _WARNING_TOKEN_MAP: dict[tuple[str, int], str] = {
@@ -241,6 +242,8 @@ class LaunchBudgetCoordinator:
         self._instances: dict[str, InstanceRequestBudget] = {}
         self._account_keys: dict[str, str] = {}
         self._held_accounts: dict[str, str] = {}
+        self._account_hold_origins: dict[str, str] = {}
+        self._account_stop_callbacks: dict[str, dict[object, tuple[str, Callable[[], None]]]] = {}
 
     def budget_for(
         self,
@@ -290,15 +293,52 @@ class LaunchBudgetCoordinator:
             if held_reason is not None and budget is not None and budget._held_reason is None:
                 budget._held_reason = held_reason
 
-    def latch_account_hold(self, account_key: str, reason: str) -> None:
-        """Atomically latch an in-memory hold across every slot sharing account_key in this launch."""
+    def register_account_stop(
+        self, account_key: str, scoped_id: str, callback: Callable[[], None],
+    ) -> Callable[[], None]:
+        """Register a broker stop, including a broker created after a hold was latched."""
+        token = object()
+        with self._lock:
+            held = account_key in self._held_accounts
+            if not held:
+                self._account_stop_callbacks.setdefault(account_key, {})[token] = (scoped_id, callback)
+        if held:
+            self._dispatch_account_stop(callback)
+
+        def unregister() -> None:
+            with self._lock:
+                callbacks = self._account_stop_callbacks.get(account_key)
+                if callbacks is not None:
+                    callbacks.pop(token, None)
+                    if not callbacks:
+                        self._account_stop_callbacks.pop(account_key, None)
+
+        return unregister
+
+    def latch_account_hold(self, account_key: str, reason: str, *, origin: str | None = None) -> None:
+        """Latch every linked budget and request peer stops outside the coordinator lock."""
         with self._lock:
             self._held_accounts.setdefault(account_key, reason)
+            if origin is not None:
+                self._account_hold_origins.setdefault(account_key, origin)
             for sid, key in self._account_keys.items():
                 if key == account_key:
                     budget = self._instances.get(sid)
                     if budget is not None and budget._held_reason is None:
                         budget._held_reason = reason
+            stops = self._account_stop_callbacks.pop(account_key, {})
+        for scoped_id, stop in stops.values():
+            if scoped_id != origin:
+                self._dispatch_account_stop(stop)
+
+    @staticmethod
+    def _dispatch_account_stop(callback: Callable[[], None]) -> None:
+        def notify() -> None:
+            with suppress(Exception):
+                callback()
+
+        with suppress(RuntimeError):
+            threading.Thread(target=notify, name="oc-account-stop", daemon=True).start()
 
     def post_exit_summary_lines(self) -> list[str]:
         """Return concise non-TTY/post-exit summary lines if any notable budget event occurred."""
@@ -352,6 +392,19 @@ class InstanceRequestBudget:
     def limits_tuple(self) -> tuple[int, int, int]:
         return (self.max_requests, self.max_concurrent, self.max_usage_tokens)
 
+    def require_capacity_for_claim(self, *, worst_case_units: int, attempts: int) -> None:
+        """Check configured capacity for one claim before opening a provider slot."""
+        for setting, limit, minimum in (
+            ("max_requests_per_instance", self.max_requests, attempts),
+            ("max_total_requests_per_launch", self._coord.max_total_requests, attempts),
+            ("max_usage_tokens_per_instance", self.max_usage_tokens, worst_case_units),
+            ("max_total_usage_tokens_per_launch", self._coord.max_total_usage_tokens, worst_case_units),
+        ):
+            if limit < minimum:
+                raise ProviderIntegrityError(
+                    "insufficient_claim_capacity", f"{self.display_name} requires {setting} of at least {minimum:,}.",
+                )
+
     @property
     def consecutive_missing_usage(self) -> int:
         with self._coord._lock:
@@ -366,7 +419,18 @@ class InstanceRequestBudget:
             if self._held_reason is None:
                 self._held_reason = reason
         if target_key is not None:
-            self._coord.latch_account_hold(target_key, reason)
+            self._coord.latch_account_hold(target_key, reason, origin=self.scoped_id)
+
+    def register_account_stop(self, account_key: str, callback: Callable[[], None]) -> Callable[[], None]:
+        return self._coord.register_account_stop(account_key, self.scoped_id, callback)
+
+    def account_stop_latched(self, account_key: str) -> bool:
+        with self._coord._lock:
+            return account_key in self._coord._held_accounts
+
+    def owns_account_hold_notice(self, account_key: str) -> bool:
+        with self._coord._lock:
+            return self._coord._account_hold_origins.get(account_key, self.scoped_id) == self.scoped_id
 
     def _summary_line_unlocked(self) -> str | None:
         notable = bool(
@@ -503,6 +567,13 @@ class InstanceRequestBudget:
         with self._coord._lock:
             self._check_holds_and_caps_unlocked(worst_case_units, attempts)
 
+    def recheck_reserved_claim(self, claim: BudgetClaim) -> None:
+        """Check admission for a write already covered by an existing reservation."""
+        with self._coord._lock:
+            if self._unsettled_claims.get(claim.claim_id) is not claim:
+                raise ProviderIntegrityError("unknown_budget_claim", "The active reservation could not be verified.")
+            self._check_holds_and_caps_unlocked(0, 0)
+
     def _collect_warnings_unlocked(self) -> tuple[str, ...]:
         warnings: list[str] = []
         warnings.extend(_latch_threshold_warnings("instance", self._used, self.max_requests, self._warned))
@@ -538,6 +609,7 @@ class InstanceRequestBudget:
         worst_case_output: int,
         attempts: int = 1,
         claim_id: str | None = None,
+        replacing: tuple[BudgetClaim, int, int] | None = None,
     ) -> BudgetClaim:
         """Pure in-memory atomic debit strictly before first upstream byte; zero I/O."""
         require_int_range("worst_case_input", worst_case_input, 1, 100_000_000)
@@ -546,12 +618,20 @@ class InstanceRequestBudget:
         resolved_id = claim_id if claim_id is not None else ("clm_" + secrets.token_hex(12))
         wc_total = attempts * (worst_case_input + worst_case_output)
         with self._coord._lock:
-            self._check_holds_and_caps_unlocked(wc_total, attempts)
+            extra_units, extra_requests = wc_total, attempts
+            if replacing is not None:
+                old, charged_units, charged_requests = replacing
+                if self._unsettled_claims.get(old.claim_id) is not old:
+                    raise ProviderIntegrityError("unknown_budget_claim", "The active reservation could not be verified.")
+                extra_units += charged_units - old.worst_case_units
+                extra_requests += charged_requests - old.reserved_attempts
+            self._check_holds_and_caps_unlocked(extra_units, extra_requests)
             self._used += attempts
             self._coord._total_used += attempts
             self._usage_used += wc_total
             self._coord._total_usage_used += wc_total
-            warnings = self._collect_warnings_unlocked()
+            # Keep both reservations until the durable handoff succeeds.
+            warnings = self._collect_warnings_unlocked() if replacing is None else ()
             claim = BudgetClaim(
                 claim_id=resolved_id,
                 scoped_id=self.scoped_id,
@@ -560,10 +640,11 @@ class InstanceRequestBudget:
                 remaining=max(0, self.max_requests - self._used),
                 total_used=self._coord._total_used,
                 total_limit=self._coord.max_total_requests,
-                worst_case_input=worst_case_input,
-                worst_case_output=worst_case_output,
+                worst_case_input=attempts * worst_case_input,
+                worst_case_output=attempts * worst_case_output,
                 worst_case_units=wc_total,
                 warnings=warnings,
+                reserved_attempts=attempts,
             )
             self._unsettled_claims[claim.claim_id] = claim
             state["claimed"] = True
@@ -587,14 +668,19 @@ class InstanceRequestBudget:
         self._consecutive_prewrite_aborts = 0
         self._prewrite_backoff_until = 0.0
 
-    def _settle_verified_usage_unlocked(self, claim: BudgetClaim, in_tok: int, out_tok: int) -> str:
+    def _settle_verified_usage_unlocked(
+        self, claim: BudgetClaim, in_tok: int, out_tok: int, observed_attempts: int | None,
+    ) -> str:
         if type(in_tok) is not int or type(out_tok) is not int or in_tok < 0 or out_tok < 0:
             raise ProviderIntegrityError("invalid_usage_tuple", "Usage counts must be non-negative integers.")
         self._consecutive_missing_usage = 0
         self._reset_backoff_unlocked()
         total = in_tok + out_tok
         component_over = in_tok > claim.worst_case_input or out_tok > claim.worst_case_output
-        if component_over or total > claim.worst_case_units:
+        attempt_delta = 0 if observed_attempts is None else observed_attempts - claim.reserved_attempts
+        self._used += attempt_delta
+        self._coord._total_used += attempt_delta
+        if component_over or total > claim.worst_case_units or attempt_delta > 0:
             if total > claim.worst_case_units:
                 delta = total - claim.worst_case_units
                 self._usage_used += delta
@@ -612,9 +698,14 @@ class InstanceRequestBudget:
         *,
         actual_usage: tuple[int, int] | None,
         upstream_completed: bool,
+        observed_attempts: int | None = None,
+        free_requests: int = 0,
     ) -> str:
         """One-shot settlement called in finally: whenever attempt_state['claimed'] is True."""
         with self._coord._lock:
+            if observed_attempts is not None and (type(observed_attempts) is not int or observed_attempts < 0):
+                raise ProviderIntegrityError("invalid_observed_attempts", "Observed attempts must be a non-negative integer.")
+            require_int_range("free_requests", free_requests, 0, 32)
             if self._unsettled_claims.pop(claim.claim_id, None) is None:
                 raise ProviderIntegrityError(
                     "duplicate_or_unknown_budget_settlement",
@@ -626,7 +717,12 @@ class InstanceRequestBudget:
                         "invalid_usage_tuple",
                         "Verified usage values must be a 2-tuple of non-negative integers.",
                     )
-                return self._settle_verified_usage_unlocked(claim, actual_usage[0], actual_usage[1])
+                outcome = self._settle_verified_usage_unlocked(claim, actual_usage[0], actual_usage[1], observed_attempts)
+                self._used += free_requests
+                self._coord._total_used += free_requests
+                return outcome
+            self._used += free_requests
+            self._coord._total_used += free_requests
             if upstream_completed:
                 self._reset_backoff_unlocked()
                 self._consecutive_missing_usage += 1
@@ -651,3 +747,20 @@ class InstanceRequestBudget:
         with self._coord._lock:
             self._usage_used += extra_tokens
             self._coord._total_usage_used += extra_tokens
+
+    def record_unreserved_free_request(self) -> None:
+        with self._coord._lock:
+            self._used += 1
+            self._coord._total_used += 1
+
+    def record_retirement_charge(self, *, tokens: int, attempts: int) -> None:
+        """Record usage that may already have occurred and cannot be refused retroactively."""
+        require_int_range("tokens", tokens, 1, MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH_CEILING)
+        require_int_range("attempts", attempts, 1, 64)
+        with self._coord._lock:
+            self._used += attempts
+            self._coord._total_used += attempts
+            self._usage_used += tokens
+            self._coord._total_usage_used += tokens
+            self._uncertain_charges += 1
+            self._pending_uncertain_notice = True

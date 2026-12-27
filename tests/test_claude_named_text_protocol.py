@@ -8,11 +8,13 @@ import time
 import unittest
 
 from e2e import claude_named_text_child as child
+from oc_claude import t2c_accounting, t2c_profiles, t2c_session_adapter
 from oc_claude import t2c_correlator as t2c_corr
 from oc_claude import t2c_launch as t2c_launch
 from oc_claude import t2c_protocol as t2c_proto
 from oc_claude import text_protocol as wire
 from oc_openai.session_protocol import RequestRefused
+from oc_providers import claude_effort
 
 
 MODEL = "claude-fixture"
@@ -256,6 +258,7 @@ _T2C_OPAQUE_OPUS = "oc-claude-work-opus46"
 _T2C_REAL_SONNET = "claude-sonnet-4-6"
 _T2C_REAL_OPUS = "claude-opus-4-6"
 _T2C_MODELS = {_T2C_OPAQUE_WORK: _T2C_REAL_SONNET, _T2C_OPAQUE_OPUS: _T2C_REAL_OPUS}
+_T2C_SUPPORTED_EFFORTS = ("low", "medium", "high", "max")
 _T2C_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
 _T2C_JPG_B64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 16).decode("ascii")
 _T2C_GIF_B64 = base64.b64encode(b"GIF89a" + b"\x00" * 16).decode("ascii")
@@ -387,14 +390,85 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         self.assertIsNone(probe.session_alias)
         self.assertFalse(probe.include_partial_messages)
 
-        with_effort_no_model = t2c_launch.validate_launch_inputs(
-            ["/run/oc-claude/shim", "--effort", "low"],
-            "/sandbox",
-            _t2c_base_env(),
-            expected_derived_cwd="/sandbox",
-            allowed_opaque_models=_T2C_MODELS,
+    def test_launch_effort_uses_the_exact_model_and_preserves_output_limits(self):
+        efforts_4_6 = (None, "low", "medium", "high", "max")
+        models = (
+            (_T2C_OPAQUE_WORK, _T2C_REAL_SONNET, efforts_4_6),
+            (_T2C_OPAQUE_OPUS, _T2C_REAL_OPUS, efforts_4_6),
+            ("oc-claude-work-sonnet56", "claude-sonnet-5-6", (None, "low", "medium", "high", "xhigh", "max")),
         )
-        self.assertEqual(with_effort_no_model.effort, "low")
+        admitted = {opaque: real for opaque, real, _ in models}
+        for opaque_model, real_model, efforts in models:
+            for effort in efforts:
+                with self.subTest(model=real_model, effort=effort):
+                    args = ["/shim", f"--model={opaque_model}", "--settings", '{"disableAllHooks":true}']
+                    if effort is not None:
+                        args.extend(("--effort", effort))
+                    launch = t2c_launch.validate_launch_inputs(
+                        args, "/sandbox", _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="64000"),
+                        expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+                    )
+                    self.assertEqual(launch.real_model_slug, real_model)
+                    self.assertEqual(launch.effort, effort)
+                    holder_argv = t2c_launch.build_holder_argv(
+                        launch, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
+                    )
+                    effort_flags = [arg for arg in holder_argv if arg.startswith("--effort")]
+                    self.assertEqual(effort_flags, [] if effort is None else [f"--effort={effort}"])
+                    context, model_output = t2c_profiles.claude_reservation_limits(real_model)
+                    holder_env = t2c_launch.build_holder_env(
+                        pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-holder/cfg",
+                        home_dir="/run/oc-holder/home", tmp_dir="/run/oc-holder/tmp", runtime_dir="/run/oc-holder/rt",
+                        max_output_tokens=launch.max_output_tokens, model_max_output=model_output,
+                    )
+                    self.assertEqual(holder_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32768")
+                    self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", holder_env)
+                    self.assertEqual(t2c_accounting.compute_claude_call_reservation(
+                        context_window=context, requested_max_output=launch.max_output_tokens, model_max_output=model_output,
+                    ), (context, 32_768, context + 32_768))
+
+    def test_launch_refuses_effort_without_model_evidence(self):
+        admitted = {**_T2C_MODELS, "preview": "claude-sonnet-4-6-preview"}
+        sonnet_hint = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
+        opus_hint = "Allowed effort levels for Claude Opus 4.6 are low, medium, high, max."
+        default_hint = "No explicit Claude effort level is available. Choose Default."
+        cases = (
+            (_T2C_OPAQUE_WORK, "xhigh", "unsupported_effort_level", sonnet_hint),
+            (_T2C_OPAQUE_OPUS, "xhigh", "unsupported_effort_level", opus_hint),
+            ("preview", "low", "unsupported_effort_level", default_hint),
+            (None, "low", "unsupported_effort_level", default_hint),
+            (_T2C_OPAQUE_WORK, "sandbox-value", "invalid_effort_level", sonnet_hint),
+            (_T2C_OPAQUE_WORK, "", "invalid_effort_level", sonnet_hint),
+        )
+        for model, effort, code, hint in cases:
+            with self.subTest(model=model, effort=effort):
+                args = ["/shim", f"--effort={effort}"]
+                if model is not None:
+                    args.append(f"--model={model}")
+                with self.assertRaises(t2c_launch.T2cEffortLaunchRefusal) as error:
+                    t2c_launch.validate_launch_inputs(
+                        args, "/sandbox", _t2c_base_env(),
+                        expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+                    )
+                self.assertEqual(error.exception.receipt(), {
+                    "code": code, "direction": "sandbox_to_holder", "message_type": "launch",
+                    "subtype": "", "field": "effort", "refusal_class": "sandbox",
+                })
+                self.assertEqual(error.exception.model_slug, admitted.get(model))
+                self.assertEqual(t2c_session_adapter._format_authenticated_refusal_message(error.exception), hint)
+
+        default = t2c_launch.validate_launch_inputs(
+            ["/shim", "--model=preview"], "/sandbox", _t2c_base_env(),
+            expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+        )
+        self.assertEqual(default.real_model_slug, "claude-sonnet-4-6-preview")
+        self.assertIsNone(default.effort)
+
+    def test_effort_refusal_with_no_display_name_lists_the_allowed_levels(self):
+        self.assertEqual(
+            claude_effort.format_effort_refusal(("low", "medium")),
+            "Allowed Claude effort levels are low, medium.",
+        )
 
     def test_validate_launch_inputs_rejects_tampering_and_disallowed_flags_env(self):
         for bad_cwd in (None, "/sandbox/other"):
@@ -426,6 +500,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             ["/shim", "--settings", '{"disableAllHooks":NaN}'],
             ["/shim", "--settings", '{"disableAllHooks":1}'],
             ["/shim", "--settings", '{"disableAllHooks":false}'],
+            ["/shim", "--settings", '{"disableAllHooks":true,"effortLevel":"high"}'],
             ["/shim", "--model", 123],
         ]
         for bad_argv in bad_argvs:
@@ -448,6 +523,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             _t2c_base_env(CLAUDE_AGENT_SDK_VERSION="9.9.9"),
             _t2c_base_env(ENABLE_TOOL_SEARCH="true"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="0"),
+            _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="1023"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="999999"),
             _t2c_base_env(CLAUDE_CONFIG_DIR="/tmp/evil"),
             _t2c_base_env(ANTHROPIC_API_KEY="sk-ant-test"),
@@ -455,6 +531,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             _t2c_base_env(CLAUDE_CODE_USE_BEDROCK="1"),
             _t2c_base_env(CLAUDE_CODE_OAUTH_TOKEN="tok"),
             _t2c_base_env(CLAUDE_CODE_SIMPLE="1"),
+            _t2c_base_env(CLAUDE_CODE_EFFORT_LEVEL="high"),
             _t2c_base_env(LD_PRELOAD="/tmp/a.so"),
         ]
         for bad_env in bad_sandbox_envs:
@@ -507,9 +584,11 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         probe_argv = t2c_launch.build_holder_argv(
             probe, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
         )
-        self.assertNotIn("--include-partial-messages", probe_argv)
+        self.assertFalse(probe.include_partial_messages)
+        self.assertIn("--include-partial-messages", probe_argv)
         self.assertIn("--disable-slash-commands", probe_argv)
         self.assertNotIn("--model=", " ".join(probe_argv))
+        self.assertFalse(any(arg.startswith("--effort") for arg in probe_argv))
 
         for bad_exec, bad_sid in (
             ("relative", _T2C_UUID_B),
@@ -639,7 +718,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             direction="sandbox_to_holder",
         )
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-            t2c_proto.validate_sandbox_control_request(bad_req_id, allowed_opaque_models=_T2C_MODELS)
+            t2c_proto.validate_sandbox_control_request(
+                bad_req_id, allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
+            )
         self.assertEqual(ctx.exception.refusal_class, "sandbox")
 
     def test_prompt_sanitization_private_path_metadata_scrub_and_error_mapping(self):
@@ -993,32 +1074,32 @@ class TestClaudeT2cProtocol(unittest.TestCase):
 
         req_id, sub, out, foreign = t2c_proto.validate_sandbox_control_request(
             {"type": "control_request", "request_id": "r1", "request": {"subtype": "set_model", "model": _T2C_OPAQUE_OPUS}},
-            allowed_opaque_models=_T2C_MODELS,
+            allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
         )
         self.assertEqual((req_id, sub, out["request"]["model"], foreign), ("r1", "set_model", _T2C_REAL_OPUS, None))
         _, _, _, foreign_id = t2c_proto.validate_sandbox_control_request(
             {"type": "control_request", "request_id": "r2", "request": {"subtype": "set_model", "model": "oc-personal-sonnet"}},
-            allowed_opaque_models=_T2C_MODELS,
+            allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
         )
         self.assertEqual(foreign_id, "oc-personal-sonnet")
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r3", "request": {"subtype": "apply_flag_settings", "settings": {"effortLevel": None}}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[2]["request"]["settings"]["effortLevel"],
             None,
         )
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r4", "request": {"subtype": "get_context_usage", "detail": "summary"}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[1],
             "get_context_usage",
         )
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r5", "request": {"subtype": "interrupt"}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[1],
             "interrupt",
         )
@@ -1036,7 +1117,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             {"type": "control_request", "request_id": "r1", "request": {"subtype": "mcp_set_servers"}},
         ):
             with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_proto.validate_sandbox_control_request(bad_cr, allowed_opaque_models=_T2C_MODELS)
+                t2c_proto.validate_sandbox_control_request(
+                    bad_cr, allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
+                )
 
     def test_holder_to_sandbox_init_system_control_stream_result_and_budgets(self):
         init_reply = {
@@ -1511,13 +1594,13 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             )["response"]["response"],
             {"totalTokens": 5},
         )
-        self.assertIn(
-            "<redacted-path>",
+        self.assertEqual(
             t2c_proto.validate_holder_control_response(
                 {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "fail /home/alice/x"}},
-                expected_subtype="set_model",
+                expected_subtype="get_context_usage",
                 private_paths=priv_paths,
-            )["response"]["error"],
+            )["response"],
+            {"subtype": "error", "request_id": "r1", "error": "Claude could not report how much context is used."},
         )
         for bad_hresp, exp_sub in (
             ({"type": "other"}, "set_model"),

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -19,16 +20,19 @@ import stat
 import sys
 import termios
 import time
+from types import MappingProxyType
 
 from oc_providers import ordinary_holds
-from oc_providers.contracts import is_valid_instance_label
+from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import (
+    AccountHoldInspection,
     OrdinaryHoldError,
     OrdinaryHoldLockBusyError,
     OrdinaryHoldRecord,
     OrdinaryHoldStore,
     derive_keyed_account_key,
 )
+from oc_providers.signin_ui import _ascii_local_tz
 
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
@@ -50,11 +54,63 @@ from .t2c_pin import (
 )
 
 
-APPROVED_CLAUDE_MODELS: tuple[str, ...] = (
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-    "claude-haiku-4-5",
-)
+@dataclass(frozen=True, slots=True)
+class ClaudeModelLimits:
+    api_context: int
+    api_output: int
+    display_context: int
+    reserve_input: int
+    effective_output: int
+
+    def valid(self) -> bool:
+        values = (self.api_context, self.api_output, self.display_context, self.reserve_input, self.effective_output)
+        return (
+            all(type(v) is int and v > 0 for v in values)
+            and self.display_context <= self.reserve_input <= self.api_context
+            and self.effective_output <= self.api_output <= self.api_context
+        )
+
+
+# Checked 2026-12-26. Advertise the full window only after verifying subscription access.
+_VERIFIED_LONG_CONTEXT = 200_000
+_LONG = ClaudeModelLimits(1_000_000, 128_000, _VERIFIED_LONG_CONTEXT, 1_000_000, 32_768)
+_CLAUDE_MODELS = MappingProxyType({
+    "claude-fable-5-2": _LONG,
+    "claude-fable-5-1": _LONG,
+    "claude-fable-5": _LONG,
+    "claude-opus-5-6": _LONG,
+    "claude-opus-5-5": _LONG,
+    "claude-opus-5": _LONG,
+    "claude-opus-4-8": _LONG,
+    "claude-opus-4-7": _LONG,
+    "claude-opus-4-6": _LONG,
+    "claude-sonnet-5-6": _LONG,
+    "claude-sonnet-5-5": _LONG,
+    "claude-sonnet-5": _LONG,
+    "claude-sonnet-4-6": _LONG,
+    "claude-haiku-5-5": _LONG,
+})
+APPROVED_CLAUDE_MODELS = tuple(_CLAUDE_MODELS)
+UNLISTED_MODEL_WARNING = "Some saved Claude models are no longer available. Reconnect to refresh the list."
+
+
+def _model_limits(slug: str) -> ClaudeModelLimits:
+    row = _CLAUDE_MODELS.get(slug) if type(slug) is str else None
+    if not isinstance(row, ClaudeModelLimits) or not row.valid():
+        raise T2cRefusal("invalid_claude_model", direction="host", refusal_class="upstream")
+    return row
+
+
+def claude_display_limits(slug: str) -> tuple[int, int]:
+    row = _model_limits(slug)
+    return row.display_context, row.effective_output
+
+
+def claude_reservation_limits(slug: str) -> tuple[int, int]:
+    row = _model_limits(slug)
+    return row.reserve_input, row.effective_output
+
+
 SHARED_UNVERIFIED_ACCOUNT_SEED = b"claude-unverified-shared-account"
 IDENTITY_MODE_CANONICAL = "canonical_uuid"
 IDENTITY_MODE_SHARED = "shared_unverified"
@@ -67,6 +123,17 @@ _BILLING_ATTESTATION_FILE = "billing-attestation.json"
 _SIGNED_OUT_FILE = "signed-out.json"
 _HISTORY_FILE = "account-history.json"
 _REG_LOCK = ".registration.lock"
+_REG_LOCK_WAIT_S = 30
+_REG_LOCK_POLL_S = 0.1
+_REG_LOCK_COMMANDS = {
+    f"{command}\n".encode("ascii"): f"`oc-sandbox claude {command}`"
+    for command in ("connect", "disconnect", "recover-hold", "attest-billing")
+}
+_REG_LOCK_METADATA_CAP = max(map(len, _REG_LOCK_COMMANDS))
+_REG_LOCK_REMEDIATION = (
+    "Check .registration.lock in the Claude profiles folder and make sure it is your own regular file, "
+    "with mode 0600 and no second link."
+)
 _MAX_PROFILE_BYTES = 32 * 1024
 _MAX_BILLING_ATTESTATION_BYTES = 4 * 1024
 _MAX_SIGNED_OUT_BYTES = 4 * 1024
@@ -106,6 +173,9 @@ _DISCONNECT_REVOCATION_NOTE = (
     "Local Claude credentials and pinned binary copy were deleted; holds and rolling usage logs are preserved. "
     "To revoke server-side sessions, visit your Anthropic account settings."
 )
+_SIGNIN_AFTER_CODE_NOTICE = (
+    "The sign-in may still be listed in your Anthropic account. You can remove it there."
+)
 
 
 class ClaudeProfileError(RuntimeError):
@@ -122,6 +192,32 @@ CLI_HANDLED_ERRORS: tuple[type[BaseException], ...] = (
     T2cRefusal,
     OSError,
 )
+
+
+@dataclass(slots=True)
+class _SigninProgress:
+    codes_sent: int = 0
+
+    def warn_on_abort(self, report: Callable[[str], None]) -> None:
+        if self.codes_sent:
+            report(_SIGNIN_AFTER_CODE_NOTICE)
+
+
+_connect_signin_progress: ContextVar[_SigninProgress | None] = ContextVar("_connect_signin_progress", default=None)
+
+
+@contextmanager
+def _track_connect_signin() -> Iterator[None]:
+    """Keep sent-code progress through the auth callback, billing prompt, and enrollment cleanup."""
+    progress = _SigninProgress()
+    token = _connect_signin_progress.set(progress)
+    try:
+        yield
+    except BaseException as exc:
+        progress.warn_on_abort(exc.add_note)
+        raise
+    finally:
+        _connect_signin_progress.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +372,7 @@ class LoadedProfileRecord:
     observed_claude_version: str
     models: tuple[str, ...]
     damaged_reason: str = ""
+    ignored_unlisted_models: bool = False
 
 
 def _normalize_var_home(path: Path) -> Path:
@@ -784,18 +881,66 @@ def write_billing_attestation(
     return label_dir / _BILLING_ATTESTATION_FILE
 
 
+def _wait_for_registration_lock(fd: int, out) -> None:
+    deadline = None
+    while deadline is None or time.clock_gettime(time.CLOCK_BOOTTIME) < deadline:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if deadline is None:
+                deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + _REG_LOCK_WAIT_S
+                wait_end = datetime.fromtimestamp(time.time() + _REG_LOCK_WAIT_S).astimezone()
+                holder = "Another Claude command"
+                with suppress(OSError):
+                    raw = os.pread(fd, _REG_LOCK_METADATA_CAP + 1, 0)
+                    holder = _REG_LOCK_COMMANDS.get(raw, holder)
+                print(
+                    f"{holder} is still running for a Claude account. "
+                    f"Waiting for it until {wait_end:%H:%M:%S} {_ascii_local_tz(wait_end)} at most.",
+                    file=out, flush=True,
+                )
+        remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+        time.sleep(max(0.0, min(_REG_LOCK_POLL_S, remaining)))
+    raise ClaudeProfileError(
+        "registration_lock_busy", "Another Claude command is still running. Try again when it has finished.",
+    )
+
+
+def _annotate_registration_lock(fd: int, metadata: bytes) -> None:
+    try:
+        os.ftruncate(fd, 0)
+        if os.pwrite(fd, metadata, 0) == len(metadata):
+            return
+    except OSError:
+        pass
+    with suppress(OSError):
+        os.ftruncate(fd, 0)
+
+
 @contextmanager
-def _registration_lock(profiles_root: Path, *, uid: int):
+def _registration_lock(profiles_root: Path, *, uid: int, command: str, out):
+    metadata = f"{command}\n".encode("ascii")
+    if metadata not in _REG_LOCK_COMMANDS:
+        raise ValueError("Unknown Claude registration command.")
     lock_path = profiles_root / _REG_LOCK
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise ClaudeProfileError("untrusted_lock", _REG_LOCK_REMEDIATION) from None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
-            raise ClaudeProfileError("untrusted_lock", "Registration lock is untrusted.")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ClaudeProfileError("untrusted_lock", _REG_LOCK_REMEDIATION)
+        _wait_for_registration_lock(fd, out)
+        try:
+            _annotate_registration_lock(fd, metadata)
+            yield
+        finally:
+            with suppress(OSError):
+                os.ftruncate(fd, 0)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        # Closing the descriptor releases the flock after clearing the advisory metadata.
         os.close(fd)
 
 
@@ -997,6 +1142,29 @@ _PRESERVED_CARRY_REASONS: frozenset[str] = frozenset({
 })
 
 
+def _hold_amounts(source: AccountHoldInspection | None = None) -> dict:
+    # Historical evidence is independent of today's dispatch permissions.
+    record = source.record if source else None
+    if record is not None:
+        return {
+            "model": record.model, "worst_case_input": record.worst_case_input,
+            "worst_case_output": record.worst_case_output, "worst_case_units": record.worst_case_units,
+            "observed_input": record.observed_input, "observed_output": record.observed_output,
+            "consecutive_missing_usage": record.consecutive_missing_usage, "finding_kind": record.finding_kind,
+        }
+    if source and source.dead_pending:
+        entry = min(source.dead_pending, key=lambda e: (e.created_at_unix, e.operation_id))
+        model, w_in, w_out, units = entry.model, entry.worst_case_input, entry.worst_case_output, entry.worst_case_units
+    else:
+        model = "claude-sonnet-4-6"
+        w_in, w_out = claude_reservation_limits(model)
+        units = w_in + w_out
+    return {
+        "model": model, "worst_case_input": w_in, "worst_case_output": w_out, "worst_case_units": units,
+        "observed_input": None, "observed_output": None, "consecutive_missing_usage": 0,
+    }
+
+
 def _latch_previous_run_hold(hold_store: OrdinaryHoldStore, account_key: str) -> bool:
     """Persist a durable previous_run_not_finished hold; return True iff safely on disk."""
     op_id = secrets.token_hex(16)
@@ -1008,13 +1176,7 @@ def _latch_previous_run_hold(hold_store: OrdinaryHoldStore, account_key: str) ->
         launch_id=secrets.token_hex(16),
         slot_live_id=secrets.token_hex(16),
         operation_id=op_id,
-        model=APPROVED_CLAUDE_MODELS[0],
-        worst_case_input=200_000,
-        worst_case_output=32_768,
-        worst_case_units=232_768,
-        observed_input=None,
-        observed_output=None,
-        consecutive_missing_usage=0,
+        **_hold_amounts(),
     )
     try:
         hold_store.settle_pending_send(
@@ -1054,14 +1216,7 @@ def _carry_over_hold_and_rolling(
                 launch_id=secrets.token_hex(16),
                 slot_live_id=secrets.token_hex(16),
                 operation_id=op_id,
-                model=APPROVED_CLAUDE_MODELS[0],
-                worst_case_input=200_000,
-                worst_case_output=32_768,
-                worst_case_units=232_768,
-                observed_input=None,
-                observed_output=None,
-                consecutive_missing_usage=0,
-                finding_kind=getattr(getattr(src_insp, "record", None), "finding_kind", None),
+                **_hold_amounts(src_insp),
             )
             hold_store.settle_pending_send(
                 dest_key,
@@ -1143,6 +1298,23 @@ def _has_live_slot_for_account(holds_root: Path, account_key: str) -> bool:
         os.close(base_fd)
 
 
+def _approved_subset(names: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    reported = set(names)
+    return tuple(name for name in APPROVED_CLAUDE_MODELS if name in reported)
+
+
+def _stored_models(raw: object, state: object) -> tuple[str, ...]:
+    if (
+        not isinstance(raw, list) or type(raw) is not list or not 1 <= len(raw) <= 64
+        or not all(is_valid_model_slug(m) for m in raw) or len(set(raw)) != len(raw)
+    ):
+        return ()
+    models = _approved_subset(raw)
+    if state != _STATE_READY and len(models) != len(raw):
+        return ()
+    return models
+
+
 def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedProfileRecord:
     pfile = label_dir / _PROFILE_FILE
     try:
@@ -1171,6 +1343,7 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
     entry_rel = obj.get("entrypoint_relpath")
     cver = obj.get("claude_version")
     models_raw = obj.get("models")
+    models = _stored_models(models_raw, state)
     flags_raw = obj.get("feature_flag_state", {})
     flags_ok = (
         type(flags_raw) is dict
@@ -1185,7 +1358,7 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
         or type(tree_sha) is not str or _HEX64_RE.fullmatch(tree_sha) is None
         or type(entry_rel) is not str or not entry_rel or entry_rel.startswith("/") or ".." in entry_rel.split("/")
         or type(cver) is not str or _VERSION_RE.fullmatch(cver) is None
-        or type(models_raw) is not list or not models_raw or not all(m in APPROVED_CLAUDE_MODELS for m in models_raw)
+        or not models
         or not flags_ok
     ):
         return LoadedProfileRecord(
@@ -1204,7 +1377,8 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
     return LoadedProfileRecord(
         label=label, state=state, account_hold_key=ak, identity_mode=id_mode,
         install_root=label_dir / bin_name, config_dir=label_dir / cfg_name,
-        binary_pin=pin, observed_claude_version=cver, models=tuple(models_raw),
+        binary_pin=pin, observed_claude_version=cver, models=models,
+        ignored_unlisted_models=len(models) != len(models_raw),
     )
 
 
@@ -1544,7 +1718,9 @@ class ClaudeProfileManager:
             )
         except T2cRefusal as ref:
             raise ClaudeProfileError(ref.code, f"Copied Claude binary pin failed verification ({ref.code}).") from None
-        models = tuple(m for m in auth_res.models if m in APPROVED_CLAUDE_MODELS)
+        if type(auth_res.models) not in (list, tuple) or not all(type(m) is str for m in auth_res.models):
+            raise ClaudeProfileError("invalid_models", "Invalid Claude model list.")
+        models = _approved_subset(auth_res.models)
         if not models:
             raise ClaudeProfileError("no_approved_models", "No approved Claude models available.")
         return models
@@ -1717,6 +1893,7 @@ class ClaudeProfileManager:
         )
         return prior_billing
 
+    @_track_connect_signin()
     def connect(
         self,
         label: str,
@@ -1743,7 +1920,10 @@ class ClaudeProfileManager:
         shared_key = derive_keyed_account_key("claude", scope_key, SHARED_UNVERIFIED_ACCOUNT_SEED)
 
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid), self._hold_profile_lock(label, action="connect", uid=uid):
+        with (
+            _registration_lock(profiles_dir, uid=uid, command="connect", out=out),
+            self._hold_profile_lock(label, action="connect", uid=uid),
+        ):
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
             label_dir, existing = self._inspect_label_dir_for_connect(profiles_dir, label, uid=uid)
@@ -1818,7 +1998,7 @@ class ClaudeProfileManager:
         _ensure_private_dir(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         profiles_dir = _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid):
+        with _registration_lock(profiles_dir, uid=uid, command="attest-billing", out=out):
             label_dir = profiles_dir / label
             dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
             os.close(dfd)
@@ -1874,25 +2054,27 @@ class ClaudeProfileManager:
                 out.write(f"- {rec.label}: DAMAGED ({rec.state}: {rec.damaged_reason or 'incomplete registration'})\n")
                 continue
             held_suffix, hold_damaged = self._format_hold_suffix(hold_store, rec.account_hold_key)
-            if hold_damaged:
-                has_damage = True
-            signed_out = read_profile_signed_out_reason(
-                self.profiles_root / rec.label,
-                label=rec.label,
-                cfg_dir_name=rec.config_dir.name,
-                sandbox_root=self._sandbox_root,
-            )
-            if signed_out is not None:
-                out.write(
-                    f"- {rec.label}: signed out | run `oc-sandbox claude connect {rec.label}`{held_suffix}\n"
-                )
-                continue
-            id_note = "shared-fallback-key (unverified account ID)" if rec.identity_mode == IDENTITY_MODE_SHARED else "verified-account-id"
-            out.write(
-                f"- {rec.label}: ready | identity={id_note} | version={rec.observed_claude_version} "
-                f"| models={','.join(rec.models)}{held_suffix}\n"
-            )
+            has_damage |= hold_damaged
+            self._write_ready_status(out, rec, held_suffix)
         return 1 if has_damage else 0
+
+    def _write_ready_status(self, out, rec: LoadedProfileRecord, held_suffix: str) -> None:
+        if rec.ignored_unlisted_models:
+            out.write(f"- {rec.label}: {UNLISTED_MODEL_WARNING}\n")
+        signed_out = read_profile_signed_out_reason(
+            self.profiles_root / rec.label,
+            label=rec.label,
+            cfg_dir_name=rec.config_dir.name,
+            sandbox_root=self._sandbox_root,
+        )
+        if signed_out is not None:
+            out.write(f"- {rec.label}: signed out | run `oc-sandbox claude connect {rec.label}`{held_suffix}\n")
+            return
+        id_note = "shared-fallback-key (unverified account ID)" if rec.identity_mode == IDENTITY_MODE_SHARED else "verified-account-id"
+        out.write(
+            f"- {rec.label}: ready | identity={id_note} | version={rec.observed_claude_version} "
+            f"| models={','.join(rec.models)}{held_suffix}\n"
+        )
 
     @staticmethod
     def _prepare_recovery_plan(hold_store: OrdinaryHoldStore, account_key: str, co_affected: tuple[str, ...]):
@@ -1951,10 +2133,12 @@ class ClaudeProfileManager:
             return 0, ()
         fallback_reason = "previous_run_not_finished" if has_marker else "orphan_reservations"
         reason_label = self._format_recovery_reason(plan, fallback_reason)
+        marker_detail = "  An unfinished holder run will also be cleared.\n" if has_marker and plan is not None else ""
         summary = (
             f"Claude hold recovery for '{label}'\n"
             f"  Co-affected labels: {', '.join(co_affected)}\n"
             f"  Reason: {reason_label}\n"
+            f"{marker_detail}"
             f"Clear this hold? [y/N] "
         )
         if not confirm_fn(summary):
@@ -1980,7 +2164,10 @@ class ClaudeProfileManager:
         _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         if not self.profiles_root.is_dir():
             raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
-        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="recover-hold", uid=uid):
+        with (
+            _registration_lock(self.profiles_root, uid=uid, command="recover-hold", out=out),
+            self._hold_profile_lock(label, action="recover-hold", uid=uid),
+        ):
             rc, co_affected = self._recover_hold_locked(label, uid=uid, confirm_fn=confirm_fn, out=out)
         if co_affected:
             out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
@@ -2062,7 +2249,10 @@ class ClaudeProfileManager:
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
             _ensure_private_dir(self.profiles_root, sandbox_root=self._sandbox_root, uid=uid)
         hold_store = self._make_hold_store()
-        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="disconnect", uid=uid):
+        with (
+            _registration_lock(self.profiles_root, uid=uid, command="disconnect", out=out),
+            self._hold_profile_lock(label, action="disconnect", uid=uid),
+        ):
             label_dir = self.profiles_root / label
             if label_dir.is_symlink():
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")

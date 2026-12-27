@@ -1982,6 +1982,16 @@ class HostGrantEdgeTests(unittest.TestCase):
 
 
 class TestClaudeT2cAccounting(unittest.TestCase):
+    def test_reservation_and_claim_require_a_context_window(self):
+        from inspect import Parameter, signature
+        from oc_claude import t2c_accounting as acct
+
+        for call in (acct.compute_claude_call_reservation, acct.ClaudeCallAccountant.claim_next_call):
+            with self.subTest(call=call.__name__):
+                window = signature(call).parameters["context_window"]
+                self.assertIs(window.kind, Parameter.KEYWORD_ONLY)
+                self.assertIs(window.default, Parameter.empty)
+
     def test_messages_usage_extraction_and_parallel_reservation_math(self):
         from oc_claude import t2c_accounting as acct, t2c_launch
         from oc_providers.launch_limits import MIN_USAGE_TOKENS_LIMIT
@@ -2023,10 +2033,12 @@ class TestClaudeT2cAccounting(unittest.TestCase):
         ):
             self.assertIsNone(acct.extract_claude_usage_pair(bad))
 
-        w_in, w_out, w_units = acct.compute_claude_call_reservation(requested_max_output=None, model_max_output=64_000)
-        self.assertEqual((w_in, w_out, w_units), (200_000, 32_768, 232_768))
-        # Consequence (1): 4 parallel conversations fit cleanly inside MIN_USAGE_TOKENS_LIMIT (1_050_000)
-        self.assertLess(4 * w_units, MIN_USAGE_TOKENS_LIMIT)
+        w_in, w_out, w_units = acct.compute_claude_call_reservation(
+            context_window=1_000_000, requested_max_output=None, model_max_output=64_000,
+        )
+        self.assertEqual((w_in, w_out, w_units), (1_000_000, 32_768, 1_032_768))
+        # At the smallest budget only one 4.6 call fits at the default output limit.
+        self.assertEqual(MIN_USAGE_TOKENS_LIMIT // w_units, 1)
         with self.assertRaises(t2c_launch.T2cRefusal):
             acct.compute_claude_call_reservation(context_window=0)
 
@@ -2276,7 +2288,8 @@ class TestClaudeT2cAccounting(unittest.TestCase):
             budget.bind_account_key(account_key)
             ledger = acct.DurableRollingLedger(base / "ledger", cap_5h=5_000_000, cap_7d=35_000_000, wall_clock=lambda: now[0])
 
-            # 4 parallel active conversations all fit inside MIN_USAGE_TOKENS_LIMIT (1_050_000)
+            # A synthetic smaller model lets us exercise four concurrent claims and the tight ledger.
+            small = {"model": "fixture-small", "context_window": 200_000}
             parallel_accts = [
                 acct.ClaudeCallAccountant(
                     label="work", account_key=account_key, launch_id="1" * 32, slot_live_id=live_lock.slot_live_id,
@@ -2285,16 +2298,16 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                 for _ in range(4)
             ]
             for a in parallel_accts:
-                a.claim_next_call(model="claude-sonnet-4-6")
+                a.claim_next_call(**small)
             for a in parallel_accts:
                 self.assertEqual(a.settle_active_call(usage_pair=(1_000, 200), upstream_completed=True), "ok")
             self.assertEqual(parallel_accts[0].settle_active_call(usage_pair=None, upstream_completed=True), "no_active_call")
 
             # Nested claim refused
             a0 = parallel_accts[0]
-            a0.claim_next_call(model="claude-sonnet-4-6")
+            a0.claim_next_call(**small)
             with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                a0.claim_next_call(model="claude-sonnet-4-6")
+                a0.claim_next_call(**small)
             self.assertEqual(ctx.exception.code, "nested_active_call_claim")
             a0.settle_active_call(usage_pair=(500, 100), upstream_completed=True)
 
@@ -2310,21 +2323,21 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                 )
                 for _ in range(4)
             ]
-            tight_accts[0].claim_next_call(model="claude-sonnet-4-6")
+            tight_accts[0].claim_next_call(**small)
             for other in tight_accts[1:]:
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tight:
-                    other.claim_next_call(model="claude-sonnet-4-6")
+                    other.claim_next_call(**small)
                 self.assertEqual(ctx_tight.exception.code, "rolling_5h_cap_reached")
             tight_accts[0].settle_active_call(usage_pair=(50_000, 10_000), upstream_completed=True)
 
             # Item 4a Esc before first token (usage_pair=None, upstream_completed=True):
             # 1st & 2nd warn (no hold), 3rd latches telemetry_missing_hold!
             for expected_res in ("telemetry_missing_warn", "telemetry_missing_warn", "telemetry_missing_hold"):
-                a0.claim_next_call(model="claude-sonnet-4-6")
+                a0.claim_next_call(**small)
                 self.assertEqual(a0.settle_active_call(usage_pair=None, upstream_completed=True), expected_res)
             # Now durable hold blocks dispatch until attended recovery!
             with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                a0.claim_next_call(model="claude-sonnet-4-6")
+                a0.claim_next_call(**small)
             self.assertEqual(ctx.exception.code, "telemetry_missing_hold")
 
             # Attended recovery clears hold AND settles any unresolved crash reservations in rolling_ledger
@@ -2346,16 +2359,16 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                 budget=budget2, hold_store=hold_store, rolling_ledger=ledger,
                 max_calls_per_dispatch=1, max_calls_per_job=10, wall_clock=lambda: now[0],
             )
-            a2.claim_next_call(model="claude-sonnet-4-6")
+            a2.claim_next_call(**small)
             # Mid-dispatch cap reached cleanly preserves work
             a2.settle_active_call(usage_pair=(100, 50), upstream_completed=True)
             with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                a2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                a2.claim_next_call(**small, is_mid_dispatch=True)
             self.assertEqual(ctx.exception.code, "mid_dispatch_limit_reached")
             a2.reset_dispatch_count()
 
             # Ambiguous failure latches durable ambiguous_send_hold
-            a2.claim_next_call(model="claude-sonnet-4-6")
+            a2.claim_next_call(**small)
             self.assertEqual(a2.settle_active_call(usage_pair=None, upstream_completed=False), "uncertain_charged")
             # Attended recovery without rolling_ledger clears the hold cleanly
             hold_store.release_live_slot_clean(live_lock2)
@@ -2369,7 +2382,7 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                 budget=b_se, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
             )
             with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None):
-                a_se.claim_next_call(model="claude-sonnet-4-6")
+                a_se.claim_next_call(**small)
             with patch.object(hold_store, "settle_pending_send", side_effect=OrdinaryHoldError("settle_corrupt", "boom")):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_se:
                     a_se.settle_active_call(usage_pair=(10, 5), upstream_completed=True)
@@ -2382,7 +2395,7 @@ class TestClaudeT2cAccounting(unittest.TestCase):
             )
             with patch.object(hold_store, "check_dispatch_allowed_locked", side_effect=OrdinaryHoldError("store_err", "boom")):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                    a3.claim_next_call(model="claude-sonnet-4-6")
+                    a3.claim_next_call(**small)
                 self.assertEqual(ctx.exception.code, "store_err")
             # OrdinaryHoldError during record_pending_send_locked MUST abort unwritten claim (zero leak!)
             coord_oh = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
@@ -2394,7 +2407,7 @@ class TestClaudeT2cAccounting(unittest.TestCase):
             with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None), \
                  patch.object(hold_store, "record_pending_send_locked", side_effect=OrdinaryHoldError("pend_err", "boom")):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_oh:
-                    a_oh.claim_next_call(model="claude-sonnet-4-6")
+                    a_oh.claim_next_call(**small)
                 self.assertEqual(ctx_oh.exception.code, "pend_err")
             self.assertEqual(b_oh._unsettled_claims, {})
 
@@ -2407,11 +2420,11 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                     budget=b3, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
                 )
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                    a4.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                    a4.claim_next_call(**small, is_mid_dispatch=True)
                 self.assertEqual(ctx.exception.code, "mid_dispatch_limit_reached")
             with patch.object(hold_store, "check_dispatch_allowed_locked", side_effect=RuntimeError("boom")):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-                    a4.claim_next_call(model="claude-sonnet-4-6")
+                    a4.claim_next_call(**small)
                 self.assertEqual(ctx.exception.code, "launch_budget_refused")
 
     def test_c3_r4_default_caps_5h_sessions_and_orphan_reservation_reconciliation(self):

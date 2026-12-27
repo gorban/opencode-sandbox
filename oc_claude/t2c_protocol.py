@@ -1,13 +1,15 @@
 """Closed 23-row T2c NDJSON protocol codec, content caps, exact private-path tripwire (I6/I12), and I11 errors."""
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import re
 from typing import NoReturn
 
-from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS, _has_forbidden_control_chars, is_valid_uuid
+from oc_providers.claude_effort import VALID_EFFORT_LEVELS
+
+from .t2c_launch import T2cRefusal, _has_forbidden_control_chars, is_valid_uuid
 
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_JSON_DEPTH = 32
@@ -67,6 +69,12 @@ _SUB_HOOK_CB = "hook_callback"
 _SUB_SUCCESS = "success"
 _SUB_ERROR = "error"
 _SUB_INIT = "init"
+_HOLDER_CONTROL_ERROR_MESSAGES = {
+    _SUB_SET_MODEL: "Claude could not change the model. If your question was not answered, send it again.",
+    _SUB_APPLY_FLAG: "Claude could not change the thinking level. If your question was not answered, send it again.",
+    _SUB_CONTEXT_USAGE: "Claude could not report how much context is used.",
+    _SUB_INTERRUPT: "Claude could not confirm the stop and may still be working.",
+}
 _KEY_TYPE = "type"
 _KEY_SUBTYPE = "subtype"
 _KEY_REQUEST = "request"
@@ -382,6 +390,11 @@ def apply_error_result_message(frame: dict[str, object], message: str) -> dict[s
     return frame
 
 
+def complete_token_usage(known: Mapping[str, int] | None = None) -> dict[str, int]:
+    """Fill all token counters read by the pinned client."""
+    return {key: (known or {}).get(key, 0) for key in sorted(_KNOWN_USAGE_INT_KEYS)}
+
+
 def build_error_result_frame(
     message: str,
     *,
@@ -394,6 +407,8 @@ def build_error_result_frame(
             _KEY_TYPE: _TYPE_RESULT,
             _KEY_SUBTYPE: subtype,
             "is_error": True,
+            "num_turns": 0,
+            "usage": complete_token_usage(),
             _KEY_SESSION_ID: session_id,
         },
         message,
@@ -869,22 +884,36 @@ def _validate_set_model_req(
     return req_id, _SUB_SET_MODEL, frame, None
 
 
+class UnsupportedEffortLevel(T2cRefusal):
+    """A well-formed effort request that can receive a local control response."""
+
+    def __init__(self, request_id: str) -> None:
+        super().__init__(
+            "unsupported_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel",
+        )
+        self.request_id = request_id
+
+
 def _validate_apply_flag_req(
-    req_id: str, req: Mapping[str, object], supported_efforts: frozenset[str],
+    req_id: str, req: Mapping[str, object], supported_efforts: Collection[str],
 ) -> tuple[str, str, dict[str, object], None]:
     if set(req) != {_KEY_SUBTYPE, "settings"} or type(req["settings"]) is not dict or set(req["settings"]) != {"effortLevel"}:
         _refuse("invalid_flag_settings", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="settings")
     level = req["settings"]["effortLevel"]
-    if level is not None and (type(level) is not str or level not in supported_efforts):
-        _refuse("invalid_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel")
+    if level is not None:
+        if type(level) is not str or level not in VALID_EFFORT_LEVELS:
+            _refuse("invalid_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel")
+        if level not in supported_efforts:
+            raise UnsupportedEffortLevel(req_id)
     frame = {_KEY_TYPE: _TYPE_CTRL_REQ, _KEY_REQUEST_ID: req_id, _KEY_REQUEST: {_KEY_SUBTYPE: _SUB_APPLY_FLAG, "settings": {"effortLevel": level}}}
     return req_id, _SUB_APPLY_FLAG, frame, None
 
 
 def validate_sandbox_control_request(
     frame: Mapping[str, object], *, allowed_opaque_models: Mapping[str, str],
-    supported_efforts: frozenset[str] = VALID_EFFORT_LEVELS,
+    supported_efforts: Collection[str],
 ) -> tuple[str, str, dict[str, object], str | None]:
+    """Validate request shape and effort membership against the supplied model capabilities."""
     req_id, req = _unpack_control_request(frame)
     sub = req[_KEY_SUBTYPE]
     if sub == _SUB_SET_MODEL:
@@ -1662,7 +1691,13 @@ def validate_holder_control_response(
         err = resp.get(_KEY_ERROR)
         if type(err) is not str or len(err.encode("utf-8")) > MAX_ERROR_TEXT_BYTES:
             _refuse("invalid_holder_response_error", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)
-        return {_KEY_TYPE: _TYPE_CTRL_RESP, _KEY_RESPONSE: {_KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id, _KEY_ERROR: paths.scrub_metadata(err)}}
+        return {
+            _KEY_TYPE: _TYPE_CTRL_RESP,
+            _KEY_RESPONSE: {
+                _KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id,
+                _KEY_ERROR: _HOLDER_CONTROL_ERROR_MESSAGES[expected_subtype],
+            },
+        }
     body = resp.get(_KEY_RESPONSE, {})
     if sub != _SUB_SUCCESS or type(body) is not dict:
         _refuse("invalid_holder_response_body", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)

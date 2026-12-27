@@ -3,7 +3,7 @@
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import io
 import json
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -21,6 +22,7 @@ import tempfile
 import termios
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -81,6 +83,47 @@ def _make_unix_server(path: Path) -> socket.socket:
     path.chmod(0o600)
     srv.listen(8)
     return srv
+
+
+def _start_test_claude_relay(slot_dir: Path, incarnation: str, generation: int, attr: Path) -> tuple[subprocess.Popen, int]:
+    """Let the real test relay ask the kernel for a port and report it once listening."""
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-B", "-c",
+            "\n".join((
+                "import pathlib, sys",
+                "sys.path.insert(0, sys.argv[1])",
+                "import t2c_relay",
+                "serve = t2c_relay.serve",
+                "def serve_on_ephemeral_port(**options):",
+                "    options['port'] = 0",
+                "    options['on_bound'] = lambda port: print(port, flush=True)",
+                "    serve(**options)",
+                "t2c_relay.serve = serve_on_ephemeral_port",
+                "root = pathlib.Path(sys.argv[1]).parent",
+                "raise SystemExit(t2c_relay.main(",
+                "    ['t2c_relay.py', *sys.argv[2:5]], grant_dir=root / 'grant',",
+                "    proof_path=root / 'proof' / 'relay', provider_socket=root / 'p' / 'provider.sock',",
+                "    attr_path=pathlib.Path(sys.argv[5]),",
+                "))",
+            )),
+            str(slot_dir / "source"), incarnation, str(generation), str(time.monotonic_ns() + 30_000_000_000), str(attr),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        if select.select([proc.stdout], [], [], 3.0)[0]:
+            port = proc.stdout.readline().strip()
+            if port.isdigit() and 1 <= int(port) <= 65535:
+                return proc, int(port)
+        raise AssertionError("Claude test relay did not report a bound port")
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                _REAL_OS_KILL(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=3.0)
+        raise
 
 
 @dataclass
@@ -935,6 +978,33 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(recs["e2e1"]["state"], "disconnected")
         self.assertTrue(cut["sup"].retired)  # type: ignore[union-attr]
 
+    def test_remote_exit_prints_the_launch_budget_summary(self) -> None:
+        open_slot = _FakeProviderAdapter.open_slot
+        expected_summary = []
+
+        @contextmanager
+        def charged_slot(adapter, preflight, *, request_budget, **kwargs):
+            with request_budget.attempt(worst_case_units=30) as attempt:
+                claim = request_budget.claim_before_write(attempt, worst_case_input=20, worst_case_output=10)
+                self.assertEqual(
+                    request_budget.record_completed_usage(claim, actual_usage=None, upstream_completed=False),
+                    "uncertain_charged",
+                )
+            expected_summary.append(
+                f"[budget] google/research: 1/{request_budget.max_requests} requests | "
+                f"30/{request_budget.max_usage_tokens:,} tokens | 1 uncertain charge(s)"
+            )
+            with open_slot(adapter, preflight, request_budget=request_budget, **kwargs) as slot:
+                yield slot
+
+        with mock.patch.object(_FakeProviderAdapter, "open_slot", charged_slot):
+            result = self._run_multi_provider_e2e(provider_filter="google/research")
+
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["err"], [])
+        self.assertEqual(len(expected_summary), 1)
+        self.assertEqual([line for line in result["out"] if line.startswith("[budget] ")], expected_summary)
+
     def test_preflight_list_exec_delete_and_cli_intent(self) -> None:
         out: list[str] = []
         err: list[str] = []
@@ -1373,7 +1443,7 @@ class RemoteSessionTests(unittest.TestCase):
         cp_rev = mock.MagicMock(pid=999919, poll=mock.Mock(return_value=None))
         with mock.patch.object(sess_mod, "terminate_process_group"):
             rc_rev, reason_rev = sess_mod._run_attach_with_watchdog(ap_rev, tp_rev, cp_rev, [], all_revoked=tracker.all_revoked)
-        self.assertEqual((rc_rev, reason_rev), (1, "disconnected"))
+        self.assertEqual((rc_rev, reason_rev), (1, sess_mod._STATE_ACCOUNTS_REVOKED))
 
         # _report_exit_workspace_summary handles empty dir, listing match, and listing error
         ws_msgs: list[str] = []
@@ -3081,77 +3151,17 @@ class RemoteSessionTests(unittest.TestCase):
                 routes_path = sup.session_dir / "agent-claude" / "routes.json"  # type: ignore[operator]
                 routes_obj = json.loads(routes_path.read_text(encoding="utf-8"))
                 opaque_model = next(iter(routes_obj["models"]))
-                # Pick a free local port for the real t2c_relay.py process
-                free_port = 8414
-                for cand in range(8416, 8400, -1):
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                        try:
-                            probe.bind(("127.0.0.1", cand))
-                            free_port = cand
-                            break
-                        except OSError:
-                            continue
-                shim_routes = work_d / "agent-routes.json"
-                shim_routes.write_text(
-                    json.dumps(
-                        {
-                            "models": {opaque_model: {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}},
-                            "default_route": {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]},
-                        }
-                    ),
-                    encoding="utf-8",
-                )
                 fake_attr = work_d / "relay_attr"
                 fake_attr.write_bytes(b"system_u:system_r:container_t:s0:c10,c20\x00")
-                rproc = subprocess.Popen(
-                    [
-                        sys.executable, "-B", "-c",
-                        "\n".join(
-                            (
-                                "import pathlib, sys",
-                                "sys.path.insert(0, sys.argv[1])",
-                                "import t2c_relay",
-                                "raise SystemExit(t2c_relay.main(",
-                                "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],",
-                                "    grant_dir=pathlib.Path(sys.argv[6]),",
-                                "    proof_path=pathlib.Path(sys.argv[7]),",
-                                "    provider_socket=sys.argv[8],",
-                                "    attr_path=pathlib.Path(sys.argv[9]),",
-                                "))",
-                            )
-                        ),
-                        str(claude_slot.slot_dir / "source"),
-                        claude_slot.incarnation,
-                        str(claude_slot.generation),
-                        str(time.monotonic_ns() + 30_000_000_000),
-                        str(free_port),
-                        str(claude_slot.slot_dir / "grant"),
-                        str(claude_slot.slot_dir / "proof" / "relay"),
-                        str(claude_slot.slot_dir / "p" / "provider.sock"),
-                        str(fake_attr),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                rproc, free_port = _start_test_claude_relay(
+                    claude_slot.slot_dir, claude_slot.incarnation, claude_slot.generation, fake_attr,
                 )
                 try:
-                    deadline = time.monotonic() + 3.0
-                    ready = False
-                    while time.monotonic() < deadline:
-                        if rproc.poll() is not None:
-                            raise AssertionError(
-                                f"t2c_relay exited early rc={rproc.returncode} stderr={rproc.stderr.read() if rproc.stderr else b''!r}"
-                            )
-                        try:
-                            with socket.create_connection(("127.0.0.1", free_port), timeout=0.05):
-                                ready = True
-                                break
-                        except OSError:
-                            time.sleep(0.02)
-                    if not ready:
-                        raise AssertionError(
-                            f"t2c_relay did not bind port {free_port}: stderr={rproc.stderr.read() if rproc.stderr else b''!r}"
-                        )
+                    shim_routes = work_d / "agent-routes.json"
+                    route = {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}
+                    shim_routes.write_text(
+                        json.dumps({"models": {opaque_model: route}, "default_route": route}), encoding="utf-8",
+                    )
                     from oc_claude import t2c_launch as _t2c_launch
 
                     def _run_remote_shim(init_req: dict[str, object], prompt_text: str) -> list[dict[str, object]]:
@@ -3343,8 +3353,29 @@ class RemoteSessionTests(unittest.TestCase):
             order_term = _OrderTerminal()
             out_lines: list[str] = []
             err_lines: list[str] = []
+            cleanup_notice = "Synthetic Claude hold recorded during cleanup."
+            observed_close = threading.Event()
+            build_handle = type(ad_claude)._build_slot_handle
+
+            def with_final_notice(adapter, **kwargs):
+                handle = build_handle(adapter, **kwargs)
+
+                def close():
+                    handle.close_broker()
+                    observed_close.set()
+
+                return replace(handle, close_broker=close, post_exit_notice=(
+                    lambda: cleanup_notice if tools_mode == "on" and observed_close.is_set() else handle.post_exit_notice()
+                ))
+
             try:
                 with (
+                    mock.patch.object(type(ad_claude), "_build_slot_handle", with_final_notice),
+                    mock.patch.object(
+                        sess_mod, "_configure_remote_claude_context", wraps=sess_mod._configure_remote_claude_context,
+                    ) as configure_claude,
+                    mock.patch.object(sess_mod, "verify_agent_inspection", wraps=sess_mod.verify_agent_inspection) as verify_pre,
+                    mock.patch.object(sess_mod, "verify_agent_poststart", wraps=sess_mod.verify_agent_poststart) as verify_post,
                     mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b'{"instances":[{"instance":"dev1","workspace_count":1}]}', stderr=b"")),
                     mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
                     mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", _fake_tunnel),
@@ -3387,6 +3418,19 @@ class RemoteSessionTests(unittest.TestCase):
                             s.close()
 
             self.assertEqual(rc, 0, msg=f"tools={tools_mode} err={err_lines}")
+            self.assertEqual(configure_claude.call_count, 1)
+            launch_plan, _live_adapters, tokens = configure_claude.call_args.args
+            self.assertEqual(set(tokens), {item.spec.scoped_id for item in launch_plan.admitted})
+            self.assertEqual(configure_claude.call_args.kwargs["derived_cwd"], "/sandbox")
+            self.assertEqual(verify_pre.call_count, 1)
+            self.assertEqual(verify_post.call_count, 1)
+            for verifier in (verify_pre, verify_post):
+                self.assertTrue(verifier.call_args.kwargs["expect_claude"])
+                self.assertEqual(verifier.call_args.kwargs["expected_shim_sha256"], sess_mod._bundle_claude_shim_sha256(bundle_with_shim))
+                self.assertEqual(len(verifier.call_args.kwargs["relay_mcs_levels"]), len(tokens))
+            self.assertEqual(out_lines.count(cleanup_notice), int(tools_mode == "on"))
+            self.assertFalse(any("was stopped because its route was revoked" in line for line in out_lines))
+            self.assertFalse(any("SSH connection lost" in line for line in out_lines))
             # Disclosure printed BEFORE confirmation prompt!
             self.assertGreaterEqual(len(disclosure_order), 2)
             self.assertEqual(disclosure_order[0], "disclosure")
@@ -3557,8 +3601,8 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertFalse(sim_pm.active_pods)
         self.assertEqual(read_local_session_records(self.state_dir, "default", sandbox_root=self.sb_dir), {})
 
-    def test_rc2_mid_turn_tunnel_drop_kills_claude_and_latches_ambiguous_send_hold(self):
-        from oc_claude import t2c_launch as _t2c_launch, t2c_session_adapter
+    def test_rc2_mid_turn_tunnel_drop_kills_claude_and_charges_the_possible_call(self):
+        from oc_claude import t2c_accounting, t2c_launch as _t2c_launch, t2c_session_adapter
         from oc_remote.worker import UnixSocketBridge, bind_mcs_unix_listener
 
         repo_root = Path(__file__).resolve().parents[1]
@@ -3626,7 +3670,7 @@ class RemoteSessionTests(unittest.TestCase):
 
             return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=_kill)
 
-        ad_claude, _, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",), runner_factory=_hang_runner)
+        ad_claude, snapshots, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",), runner_factory=_hang_runner)
         rt_base = work_d / "rt"
         rt_base.mkdir(mode=0o700)
         work_root = work_d / "work"
@@ -3688,62 +3732,16 @@ class RemoteSessionTests(unittest.TestCase):
             claude_slot = next(s for s in sup.slots if s.relay_kind == "claude_t2c")
             routes_obj = json.loads((sup.session_dir / "agent-claude" / "routes.json").read_text(encoding="utf-8"))  # type: ignore[operator]
             opaque_model = next(iter(routes_obj["models"]))
-            free_port = 8415
-            for cand in range(8415, 8400, -1):
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    try:
-                        probe.bind(("127.0.0.1", cand))
-                        free_port = cand
-                        break
-                    except OSError:
-                        continue
-            shim_routes = work_d / "drop-routes.json"
-            shim_routes.write_text(
-                json.dumps({"models": {opaque_model: {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}}}),
-                encoding="utf-8",
-            )
             fake_attr = work_d / "drop_attr"
             fake_attr.write_bytes(b"system_u:system_r:container_t:s0:c10,c20\x00")
-            rproc = subprocess.Popen(
-                [
-                    sys.executable, "-B", "-c",
-                    "\n".join(
-                        (
-                            "import pathlib, sys",
-                            "sys.path.insert(0, sys.argv[1])",
-                            "import t2c_relay",
-                            "raise SystemExit(t2c_relay.main(",
-                            "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],",
-                            "    grant_dir=pathlib.Path(sys.argv[6]),",
-                            "    proof_path=pathlib.Path(sys.argv[7]),",
-                            "    provider_socket=sys.argv[8],",
-                            "    attr_path=pathlib.Path(sys.argv[9]),",
-                            "))",
-                        )
-                    ),
-                    str(claude_slot.slot_dir / "source"),
-                    claude_slot.incarnation,
-                    str(claude_slot.generation),
-                    str(time.monotonic_ns() + 30_000_000_000),
-                    str(free_port),
-                    str(claude_slot.slot_dir / "grant"),
-                    str(claude_slot.slot_dir / "proof" / "relay"),
-                    str(claude_slot.slot_dir / "p" / "provider.sock"),
-                    str(fake_attr),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            rproc, free_port = _start_test_claude_relay(
+                claude_slot.slot_dir, claude_slot.incarnation, claude_slot.generation, fake_attr,
             )
             sp = None
             try:
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    try:
-                        with socket.create_connection(("127.0.0.1", free_port), timeout=0.05):
-                            break
-                    except OSError:
-                        time.sleep(0.02)
+                shim_routes = work_d / "drop-routes.json"
+                route = {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}
+                shim_routes.write_text(json.dumps({"models": {opaque_model: route}}), encoding="utf-8")
                 sp = subprocess.Popen(
                     [
                         sys.executable, "-B", "-c",
@@ -3812,7 +3810,7 @@ class RemoteSessionTests(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         _REAL_OS_KILL(sp.pid, signal.SIGKILL)
                     sp.wait(timeout=3.0)
-                # Wait briefly for broker to detect disconnect, kill fake claude, and persist durable hold
+                # Wait for the broker to detect the transport loss and stop the child.
                 kill_end = time.monotonic() + 5.0
                 while spawned and spawned[0].poll() is None and time.monotonic() < kill_end:
                     time.sleep(0.02)
@@ -3900,16 +3898,17 @@ class RemoteSessionTests(unittest.TestCase):
                         s.close()
 
         self.assertEqual(rc, 0)
-        self.assertTrue(any(line.startswith("[budget] ") and "ambiguous_send_hold" in line for line in drop_out_lines), msg=f"drop_out_lines={drop_out_lines}")
+        self.assertFalse(any("ambiguous_send_hold" in line for line in drop_out_lines), msg=f"drop_out_lines={drop_out_lines}")
         self.assertTrue(spawned)
         self.assertTrue(killed_flag[0] or spawned[0].poll() is not None)
         pref_after = ad_claude.for_remote_placement().preflight_instance(
             ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
         )
-        self.assertEqual(pref_after.readiness, ReadinessState.HELD)
-        self.assertIsNotNone(pref_after.ordinary_hold)
-        assert pref_after.ordinary_hold is not None
-        self.assertEqual(pref_after.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertEqual(pref_after.readiness, ReadinessState.READY)
+        self.assertIsNone(pref_after.ordinary_hold)
+        _, _, _, state = ad_claude._resolved_roots()
+        ledger = t2c_accounting.DurableRollingLedger(state / "rolling" / snapshots["work"].account_hold_key)
+        self.assertEqual(ledger.check_headroom(0), (1_032_768, 1_032_768))
 
     def test_remote_profile_sets_and_config_or_selection_drift(self) -> None:
         from oc_providers.catalog import LaunchRefusedError
@@ -4989,6 +4988,33 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(len(inc_errs), 1)
         self.assertIn("did not finish in time", inc_errs[0])
 
+        def _failed_handshake_with_pod(*, launch_state, **_kwargs):
+            launch_state.pod_id = "a" * 64
+            raise RemoteSessionError("fixture", "pod exists", "retry")
+
+        failed_notices = []
+        with (
+            mock.patch.object(sess_mod, "_install_bundle_if_needed"),
+            mock.patch.object(
+                sess_mod, "_open_workstation_slots",
+                return_value=[(mock.MagicMock(post_exit_notice=lambda: None), {})],
+            ),
+            mock.patch.object(sess_mod, "_run_remote_handshake", side_effect=_failed_handshake_with_pod),
+            mock.patch.object(sess_mod, "write_session_record", side_effect=OSError("disk full")) as record_write,
+            mock.patch.object(sess_mod, "terminate_process_group") as terminate,
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            sess_mod._execute_remote_launch(
+                intent=RemoteLaunchIntent("work", "dev1", "launch"), instance="dev1", conn=conn_nb, paths=paths_nb,
+                out_write=failed_notices.append, err_write=failed_notices.append, planned=planned_inc,
+                deps=sess_mod.RemoteSessionDeps(preflight_runner=lambda _s, _b: self.fake_pf),
+                sig_guard=sess_mod._RemoteSignalGuard(), terminal=_FakeTerminal(),
+            )
+        record_write.assert_called_once()
+        terminate.assert_any_call(conn_nb.ssh.open_control_process.return_value, grace_s=1.0)
+        for command in ("--remote=work -l", "--remote=work -i dev1 -x", "--remote=work -i dev1 -d"):
+            self.assertEqual("\n".join(failed_notices).count(command), 1)
+
     def test_remote_start_r3_check_order_and_poststart_identity_strict(self) -> None:
         """Offline profile/option/folder checks precede terminal check, which precedes packing/DNS/SSH; post-start agent_inspect and Id are mandatory."""
         dns_called = False
@@ -5167,7 +5193,41 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertTrue(b.revoked)
             self.assertTrue(b.closed)
 
-    def test_watchdog_classifies_simultaneous_transport_loss_and_attach_exit_as_disconnected(self) -> None:
+    def test_revoke_all_slots_before_waiting_for_open_request(self) -> None:
+        first_revoked = threading.Event()
+        second_revoked = threading.Event()
+        first_close_started = threading.Event()
+        request_finished = threading.Event()
+
+        def close_first_broker() -> None:
+            first_close_started.set()
+            request_finished.wait()
+
+        close_second_broker = mock.Mock()
+        first = SlotHandle(
+            0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
+            revoke_grant=first_revoked.set,
+            close_broker=close_first_broker,
+        )
+        second = SlotHandle(
+            1, "openai--b", "b", 8402, object(), object(), _FakeLease("j", 1), lambda _d: [],
+            revoke_grant=second_revoked.set,
+            close_broker=close_second_broker,
+        )
+        cleanup = threading.Thread(target=sess_mod._revoke_and_close_slots, args=([first, second],), daemon=True)
+        cleanup.start()
+        try:
+            self.assertTrue(first_close_started.wait(timeout=5), "first broker close did not start")
+            self.assertTrue(first_revoked.is_set())
+            self.assertTrue(second_revoked.is_set(), "second grant is still active during first broker close")
+            close_second_broker.assert_not_called()
+        finally:
+            request_finished.set()
+            cleanup.join(timeout=5)
+        self.assertFalse(cleanup.is_alive())
+        close_second_broker.assert_called_once_with()
+
+    def test_watchdog_classifies_transport_loss_and_account_revocation(self) -> None:
         """Deterministic forced-order test: tunnel/control loss or all_revoked beats attach rc=0 on the same poll."""
         cases = (
             ("tunnel_dead", 1, None, False),
@@ -5177,10 +5237,15 @@ class RemoteSessionTests(unittest.TestCase):
         for label, tun_rc, ctrl_rc, revoked_flag in cases:
             with self.subTest(case=label):
                 rev_events: list[str] = []
+                hold_notice = (
+                    "Claude account 'personal' is on hold (post_run_scan_error). "
+                    "Run `oc-sandbox claude recover-hold personal`."
+                )
                 handle = SlotHandle(
                     0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
                     revoke_grant=lambda ev=rev_events: ev.append("revoke"),
                     close_broker=lambda ev=rev_events: ev.append("close"),
+                    post_exit_notice=lambda: hold_notice,
                 )
                 att = mock.MagicMock(pid=999931, poll=mock.Mock(return_value=0), stdin=None, stdout=None, stderr=None)
                 tun = mock.MagicMock(pid=999932, poll=mock.Mock(return_value=tun_rc))
@@ -5188,11 +5253,92 @@ class RemoteSessionTests(unittest.TestCase):
                 all_rev = threading.Event()
                 if revoked_flag:
                     all_rev.set()
-                with mock.patch.object(sess_mod, "terminate_process_group") as term_mock:
+                with mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda *_a, **_kw: rev_events.append("attach exited")) as term_mock:
                     rc, reason = sess_mod._run_attach_with_watchdog(att, tun, ctrl, [handle], all_revoked=all_rev)
-                self.assertEqual((rc, reason), (1, sess_mod._STATE_DISCONNECTED))
-                self.assertEqual(rev_events, ["revoke", "close"])
+                sess_mod._write_attach_exit_notice(reason, [handle], rev_events.append, remote_flag="--remote", instance="test")
+                expected = sess_mod._STATE_ACCOUNTS_REVOKED if revoked_flag else sess_mod._STATE_DISCONNECTED
+                self.assertEqual((rc, reason), (1, expected))
+                self.assertEqual(rev_events[:3], ["revoke", "close", "attach exited"])
+                self.assertEqual(len(rev_events), 4 if revoked_flag else 5)
+                if revoked_flag:
+                    self.assertEqual(rev_events[3], hold_notice)
+                else:
+                    self.assertIn("SSH connection lost", rev_events[3])
+                    self.assertEqual(rev_events[4], hold_notice)
                 term_mock.assert_called_once()
+
+    def test_watchdog_prioritizes_external_revocation_during_each_poll(self) -> None:
+        for stage, return_code in (("tunnel", 1), ("control", 1), ("attach", 255)):
+            with self.subTest(stage=stage):
+                revoked = threading.Event()
+                processes = {key: mock.Mock(poll=mock.Mock(return_value=None)) for key in ("attach", "tunnel", "control")}
+
+                def exit_and_revoke():
+                    revoked.set()
+                    return return_code
+
+                processes[stage].poll.side_effect = exit_and_revoke
+                with mock.patch.object(sess_mod, "terminate_process_group"), mock.patch.object(sess_mod, "_close_proc_pipes"):
+                    rc, reason = sess_mod._run_attach_with_watchdog(
+                        processes["attach"], processes["tunnel"], processes["control"], [], all_revoked=revoked,
+                    )
+                self.assertEqual(rc, return_code)
+                self.assertEqual(reason, sess_mod._STATE_ACCOUNTS_REVOKED)
+
+    def test_attach_exit_notices_read_holds_after_cleanup_for_every_reason(self) -> None:
+        for reason in ("normal_exit", sess_mod._STATE_DISCONNECTED, sess_mod._STATE_ACCOUNTS_REVOKED):
+            with self.subTest(reason=reason):
+                notices: list[str] = []
+                late_hold: list[str] = []
+                notice = mock.Mock(side_effect=lambda: next(iter(late_hold), None))
+                empty = mock.Mock(return_value=None)
+                handles = [
+                    SimpleNamespace(revoke_grant=None, close_broker=lambda: late_hold.append("Claude account held"),
+                                    post_exit_notice=notice),
+                    SimpleNamespace(revoke_grant=None, close_broker=None, post_exit_notice=empty),
+                ]
+                with mock.patch.object(sess_mod, "terminate_process_group"):
+                    self.assertTrue(sess_mod._retire_after_session(
+                        ctrl=None, control_proc=None, tunnel_proc=None, handles=handles,
+                        disconnect_reason=reason, pod_id=None, record_path=Path("/unused"),
+                        session_id="test", instance="test", profile_key="test",
+                    ))
+                notice.assert_not_called()
+                sess_mod._write_attach_exit_notice(reason, handles, notices.append, remote_flag="--remote", instance="test")
+                notice.assert_called_once_with()
+                empty.assert_called_once_with()
+                if reason == sess_mod._STATE_DISCONNECTED:
+                    self.assertEqual(len(notices), 2)
+                    self.assertIn("SSH connection lost", notices[0])
+                else:
+                    self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[-1], "Claude account held")
+
+    def test_account_retirement_names_the_kept_pod_commands_without_transport_loss(self) -> None:
+        notices = []
+        sess_mod._write_attach_exit_notice(
+            sess_mod._STATE_ACCOUNTS_REVOKED, [], notices.append,
+            remote_flag="--remote=work", instance="dev1", pod_kept=True,
+        )
+        notice, = notices
+        self.assertIn("oc-sandbox --remote=work -l", notice)
+        self.assertIn("oc-sandbox --remote=work -i dev1 -x", notice)
+        self.assertIn("oc-sandbox --remote=work -i dev1 -d", notice)
+        self.assertNotIn("SSH connection lost", notice)
+
+    def test_incomplete_retirement_prints_pod_commands_once(self) -> None:
+        notices = []
+        sess_mod._write_attach_exit_notice(
+            sess_mod._STATE_DISCONNECTED, [], notices.append,
+            remote_flag="--remote=work", instance="dev1", pod_kept=True, cleanup_notice_follows=True,
+        )
+        sess_mod._notify_incomplete_retire(
+            host="example.invalid", remote_flag="--remote=work", instance="dev1", err_write=notices.append,
+        )
+        view = "\n".join(notices)
+        self.assertEqual(view.count("SSH connection lost"), 1)
+        for command in ("--remote=work -l", "--remote=work -i dev1 -x", "--remote=work -i dev1 -d"):
+            self.assertEqual(view.count(command), 1)
 
 
 class PrintedFormTests(unittest.TestCase):

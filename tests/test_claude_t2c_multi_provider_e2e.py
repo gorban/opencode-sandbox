@@ -7,6 +7,7 @@ Zero live logins, zero real credentials, zero external network calls.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -97,6 +98,7 @@ for raw in sys.stdin:
                     "response": {
                         "commands": [], "agents": [],
                         "account": {"email": "holder-secret@example.invalid", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
+                        "models": [{"value": model, "supportedEffortLevels": ["unknown"]}],
                         "claude_code_version": "2.1.257",
                         "remote_control_available": False,
                         "remote_control_auto_enable": False,
@@ -407,6 +409,55 @@ def _run_shim_turn(*, routes_path: Path, opaque_model: str, cwd: str, prompt: st
 
 
 class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
+    def test_exact_claude_effort_picker_roster_and_missing_map_entry(self):
+        from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS
+
+        all_efforts = ("low", "medium", "high", "xhigh", "max")
+        efforts_4_6 = ("low", "medium", "high", "max")
+        expected = {
+            "claude-fable-5-2": all_efforts,
+            "claude-fable-5-1": all_efforts,
+            "claude-fable-5": all_efforts,
+            "claude-opus-5-6": all_efforts,
+            "claude-opus-5-5": all_efforts,
+            "claude-opus-5": all_efforts,
+            "claude-opus-4-8": all_efforts,
+            "claude-opus-4-7": all_efforts,
+            "claude-opus-4-6": efforts_4_6,
+            "claude-sonnet-5-6": all_efforts,
+            "claude-sonnet-5-5": all_efforts,
+            "claude-sonnet-5": all_efforts,
+            "claude-sonnet-4-6": efforts_4_6,
+            "claude-haiku-5-5": all_efforts,
+        }
+        self.assertEqual(dict(CLAUDE_MODEL_EFFORTS), expected)
+        self.assertEqual(set(t2c_profiles.APPROVED_CLAUDE_MODELS), set(expected))
+        with self.assertRaises(TypeError):
+            CLAUDE_MODEL_EFFORTS["claude-sonnet-4-6"] = all_efforts
+
+        spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        preflight = InstancePreflight(spec, ReadinessState.READY, tuple(expected))
+        adapter = t2c_session_adapter.ClaudeT2cSessionAdapter()
+        allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug, "worker"): slug for slug in expected}
+        stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
+        sdk = {row["value"]: row for row in t2c_session_adapter._project_sdk_models(allowed_opaque)}
+        self.assertEqual(set(stock), set(allowed_opaque))
+        self.assertEqual(set(sdk), set(allowed_opaque))
+        for opaque_id, slug in allowed_opaque.items():
+            with self.subTest(slug=slug):
+                efforts = expected[slug]
+                self.assertEqual(stock[opaque_id]["variants"], [{"id": level, "settings": {"effort": level}} for level in efforts])
+                self.assertEqual(sdk[opaque_id]["supportedEffortLevels"], list(efforts))
+                self.assertNotIn(slug, json.dumps(sdk[opaque_id]))
+
+        missing = "claude-sonnet-4-6"
+        opaque_id = t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, missing, "worker")
+        with patch.object(t2c_session_adapter, "CLAUDE_MODEL_EFFORTS", {k: v for k, v in expected.items() if k != missing}):
+            stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
+            (sdk_row,) = t2c_session_adapter._project_sdk_models({opaque_id: missing})
+        self.assertNotIn("variants", stock[opaque_id])
+        self.assertNotIn("supportedEffortLevels", sdk_row)
+
     def test_two_claude_instances_plus_gpt_and_gemini_unified_picker_isolation_and_narrowing(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -567,6 +618,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
                     # Turn 1 on claude/personal -> reaches ONLY personal's config_dir, budget, and rolling ledger!
                     frames_p = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_p, cwd="/sandbox/app", prompt="hello-personal")
+                    (init_p,) = [
+                        f["response"]["response"] for f in frames_p
+                        if f.get("type") == "control_response" and f["response"].get("request_id") == "init1"
+                    ]
+                    self.assertEqual(init_p["models"], [{
+                        "value": oid_p, "displayName": "Claude Sonnet 4.6", "description": "Claude Sonnet 4.6",
+                        "supportedEffortLevels": ["low", "medium", "high", "max"],
+                    }])
                     res_p = [f for f in frames_p if f.get("type") == "result"]
                     self.assertEqual(len(res_p), 1, frames_p)
                     self.assertFalse(res_p[0]["is_error"], frames_p)
@@ -1921,9 +1980,13 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 hs_case = OrdinaryHoldStore(hs_case_dir, "claude", require_scope_key=True, sandbox_root=sbox)
                 sk_case = hs_case.load_or_create_scope_key()
                 ak_case = derive_keyed_account_key("claude", sk_case, case.encode("ascii"))
+                case_pin = (
+                    replace(pin, claude_version=t2c_launch.CLAUDE_WIRE_COUNT_VERSION)
+                    if case == "missing_plan_default_runner" else pin
+                )
                 snap_case = t2c_session_adapter.ClaudeProfileSnapshot(
                     label="work", account_hold_key=ak_case, install_root=inst_dir,
-                    binary_pin=pin, observed_claude_version="2.1.257",
+                    binary_pin=case_pin, observed_claude_version=case_pin.claude_version,
                     models=("claude-sonnet-4-6",), config_dir=cfg_acct,
                 )
                 pdir_case = base / f"pdir-{case}"
@@ -1968,6 +2031,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     options=t2c_session_adapter.ClaudeBrokerOptions(
                         runner_factory=_case_runner,
                         profile_dir=pdir_case,
+                        locks_dir=base / f"locks-{case}",
                         sandbox_root=sbox,
                         version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                     ),
@@ -1988,10 +2052,12 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         if case == "missing_plan_default_runner"
                         else patch.object(t2c_session_adapter, "scan_post_run_state", side_effect=_wrapped_scan)
                     )
-                    with cm_runner:
+                    with cm_runner, patch.object(brk_c, "_run_started_holder", wraps=brk_c._run_started_holder) as started:
                         if case == "missing_plan_default_runner":
                             brk_c._runner_factory = t2c_session_adapter._default_namespace_runner
                         frames_c = _client_open_and_read(brk_c.socket_path, proof, tok, oid, send_eof=True)
+                    if case == "missing_plan_default_runner":
+                        started.assert_not_called()
                     self.assertTrue(brk_c._revoked.is_set(), f"{case}: broker not revoked")
                     insp = hs_case.inspect_account(ak_case)
                     self.assertTrue(insp.held, f"{case}: hold not latched")
@@ -3134,7 +3200,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 brk_r.start()
                 try:
                     t0 = time.monotonic()
-                    rev_timer = threading.Timer(0.08, brk_r.revoke)
+                    rev_timer = threading.Timer(0.08, brk_r.revoke, args=("lease_ended",))
                     rev_timer.start()
                     try:
                         frames_rev = self._run_broker_client_frames(sp_r, proof_r, tok_r, oid_r, send_user=False)
@@ -3316,9 +3382,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         self.assertTrue(insp_prev.held)
         self.assertEqual(insp_prev.reason, "previous_run_not_finished")
         # recover-hold clears BOTH hold (first) AND .run-open marker (second)!
-        self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
+        prompts = []
+        self.assertEqual(mgr.recover_hold(
+            "work", confirm_fn=lambda prompt: (prompts.append(prompt) or True), stream=io.StringIO(),
+        ), 0)
+        self.assertIn("unfinished holder run", prompts[0])
         self.assertFalse(marker_path.exists())
         self.assertFalse(hold_store.inspect_account(snap.account_hold_key).held)
+        recovered_frames, recovered_spawns = self._run_local_broker_turn(
+            base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
+        )
+        self.assertEqual(recovered_spawns, 1)
+        self.assertTrue(any(frame.get("type") == "result" and frame.get("is_error") is False for frame in recovered_frames))
 
         # (c2) Credential-leak hold persistence failure (even when reap & scan are clean!) leaves .run-open marker ->
         #      broker closes -> next start refuses (0 spawns)!
@@ -3384,7 +3459,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
             )
         self.assertEqual(spawns_hwu, 0)
-        self.assertIn("not writable", str(frames_hwu))
+        results = [frame for frame in frames_hwu if frame.get("type") == "result"]
+        self.assertEqual(len(results), 1, frames_hwu)
+        self.assertTrue(results[0]["is_error"])
+        self.assertEqual(
+            results[0]["result"],
+            "Claude safety hold for 'work' could not be saved (unfinished_run). "
+            "Run `oc-sandbox claude recover-hold work`. The unfinished-run marker remains in place.",
+        )
         self.assertTrue(marker_path.exists())
         # recover-hold works when ONLY the marker exists (no hold file on disk yet)!
         self.assertFalse(hold_store.inspect_account(snap.account_hold_key).held)
@@ -5084,7 +5166,9 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 buf.extend(chunk)
             return json.loads(buf.decode("utf-8"))
 
-        def _open_conn(sock_path: Path, proof: bytes, token: str, model: str, session_id: str) -> socket.socket:
+        def _open_conn(
+            sock_path: Path, proof: bytes, token: str, model: str, session_id: str, *, effort: str | None = None,
+        ) -> socket.socket:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(5.0)
             s.connect(str(sock_path))
@@ -5096,17 +5180,34 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
                     "--verbose", "--strict-mcp-config", "--no-session-persistence",
                     f"--model={model}", f"--session-id={session_id}",
+                    *([f"--effort={effort}"] if effort is not None else []),
                 ],
                 "cwd": "/sandbox",
                 "env": dict(t2c_launch.EXPECTED_SDK_ENV_CONSTANTS),
             })
             return s
 
+        def _title_initialize(request_id: str) -> dict:
+            return {
+                "type": "control_request", "request_id": request_id,
+                "request": {
+                    "subtype": "initialize", "systemPrompt": ["Generate a short conversation title."], "skills": [],
+                    "hooks": {"PreToolUse": [{"hookCallbackIds": ["pre-title"]}],
+                              "PostToolUse": [{"hookCallbackIds": ["post-title"]}]},
+                },
+            }
+
         def _run_turn_keep_open(sock_path: Path, proof: bytes, token: str, model: str, session_id: str, text: str) -> tuple[socket.socket, dict]:
             """Run one turn and intentionally keep the client socket open (mimicking OpenCode's 5-min idle hold)."""
-            s = _open_conn(sock_path, proof, token, model, session_id)
+            is_title = text == "title"
+            s = _open_conn(sock_path, proof, token, model, session_id, effort="high" if is_title else None)
             try:
-                _write_frame(s, {"type": "control_request", "request_id": f"i-{session_id}", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                request_id = f"i-{session_id}"
+                initialize = _title_initialize(request_id) if is_title else {
+                    "type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
+                }
+                _write_frame(s, initialize)
                 init_resp = _read_frame(s)
                 if init_resp.get("type") != "control_response":
                     return s, init_resp
@@ -5193,6 +5294,27 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     handle.activate_route()
                     sock_path = handle.relay_paths.provider_socket
                     proof = handle.relay_paths.proof_file.read_bytes()
+
+                    # The authenticated title side call gets actionable guidance before a holder can spawn.
+                    with _open_conn(
+                        sock_path, proof, tok, opaque, "00000000-0000-4000-8000-000000000001", effort="xhigh",
+                    ) as refused_title:
+                        _write_frame(refused_title, _title_initialize("init-refused-title"))
+                        frame = _read_frame(refused_title)
+                        self.assertEqual(frame["type"], "control_response")
+                        refusal = frame["response"]
+                        self.assertEqual(refusal["request_id"], "init-refused-title")
+                        self.assertEqual(refusal["subtype"], "error")
+                        guidance = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
+                        self.assertIn(guidance, refusal["error"])
+                        self.assertNotIn("fresh", refusal["error"].lower())
+                        self.assertNotIn("claude-sonnet-4-6", refusal["error"])
+                        failure = _read_frame(refused_title)
+                        self.assertEqual(failure["type"], "result")
+                        self.assertTrue(failure["is_error"])
+                        self.assertIn(guidance, failure["result"])
+                        self.assertNotIn("fresh", failure["result"].lower())
+                    self.assertEqual(spawned_pids, [])
 
                     # 1. Single slot: turn 1 finishes normally (client keeps socket open like OpenCode 5m idle),
                     #    yet holder exits immediately so turn 2 with a new session_id starts WITHOUT waiting!
@@ -5477,7 +5599,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 os.close(w2)
                 msg2 = os.read(r2, 4096).decode("utf-8")
                 os.close(r2)
-            self.assertTrue(persisted2)
+            self.assertFalse(persisted2, "an unconfirmed unit stop must retain the unfinished-run marker")
             self.assertIn("holder_termination_unconfirmed", msg2)
             insp2 = hold_store.inspect_account(snap.account_hold_key)
             self.assertTrue(insp2.held)
@@ -5790,27 +5912,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
                 self.assertFalse(any(fr.get("type") == "result" for fr in extra_frames))
 
-                # 3b. Follow-up turn on the same held profile refuses at initialize with ambiguous_send_hold
+                # 3b. The accounting hold retires the broker before another initialize.
                 held_frames = _run_shim_turn(
                     routes_path=routes_path,
                     opaque_model=opaque_sonnet,
                     prompt="AFTER_EXTRA_HOLD",
                     cwd="/sandbox/app",
                 )
-                held_init = [
-                    fr for fr in held_frames
-                    if fr.get("type") == "control_response"
-                    and isinstance(fr.get("response"), dict)
-                    and fr["response"].get("request_id") == "init1"
-                ]
-                self.assertEqual(len(held_init), 1, held_frames)
-                self.assertEqual(held_init[0]["response"].get("subtype"), "error", held_frames)
-                self.assertIn("ambiguous_send_hold", str(held_init[0]["response"].get("error", "")), held_frames)
-                held_res = [fr for fr in held_frames if fr.get("type") == "result"]
-                self.assertEqual(len(held_res), 1, held_frames)
-                self.assertTrue(held_res[0].get("is_error"), held_frames)
-                self.assertIn("ambiguous_send_hold", str(held_res[0].get("result", "")), held_frames)
-                self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in held_frames))
+                self.assertEqual(held_frames, [])
 
             def _run_missing_tool_turn(routes_path: Path, opaque_sonnet: str) -> None:
                 # 4. Missing tool in system/init on a fresh unheld profile and slot -> refused with exact code!
@@ -6094,6 +6203,10 @@ for raw in sys.stdin:
                         th.start()
                         def _w(obj: dict) -> None:
                             os.write(in_w, t2c_protocol.encode_t2c_line(obj))
+                        def _w_after_stop(obj: dict) -> None:
+                            # A stopped answer ends its connection by itself, so it may be closed already.
+                            with contextlib.suppress(BrokenPipeError):
+                                _w(obj)
                         _w({
                             "type": "control_request", "request_id": "init1",
                             "request": {
@@ -6138,13 +6251,13 @@ for raw in sys.stdin:
                                             else:
                                                 _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
                                         elif meth == "notifications/cancelled":
-                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}})
+                                            _w_after_stop({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}})
                                             # Also send a late real tools/call reply after cancellation -> must be dropped!
-                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_int", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late-tool"}], "isError": False}}}}})
+                                            _w_after_stop({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_int", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late-tool"}], "isError": False}}}}})
                                 elif ft == "result":
                                     if interrupt_on_tool and not sent_followup and fr.get("stop_reason") == "interrupted":
                                         sent_followup = True
-                                        _w({
+                                        _w_after_stop({
                                             "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
                                             "parent_tool_use_id": None, "client_composed": True,
                                             "message": {"role": "user", "content": [{"type": "text", "text": "AFTER_INTERRUPT"}]},
@@ -6351,7 +6464,7 @@ for raw in sys.stdin:
                     oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
                     tool_calls_seen: list[dict] = []
 
-                    def _run_turn(prompt_text: str) -> list[dict]:
+                    def _run_turn(prompt_text: str, *, include_partial: bool = True) -> list[dict]:
                         in_r, in_w = os.pipe()
                         out_r, out_w = os.pipe()
                         shim_env = {
@@ -6364,6 +6477,8 @@ for raw in sys.stdin:
                             "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
                             "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
                         ]
+                        if include_partial:
+                            argv.append("--include-partial-messages")
                         def _run_s():
                             try:
                                 t2c_shim.run_shim(argv, env=shim_env, cwd="/sandbox/app", routes_path=mounts.routes_path, stdin_fd=in_r, stdout_fd=out_w)
@@ -6422,6 +6537,14 @@ for raw in sys.stdin:
                         self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
                         self.assertEqual(budget.consecutive_missing_usage, 0)
                         self.assertIsNone(budget._held_reason)
+
+                    withheld = _run_turn("SPLIT_LEAK", include_partial=False)
+                    self.assertFalse(any(frame.get("type") == "stream_event" for frame in withheld))
+                    blocked = next(frame for frame in withheld if frame.get("type") == "result")
+                    self.assertTrue(blocked["is_error"])
+                    self.assertEqual(blocked["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+                    self.assertNotIn("operator.test@example.org", json.dumps(withheld).lower())
+                    self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
 
                     # 2. Overlapping non-matching prefix flushes cleanly without losing characters
                     f2 = _run_turn("PREFIX_NO_MATCH")
@@ -6519,7 +6642,8 @@ for raw in sys.stdin:
         })
         send({
             "type": "result", "subtype": "error_during_execution", "is_error": True,
-            "result": "OAuth refresh failed: invalid_grant", "errors": ["invalid_grant"],
+            "result": "Failed to authenticate: OAuth session expired and could not be refreshed",
+            "errors": ["invalid_grant"],
             "session_id": holder_sid, "stop_reason": "end_turn",
             "usage": {"input_tokens": 5, "output_tokens": 1},
         })
@@ -6854,8 +6978,8 @@ for raw in sys.stdin:
             self.assertIn("signed out", str(narrow_err.exception))
             self.assertIn("oc-sandbox claude connect work", str(narrow_err.exception))
 
-    def test_after_interrupt_e2e_esc_permission_close_no_hold_and_durable_hold_pre_init_surface(self) -> None:
-        """E2E: Esc on permission prompt + close settles without hold; active bridge send still latches durable hold & surfaces recover-hold pre-init.
+    def test_after_interrupt_e2e_esc_permission_close_and_crash_retirement(self) -> None:
+        """Esc and close settles without a hold. A native crash retires the broker with a recovery notice.
 
         measured where: measured with OpenCode 2.3.0 (@176289122, @178128000-@178129600):
         Permission.reply("reject") leaves tools/call open with zero sandbox frames and arms EK=300000ms;
@@ -6961,13 +7085,16 @@ for raw in sys.stdin:
                 "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_delta','delta':{'stop_reason':'tool_use'},'usage':{'output_tokens':35}}})\n"
                 "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_stop'}})\n"
                 "        emit({'type':'control_request','request_id':'tc_e2e','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'read','arguments':{}}}}})\n"
+                "        if '--fixture-crash-after-tool' in sys.argv: sys.exit(2)\n"
                 "        time.sleep(30)\n"
             )
             bridge_dirty = [False]
+            crash_after_tool = [False]
 
             def _runner(*, holder_argv, **_kw) -> SpawnedClaudeProcess:
+                fixture_args = ("--fixture-crash-after-tool",) if crash_after_tool[0] else ()
                 proc = subprocess.Popen(
-                    [sys.executable, "-u", "-c", fake_claude_code, *holder_argv[1:]],
+                    [sys.executable, "-u", "-c", fake_claude_code, *holder_argv[1:], *fixture_args],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 def _snap(revoke: bool):
@@ -6976,11 +7103,19 @@ for raw in sys.stdin:
                         conns_started_seq=1, c2u_bytes=c2u, u2c_bytes=1000,
                         active_handshakes=0, pending_to_upstream=0, awaiting_reply_conns=0,
                         workers_drained=revoke,
+                        tool_wait_dispatch_seq=1, tool_wait_fresh_bytes=0,
+                        tool_wait_reused_bytes=1 if revoke and bridge_dirty[0] else 0,
                     )
+                def _kill():
+                    final = _snap(True)
+                    if proc.poll() is None:
+                        proc.kill()
+                    return final
                 return SpawnedClaudeProcess(
                     proc=proc,
-                    kill_fn=lambda p=proc: p.kill() if p.poll() is None else None,
+                    kill_fn=_kill,
                     query_egress_snapshot=_snap,
+                    begin_tool_wait_dispatch=lambda: _snap(False),
                 )
 
             brk = ClaudeT2cBroker(
@@ -7007,7 +7142,7 @@ for raw in sys.stdin:
             (base / "work").mkdir(mode=0o700)
             brk.start()
             try:
-                def _open_and_wait_tool() -> None:
+                def _open_and_wait_tool(*, wait_for_crash: bool = False) -> None:
                     cli = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
                     try:
                         cli.connect(str(sock_path))
@@ -7065,6 +7200,10 @@ for raw in sys.stdin:
                             fr = _recv_framed(cli)
                             if fr.get("type") == "control_request" and fr.get("request", {}).get("subtype") == "mcp_message":
                                 break
+                        if wait_for_crash:
+                            with self.assertRaises(EOFError):
+                                while True:
+                                    _recv_framed(cli)
                         # Simulate OpenCode closing after Esc on permission prompt (zero sandbox reply, EOF!)
                     finally:
                         cli.close()
@@ -7079,43 +7218,24 @@ for raw in sys.stdin:
                 used_5h, _ = ledger.check_headroom(0)
                 self.assertEqual(used_5h, 145)
 
-                # Case 2: Bridge observed 1 outbound byte before revoke -> MUST latch ambiguous_send_hold!
+                # Case 2: This unmeasured pin sent a new byte. Closing books the possible follow-up.
                 bridge_dirty[0] = True
                 _open_and_wait_tool()
+                self.assertFalse(hold_store.inspect_account(ak).held)
+                used_5h, _ = ledger.check_headroom(0)
+                self.assertEqual(used_5h, 2 * 145 + 1_032_768)
+
+                # Case 3: An unexplained native exit must still leave a durable hold.
+                crash_after_tool[0] = True
+                _open_and_wait_tool(wait_for_crash=True)
                 insp_held = hold_store.inspect_account(ak)
                 self.assertTrue(insp_held.held)
                 self.assertEqual(insp_held.reason, "ambiguous_send_hold")
 
-                # Case 3 (Req 4): Subsequent OpenCode initialize on held profile surfaces hold reason + recover-hold!
-                cli_held = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-                try:
-                    cli_held.connect(str(sock_path))
-                    payload = json.dumps({
-                        "worker_token": tok,
-                        "argv": ["shim", f"--model={opaque}"],
-                        "cwd": "/sandbox",
-                        "env": {
-                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
-                            "CLAUDE_AGENT_SDK_VERSION": t2c_launch.PINNED_SDK_VERSION,
-                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
-                        },
-                    }).encode("utf-8")
-                    cli_held.sendall(t2c_relay.PROOF_PREFIX + proof + struct.pack("!I", len(payload)) + payload)
-                    _send_framed(cli_held, {
-                        "type": "control_request", "request_id": "init-held-e2e",
-                        "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
-                    })
-                    f_ctl = _recv_framed(cli_held)
-                    f_res = _recv_framed(cli_held)
-                    self.assertEqual(f_ctl["type"], "control_response")
-                    self.assertEqual(f_ctl["response"]["subtype"], "error")
-                    self.assertEqual(f_ctl["response"]["request_id"], "init-held-e2e")
-                    self.assertIn("ambiguous_send_hold", f_ctl["response"]["error"])
-                    self.assertIn("oc-sandbox claude recover-hold work", f_ctl["response"]["error"])
-                    self.assertEqual(f_res["type"], "result")
-                    self.assertEqual(f_res["errors"], [f_ctl["response"]["error"]])
-                finally:
-                    cli_held.close()
+                self.assertTrue(brk._revoked.is_set())
+                notice = brk.post_exit_notice()
+                self.assertIn("ambiguous_send_hold", notice)
+                self.assertIn("oc-sandbox claude recover-hold work", notice)
             finally:
                 brk.close()
 

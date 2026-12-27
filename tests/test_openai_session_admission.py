@@ -636,6 +636,7 @@ class AdmissionTests(unittest.TestCase):
             placement = {"spec": valid_spec(self.sandbox), "pod_id": POD_ID, "lifecycle_pid": 1234}
             plan = SimpleNamespace(admitted=())
             stages = []
+            route_checks = []
             replies = []
             observed = threading.Event()
 
@@ -661,9 +662,12 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(spec, placement["spec"])
                 self.assertEqual(hooks["prepared_pod"], POD_ID)
                 hooks["checkpoint"]()
+                route_checks.append(revalidate.call_count)
                 hooks["before_lease"]()
+                route_checks.append(revalidate.call_count)
                 stages.append("created")
                 hooks["created"]()
+                route_checks.append(revalidate.call_count)
                 stages.append("attached")
                 return 0
 
@@ -675,12 +679,13 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(admission, "load_managed_provider_config_with_digest", return_value=(None, None)),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
                 patch.object(admission, "plan_interactive_launch", return_value=plan),
-                patch.object(admission, "revalidate_interactive_launch"),
+                patch.object(admission, "revalidate_interactive_launch") as revalidate,
                 patch.object(admission, "_lifecycle_guard", side_effect=guarded),
                 patch.object(admission, "_report_prepared_workspace"),
                 patch.object(broker, "_run_admitted_session", side_effect=create),
             ):
                 self.assertEqual(admission.run_admission_session(channel, self.terminal), 0)
+            self.assertEqual(route_checks, [1, 2, 3])
             self.assertTrue(observed.wait(3))
             self.assertEqual(replies, [b"ADMITTED\n", b"CREATED\n", b""])
             self.assertEqual(stages, ["guard held", "created", "guard released", "attached"])
