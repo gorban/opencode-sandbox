@@ -154,6 +154,51 @@ class VerifiedBuildStoreTest(unittest.TestCase):
             reused = native_artifacts.ensure_verified_build(self.source, self.store, min_free_mib=1)
         self.assertEqual(reused, staged)
 
+    def test_pruning_sees_a_stage_left_while_waiting_for_the_store_lock(self):
+        abandoned = self.store / ".staging-abandoned"
+        opened, flock, listdir = os.open, native_artifacts.fcntl.flock, os.listdir
+        stale = set()
+        locked = False
+
+        def remember_open(path, flags, *args, **kwargs):
+            fd = opened(path, flags, *args, **kwargs)
+            stale.discard(fd)
+            if flags & os.O_DIRECTORY and not locked:
+                stale.add(fd)
+            return fd
+
+        def acquire(fd, operation):
+            nonlocal locked
+            abandoned.mkdir(mode=0o700)
+            flock(fd, operation)
+            locked = True
+
+        def listing(fd):
+            return [] if fd in stale else listdir(fd)
+
+        with patch.object(os, "open", remember_open), patch.object(os, "listdir", listing), \
+                patch.object(native_artifacts.fcntl, "flock", acquire):
+            native_artifacts.ensure_verified_build(self.source, self.store, min_free_mib=1)
+        self.assertTrue(locked)
+        self.assertFalse(abandoned.exists())
+
+    def test_fresh_listing_refuses_a_different_directory_and_closes_only_the_reopen(self):
+        store = os.open(self.store, native_artifacts._DIRECTORY)
+        self.addCleanup(os.close, store)
+        opened = os.open
+        scans = []
+
+        def redirect(path, flags, *, dir_fd):
+            self.assertEqual((path, flags, dir_fd), (".", native_artifacts._DIRECTORY, store))
+            scans.append(opened(self.source, flags))
+            return scans[-1]
+
+        with patch.object(os, "open", redirect), self.assertRaisesRegex(OSError, "Directory changed"):
+            native_artifacts._prune_store_entries(store, native_artifacts.pinned_build_digest())
+        with self.assertRaises(OSError):
+            os.fstat(scans[0])
+        self.assertTrue(os.path.samestat(os.fstat(store), self.store.stat()))
+
     def test_ensure_verified_build_checks_free_space_and_cleans_partial_on_error(self):
         with self.assertRaisesRegex(native_artifacts.NativeArtifactError, "Insufficient free space"):
             native_artifacts.ensure_verified_build(self.source, self.store, min_free_mib=10**9)

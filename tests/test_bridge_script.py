@@ -196,6 +196,43 @@ class BridgeTest(unittest.TestCase):
             with self.assertRaisesRegex(self.bridge['StageCapacity'], 'capacity'):
                 self.bridge['reserve_session']()
 
+    def test_capacity_sees_a_session_reserved_while_waiting_for_the_lock(self):
+        self.bridge['MAX_STAGE_SESSIONS'] = 1
+        fcntl = self.bridge['fcntl']
+        flock, scandir = fcntl.flock, os.scandir
+        prior = self.stage / 'prior'
+        stale = set()
+
+        def acquire(fd, operation):
+            stale.add(fd)
+            prior.mkdir()
+            flock(fd, operation)
+
+        def scan(fd):
+            return nullcontext(iter(())) if fd in stale else scandir(fd)
+
+        with patch.object(fcntl, 'flock', acquire), patch.object(os, 'scandir', scan):
+            with self.assertRaises(self.bridge['StageCapacity']):
+                self.bridge['reserve_session']()
+        self.assertEqual(list(self.stage.iterdir()), [prior])
+
+    def test_capacity_refuses_a_different_directory_and_closes_the_scan_handle(self):
+        opened = os.open
+        scans = []
+
+        def redirect(path, flags, *, dir_fd):
+            self.assertEqual((path, flags, dir_fd), ('.', self.bridge['DIR_FLAGS'], root))
+            scans.append(opened(self.sandbox, flags))
+            return scans[-1]
+
+        with directory(self.stage) as root:
+            with patch.object(os, 'open', redirect):
+                with self.assertRaisesRegex(self.bridge['Refused'], 'stage directory changed'):
+                    self.bridge['count_sessions'](root)
+            with self.assertRaises(OSError):
+                os.fstat(scans[0])
+            self.assertTrue(os.path.samestat(os.fstat(root), self.stage.stat()))
+
     def test_stage_request_refuses_unknown_unconfigured_over_budget_and_folder_editor_paths(self):
         stage = self.bridge['stage_request']
         with self.assertRaisesRegex(self.bridge['Refused'], 'unknown tool'):
