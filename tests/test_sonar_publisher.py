@@ -636,20 +636,187 @@ class CloudTest(unittest.TestCase):
                         with self.assertRaises(PublishError):
                             cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)
 
+    @staticmethod
+    def _tree_page(components, *, page=1, total=None, page_size=None, base_key=None):
+        return {
+            'baseComponent': {'key': cloud.PROJECT if base_key is None else base_key},
+            'paging': {
+                'pageIndex': page,
+                'pageSize': cloud.METRIC_PAGE_SIZE if page_size is None else page_size,
+                'total': len(components) if total is None else total,
+            },
+            'components': components,
+        }
+
+    @staticmethod
+    def _tree_item(path, counts=None, *, key=None, qualifier='FIL', measures=None):
+        if measures is None:
+            measures = [] if counts is None else [{'metric': k, 'value': str(v)} for k, v in counts.items()]
+        return {
+            'key': f'{cloud.PROJECT}:{path}' if key is None else key,
+            'qualifier': qualifier,
+            'path': path,
+            'measures': measures,
+        }
+
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
-        absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
-        with patch.object(cloud, 'sonar', side_effect=absent):
+        empty_tree = self._tree_page([])
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(cloud, 'sonar', return_value=empty_tree):
             self.assertEqual(cloud.verify_metrics(REVISION, {PATH: COUNTS}, set()), {})
-            with self.assertRaises(HTTPError):
+            with self.assertRaisesRegex(PublishError, 'did not index required file'):
                 cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
-        case = {'component': {'path': PATH, 'measures': [
-            {'metric': k, 'value': str(v)} for k, v in COUNTS.items()
-        ]}}
-        with patch.object(cloud, 'sonar', return_value=case):
+        item = self._tree_item(PATH, COUNTS)
+        case = self._tree_page([item])
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(cloud, 'sonar', return_value=case):
             self.assertEqual(cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH}), {PATH: COUNTS})
-            case['component']['measures'][0]['value'] = '0'
-            with self.assertRaises(PublishError):
+            item['measures'][0]['value'] = '0'
+            with self.assertRaisesRegex(PublishError, 'expected coverage counters'):
                 cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+        err = HTTPError('https://example.invalid', 500, 'server error', {}, None)
+        try:
+            with patch.object(cloud, 'sonar', side_effect=err), self.assertRaises(HTTPError):
+                cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+        finally:
+            err.close()
+
+    def _assert_metric_request(self, revision, **scope):
+        page = self._tree_page([self._tree_item(PATH, COUNTS)])
+        with patch.object(cloud, 'sonar', return_value=page) as api:
+            self.assertEqual(cloud.verify_metrics(revision, {PATH: COUNTS}, {PATH}), {PATH: COUNTS})
+        api.assert_called_once_with(
+            'measures/component_tree', component='gorban_opencode-sandbox', qualifiers='FIL',
+            metricKeys='lines_to_cover,uncovered_lines,conditions_to_cover,uncovered_conditions',
+            ps=500, p=1, **scope)
+
+    def test_metric_request_for_pull_request(self):
+        self._assert_metric_request(REVISION, pullRequest=36)
+
+    def test_metric_request_for_main(self):
+        self._assert_metric_request(SimpleNamespace(number=None), branch='main')
+
+    def test_duplicate_metric_path_across_pages(self):
+        pages = [self._tree_page([self._tree_item(PATH, COUNTS)], page=i, total=2, page_size=1) for i in (1, 2)]
+        with patch.object(cloud, 'METRIC_PAGE_SIZE', 1), patch.object(cloud, 'sonar', side_effect=pages), \
+                self.assertRaisesRegex(PublishError, 'duplicate path'):
+            cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+
+    def test_batch_metrics_paging_duplicates_unexpected_files_and_lag_wait(self):
+        paths = [f'pkg/f{i}.py' for i in range(4)]
+        expected = {p: COUNTS for p in paths}
+        pages = [
+            self._tree_page([self._tree_item(paths[0], COUNTS), self._tree_item(paths[1], COUNTS)],
+                            page=1, total=5, page_size=2),
+            self._tree_page([self._tree_item(paths[2], COUNTS), self._tree_item('docs/note.md', None)],
+                            page=2, total=5, page_size=2),
+            self._tree_page([self._tree_item(paths[3], COUNTS)],
+                            page=3, total=5, page_size=2),
+        ]
+        with patch.object(cloud, 'METRIC_PAGE_SIZE', 2), patch.object(cloud, 'sonar', side_effect=pages) as api:
+            self.assertEqual(cloud.verify_metrics(REVISION, expected, set(paths)), expected)
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual([c.kwargs['p'] for c in api.call_args_list], [1, 2, 3])
+        self.assertEqual(api.call_args_list[0].args, ('measures/component_tree',))
+        self.assertEqual(api.call_args_list[0].kwargs['qualifiers'], 'FIL')
+
+        # Unmeasured unexpected file (0% covered) allowed so ERROR PRs still publish; covered unexpected file refused.
+        uncovered = {'lines_to_cover': 3, 'uncovered_lines': 3, 'conditions_to_cover': 2, 'uncovered_conditions': 2}
+        covered = {'lines_to_cover': 3, 'uncovered_lines': 2, 'conditions_to_cover': 2, 'uncovered_conditions': 2}
+        covered_branch = {'lines_to_cover': 3, 'uncovered_lines': 3, 'conditions_to_cover': 2, 'uncovered_conditions': 1}
+        ok_extra = self._tree_page([self._tree_item(PATH, COUNTS), self._tree_item('new_dir/a.py', uncovered)])
+        with patch.object(cloud, 'sonar', return_value=ok_extra):
+            self.assertEqual(cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH}), {PATH: COUNTS})
+        for bad_extra in (covered, covered_branch):
+            tree = self._tree_page([self._tree_item(PATH, COUNTS), self._tree_item('rogue.py', bad_extra)])
+            with patch.object(cloud, 'sonar', return_value=tree), \
+                    self.assertRaisesRegex(PublishError, 'unexpected covered file'):
+                cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+
+        # Missing branch metrics default to 0.
+        no_branch = {'lines_to_cover': 4, 'uncovered_lines': 0, 'conditions_to_cover': 0, 'uncovered_conditions': 0}
+        raw_item = self._tree_item(PATH, measures=[
+            {'metric': 'lines_to_cover', 'value': '4'}, {'metric': 'uncovered_lines', 'value': '0'},
+        ])
+        with patch.object(cloud, 'sonar', return_value=self._tree_page([raw_item])):
+            self.assertEqual(cloud.verify_metrics(REVISION, {PATH: no_branch}, {PATH}), {PATH: no_branch})
+
+        # Required path missing from expected fails closed.
+        with self.assertRaisesRegex(PublishError, 'not in expected'):
+            cloud.verify_metrics(REVISION, {}, {PATH})
+
+        # Bounded lag wait succeeds when tree settles, and fails closed when deadline expires.
+        stale = self._tree_page([self._tree_item(PATH, uncovered)])
+        fresh = self._tree_page([self._tree_item(PATH, COUNTS)])
+        sleeps = []
+        with patch.object(cloud, 'sonar', side_effect=[stale, fresh]), \
+                patch.object(cloud.time, 'monotonic', side_effect=[0.0, 1.0]), \
+                patch.object(cloud.time, 'sleep', side_effect=sleeps.append):
+            self.assertEqual(cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH}), {PATH: COUNTS})
+        self.assertEqual(sleeps, [cloud.METRIC_LAG_INTERVAL])
+
+        with patch.object(cloud, 'sonar', side_effect=[stale, stale]), \
+                patch.object(cloud.time, 'monotonic', side_effect=[0.0, 1.0, 20.0]), \
+                patch.object(cloud.time, 'sleep', side_effect=sleeps.append):
+            with self.assertRaisesRegex(PublishError, 'expected coverage counters'):
+                cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+
+        # Fail-closed validation on malformed paging, truncation, overflow, duplicates, and bad measures.
+        bad_cases = [
+            ('not-a-dict', 'Invalid Sonar component tree response'),
+            (self._tree_page([], base_key='wrong'), 'metadata'),
+            ({'baseComponent': {'key': cloud.PROJECT}, 'paging': 'bad', 'components': []}, 'metadata'),
+            (self._tree_page([], page=2), 'paging'),
+            (self._tree_page([], page_size=10), 'paging'),
+            (self._tree_page([], total=-1), 'paging'),
+            (self._tree_page([], total=cloud.METRIC_PAGE_SIZE * cloud.MAX_METRIC_PAGES + 1), 'page limit'),
+            ({**self._tree_page([]), 'components': 'bad'}, 'listing'),
+            (self._tree_page([self._tree_item(PATH, COUNTS)], total=0), 'paging total'),
+            (self._tree_page(['bad']), 'file entry'),
+            (self._tree_page([self._tree_item(PATH, COUNTS, qualifier='DIR')]), 'file entry'),
+            (self._tree_page([self._tree_item('', COUNTS)]), 'file identity'),
+            (self._tree_page([self._tree_item(PATH, COUNTS, key='other:x')]), 'file identity'),
+            (self._tree_page([self._tree_item(PATH, COUNTS), self._tree_item(PATH, COUNTS)]), 'duplicate path'),
+            (self._tree_page([self._tree_item(PATH, measures='bad')]), 'malformed measures'),
+            (self._tree_page([self._tree_item(PATH, measures=['bad'])]), 'malformed measure entry'),
+            (self._tree_page([self._tree_item(PATH, measures=[{'metric': 'other', 'value': '1'}])]), 'invalid coverage measure'),
+            (self._tree_page([self._tree_item(PATH, measures=[
+                {'metric': 'lines_to_cover', 'value': '1'}, {'metric': 'lines_to_cover', 'value': '1'}])]), 'invalid coverage measure'),
+            (self._tree_page([self._tree_item(PATH, measures=[{'metric': 'lines_to_cover', 'value': '-1'}])]), 'invalid coverage measure'),
+            (self._tree_page([self._tree_item(PATH, measures=[{'metric': 'lines_to_cover', 'value': '1'}])]), 'incomplete coverage counters'),
+            (self._tree_page([self._tree_item(PATH, measures=[
+                {'metric': 'lines_to_cover', 'value': '1'}, {'metric': 'uncovered_lines', 'value': '2'}])]), 'inconsistent coverage counters'),
+            (self._tree_page([self._tree_item(PATH, measures=[
+                {'metric': 'lines_to_cover', 'value': '2'}, {'metric': 'uncovered_lines', 'value': '0'},
+                {'metric': 'conditions_to_cover', 'value': '1'}, {'metric': 'uncovered_conditions', 'value': '2'}])]), 'inconsistent coverage counters'),
+        ]
+        for payload, pattern in bad_cases:
+            with self.subTest(pattern=pattern), patch.object(cloud, 'sonar', return_value=payload):
+                with self.assertRaisesRegex(PublishError, pattern):
+                    cloud.verify_metrics(REVISION, {PATH: COUNTS}, {PATH})
+
+        # Changing total mid-pagination fails closed.
+        drift = [
+            self._tree_page([self._tree_item(paths[0], COUNTS)], page=1, total=2, page_size=1),
+            self._tree_page([self._tree_item(paths[1], COUNTS)], page=2, total=3, page_size=1),
+        ]
+        with patch.object(cloud, 'METRIC_PAGE_SIZE', 1), patch.object(cloud, 'sonar', side_effect=drift):
+            with self.assertRaisesRegex(PublishError, 'total changed during pagination'):
+                cloud.verify_metrics(REVISION, {paths[0]: COUNTS, paths[1]: COUNTS}, {paths[0], paths[1]})
+
+        # Truncated second page (empty components before total reached) fails closed.
+        short = [
+            self._tree_page([self._tree_item(paths[0], COUNTS)], page=1, total=2, page_size=1),
+            self._tree_page([], page=2, total=2, page_size=1),
+        ]
+        with patch.object(cloud, 'METRIC_PAGE_SIZE', 1), patch.object(cloud, 'sonar', side_effect=short):
+            with self.assertRaisesRegex(PublishError, 'does not match paging total'):
+                cloud.verify_metrics(REVISION, {paths[0]: COUNTS}, {paths[0]})
+
+        # Server dribbling fewer than pageSize items per page until MAX_METRIC_PAGES fails closed.
+        dribble = [self._tree_page([self._tree_item(paths[0], COUNTS)], page=1, total=2, page_size=2)]
+        with patch.object(cloud, 'METRIC_PAGE_SIZE', 2), patch.object(cloud, 'MAX_METRIC_PAGES', 1), \
+                patch.object(cloud, 'sonar', side_effect=dribble):
+            with self.assertRaisesRegex(PublishError, 'does not match paging total'):
+                cloud.verify_metrics(REVISION, {paths[0]: COUNTS}, {paths[0]})
 
     def test_main_error_is_distinct_from_coverage_waiver(self):
         gate = {'status': 'ERROR', 'conditions': []}
@@ -2442,10 +2609,22 @@ class CEConfirmServer:
             }]}
         if path == '/api/qualitygates/project_status':
             return {'projectStatus': self.gate}
-        if path == '/api/measures/component':
-            if parse_qs(urlsplit(url).query)['component'] != [f'{cloud.PROJECT}:{CE_CONFIRM_PATH}']:
-                raise AssertionError('Unexpected measures component in CE fixture')
-            return {'component': self.metrics}
+        if path == '/api/measures/component_tree':
+            query = parse_qs(urlsplit(url).query)
+            if query.get('component') != [cloud.PROJECT] or query.get('qualifiers') != ['FIL']:
+                raise AssertionError('Unexpected measures component_tree in CE fixture')
+            if self.metrics is None:
+                return {
+                    'baseComponent': {'key': cloud.PROJECT},
+                    'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': 0},
+                    'components': [],
+                }
+            item = {'key': f'{cloud.PROJECT}:{CE_CONFIRM_PATH}', 'qualifier': 'FIL', **self.metrics}
+            return {
+                'baseComponent': {'key': cloud.PROJECT},
+                'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': 1},
+                'components': [item],
+            }
         if urlsplit(url).netloc == 'api.github.com' and path.endswith('/check-runs'):
             return {'total_count': 1, 'check_runs': [self.native]}
         raise AssertionError('Unexpected API route in the CE fixture')
@@ -2694,7 +2873,8 @@ class CEConfirmCloudTest(unittest.TestCase):
         ):
             server = CEConfirmServer()
             mutate(server)
-            with self.subTest(mutation=mutate.__name__), self.assertRaisesRegex(PublishError, denial):
+            lag = patch.object(cloud, 'METRIC_LAG_WAIT', 0) if mutate is counters else ExitStack()
+            with self.subTest(mutation=mutate.__name__), lag, self.assertRaisesRegex(PublishError, denial):
                 self.call_confirm(server)
             self.assertEqual(len(server.ce_calls), ce_count)
 
@@ -2713,6 +2893,7 @@ class CEConfirmCloudTest(unittest.TestCase):
     def test_changed_traceback_frames_release_credential_on_failures(self):
         for fault in (OSError('inert capture failure'), KeyboardInterrupt(), 'http', 'http_task', 'semantic'):
             server = CEConfirmServer(CE_CONFIRM_MAIN)
+            server.metrics = None
             if fault == 'http':
                 server.ce_responses[2] = (1, b'', b'403\n')
             if fault == 'http_task':

@@ -28,6 +28,12 @@ CE_URL = re.compile(
 )
 SKEW = timedelta(seconds=10)
 METRICS = 'lines_to_cover,uncovered_lines,conditions_to_cover,uncovered_conditions'
+METRIC_KEYS = frozenset(METRICS.split(','))
+METRIC_VALUE = re.compile(r'\d{1,9}', re.ASCII)
+METRIC_PAGE_SIZE = 500
+MAX_METRIC_PAGES = 20
+METRIC_LAG_WAIT = 15
+METRIC_LAG_INTERVAL = 2
 # The CI consumer sets a read-only Actions token here. The host publisher leaves it unset.
 GITHUB_TOKEN = None
 
@@ -222,24 +228,119 @@ def analysis_identity(revision, analysis_id, since, executed):
     return sha, date
 
 
-def verify_metrics(revision, expected, required):
+class _MetricLagError(PublishError):
+    """Transient mismatch or missing required file while component_tree settles."""
+
+
+def _parse_metric_counts(measures, path):
+    if type(measures) is not list:
+        raise PublishError(f'Sonar returned malformed measures for {path}')
+    if not measures:
+        return {}
+    actual = {}
+    for item in measures:
+        if type(item) is not dict:
+            raise PublishError(f'Sonar returned a malformed measure entry for {path}')
+        metric, raw = item.get('metric'), item.get('value')
+        if (metric not in METRIC_KEYS or metric in actual
+                or type(raw) is not str or METRIC_VALUE.fullmatch(raw) is None):
+            raise PublishError(f'Sonar returned an invalid coverage measure for {path}')
+        actual[metric] = int(raw)
+    if 'lines_to_cover' not in actual or 'uncovered_lines' not in actual:
+        raise PublishError(f'Sonar returned incomplete coverage counters for {path}')
+    actual.setdefault('conditions_to_cover', 0)
+    actual.setdefault('uncovered_conditions', 0)
+    if (actual['uncovered_lines'] > actual['lines_to_cover']
+            or actual['uncovered_conditions'] > actual['conditions_to_cover']):
+        raise PublishError(f'Sonar returned inconsistent coverage counters for {path}')
+    return actual
+
+
+def _validate_tree_page(result, page, expected_total):
+    if type(result) is not dict:
+        raise PublishError('Invalid Sonar component tree response')
+    base, paging = result.get('baseComponent'), result.get('paging')
+    if type(base) is not dict or base.get('key') != PROJECT or type(paging) is not dict:
+        raise PublishError('Invalid Sonar component tree metadata')
+    index, size, total = paging.get('pageIndex'), paging.get('pageSize'), paging.get('total')
+    if (type(index) is not int or index != page
+            or type(size) is not int or size != METRIC_PAGE_SIZE
+            or type(total) is not int or total < 0):
+        raise PublishError('Invalid Sonar component tree paging')
+    if expected_total is not None and total != expected_total:
+        raise PublishError('Sonar component tree total changed during pagination')
+    if total > METRIC_PAGE_SIZE * MAX_METRIC_PAGES:
+        raise PublishError('Sonar component tree exceeds the page limit')
+    components = result.get('components')
+    if type(components) is not list or len(components) > METRIC_PAGE_SIZE:
+        raise PublishError('Invalid Sonar component tree listing')
+    return total, components
+
+
+def _parse_tree_item(item, seen):
+    if type(item) is not dict or item.get('qualifier') != 'FIL':
+        raise PublishError('Invalid Sonar component tree file entry')
+    path = item.get('path')
+    if type(path) is not str or not path or item.get('key') != f'{PROJECT}:{path}':
+        raise PublishError('Invalid Sonar component tree file identity')
+    if path in seen:
+        raise PublishError(f'Sonar component tree returned duplicate path {path}')
+    seen[path] = _parse_metric_counts(item.get('measures'), path)
+
+
+def _fetch_metric_tree(revision):
+    seen = {}
+    expected_total = None
+    scope = context(revision)
+    for page in range(1, MAX_METRIC_PAGES + 1):
+        result = sonar('measures/component_tree', component=PROJECT, qualifiers='FIL',
+                       metricKeys=METRICS, ps=METRIC_PAGE_SIZE, p=page, **scope)
+        total, components = _validate_tree_page(result, page, expected_total)
+        expected_total = total
+        for item in components:
+            _parse_tree_item(item, seen)
+        if len(seen) >= total or not components:
+            break
+    if len(seen) != expected_total:
+        raise PublishError('Sonar component tree count does not match paging total')
+    return seen
+
+
+def _has_covered_counts(actual):
+    return (actual['uncovered_lines'] < actual['lines_to_cover']
+            or actual['uncovered_conditions'] < actual['conditions_to_cover'])
+
+
+def _verify_metrics_once(revision, expected, required):
+    if set(required) - set(expected):
+        raise PublishError('Required coverage path is not in expected metrics')
+    tree = _fetch_metric_tree(revision)
+    for path, actual in tree.items():
+        if path not in expected and actual and _has_covered_counts(actual):
+            raise PublishError(f'Sonar reported unexpected covered file {path}')
     verified = {}
     for path, counts in expected.items():
-        try:
-            result = sonar('measures/component', component=f'{PROJECT}:{path}', metricKeys=METRICS,
-                           **context(revision))['component']
-        except HTTPError as error:
-            error.close()
-            if error.code == 404 and path not in required:
-                continue
-            raise
-        actual = {m['metric']: int(m['value']) for m in result['measures']}
-        for metric in ('conditions_to_cover', 'uncovered_conditions'):
-            actual.setdefault(metric, 0)
-        if result['path'] != path or actual != counts:
-            raise PublishError(f'Sonar did not import the expected coverage counters for {path}')
+        if path not in tree:
+            if path in required:
+                raise _MetricLagError(f'Sonar did not index required file {path}')
+            continue
+        actual = tree[path]
+        if actual != counts:
+            raise _MetricLagError(f'Sonar did not import the expected coverage counters for {path}')
         verified[path] = actual
     return verified
+
+
+def verify_metrics(revision, expected, required):
+    deadline = time.monotonic() + METRIC_LAG_WAIT
+    while True:
+        try:
+            return _verify_metrics_once(revision, expected, required)
+        except _MetricLagError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(METRIC_LAG_INTERVAL, remaining))
 
 
 def new_lines_to_cover(revision):
