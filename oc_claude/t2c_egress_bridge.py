@@ -577,7 +577,6 @@ class ClaudeEgressBridge:
         self._listeners: list[socket.socket] = []
         self._activity_lock = threading.RLock()
         self._dispatch_drained = threading.Condition(self._activity_lock)
-        self._cut_during_first_write = False
         self._conns_started_seq = 0
         self._c2u_bytes = 0
         self._c2u_discarded_bytes = 0
@@ -696,10 +695,7 @@ class ClaudeEgressBridge:
             sends_drained = self._dispatch_drained.wait_for(
                 lambda: not self._dispatch_connections, timeout=max(0.0, deadline - time.monotonic()),
             )
-            drained = (
-                sends_drained and not self._cut_during_first_write
-                and all(not thread.is_alive() for thread in self._accept_threads)
-            )
+            drained = sends_drained and all(not thread.is_alive() for thread in self._accept_threads)
             return self.snapshot_dispatch_egress(begin=False, workers_drained=drained)
 
     def begin_turn(self) -> None:
@@ -736,9 +732,6 @@ class ClaudeEgressBridge:
     def revoke_all(self) -> None:
         with self._activity_lock:
             self._stop.set()
-            if any(dispatch.sent == 0 for dispatch in self._dispatch_connections.values()):
-                # A first write admitted before the cut can race socket shutdown.
-                self._cut_during_first_write = True
         self._registry.revoke_all()
 
     def close(self) -> None:

@@ -5544,8 +5544,8 @@ time.sleep(10)
     def test_idle_cut_during_slow_dial_has_no_charge(self):
         self.assert_idle_cut_worker_accounting("dial")
 
-    def test_idle_cut_with_admitted_or_in_progress_send_stays_unknown(self):
-        for phase in ("admitted", "sending"):
+    def test_idle_cut_counts_greeting_if_send_finishes_before_deadline(self):
+        for phase in ("greeting", "sending"):
             with self.subTest(phase=phase):
                 self.assert_idle_cut_worker_accounting(phase)
 
@@ -5561,7 +5561,7 @@ time.sleep(10)
             self.start(_SHORT_MODEL, wire=[0])
             waiting = threading.Event()
             release = threading.Event()
-            first_send_started = threading.Event()
+            sent = bytearray()
 
             def wait_for_cut(point):
                 if phase == point:
@@ -5572,20 +5572,16 @@ time.sleep(10)
                 wait_for_cut("dns")
                 return [ip]
 
-            def send(_data):
-                first_send_started.set()
+            def send(data):
+                wait_for_cut("greeting")
                 wait_for_cut("sending")
-                raise OSError("injected socket shutdown during send")
-
-            def set_send_timeout(_timeout_s):
-                wait_for_cut("admitted")
-                if phase == "admitted":
-                    raise OSError("injected shutdown before the admitted send")
+                if phase == "sending":
+                    raise OSError("injected socket shutdown during send")
+                sent.extend(data)
 
             upstream = unittest.mock.Mock()
             upstream.sendall.side_effect = send
-            upstream.settimeout.side_effect = set_send_timeout
-            if phase == "admitted":
+            if phase == "greeting":
                 upstream.shutdown.side_effect = lambda _: release.set()
 
             def dial(ip_address, port, timeout_s):
@@ -5612,18 +5608,24 @@ time.sleep(10)
             self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
             release.set()
             bridge.close()
-            if phase in ("admitted", "sending"):
-                self.assertEqual(first_send_started.is_set(), phase == "sending")
+            if phase == "sending":
+                upstream.sendall.assert_called_once_with(hello)
                 self.assertIsNone(self.holder._post_stop_egress)
                 self.assertEqual(self.budget._used, 2)
                 self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+                return
+            if phase == "greeting":
+                upstream.sendall.assert_called_once_with(hello)
+                self.assertEqual(sent, hello)
+                self.assertIsNotNone(self.holder._post_stop_egress, "Completed first greeting was treated as unknown")
+                self.assertEqual(self.holder._post_stop_egress.c2u_bytes, len(hello))
             else:
                 upstream.sendall.assert_not_called()
-                self.assertEqual(self.budget._used, 0, "Idle cut charged attempts before send admission")
-                self.assertFalse(self.store.inspect_account(self.key).held)
-                self.assertIsNotNone(self.holder._post_stop_egress)
-                self.assertTrue(self.holder._post_stop_egress.workers_drained)
-                self.assertEqual(self.holder._post_stop_egress.message_connections, 0)
+            self.assertEqual(self.budget._used, 0, "Idle cut charged attempts before an upstream message")
+            self.assertFalse(self.store.inspect_account(self.key).held)
+            self.assertIsNotNone(self.holder._post_stop_egress)
+            self.assertTrue(self.holder._post_stop_egress.workers_drained)
+            self.assertEqual(self.holder._post_stop_egress.message_connections, 0)
 
     def test_unconfirmed_idle_stop_defers_unknown_count_to_retirement(self):
         self.start(_SHORT_MODEL, wire=[0])
