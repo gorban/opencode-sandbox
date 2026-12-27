@@ -42,7 +42,7 @@ from oc_claude.t2c_session_adapter import (
     ClaudeT2cSessionAdapter,
     build_claude_routes_payload,
 )
-from oc_openai.cli import RouteUnavailable, _unavailable_message
+from oc_openai.cli import Reason, RouteUnavailable, _unavailable_message
 from oc_openai.connection_state import ConnectionError as OpenAIConnectionError
 from oc_openai.exposure import ExposureError
 from oc_openai.managed.relay import grant_record
@@ -465,6 +465,8 @@ def format_remote_error(
     prefix = "Remote launch failed" if action == "launch" else "Remote command failed"
     if isinstance(exc, RouteUnavailable):
         cause = sanitize_ascii(_unavailable_message(exc), max_len=480).rstrip(".")
+        if exc.reason is Reason.WORKSTATION_UNQUALIFIED:
+            return f"{prefix}: {cause}."
         return f"{prefix}: {cause}; run 'oc-sandbox openai status' to check the registration."
     if isinstance(exc, SlotGrantUnavailable):
         return f"{prefix}: {exc}; check the selected registration before retrying."

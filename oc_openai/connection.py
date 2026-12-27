@@ -60,6 +60,7 @@ SCOPES = f"openid profile email offline_access resource.invoke {DIRECT_SCOPE}"
 CONNECT_SECONDS = SIGNIN_TIMEOUT_SECONDS
 REQUEST_SECONDS = 30
 _MAX_ACTIVE_ATTEMPTS = 8
+_UNQUALIFIED_RETIREMENT_HOST = object()
 _MAX_TOTAL_OPENS = 32
 _MAX_PREFETCH_REJECTIONS = 64
 _OPENER_TIMEOUT_SECONDS = 5.0
@@ -1771,6 +1772,8 @@ class Connection:
         if single is None and not multi:
             return None
         host = self._host_probe()
+        if host is None and get_host_mode() == "local":
+            return _UNQUALIFIED_RETIREMENT_HOST
         if type(host) is not PhysicalHost:
             return None
         if single is not None and not multi:
@@ -1791,6 +1794,8 @@ class Connection:
         has_multi = bool(record.get("worker_leases"))
         if not (has_single or has_multi):
             return
+        if physical_host is _UNQUALIFIED_RETIREMENT_HOST:
+            raise ConnectionError("workstation_unqualified")
         record["worker_retiring"] = True
         self._store.write(directory, record)
         if has_single:

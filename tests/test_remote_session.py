@@ -32,7 +32,7 @@ import pwd
 import uuid
 
 from oc_openai.cli import Reason
-from oc_openai import connection_job, session_broker
+from oc_openai import connection_job, connection_state, session_broker
 from oc_openai.connection import Connection
 from oc_openai.connection_job import PhysicalHost, WorkerLease
 from oc_openai.connection_state import Store
@@ -5556,6 +5556,8 @@ class RemoteProviderLeaseTests(unittest.TestCase):
         checkout = Path(__file__).resolve().parents[1]
         write = Store.write
         close = SessionBroker.close
+        write_fd = connection_state._write_all_fd
+        fsync = os.fsync
 
         def fail_release(store, directory, record, **kwargs):
             if "worker_leases" not in record:
@@ -5566,9 +5568,29 @@ class RemoteProviderLeaseTests(unittest.TestCase):
             close(broker)
             raise OSError(errno.EIO, "test broker close")
 
-        for owner, method, failure in ((Store, "write", fail_release), (SessionBroker, "close", fail_close)):
-            with self.subTest(method=method):
-                self.config = self.root / method
+        def is_hold_file(fd):
+            return Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".lease-hold-")
+
+        def fail_hold_write(fd, data):
+            if is_hold_file(fd):
+                write_fd(fd, data[:8])
+                raise OSError(errno.ENOSPC, "test hold write")
+            write_fd(fd, data)
+
+        def fail_hold_fsync(fd):
+            if is_hold_file(fd):
+                raise OSError(errno.EIO, "test hold file fsync")
+            fsync(fd)
+
+        faults = (
+            ("state-write", Store, "write", fail_release),
+            ("broker-close", SessionBroker, "close", fail_close),
+            ("hold-write", connection_state, "_write_all_fd", fail_hold_write),
+            ("hold-fsync", connection_state.os, "fsync", fail_hold_fsync),
+        )
+        for case, owner, method, failure in faults:
+            with self.subTest(case=case):
+                self.config = self.root / case
                 self.config.mkdir(mode=0o700)
                 accounts, adapter = self.registration(host_probe=lambda: proof)
                 reg = accounts["work"]
@@ -5770,10 +5792,31 @@ class RemoteProviderLeaseTests(unittest.TestCase):
                 message = sess_mod.format_remote_error(caught.exception)
                 self.assertIn("could not be confirmed as a supported workstation", message)
                 self.assertIn("non-root Fedora login with SELinux enforcing", message)
+                self.assertNotIn("openai status", message)
                 self.assertFalse(roots[-1].exists())
                 record = json.loads((accounts["work"] / "state.json").read_text())
                 self.assertNotIn("worker_leases", record)
         self.assertEqual(len(roots), 2)
+
+    def test_native_disconnect_refuses_unqualified_workstation_with_an_active_lease(self):
+        configure_host_mode("local")
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        host_probe = mock.Mock(return_value=proof)
+        accounts, adapter = self.registration(host_probe=host_probe)
+        plan, ports, tokens = self.plan(adapter)
+        with ExitStack() as stack:
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+            state = accounts["work"] / "state.json"
+            before = state.read_bytes()
+            host_probe.return_value = None
+            with self.assertRaises(sess_mod.RouteUnavailable) as caught:
+                adapter._get_backend().disconnect("work")
+            self.assertIs(caught.exception.reason, Reason.WORKSTATION_UNQUALIFIED)
+            self.assertEqual(state.read_bytes(), before)
 
     def cli_intent(self):
         key = self.root / "host-key"

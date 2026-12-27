@@ -306,7 +306,13 @@ def _write_hold_in_dir(directory: int, token: LeaseHoldToken, data: bytes) -> No
         _regular(fd)
         _write_all_fd(fd, data)
         os.fsync(fd)
-    finally:
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(hold_name, dir_fd=directory)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    else:
         os.close(fd)
     os.fsync(directory)
 
