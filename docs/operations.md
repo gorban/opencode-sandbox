@@ -102,6 +102,16 @@ is older than `OC_IMAGE_MAX_AGE_DAYS` (default `14`, bounded `1..3650`) or has a
 timestamp, setup warns on `stderr` to run `oc-sandbox -r` for fresh distro security updates (especially
 for `oc-chromium`, which runs without its inner sandbox).
 
+### Claude dialog repair
+
+Full Claude sessions use a repair for continuation after a closed dialog or Esc during a
+running tool. Mini has no dialog repair. If OpenCode reports that the plugin failed to
+load, you may need to resend the first question after closing a dialog. On a remote
+sandbox, the first Claude question after a closed dialog may have to be sent again.
+
+If you close a dialog and then switch agents, the next Claude answer may still follow the
+previous agent's instructions. Permissions are checked as usual.
+
 ## Parallel instances
 
 For these examples, start with a repository at `~/opencode-sandbox/myrepo` and
