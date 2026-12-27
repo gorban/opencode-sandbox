@@ -7877,12 +7877,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.READY)
 
             # Live fake-claude full roundtrip via open_slot + 2-strike route retirement triggering broker.revoke()
-            (base / "fake_run").mkdir(mode=0o700)
-            fake_dir, fake_pin = _make_fake_claude_install(base / "fake_run")
+            fake_dir, fake_pin = _make_fake_claude_install(account)
             snap_live = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=fake_dir,
                 binary_pin=fake_pin, observed_claude_version="2.1.257",
-                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+                models=("claude-sonnet-4-6",), config_dir=copytree(cfg_acct, account / cfg_acct.name),
             )
             (sbox_root / "app").mkdir(parents=True, mode=0o700, exist_ok=True)
             ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
@@ -7966,7 +7965,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 ok_frames = _uds_session([init_msg])
                 self.assertTrue(any(f.get("type") == "result" and not f.get("is_error") for f in ok_frames))
                 # Trigger 2 sandbox strikes (also with non-hex config_dir path to cover regex False branch) -> calls broker.revoke()!
-                plain_cfg = base / "plain_cfg"
+                plain_cfg = account / "plain_cfg"
                 plain_cfg.mkdir(mode=0o700)
                 h_live.broker._snapshot = t2c_session_adapter.ClaudeProfileSnapshot(
                     label="work", account_hold_key=ak, install_root=fake_dir,

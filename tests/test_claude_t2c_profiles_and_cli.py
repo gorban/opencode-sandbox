@@ -321,7 +321,7 @@ class TestClaudeStateFolder(ClaudeStateFolderCase):
                 seen.append(name)
                 if len(seen) == len(expected):
                     raise FileNotFoundError(name)
-                return os.open("/", os.O_PATH)
+                return os.open(self.home, os.O_PATH)
 
             with (
                 self.subTest(link=link), patch.object(t2c_profiles, "_verify_trusted_ancestor_walk"),
