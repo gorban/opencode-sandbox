@@ -1600,6 +1600,128 @@ describe('controller proposal captures', () => {
   }
 });
 
+// Start from a valid projection. Each negative must still pass the schema, then fail at the named semantic check alone.
+describe('isolated approval guards', () => {
+  const read = (value: Json, def = 'approval_view') => {
+    expect(check('queries', def, value)).toBe(true);
+    return checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, value);
+  };
+  const detail = (name: string) => {
+    const value = clone(captures[name].detail);
+    expect(read(value)).toEqual({ ok: true });
+    return value;
+  };
+  const reject = (value: Json, path: string, def = 'approval_view') => {
+    expect(read(value, def)).toEqual({ ok: false, rule: 'semantic.approval', path, code: 'FRAME_INVALID' });
+  };
+
+  it('rejects a second decisions amount even with all six required names present', () => {
+    const d = detail('resume');
+    const limits = d.kind_body.runs[0].remaining_limits;
+    const code = 'max_decisions_spend_microusd';
+    expect(limits).toHaveLength(6);
+    limits.find((row: Json) => row.code === code).value = 5;
+    expect(read(d)).toEqual({ ok: true });
+    expect(approvalUnsupportedReason(d)).toBe('unsupported_lease_spend');
+    limits.push({ code, value: 0 });
+    reject(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('rejects a missing required limit even with six distinct names', () => {
+    const d = detail('resume');
+    const limits = d.kind_body.runs[0].remaining_limits;
+    limits.find((row: Json) => row.code === 'max_turns').code = 'max_nudges_per_target_per_hour';
+    reject(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('rejects a repeated usage name', () => {
+    const d = detail('resume');
+    d.kind_body.runs[0].usage = [{ code: 'turns_used', value: 2 }, { code: 'turns_used', value: 0 }];
+    reject(d, '/kind_body/runs/0/usage/1/code');
+  });
+  for (const name of ['resume', 'lease']) {
+    it('rejects out-of-order signals on ' + name, () => {
+      const d = detail(name);
+      const run = name === 'resume' ? d.kind_body.runs[0] : d.kind_body;
+      run.allowed_orchestrator_signals = ['wake_broker_fault', 'wake_lane_stalled'];
+      expect(read(d)).toEqual({ ok: true });
+      run.allowed_orchestrator_signals.reverse();
+      reject(d, name === 'resume' ? '/kind_body/runs/0/allowed_orchestrator_signals' : '/kind_body/allowed_orchestrator_signals');
+    });
+  }
+  it('rejects reversed sample ids with the original count', () => {
+    const d = detail('synthetic');
+    d.kind_body.authorized_sample_scope.sample_ids.reverse();
+    reject(d, '/kind_body/authorized_sample_scope');
+  });
+
+  it('rejects an incorrect sample count with the original order', () => {
+    const d = detail('synthetic');
+    d.kind_body.max_replay_samples = 1;
+    reject(d, '/kind_body/authorized_sample_scope');
+  });
+
+  const disclosures = [
+    ['synthetic', 'sources', ['broker_error_body']],
+    ['synthetic', 'allowed_routes', ['decisions:local-rules-v1']],
+    ['synthetic', 'permitted_uses', ['replay']],
+    ['synthetic', 'max_bytes', 1],
+    ['live', 'sources', []],
+    ['live', 'allowed_routes', ['decisions:other']],
+    ['live', 'permitted_uses', ['live']],
+    ['live', 'max_bytes', 0]
+  ] as const;
+  for (const [name, field, value] of disclosures) {
+    it('rejects invalid ' + field + ' for ' + name + ' disclosure', () => {
+      const d = detail(name);
+      d.kind_body.excerpt_disclosure[field] = value;
+      reject(d, '/kind_body/excerpt_disclosure');
+    });
+  }
+  for (const field of ['sources', 'allowed_routes', 'permitted_uses']) {
+    it('rejects unordered excerpt ' + field, () => {
+      const d = detail('live');
+      const disc = d.kind_body.excerpt_disclosure;
+      disc.allowed_routes.push('decisions:other');
+      expect(read(d)).toEqual({ ok: true });
+      disc[field].reverse();
+      reject(d, '/kind_body/excerpt_disclosure');
+    });
+  }
+
+  it('rejects a duplicate non-healthy choice with its class unchanged', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices.push(clone(d.kind_body.choices[1]));
+    reject(d, '/kind_body/choices');
+  });
+  it('requires the healthy label to occur even when every listed choice has a non-healthy class', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[0] = { choice: 'unwell', choice_class: 'check' };
+    reject(d, '/kind_body/choices');
+  });
+  it('requires the healthy choice to have class none', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[0].choice_class = 'check';
+    reject(d, '/kind_body/choices');
+  });
+  it('forbids class none on any other choice', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[1].choice_class = 'none';
+    reject(d, '/kind_body/choices');
+  });
+
+  it('rejects repeated launch capabilities', () => {
+    const d = clone(VALID['queries/approval_sandbox_launch_plan']);
+    expect(read(d)).toEqual({ ok: true });
+    d.scope.capabilities.push(d.scope.capabilities[0]);
+    reject(d, '/scope/capabilities');
+  });
+  it('rejects repeated run ids in a preview without the detail', () => {
+    const row = clone(captures['resume'].preview);
+    expect(read(row, 'approval_head')).toEqual({ ok: true });
+    row.scope.run_ids.push(row.scope.run_ids[0]);
+    reject(row, '/scope/run_ids', 'approval_head');
+  });
+});
+
 describe('approval projections', () => {
   const valid = (def: string, value: Json) => check('queries', def, value);
   const card = (kind: string) => clone(VALID['queries/approval_' + kind]);

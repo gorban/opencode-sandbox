@@ -826,7 +826,15 @@ resume session ID has its own namespace. For replay, compare `requesting_princip
 `operator_session` for the operator and with `workflow_orch` for the orchestrator.
 The role must match the body's owner role. A mismatch makes the request unsupported.
 
-**`workflow_resume_batch`.** Show card ID, digest, operator session ID, expiry in microseconds
+**`workflow_resume_batch`.** Before projecting a resume entry, the host must check every key
+in the captured entry. If even one entry contains a key the card cannot represent, the **whole
+batch is unsupported**. The host must never copy only the known keys or omit the affected run.
+In particular, any `semantics_version` key is unsupported in this version of the card, even
+when the six required limit names match. The host change must include a refusal test with an
+otherwise valid batch whose second entry adds `semantics_version: "wave2-statechart-v1"`.
+It must refuse the entire batch before display, including when the first entry is supported.
+
+Show card ID, digest, operator session ID, expiry in microseconds
 and 1–16 eligible runs in order. Each has run and workflow IDs, instance name, spec and plan
 digests, route kind, all reachable effects, starter role, autonomy, remaining limits, separate
 usage, reserved generation, target selector, remote permission, bound targets, signals and fresh
