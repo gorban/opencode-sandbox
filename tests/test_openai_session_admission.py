@@ -14,6 +14,7 @@ import runpy
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,9 @@ from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
 from oc_providers.registry import UnqualifiedProviderAdapter
 from tests import test_ordinary_discovery_reader as discovery_fixture
 from tests.test_prepared_provider_route import _ComposerCase
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _test_slot_handle(
@@ -523,6 +527,43 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(result, 1 if should_admit else 2)
                 self.assertEqual(planner.call_count, int(should_admit))
                 guarded_effects.assert_not_called()
+
+    def test_a_direct_start_outside_the_devbox_refuses_before_any_socket(self):
+        def admit(provider_filter, terminal):
+            with make_channel() as (channel, send, receive):
+                send_frame(send, {**self.intent, "provider_filter": provider_filter})
+                result = admission.run_admission_session(channel, terminal)
+                self.assertEqual(select.select([receive], [], [], 0)[0], [])
+            return result
+
+        def run_admitted(provider_filter, terminal):
+            return broker.run_interactive_session(
+                {**valid_spec(self.sandbox), "provider_filter": provider_filter}, terminal,
+            )
+
+        # The host has no bridge to a host: that is what makes it no devbox. Nothing else is replaced in the check.
+        for start in (admit, run_admitted):
+            for provider_filter in ("", "claude", "claude/work", "google/work", "openai/personal"):
+                terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+                with (
+                    self.subTest(start=start.__name__, provider_filter=provider_filter),
+                    patch.object(StreamTerminal, "attended", return_value=True),
+                    patch.object(runtime, "HOST_SPAWN", str(self.state / "no-host-bridge")),
+                    patch.object(runtime, "host_command") as host_command,
+                    patch.object(socket, "socket") as opened,
+                    patch.object(broker, "_resolve_adapters_and_lock_dir") as adapters,
+                    patch.object(admission, "load_managed_provider_config_with_digest") as admission_config,
+                    patch.object(broker, "_load_session_config") as session_config,
+                    patch.object(broker, "_run_admitted_session") as effects,
+                ):
+                    self.assertEqual(start(provider_filter, terminal), 1)
+                    for step in (host_command, opened, adapters, admission_config, session_config, effects):
+                        step.assert_not_called()
+                    self.assertEqual(
+                        terminal.errors.getvalue(),
+                        "oc-sandbox openai: Interactive managed provider sessions require the qualified devbox host "
+                        "with SELinux enforcing.\n",
+                    )
 
     def test_selected_set_refuses_before_admission_even_with_explicit_provider(self):
         for provider_filter in ("", "openai/personal"):

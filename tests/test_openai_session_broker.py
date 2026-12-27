@@ -23,7 +23,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fixtures.seccomp_profile import hardening_spec  # noqa: E402
+from fixtures.seccomp_profile import hardening_spec, launcher_uses_only_home  # noqa: E402
 
 from oc_openai import responses, session_broker
 from oc_openai.connection import Connection, ConnectionError
@@ -40,6 +40,13 @@ from oc_openai.session_relay import forward_stream
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldStore as _L2HoldStore, derive_openai_account_key as _l2_account_key
+
+
+def setUpModule():
+    # Not at the top: other programs load this file where the shared fixtures are missing.
+    from tests.fixtures.seccomp_profile import guard_real_accounts
+
+    guard_real_accounts()
 
 
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
@@ -778,6 +785,7 @@ class SessionBrokerTests(unittest.TestCase):
             for d in (home, checkout, stubs):
                 d.mkdir()
             shutil.copy2(SOURCE / "oc-sandbox", checkout / "oc-sandbox")
+            launcher_uses_only_home(checkout / "oc-sandbox")
             shutil.copytree(
                 SOURCE / "oc_claude",
                 checkout / "oc_claude",
@@ -933,6 +941,15 @@ class SessionBrokerTests(unittest.TestCase):
         with patch("oc_openai.session_broker.inspected", return_value=bad_pod):
             with self.assertRaisesRegex(RuntimeError, "forbidden port"):
                 _verify_pod(spec)
+
+    def _scratch_account(self):
+        """The default adapters of the session look for accounts here, in state folders that exist and are empty."""
+        from tests.fixtures.seccomp_profile import account_home
+
+        home = self.root / "account"
+        for directory in (home, home / ".local", home / ".local" / "state", home / ".local" / "state" / "oc-sandbox"):
+            directory.mkdir(mode=0o700)
+        return account_home(home)
 
     def test_run_interactive_session_activates_pending_scrubs_host_spawn_and_verifies_dind_isolation(self):
         from unittest.mock import patch
@@ -1139,7 +1156,8 @@ class SessionBrokerTests(unittest.TestCase):
               patch.object(session_broker, "podman", side_effect=fake_podman),
               patch.object(session_broker, "host_output", side_effect=fake_host_output),
               patch.object(session_broker.subprocess, "Popen", side_effect=fake_popen)):
-            rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg, lock_dir=lock_dir)
+            with self._scratch_account():
+                rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg, lock_dir=lock_dir)
 
         self.assertEqual(rc, 0, term.errors)
         # P1 #1: runtime directory cleaned up after pending -> activate -> start -> teardown.
@@ -1489,7 +1507,10 @@ class SessionBrokerTests(unittest.TestCase):
               patch.object(session_broker, "SHARED_TMP", str(self.root)),
               patch.object(session_broker, "_verify_pod_with_containers", side_effect=fake_verify_pod)):
             before_dirs = set(self.root.glob("oc-chat-*"))
-            rc = session_broker.run_interactive_session(spec, _Term(), config_dir=empty_cfg_dir, lock_dir=int_lock_dir)
+            with self._scratch_account():
+                rc = session_broker.run_interactive_session(
+                    spec, _Term(), config_dir=empty_cfg_dir, lock_dir=int_lock_dir,
+                )
             after_dirs = set(self.root.glob("oc-chat-*"))
         self.assertEqual(rc, 130)
         self.assertEqual(after_dirs, before_dirs)
@@ -2318,15 +2339,15 @@ class SessionBrokerTests(unittest.TestCase):
                 )
 
         # Launcher CLI validation for --mini, --no-mini, --provider KIND/LABEL, -i relay-0, and -P 8416.
-        repo = Path(__file__).resolve().parents[1]
-        script = repo / "oc-sandbox"
+        script = self.root / "oc-sandbox"
+        shutil.copy2(SOURCE / "oc-sandbox", script)
+        launcher_uses_only_home(script)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root / "cli_home")}
         (self.root / "cli_home").mkdir(mode=0o700, exist_ok=True)
         for argv, expected in (
             (["--mini", "--no-mini"], "only be specified once"),
             (["--mini", "-n"], "cannot be combined"),
             (["--no-mini", "-d"], "cannot be combined"),
-            (["--provider", "claude/personal"], "Claude is not available yet: required protections are still missing."),
             (["--provider", "openai/Bad_Label"], "invalid provider instance label"),
             (["-i", "relay-0", "-n"], "invalid instance name"),
             (["-P", "8416", "-n"], "refusing to publish pod port 8416"),
@@ -2959,7 +2980,15 @@ esac
         return _prepare_home, podman_log
 
     def test_gate4_launcher_mini_managed_mode_symlink_config_and_pod_relays(self):
-        script = SOURCE / "oc-sandbox"
+        checkout = self.root / "gate4_checkout"
+        checkout.mkdir(mode=0o700)
+        for source in (*SOURCE.glob("oc-*.py"), *SOURCE.glob("oc_*/"), SOURCE / "tools", SOURCE / "oc-sandbox"):
+            if source.is_dir():
+                shutil.copytree(source, checkout / source.name, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(source, checkout / source.name)
+        script = checkout / "oc-sandbox"
+        launcher_uses_only_home(script)
         _prepare_home, podman_log = self._managed_launcher_fixture()
         # 1. Bare `--mini` with zero provider config/state MUST enter managed mode (no updater, no ambient API key).
         podman_log.write_text("", encoding="utf-8")
@@ -3003,6 +3032,7 @@ esac
                 dst.unlink()
             shutil.copyfile(SOURCE / fname, dst)
             dst.chmod(0o755 if fname == "oc-sandbox" else 0o644)
+        launcher_uses_only_home(relay_checkout / "oc-sandbox")
         (relay_checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
         shutil.copyfile(SOURCE / "oc_remote" / "templates.py", relay_checkout / "oc_remote" / "templates.py")
         (relay_checkout / "oc_remote" / "templates.py").chmod(0o644)
@@ -3067,6 +3097,7 @@ esac
             "oc-opencode-update.py", "oc-opencode-run.py", "oc-launch-recovery.py",
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
+        launcher_uses_only_home(checkout / "oc-sandbox")
         (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
         shutil.copyfile(SOURCE / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
         (checkout / "oc_remote" / "templates.py").chmod(0o644)

@@ -79,6 +79,9 @@ from oc_remote.session import (
 )
 from oc_remote.ssh import ManagedAgent, SshTransportError
 from oc_remote.worker import RemoteSessionSupervisor, WorkerError, derive_remote_seccomp_profile, serve_session_loop
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 _IMG_AGENT = "a" * 64
@@ -4423,8 +4426,15 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertIn(expected_phrase, res.stderr)
 
         # Gate 1 r2 R1-8: -x (exec) is EXEMPT from upfront non-TTY refusal; reaches SSH/exec and gives clear message if attach fails non-interactively
+        # The target is a loopback address, which the next step refuses: a host name would be looked up on the real network.
+        loop_hosts = self.cfg_dir / "known_hosts.loop"
+        loop_hosts.write_text("127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n", encoding="utf-8")
+        loop_hosts.chmod(0o600)
+        loop_env = self.cfg_dir / "remote-ssh.loop.env"
+        loop_env.write_text(f"OC_SSH_TARGET=dev@127.0.0.1\nOC_SSH_KNOWN_HOSTS={loop_hosts}\n", encoding="utf-8")
+        loop_env.chmod(0o600)
         res_x_entry = subprocess.run(
-            [str(oc_sandbox), "--remote=work", "-i", "dev1", "-x"],
+            [str(oc_sandbox), "--remote=loop", "-i", "dev1", "-x"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -4434,6 +4444,7 @@ class RemoteSessionTests(unittest.TestCase):
         )
         self.assertEqual(res_x_entry.returncode, 1)
         self.assertNotIn("requires an interactive terminal", res_x_entry.stderr)
+        self.assertIn("Refusing loopback remote SSH target", res_x_entry.stderr)
 
         # In-process _verify_upfront_attended_terminal checks (launch and build-images w/o -y refused; exec and build-images -y allowed)
         for unatt_intent in (

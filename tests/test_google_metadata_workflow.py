@@ -23,6 +23,9 @@ from oc_google.native_enrollment_acp import NativeAcpError
 from oc_google.native_service import NativeInvocation, NativeRetirementUnconfirmed
 from oc_google.registration import Enrollment, FileIdentity, Phase, RegistrationStatus, RegistrationUnavailable
 from oc_google.token_diagnostic import PostTokenDiagnostic, PostTokenStage, TokenDiagnostic
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class MetadataWorkflowTest(unittest.TestCase):

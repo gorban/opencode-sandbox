@@ -39,6 +39,9 @@ from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldStore, de
 from oc_claude.native_dispatch import OfflineAuthorization
 from oc_claude.native_text import HolderRefused
 from oc_providers.worker_handoff import WorkerHandoffBinding, receive_original_worker, send_original_worker
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 REQUEST = "0123456789abcdef0123456789abcdef"
@@ -1087,6 +1090,7 @@ class _ModelFixture(unittest.TestCase):
         self.adapter = session.ClaudeT2cSessionAdapter(
             home_dir=self.base, sandbox_root=self.sandbox, allow_closed_live_route_for_testing=True,
             profile_loader=lambda: {"work": self.snapshot}, version_probe_fn=lambda *_: self.fail("unexpected probe"),
+            runner_factory=lambda **_kw: self.fail("unexpected spawn"),
         )
 
     def opaque(self, model):
@@ -7297,7 +7301,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
         with self.assertRaises(t2c_launch.T2cRefusal):
             t2c_session_adapter.claude_reservation_limits("claude-future-9")
         self.assertEqual(t2c_session_adapter._default_claude_profile_loader(), {})
-        self.assertTrue(t2c_session_adapter._account_home().is_absolute())
+        with tempfile.TemporaryDirectory() as scratch, account_home(scratch):
+            self.assertEqual(t2c_session_adapter._account_home(), Path(scratch).resolve())
 
         # _read_exact_deadline + pipe pump edge branches
         s_a, s_b = socket.socketpair()
@@ -7800,8 +7805,13 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertIsNone(brk_err._live_lock)
             self.assertFalse(dup_sock.exists())
             # Trigger _accept_loop error & OSError on accept + _resolved_roots default home
-            ad_default = t2c_session_adapter.ClaudeT2cSessionAdapter()
-            self.assertEqual(len(ad_default._resolved_roots()), 4)
+            with account_home(base):
+                default_roots = t2c_session_adapter.ClaudeT2cSessionAdapter()._resolved_roots()
+            own = base.resolve()
+            self.assertEqual(default_roots, (
+                own, own / ".config" / "oc-sandbox", own / "opencode-sandbox",
+                own / ".local" / "state" / "oc-sandbox" / "claude",
+            ))
             brk_err._stopped.clear()
             with patch.object(t2c_session_adapter.selectors, "DefaultSelector") as mock_sel:
                 mock_sel.return_value.__enter__.return_value.select.side_effect = OSError("closed")

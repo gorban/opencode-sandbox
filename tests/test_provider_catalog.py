@@ -70,6 +70,9 @@ from oc_providers.standing_policy_records import (
     digest,
     encode_rules,
 )
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class OrdinaryEntryCodecTests(unittest.TestCase):
@@ -639,7 +642,8 @@ class ProviderCatalogTests(unittest.TestCase):
         with self.assertRaises(ProviderIntegrityError):
             disc_cm.__enter__()
 
-        reg = default_session_adapters(backend_factory=lambda: object())
+        with account_home(tmp_root):
+            reg = default_session_adapters(backend_factory=lambda: object())
         self.assertEqual(set(reg), {"openai", "google", "claude"})
         self.assertIs(reg["google"].is_qualified("subscription", "sandbox"), True)
         self.assertIs(reg["google"].is_qualified("api_key", "sandbox"), False)

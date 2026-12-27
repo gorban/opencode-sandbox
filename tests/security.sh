@@ -25,6 +25,15 @@ check() {  # description, command... ; a leading '!' negates
   if (( r == neg )); then ok "$d"; else bad "$d"; fi
 }
 fn()   { local requested_function=$1; sed -n "/^$requested_function() {/,/^}/p" "$SCRIPT"; }  # extract one function
+# The launcher looks for provider state in the passwd home as well, which a scratch HOME does not change.
+# Runs that reach that lookup use a copy that looks in HOME alone. DISPATCH also replaces the host dispatcher.
+launcher_copy() {  # FILE [DISPATCH]
+  local lookup='account_home = pwd.getpwuid(os.geteuid()).pw_dir'
+  [[ $(grep -cF "$lookup" "$SCRIPT") == 1 ]] || { echo "the launcher finds the account home in another way now" >&2; exit 2; }
+  sed -e "s|${lookup//./\\.}|account_home = sys.argv[1]|" \
+    ${2:+-e "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$2|"} "$SCRIPT" > "$1"
+  chmod +x "$1"
+}
 pyvar() { local name=$1; sed -n "/^$name='/,/'$/p" "$SCRIPT"; }  # extract one embedded Python block
 pg_layout_functions() {
   printf 'host_python() { /usr/bin/python3 -IB "$@"; }\n'
@@ -1843,8 +1852,7 @@ PYEOF
 }
 mkdir -p "$T/stub-repo"
 cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/stub-repo/"
-cp "$SCRIPT" "$T/stub-repo/oc-sandbox"
-chmod +x "$T/stub-repo/oc-sandbox"
+launcher_copy "$T/stub-repo/oc-sandbox"
 write_dns_stub "$T/stub-repo/tools"
 STUB_SCRIPT="$T/stub-repo/oc-sandbox"
 stubbed() { env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "$STUB_SCRIPT" "$@"; }
@@ -1891,15 +1899,13 @@ echo "host state outside the sandbox (stubbed)"
 # The agent controls everything under $SB; host state (the image ledger above all) must not be there.
 # The launcher names the distrobox dispatcher for host Python by its installed path, so a stand-in on
 # PATH cannot replace it. Runs that model a distrobox use a scratch copy of the launcher that differs
-# only in that one binding, which points at the stand-in dispatcher.
+# only in the account home and in that one binding, which points at the stand-in dispatcher.
 mkdir "$T/fixture-launcher"
 cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/fixture-launcher/"
 write_dns_stub "$T/fixture-launcher/tools"
-sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
-  "$SCRIPT" > "$T/fixture-launcher/oc-sandbox"
-chmod +x "$T/fixture-launcher/oc-sandbox"
-check "distrobox fixture launcher differs from the launcher only in the dispatcher binding" \
-  test "$(diff "$SCRIPT" "$T/fixture-launcher/oc-sandbox" | grep -c '^[<>]')" = 2
+launcher_copy "$T/fixture-launcher/oc-sandbox" "$T/stub/distrobox-host-exec"
+check "distrobox fixture launcher differs from the launcher only in the account home and the dispatcher binding" \
+  test "$(diff "$SCRIPT" "$T/fixture-launcher/oc-sandbox" | grep -c '^[<>]')" = 4
 pathrun() {  # VAR=value... -- script-args...: stderr+rc of a stubbed run with these variables
   local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$STUB_SCRIPT
   while [[ $next_setting != -- ]]; do
@@ -2351,8 +2357,7 @@ check 'ambiguous secret ID retains state for retry' grep -qx 'rc=1' <<<"$out"
 
 echo "shared setup and teardown barrier (Podman stubbed; scratch HOME)"
 LIFE_REPO=$(mktemp -d /tmp/oc-life-sec.XXXXXX) || exit 2
-cp "$SCRIPT" "$LIFE_REPO/oc-sandbox"
-chmod +x "$LIFE_REPO/oc-sandbox"
+launcher_copy "$LIFE_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$LIFE_REPO/"
 mkdir -p "$LIFE_REPO/tools" "$LIFE_REPO/oc_remote"
 cp "$REPO/oc_remote/templates.py" "$LIFE_REPO/oc_remote/"
@@ -2447,9 +2452,7 @@ rm -rf "$LIFE_REPO"
 
 echo "new pod rollback on failed managed launch (Podman stubbed; scratch HOME)"
 MANAGED_REPO=$(mktemp -d /tmp/oc-managed-launch.XXXXXX) || exit 2
-sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
-  "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
-chmod +x "$MANAGED_REPO/oc-sandbox"
+launcher_copy "$MANAGED_REPO/oc-sandbox" "$T/stub/distrobox-host-exec"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
 mkdir -p "$MANAGED_REPO/tools" "$MANAGED_REPO/oc_remote"
 cp "$REPO/oc_remote/templates.py" "$MANAGED_REPO/oc_remote/"
@@ -3198,8 +3201,7 @@ NET_HOME=$T/net-bad-home
 NET_STATE=$NET_HOME/.local/share/oc-sandbox
 mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox" "$T/net-lifecycle/images"
 sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$NET_STATE/policy/installed"
-cp "$SCRIPT" "$NET_REPO/oc-sandbox"
-chmod +x "$NET_REPO/oc-sandbox"
+launcher_copy "$NET_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$NET_REPO/"
 mkdir -p "$NET_REPO/tools" "$NET_REPO/oc_remote"
 write_dns_stub "$NET_REPO/tools"
@@ -3790,8 +3792,7 @@ DNS_BAD_HOME=$T/dns-bad-home
 DNS_BAD_STATE=$DNS_BAD_HOME/.local/share/oc-sandbox
 mkdir -p "$DNS_BAD_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$DNS_BAD_STATE/policy" "$DNS_BAD_HOME/opencode-sandbox" "$T/dns-lifecycle/images"
 sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$DNS_BAD_STATE/policy/installed"
-cp "$SCRIPT" "$DNS_REPO/oc-sandbox"
-chmod +x "$DNS_REPO/oc-sandbox"
+launcher_copy "$DNS_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$DNS_REPO/"
 mkdir -p "$DNS_REPO/tools" "$DNS_REPO/oc_remote"
 cp "$REPO/oc_remote/templates.py" "$DNS_REPO/oc_remote/"

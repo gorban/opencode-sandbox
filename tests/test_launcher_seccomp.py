@@ -10,6 +10,10 @@ import sys
 import tempfile
 import unittest
 
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
+
 LAUNCHER = Path(__file__).resolve().parents[1] / "oc-sandbox"
 DENIED = {"keyctl", "add_key", "request_key"}
 

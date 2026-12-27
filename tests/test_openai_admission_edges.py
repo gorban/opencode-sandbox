@@ -40,6 +40,9 @@ from oc_providers.contracts import (
 )
 from oc_openai.managed import relay as managed_relay
 from oc_openai.managed.runtime import JobRuntimeError
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _scratch(test):

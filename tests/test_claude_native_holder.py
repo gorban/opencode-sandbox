@@ -17,6 +17,9 @@ from unittest.mock import Mock, call, patch
 
 from oc_claude.native_dispatch import OfflineAuthorization, pipe_identity
 from oc_claude.native_text import HolderRefused, MODEL, native_user_frame, verify_init, verify_turn
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 SESSION = "1e45e658-f3af-4bd0-8adc-c1200db8d020"

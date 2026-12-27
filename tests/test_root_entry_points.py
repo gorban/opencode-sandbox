@@ -20,6 +20,10 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OPENAI = ROOT / 'oc-openai.py'

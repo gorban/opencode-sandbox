@@ -1,7 +1,8 @@
 """Offline tests for Claude T2c workstation profiles, key transitions, CLI entry, and oc-sandbox dispatcher.
 
-Strictly offline: fake `claude` installs and scratch `HOME` with stubbed `podman` only.
-Zero live Claude logins, zero real credentials, zero host probes while the live route is closed.
+Strictly offline: fake `claude` installs, scratch account roots, and a scratch checkout whose account helpers are stubs.
+Zero live Claude logins, zero real credentials, zero host probes. The account commands find their state through the
+passwd database, not `HOME`, so no test starts one: the launcher and the command entry are tested apart.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -32,7 +34,10 @@ from oc_claude.t2c_launch import T2cRefusal
 from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
 from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_keyed_account_key
+from tests.fixtures import seccomp_profile as shared
+from tests.fixtures.seccomp_profile import RealAccountAccess, account_home, guard_real_accounts, launcher_checkout
 
+setUpModule = guard_real_accounts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1236,7 +1241,9 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 err2 = io.StringIO()
                 self.assertEqual(cli_entry.run(["local", "status"], stderr=err2), 1)
 
-            # Stubbed real ./oc-sandbox bash CLI checks (scratch HOME + stub podman recording every call!)
+            # The real ./oc-sandbox in a scratch checkout: its account helpers are stubs that print their arguments,
+            # because a scratch HOME does not move the account state (stub podman records every call).
+            launcher = launcher_checkout(base)
             stub_bin = base / "stub-bin"
             stub_bin.mkdir(mode=0o700)
             podman_log = base / "podman.log"
@@ -1248,36 +1255,28 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 "PATH": f"{stub_bin}:/usr/bin:/bin",
                 "LC_ALL": "C",
             }
-            # 1. `oc-sandbox claude status` works offline while live route is closed and creates 0 podman calls!
-            r_st = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertEqual(r_st.returncode, 0, r_st.stderr)
-            self.assertIn("Claude is not available yet: required protections are still missing.", r_st.stdout)
-            self.assertNotIn("Stage 0", r_st.stdout)
-            self.assertFalse(podman_log.exists())
+            # 1. The commands reach the isolated entry with exactly their arguments and make 0 podman calls. What the
+            #    entry answers while the live route is closed is checked in process above.
+            for claude_args in (
+                ("status",),
+                ("connect", "work", "--install-root", str(base)),
+                ("disconnect", "work"),
+                ("recover-hold", "work"),
+            ):
+                r_ok = subprocess.run(
+                    [str(launcher), "claude", *claude_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assertEqual(json.loads(r_ok.stdout), ["oc_claude/cli_entry.py", "local", *claude_args])
+                self.assertFalse(podman_log.exists())
 
-            # 2. `oc-sandbox claude connect work --install-root /tmp/x` fails closed while live route is closed (0 podman calls)
-            r_cn = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(base)],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_cn.returncode, 0)
-            self.assertIn("Claude is not available yet: required protections are still missing.", r_cn.stderr)
-            self.assertFalse(podman_log.exists())
-
-            # 3. Invalid label & misplaced --install-root rejected by bash dispatcher
-            r_lbl = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "disconnect", "Bad_Label"],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_lbl.returncode, 0)
-            r_flag = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "status", "--install-root", str(base)],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_flag.returncode, 0)
+            # 2. Invalid label & misplaced --install-root are rejected by the bash dispatcher, before the entry starts
+            for claude_args in (("disconnect", "Bad_Label"), ("status", "--install-root", str(base))):
+                r_bad = subprocess.run(
+                    [str(launcher), "claude", *claude_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(r_bad.returncode, 2)
+                self.assertEqual(r_bad.stdout, "")
 
             # 4. `oc-sandbox --provider claude` & `--provider claude/work` (local & --remote) fail closed on LIVE_ROUTE_OPEN
             #    offline before any DNS, SSH, key store, or Podman call!
@@ -1285,10 +1284,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             for extra_args in ((), ("--remote",)):
                 for prov in ("claude", "claude/work"):
                     r_p = subprocess.run(
-                        [str(REPO_ROOT / "oc-sandbox"), *extra_args, "--provider", prov],
+                        [str(launcher), *extra_args, "--provider", prov],
                         env=env_cli, capture_output=True, text=True, timeout=10.0,
                     )
                     self.assertNotEqual(r_p.returncode, 0)
+                    self.assertEqual(r_p.stdout, "")
                     self.assertIn(unavail, r_p.stderr)
                     self.assertNotIn("claude connect", r_p.stderr.lower())
                     self.assertFalse(podman_log.exists())
@@ -1455,8 +1455,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             # 1. _normalize_var_home & _default_home
             self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home")), Path("/home"))
             self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home/alice/x")), Path("/home/alice/x"))
-            self.assertTrue(t2c_profiles._default_home().is_absolute())
-            self.assertIsInstance(t2c_profiles.ClaudeProfileManager(), t2c_profiles.ClaudeProfileManager)
+            with account_home(home), patch.dict(os.environ, {"HOME": str(base)}):
+                self.assertEqual(t2c_profiles._default_home(), home.resolve())
+                default_mgr = t2c_profiles.ClaudeProfileManager()
+            self.assertEqual(default_mgr.state_root, home.resolve() / ".local" / "state" / "oc-sandbox" / "claude")
+            self.assertEqual(default_mgr.sandbox_root, home.resolve() / "opencode-sandbox")
 
             # 2. _verify_trusted_ancestor_walk edge cases: relative, lstat OSError, /home->/var/home, symlink, wrong owner, writable dir
             with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "absolute"):
@@ -1935,11 +1938,12 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "resolving inside"):
                     t2c_profiles.copy_install_root_immutable(evil, base / "out-res", sandbox_root=sbox, uid=uid)
             r_dot = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(safe_sib / ".." / "opencode-sandbox")],
+                [str(launcher_checkout(base)), "claude", "connect", "work", "--install-root", str(safe_sib / ".." / "opencode-sandbox")],
                 env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                 capture_output=True, text=True, timeout=10.0,
             )
-            self.assertNotEqual(r_dot.returncode, 0)
+            self.assertEqual(r_dot.returncode, 2)
+            self.assertEqual(r_dot.stdout, "")
 
             # 5. Symlinked/untrusted host-only profile lock and holds dirs fail closed
             mgr_l = t2c_profiles.ClaudeProfileManager(
@@ -2359,7 +2363,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             "allow_closed_live_route_for_testing",
             (REPO_ROOT / "oc-sandbox").read_text(encoding="utf-8"),
         )
-        reg_claude = default_session_adapters(backend_factory=lambda: None)["claude"]
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-reg-") as scratch, account_home(scratch):
+            reg_claude = default_session_adapters(backend_factory=lambda: None)["claude"]
         self.assertFalse(getattr(reg_claude, "_allow_closed_live_route_for_testing", True))
 
         with tempfile.TemporaryDirectory(prefix="oc-t2c-gate-") as td:
@@ -2388,7 +2393,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertNotIn("claude connect", str(e_conn.exception).lower())
             self.assertFalse(state.exists(), "connect must not create state dir or account-scope.key when closed")
 
-            # Also via cli_entry.run AND real stubbed `./oc-sandbox claude connect` while live route is closed
+            # Also via cli_entry.run while live route is closed; the launcher only hands the arguments over to it
             err_cli = io.StringIO()
             with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
                 rc_cli = cli_entry.run(
@@ -2401,13 +2406,15 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertFalse(state.exists())
 
             r_sh = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(inst)],
+                [str(launcher_checkout(base)), "claude", "connect", "work", "--install-root", str(inst)],
                 env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                 capture_output=True, text=True, timeout=10.0,
             )
-            self.assertEqual(r_sh.returncode, 1)
-            self.assertIn(expected_msg, r_sh.stderr)
-            self.assertNotIn("claude connect", r_sh.stderr.lower())
+            self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+            self.assertEqual(
+                json.loads(r_sh.stdout),
+                ["oc_claude/cli_entry.py", "local", "connect", "work", "--install-root", str(inst)],
+            )
             self.assertFalse(state.exists())
 
             # 3. Complete copied ready profile while live route is closed -> production adapter still refuses!
@@ -2687,6 +2694,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             podman_stub.write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
             podman_stub.chmod(0o700)
             env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+            launcher = launcher_checkout(base)
 
             for kind in ("valid", "corrupt", "broken_symlink", "fifo"):
                 self._populate_leftover_stage0(leftover, kind)
@@ -2697,24 +2705,20 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     self._assert_in_process_paths_ignore_stage0(
                         home=home, cfg=cfg, sbox=sbox, state=state, inst=inst, unavail=unavail,
                     )
-                for cli_args in (
-                    ("--provider", "claude/work"),
-                    ("--remote", "--provider", "claude/work"),
-                    ("claude", "connect", "work", "--install-root", str(inst)),
-                ):
+                for cli_args in (("--provider", "claude/work"), ("--remote", "--provider", "claude/work")):
                     res = subprocess.run(
-                        [str(REPO_ROOT / "oc-sandbox"), *cli_args],
-                        env=env_cli, capture_output=True, text=True, timeout=10.0,
+                        [str(launcher), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
                     )
                     self.assertNotEqual(res.returncode, 0, (kind, cli_args))
                     self.assertIn(unavail, res.stderr, (kind, cli_args))
-                res_st = subprocess.run(
-                    [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
-                    env=env_cli, capture_output=True, text=True, timeout=10.0,
-                )
-                self.assertEqual(res_st.returncode, 0, (kind, res_st.stderr))
-                self.assertIn(unavail, res_st.stdout)
-                self.assertNotIn("Stage 0", res_st.stdout)
+                    self.assertEqual(res.stdout, "", (kind, cli_args))
+                # The launcher hands these over without looking at the file; the entry itself is checked in process above.
+                for cli_args in (("connect", "work", "--install-root", str(inst)), ("status",)):
+                    res = subprocess.run(
+                        [str(launcher), "claude", *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
+                    )
+                    self.assertEqual(res.returncode, 0, (kind, res.stderr))
+                    self.assertEqual(json.loads(res.stdout), ["oc_claude/cli_entry.py", "local", *cli_args])
                 self.assertFalse(podman_log.exists())
 
     def _run_mock_tty_billing_prompt(self, chunks: list[bytes], *, account_key: str) -> t2c_profiles.BillingAttestation:
@@ -2764,28 +2768,30 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()):
                     self.assertTrue(live_route.is_live_route_open())
 
-            # 1. Real stubbed `./oc-sandbox claude attest-billing` while LIVE_ROUTE_OPEN = False -> refused offline
+            # 1. The launcher checks the attest-billing arguments and hands only good ones to the isolated entry
             stub_bin = base / "stub-bin"
             stub_bin.mkdir(mode=0o700)
             podman_log = base / "podman.log"
             (stub_bin / "podman").write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
             (stub_bin / "podman").chmod(0o700)
             env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+            launcher = launcher_checkout(base)
             for cli_args in (
                 ("claude", "attest-billing", "work"),
                 ("claude", "attest-billing", "work", "--ttl-days", "15"),
             ):
-                r_cl = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
-                self.assertEqual(r_cl.returncode, 1)
-                self.assertIn(unavail, r_cl.stderr)
+                r_cl = subprocess.run([str(launcher), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+                self.assertEqual(json.loads(r_cl.stdout), ["oc_claude/cli_entry.py", "local", *cli_args[1:]])
             for bad_args in (
                 ("claude", "attest-billing", "Bad_Label"),
                 ("claude", "attest-billing", "work", "--ttl-days", "0"),
                 ("claude", "attest-billing", "work", "--ttl-days", "31"),
                 ("claude", "attest-billing", "work", "--ttl-days", "abc"),
             ):
-                r_bad = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *bad_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
-                self.assertNotEqual(r_bad.returncode, 0)
+                r_bad = subprocess.run([str(launcher), *bad_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(r_bad.returncode, 2)
+                self.assertEqual(r_bad.stdout, "")
             self.assertFalse(podman_log.exists())
             self.assertFalse(state.exists())
 
@@ -6909,7 +6915,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+                home_dir=base, state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
             )
             def _auth_ok(_b: Path, c: Path) -> t2c_profiles.AuthStatusResult:
                 cred = c / ".credentials.json"
@@ -7054,6 +7060,608 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         allow_closed_live_route_for_testing=True, deps=deps,
                     )
                 self.assertEqual(eg_err.exception.code, "claude_egress_refused")
+
+
+class ClaudeCommandProcessTests(unittest.TestCase):
+    """The command as the launcher starts it: an isolated Python that finds only the packages of the entry file."""
+
+    _START = """\
+import os, pwd, runpy, sys
+checkout, home = sys.argv[1:]
+pwd.getpwuid = lambda uid: pwd.struct_passwd(("account", "x", uid, os.getgid(), "", home, "/bin/sh"))
+sys.argv = [checkout + "/oc_claude/cli_entry.py", "local", "status"]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit as end:
+    status = end.code
+from oc_claude import t2c_connect
+print("connect:", t2c_connect.make_interactive_auth_runner.__name__)
+print("loaded:", *sorted({name.partition(".")[0] for name in sys.modules if name.startswith("oc_")}))
+raise SystemExit(status)
+"""
+
+    def test_the_real_command_starts_isolated_and_imports_all_it_needs(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-command-"))).resolve()
+        home.chmod(0o700)
+        done = subprocess.run(
+            [sys.executable, "-IB", "-c", self._START, str(REPO_ROOT), str(home)],
+            cwd="/", env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60.0,
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(done.stdout.splitlines()[-3:], [
+            "No Claude profiles registered.",
+            "connect: make_interactive_auth_runner",
+            "loaded: oc_claude oc_egress oc_providers",
+        ])
+
+
+class RealAccountGuardTests(unittest.TestCase):
+    """The guard of the account suites catches each kind of access. A scratch home stands in for the real one."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-guard-"))).resolve()
+        self.base.chmod(0o700)
+        self.home = self.base / "home"
+        self.state_parent = self.home / ".local" / "state"
+        self.ran = self.base / "program-ran"
+        program_dir = self.home / ".local" / "bin"
+        for directory in (self.home, self.home / ".local", self.state_parent, program_dir):
+            directory.mkdir(mode=0o700)
+        self.program = program_dir / "claude"
+        self.program.write_text(f"#!/bin/sh\n: > '{self.ran}'\n", encoding="ascii")
+        self.program.chmod(0o700)
+        self.state = self.state_parent / "oc-sandbox"
+        self.guard = shared.AccountGuard(str(self.home))
+        self.guard.start()
+        self.addCleanup(self.guard.stop)
+
+    def assert_recorded(self, kind, count=1):
+        found = self.guard.take()
+        self.assertEqual([text.partition(": ")[0] for text in found], [kind] * count, found)
+
+    def assert_refused(self, kind, call):
+        with self.assertRaises(RealAccountAccess):
+            call()
+        self.assert_recorded(kind)
+
+    def python(self, code, *args, prefix=()):
+        return subprocess.run(
+            [*prefix, sys.executable, "-IB", "-c", code, *map(str, args)], capture_output=True, text=True, timeout=30.0,
+        )
+
+    def test_every_way_to_reach_the_state_folder_is_refused_and_changes_nothing(self):
+        parent = os.open(self.state_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.addCleanup(os.close, parent)
+        name = self.state.name
+        for title, call in (
+            ("stat", lambda: os.stat(self.state)),
+            ("exists", self.state.exists),
+            ("lstat below", lambda: os.lstat(self.state / "claude")),
+            ("stat from a descriptor", lambda: os.stat(name, dir_fd=parent, follow_symlinks=False)),
+            ("open from a descriptor", lambda: os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)),
+            ("mkdir from a descriptor", lambda: os.mkdir(name, 0o700, dir_fd=parent)),
+            ("mkdir", self.state.mkdir),
+            ("lock file", lambda: os.open(self.state / "a.lock", os.O_RDWR | os.O_CREAT, 0o600)),
+            ("read", lambda: open(self.state / "profile.json", encoding="ascii")),
+            ("list", lambda: os.listdir(self.state)),
+            ("link", lambda: os.symlink("elsewhere", self.state)),
+            ("rename", lambda: os.rename(self.ran, self.state)),
+            ("sign-in folder", lambda: os.stat(self.home / ".config" / "oc-sandbox" / "openai")),
+            ("own Claude folder", lambda: os.listdir(self.home / ".claude")),
+            ("own Claude file", lambda: os.stat(self.home / ".claude.json")),
+            ("Claude folder of the sandbox", lambda: os.stat(self.home / "opencode-sandbox" / ".claude")),
+            ("Claude file of the sandbox", lambda: os.stat(self.home / "opencode-sandbox" / ".claude.json")),
+        ):
+            with self.subTest(title):
+                self.assert_refused(shared.STATE, call)
+        self.assertEqual(os.listdir(self.state_parent), [])
+        self.assertEqual(self.guard.take(), [])
+
+    def test_the_default_roots_of_the_account_packages_are_refused(self):
+        from oc_google import registration as google_registration
+
+        def google_lock():
+            with google_registration.google_account_session_lock("d" * 64, shared=False):
+                self.fail("the account lock was created")
+
+        with account_home(self.home):
+            for title, call in (
+                ("claude status", lambda: t2c_profiles.ClaudeProfileManager().status(stream=io.StringIO())),
+                ("claude holds", lambda: t2c_session_adapter.ClaudeT2cSessionAdapter()._make_hold_store()),
+                ("google labels", google_registration.RegistrationJournal.list_labels),
+                ("google lock", google_lock),
+            ):
+                with self.subTest(title):
+                    self.assert_refused(shared.STATE, call)
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_the_installed_claude_program_and_the_default_runner_are_refused(self):
+        link = self.base / "linked-program"
+        link.symlink_to(self.program)
+        path = {"PATH": str(self.program.parent)}
+        default_runner = types.FunctionType(
+            compile("_default_namespace_runner()", "adapter-code", "eval"), vars(t2c_session_adapter),
+        )
+        for title, kind, call in (
+            ("absolute", shared.PROGRAM, lambda: subprocess.run([str(self.program), "--version"], timeout=10.0)),
+            ("from PATH", shared.PROGRAM, lambda: subprocess.run(["claude", "--version"], env=path, timeout=10.0)),
+            ("behind env", shared.PROGRAM, lambda: subprocess.run(["/usr/bin/env", "-i", str(self.program)], timeout=10.0)),
+            ("through a link", shared.PROGRAM, lambda: subprocess.run([str(link)], timeout=10.0)),
+            ("spawn", shared.PROGRAM, lambda: os.posix_spawn(str(self.program), [str(self.program)], {})),
+            ("read", shared.PROGRAM, self.program.read_bytes),
+            ("default runner", shared.RUNNER, default_runner),
+        ):
+            with self.subTest(title):
+                self.assert_refused(kind, call)
+        self.assertFalse(self.ran.exists())
+
+    def test_the_network_is_refused_and_local_sockets_are_not(self):
+        documentation_host = ("192.0.2.1", 9)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for title, call in (
+                ("connect", lambda: probe.connect(documentation_host)),
+                ("send", lambda: probe.sendto(b"x", documentation_host)),
+                ("name", lambda: socket.create_connection(("claude.invalid", 443), timeout=1.0)),
+                ("old lookup", lambda: socket.gethostbyname("claude.invalid")),
+            ):
+                with self.subTest(title):
+                    self.assert_refused(shared.NETWORK, call)
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            socket.create_connection(("localhost", server.getsockname()[1]), timeout=5.0).close()
+        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+            server.bind("\0" + self.base.name)
+            server.listen(1)
+            client.connect(server.getsockname())
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_python_child_is_guarded_too_even_when_it_hides_the_refusal(self):
+        reach = "import os, sys\nos.stat(sys.argv[1])\n"
+        child = self.python(reach, self.state)
+        self.assertEqual(child.returncode, 1)
+        self.assertIn("RealAccountAccess: real account state", child.stderr)
+        self.assert_recorded(shared.STATE)
+
+        hidden = "import os, sys\ntry:\n    os.mkdir(sys.argv[1])\nexcept BaseException:\n    pass\n"
+        self.assertEqual(self.python(hidden, self.state, prefix=("/usr/bin/env", "-i", "A=b")).returncode, 0)
+        self.assert_recorded(shared.STATE)
+
+        nested = "import subprocess, sys\nsubprocess.run([sys.executable, '-c', *sys.argv[1:]], stderr=subprocess.DEVNULL)\n"
+        self.assertEqual(self.python(nested, reach, self.state).returncode, 0)
+        self.assert_recorded(shared.STATE)
+
+        start = "import subprocess, sys\nsubprocess.run([sys.argv[1] + '/claude'])\n"
+        self.assertEqual(self.python(start, self.program.parent).returncode, 1)
+        self.assert_recorded(shared.PROGRAM)
+        connect = "import socket\nsocket.socket(type=socket.SOCK_DGRAM).connect(('192.0.2.1', 9))\n"
+        self.assertEqual(self.python(connect).returncode, 1)
+        self.assert_recorded(shared.NETWORK)
+
+        self.assertFalse(self.ran.exists())
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_every_form_of_a_python_child_is_guarded_and_keeps_its_names(self):
+        folder = self.base / "programs"
+        folder.mkdir(mode=0o700)
+        code = (
+            "import os, sys\n"
+            "try:\n    os.stat(sys.argv[1])\n    print('reached')\nexcept BaseException as error:\n    print(type(error).__name__)\n"
+            "print(__name__, sys.argv, globals().get('__file__'), repr(sys.path[0]))\n"
+        )
+        script = folder / "script.py"
+        script.write_text(code, encoding="ascii")
+        direct, wrapped = folder / "direct", folder / "wrapped"
+        direct.write_text(f"#!{sys.executable} -B\n{code}", encoding="ascii")
+        wrapped.write_text(f"#!/usr/bin/env python3\n{code}", encoding="ascii")
+        for program in (direct, wrapped):
+            program.chmod(0o700)
+        state = str(self.state)
+        beside = repr(str(folder))
+        for title, argv, text, first, file, path in (
+            ("file", [sys.executable, "-B", str(script), state], None, str(script), str(script), beside),
+            ("relative file", [sys.executable, "-B", "script.py", state], None, "script.py", str(script), beside),
+            ("first line", [str(direct), state], None, str(direct), str(direct), beside),
+            ("first line with env", [str(wrapped), state], None, str(wrapped), str(wrapped), beside),
+            ("behind env", ["/usr/bin/env", "-i", "A=b", sys.executable, str(script), state], None,
+             str(script), str(script), beside),
+            ("input", [sys.executable, "-IB", "-", state], code, "-", None, None),
+        ):
+            with self.subTest(title):
+                done = subprocess.run(
+                    argv, input=text, cwd=folder, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30.0,
+                )
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                refusal, names = done.stdout.splitlines()
+                self.assertEqual(refusal, "RealAccountAccess")
+                self.assertTrue(names.startswith(f"__main__ {[first, state]} {file} "), names)
+                if path is not None:
+                    self.assertTrue(names.endswith(path), names)
+                self.assert_recorded(shared.STATE)
+        direct.chmod(0o600)
+        with self.assertRaises(PermissionError):
+            subprocess.run([str(direct), state], timeout=30.0)
+        refused = subprocess.run([sys.executable, "-B", str(script), str(self.base)], capture_output=True, text=True, timeout=30.0)
+        self.assertEqual(refused.stdout.splitlines()[0], "reached")
+        self.assertEqual(self.guard.take(), [])
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_python_in_any_other_form_is_refused_before_it_starts(self):
+        mark = f"open({str(self.ran)!r}, 'w').close()"
+        script = self.base / "script.py"
+        script.write_text(mark, encoding="ascii")
+        folder = self.base / "folder"
+        folder.mkdir(mode=0o700)
+        (folder / "__main__.py").write_text(mark, encoding="ascii")
+        tools = self.base / "tools"
+        tools.mkdir(mode=0o700)
+        for name, line in (("plain", sys.executable), ("split", f"/usr/bin/env -S {sys.executable} -B")):
+            (tools / name).write_text(f"#!{line}\n{mark}\n", encoding="ascii")
+            (tools / name).chmod(0o700)
+        path = {"PATH": f"{tools}:/usr/bin:/bin"}
+        for title, args, options in (
+            ("module", [sys.executable, "-m", "this"], {}),
+            ("long code", [sys.executable, "-c", mark + "#" * 100_000], {}),
+            ("no code", [sys.executable, "-c"], {}),
+            ("code in the same word", [sys.executable, f"-Bc{mark}"], {}),
+            ("only code in the same word", [sys.executable, f"-c{mark}", str(script)], {}),
+            ("unknown option", [sys.executable, "--check-hash-based-pycs", "never", str(script)], {}),
+            ("folder", [sys.executable, str(folder)], {}),
+            ("env with one string", ["/usr/bin/env", "-S", f"{sys.executable} {script}"], {}),
+            ("env that removes a name", ["env", "-u", "HOME", sys.executable, str(script)], {}),
+            ("first line with env and one string", [str(tools / "split")], {}),
+            ("script from PATH", ["plain"], {"env": path}),
+            ("script from PATH behind env", ["env", "plain"], {"env": path}),
+            ("executable", ["any-name", str(script)], {"executable": sys.executable}),
+            ("one string", sys.executable, {"input": mark.encode()}),
+            ("shell string", f"{sys.executable} {script}", {"shell": True}),
+        ):
+            with self.subTest(title):
+                self.assert_refused(
+                    "child the guard cannot follow", lambda args=args, options=options: subprocess.run(args, timeout=30.0, **options),
+                )
+        with self.subTest("more words than a list"):
+            self.assert_refused("child the guard cannot follow", lambda: subprocess.Popen([sys.executable, str(script)], -1))
+        self.assertFalse(self.ran.exists())
+
+    def test_a_link_into_a_protected_folder_is_no_way_around(self):
+        links = self.base / "links"
+        links.mkdir(mode=0o700)
+        (links / "state").symlink_to(self.state)
+        (links / "file").symlink_to(self.state / "profile.json")
+        (links / "parent").symlink_to("../home/.local/state")
+        (links / "again").symlink_to("parent")
+        (links / "program").symlink_to(self.program)
+        (links / "deep").symlink_to(self.program.parent)
+        at = os.open(links, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.addCleanup(os.close, at)
+        for title, kind, call in (
+            ("read below", shared.STATE, lambda: open(links / "state" / "profile.json", encoding="ascii")),
+            ("read the file", shared.STATE, (links / "file").read_bytes),
+            ("list", shared.STATE, lambda: os.listdir(links / "state")),
+            ("chain", shared.STATE, lambda: os.stat(links / "again" / "oc-sandbox")),
+            ("write", shared.STATE, lambda: open(links / "parent" / "oc-sandbox" / "new", "w", encoding="ascii")),
+            ("remove", shared.STATE, lambda: os.unlink(links / "parent" / "oc-sandbox")),
+            ("behind two dots", shared.STATE, lambda: os.stat(f"{links}/deep/../state/oc-sandbox")),
+            ("from a descriptor", shared.STATE, lambda: os.stat("state", dir_fd=at)),
+            ("open from a descriptor", shared.STATE, lambda: os.open("state/profile.json", os.O_RDONLY, dir_fd=at)),
+            ("through /proc", shared.STATE, lambda: os.stat(f"/proc/self/fd/{at}/state/profile.json")),
+            ("program", shared.PROGRAM, (links / "program").read_bytes),
+        ):
+            with self.subTest(title):
+                self.assert_refused(kind, call)
+        # Linux follows 40 links in one name. The last one can still lead into the folder.
+        for number in range(41):
+            (links / f"hop{number}").symlink_to(f"hop{number - 1}" if number else self.state)
+        self.assert_refused(shared.STATE, lambda: os.stat(links / "hop39"))
+        with self.assertRaises(OSError):
+            os.stat(links / "hop40")
+        # The links themselves are scratch.
+        self.assertTrue(os.path.islink(links / "state"))
+        os.unlink(links / "state")
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_program_search_may_ask_for_an_entry_below_the_claude_folder_and_do_nothing_else_there(self):
+        tools = self.home / ".claude" / "tools"
+        with shared._quiet():
+            tools.mkdir(parents=True, mode=0o700)
+            (tools / "helper").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            (tools / "helper").chmod(0o700)
+            (tools / "alias").symlink_to(self.state)
+        with patch.dict(os.environ, {"PATH": f"{tools}:/usr/bin:/bin"}):
+            self.guard.searched = shared.AccountGuard(str(self.home)).searched
+            self.assertEqual(shutil.which("helper"), str(tools / "helper"))
+            self.assertIsNone(shutil.which("no-such-program"))
+        self.assertEqual(self.guard.take(), [])
+        for title, call in (
+            ("read", (tools / "helper").read_bytes),
+            ("write", lambda: (tools / "new").write_bytes(b"")),
+            ("list", lambda: os.listdir(tools)),
+            ("folder itself", lambda: os.stat(tools)),
+            ("below an entry", lambda: os.stat(tools / "helper" / "more")),
+            ("beside it", lambda: os.stat(self.home / ".claude" / "settings.json")),
+            ("link out of it", lambda: os.stat(tools / "alias")),
+        ):
+            with self.subTest(title):
+                self.assert_refused(shared.STATE, call)
+
+    def test_a_child_whose_record_is_lost_ends_at_once_and_is_noticed(self):
+        """Also when the child is a grandchild and the process between them ignores how it ended."""
+        lost = (
+            "import os, sys\n"
+            "report = sys.modules['_account_guard']._active[-1].report\n"
+            "{}\n"
+            "try:\n    os.stat(sys.argv[1])\nexcept BaseException:\n    pass\nprint('went on')\n"
+        )
+        between = (
+            "import subprocess, sys\n"
+            "print(subprocess.run([sys.executable, '-c', *sys.argv[1:]], capture_output=True, text=True).stdout + 'done')\n"
+        )
+        ways = [
+            ("removed", "os.unlink(report)"),
+            # Neither a write nor the removal of the record works here, whoever runs the test.
+            ("replaced", "os.unlink(report); os.mkdir(report)"),
+        ]
+        if os.geteuid():
+            ways.append(("not writable", "os.chmod(report, 0o400); os.chmod(os.path.dirname(report), 0o500)"))
+        reports = Path(self.guard.report).parent
+        for title, way in ways:
+            for nested in (False, True):
+                with self.subTest(title, nested=nested):
+                    try:
+                        if nested:
+                            done = self.python(between, lost.format(way), self.state)
+                            self.assertEqual((done.returncode, done.stdout), (0, "done\n"))
+                        else:
+                            done = self.python(lost.format(way), self.state)
+                            self.assertEqual((done.returncode, done.stdout), (119, ""))
+                    finally:
+                        reports.chmod(0o700)
+                    self.assert_recorded("child the guard cannot follow")
+
+    def test_a_child_without_a_place_for_its_record_does_not_start(self):
+        reports = Path(self.guard.report).parent
+        reports.rename(self.base / "aside")
+        try:
+            with self.assertRaisesRegex(RealAccountAccess, "no place for its records"):
+                self.python(f"open({str(self.ran)!r}, 'w').close()")
+        finally:
+            (self.base / "aside").rename(reports)
+        self.assert_recorded("child the guard cannot follow")
+        self.assertFalse(self.ran.exists())
+
+    def test_a_child_record_that_arrives_while_records_are_read_is_kept(self):
+        child = shared.AccountGuard(str(self.home), self.guard.scratch, self.guard.new_report())
+
+        def report(detail):
+            with self.assertRaises(RealAccountAccess):
+                child.refuse(shared.STATE, detail)
+
+        report("first")
+        real_loads = json.loads
+
+        def loads(line):
+            if not late:
+                late.append(True)
+                report("second")
+            return real_loads(line)
+
+        late = []
+        with patch.object(json, "loads", loads):
+            found = self.guard.take()
+        self.assertEqual([text.splitlines()[0] for text in found], [f"{shared.STATE}: first"])
+        self.assertEqual([text.splitlines()[0] for text in self.guard.take()], [f"{shared.STATE}: second"])
+
+    def test_the_default_runner_is_guarded_whenever_the_adapter_is_loaded(self):
+        done = self.python(
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from oc_claude import t2c_session_adapter as adapter\n"
+            "eval(compile('_default_namespace_runner()', 'adapter-code', 'eval'), vars(adapter))\n",
+            REPO_ROOT,
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("RealAccountAccess: default Claude runner", done.stderr)
+        self.assert_recorded(shared.RUNNER)
+
+    def tools(self):
+        folder = Path(tempfile.mkdtemp(dir=self.base))
+        for name in ("mkdir", "cat", "grep"):
+            (folder / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+        return folder
+
+    def shell(self, path, home, text=False, cwd=None):
+        """What a shell finds through PATH alone: its HOME, its PATH, and what `claude` printed and how it ended."""
+        made = Path(tempfile.mkdtemp(dir=self.base)) / "made"
+        script = "mkdir \"$MADE\"; printf '%s\\n' \"$HOME\" \"$PATH\" | cat | grep ''; claude 2>/dev/null; echo \"$?\""
+        done = subprocess.run(
+            script if text else ["/bin/sh", "-c", script], shell=text, cwd=cwd, timeout=10.0, capture_output=True, text=True,
+            env={"HOME": str(home), "PATH": path, "MADE": str(made)},
+        )
+        self.assertTrue(made.is_dir(), done.stderr)
+        found_home, found_path, *answer = done.stdout.splitlines()
+        return found_home, found_path, answer
+
+    def test_a_program_the_guard_cannot_follow_gets_no_account(self):
+        tools, stub, installed = self.tools(), self.base / "stub", self.program.parent
+        stub.mkdir(mode=0o700)
+        (stub / "claude").write_text("#!/bin/sh\necho stub\n", encoding="ascii")
+        (stub / "claude").chmod(0o700)
+        # The mark is the place of the folder with the refusing program.
+        for title, text, path, answer in (
+            ("list", False, f"@{installed}:{tools}", ["1"]),
+            ("text", True, f"@{installed}:{tools}", ["1"]),
+            ("last entry", False, f"{tools}:@{installed}", ["1"]),
+            ("stub ahead", False, f"{stub}:{tools}:@{installed}", ["stub", "0"]),
+        ):
+            with self.subTest(title):
+                home, found, ended = self.shell(path.replace("@", ""), self.home, text)
+                self.assertEqual(
+                    (os.listdir(home), found, ended), ([], path.replace("@", f"{self.guard.scratch}/programs:"), answer),
+                )
+                self.assert_recorded(shared.PROGRAM, int(answer == ["1"]))
+        self.assertFalse(self.ran.exists())
+        self.assertEqual(self.shell(str(tools), self.base), (str(self.base), str(tools), ["127"]))
+        if not any(map(os.path.lexists, shared._SYSTEM_PROGRAMS)):
+            self.assertEqual(self.shell("/usr/bin:/bin", self.base)[1], "/usr/bin:/bin")
+
+    def test_a_refusal_is_noticed_also_when_no_file_can_be_written(self):
+        # The limit stands for a full disk, and the shell hides how the program ended.
+        subprocess.run(
+            ["/bin/sh", "-c", "ulimit -f 0; claude 2>/dev/null || true"],
+            env={"PATH": str(self.program.parent)}, check=True, timeout=10.0,
+        )
+        self.assert_recorded(shared.PROGRAM)
+        self.assertFalse(self.ran.exists())
+
+    def test_a_guard_whose_refusing_program_cannot_run_does_not_start(self):
+        active, guard = list(shared._active), shared.AccountGuard(str(self.home))
+        with patch.object(shared.shutil, "which", return_value=None), self.assertRaisesRegex(RealAccountAccess, "no program can run"):
+            guard.start()
+        self.assertEqual(shared._active, active)
+        self.assertFalse(os.path.lexists(guard.scratch))
+
+    def test_an_installation_for_the_whole_system_is_refused_and_the_system_programs_stay(self):
+        system, version = self.tools(), self.base / "version"
+        version.write_text(f"#!/bin/sh\n: > '{self.ran}'\n", encoding="ascii")
+        version.chmod(0o700)
+        for installed in (False, True):
+            if installed:
+                (system / "claude").symlink_to(version)
+            with (
+                self.subTest(installed=installed), patch.object(shared, "_SYSTEM_PROGRAMS", (str(system / "claude"),)),
+                patch.object(shared, "_DEFAULT_PATH", str(system)),
+            ):
+                guard = shared.AccountGuard(str(self.home))
+                guard.start()
+                try:
+                    ahead = f"{guard.scratch}/programs:" if installed else ""
+                    # An empty entry, and an empty PATH, mean the folder the child starts in.
+                    for path, cwd in (
+                        (f"@{system}", None), (f"{self.base}:@{system}", None), (f"@{system}:", self.base), ("@", system),
+                    ):
+                        found = self.shell(path.replace("@", ""), self.base, cwd=cwd)[1:]
+                        self.assertEqual(found, (path.replace("@", ahead), ["1" if installed else "127"]), path)
+                    subprocess.run(["cat"], env={"PATH": str(system)}, stdin=subprocess.DEVNULL, check=True, timeout=10.0)
+                    # A child without PATH uses the default of the system.
+                    self.assertEqual(shared._unwatched_env({}, "."), {"PATH": f"{ahead}{system}"} if installed else {})
+                    for program in (system / "claude", version) if installed else ():
+                        with self.assertRaises(RealAccountAccess):
+                            subprocess.run([str(program)], timeout=10.0)
+                finally:
+                    found = [entry.partition(": ")[0] for entry in guard.stop()]
+                self.assertEqual(found, [shared.PROGRAM] * (6 if installed else 0))
+        self.assertFalse(self.ran.exists())
+
+    def test_a_suite_fails_when_a_program_it_started_changed_the_state(self):
+        with shared._quiet():
+            self.state.mkdir(mode=0o700)
+            (self.state / "old").touch()
+        for title, script in (
+            ("new file", ": > \"$1/new\""), ("changed file", "echo x > \"$1/old\""),
+            ("other permissions", "chmod 640 \"$1/old\""), ("removed file", "rm \"$1/new\""),
+        ):
+            with self.subTest(title):
+                with (
+                    patch.object(shared, "_ACCOUNT_HOME", str(self.home)),
+                    patch.object(unittest, "addModuleCleanup") as register,
+                ):
+                    guard_real_accounts()
+                subprocess.run(["/bin/sh", "-c", script, "_", str(self.state)], check=True, timeout=10.0)
+                with self.assertRaisesRegex(RealAccountAccess, "changed account state: .*another program of this account"):
+                    register.call_args.args[0]()
+        self.assertEqual(self.guard.take(), [])
+
+    def test_only_a_child_with_the_exact_code_a_suite_names_starts_unchanged(self):
+        code = "import sys\nprint(open('/proc/self/cmdline', 'rb').read().split(b'\\0')[3] == sys.argv[1].encode())\n"
+        self.assertEqual(self.python(code, code).stdout, "False\n")
+        with patch.object(shared, "_exact", {code}):
+            self.assertEqual(self.python(code, code).stdout, "True\n")
+            self.assertEqual(self.python(code + "\n", code + "\n").stdout, "False\n")
+            nested = "import subprocess, sys\nsubprocess.run([sys.executable, '-IB', '-c', sys.argv[1], sys.argv[1]])\n"
+            self.assertEqual(self.python(nested, code).stdout, "True\n")
+
+    def test_a_python_child_that_stays_inside_its_scratch_runs_as_before(self):
+        code = "from __future__ import annotations\nimport sys\nprint(__name__, sys.argv)\nraise SystemExit(7)\n"
+        child = self.python(code, "one", "two words")
+        self.assertEqual((child.returncode, child.stderr), (7, ""))
+        self.assertEqual(child.stdout, "__main__ ['-c', 'one', 'two words']\n")
+        self.assertEqual(self.guard.take(), [])
+
+    def test_the_account_commands_of_this_checkout_are_refused_and_a_scratch_checkout_is_not(self):
+        # Each start would end with a usage message if the guard let it through.
+        for argv in (
+            [str(REPO_ROOT / "oc-sandbox"), "claude", "no-such-command"],
+            ["/bin/bash", str(REPO_ROOT / "oc-sandbox"), "google", "no-such-command"],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc_claude" / "cli_entry.py")],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc_google" / "cli_entry.py")],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc-openai-session.py"), "--remote-session"],
+            [str(REPO_ROOT / "oc-sandbox"), "--provider", "claude/work", "-n"],
+            [str(REPO_ROOT / "oc-sandbox"), "-n", "--provider=google"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_refused(shared.COMMAND, lambda argv=argv: subprocess.run(argv, capture_output=True, timeout=10.0))
+        done = subprocess.run(
+            [str(launcher_checkout(self.base)), "claude", "status"], env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10.0,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["oc_claude/cli_entry.py", "local", "status"])
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_launcher_copy_that_looks_into_the_account_home_is_refused(self):
+        launcher = self.base / "oc-sandbox"
+        shutil.copy2(REPO_ROOT / "oc-sandbox", launcher)
+        for argv in (
+            [str(launcher), "-i", "relay-0", "-n"], ["/bin/bash", str(launcher), "-n", "-i", "relay-0"],
+            ["bash", "-o", "pipefail", str(launcher), "-i", "relay-0"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_refused(shared.COMMAND, lambda argv=argv: subprocess.run(argv, capture_output=True, timeout=10.0))
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
+        skipped = subprocess.run([str(launcher), "-l", "-n", "-a"], env=env, capture_output=True, text=True, timeout=10.0)
+        self.assertIn("-a only makes sense with -d", skipped.stderr)
+        shared.launcher_uses_only_home(launcher)
+        done = subprocess.run(
+            [str(launcher), "-i", "relay-0", "-n"], env=env, capture_output=True, text=True, timeout=10.0,
+        )
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("invalid instance name", done.stderr)
+        self.assertEqual(self.guard.take(), [])
+        with self.assertRaisesRegex(AssertionError, "in another way now"):
+            shared.launcher_uses_only_home(launcher)
+
+    def test_a_suite_with_the_guard_fails_the_test_that_hides_an_access(self):
+        def hide():
+            with contextlib.suppress(AssertionError):
+                os.stat(self.state)
+
+        class Example(unittest.TestCase):
+            def test_clean(self):
+                """Reach nothing."""
+
+            def test_hidden(self):
+                hide()
+
+        with (
+            patch.object(shared, "_ACCOUNT_HOME", str(self.home)),
+            patch.object(unittest, "addModuleCleanup") as register,
+        ):
+            guard_real_accounts()
+        finish = register.call_args.args[0]
+        result = unittest.TestResult()
+        try:
+            # Not as a suite: a suite would run the module fixtures of this file a second time.
+            for name in ("test_clean", "test_hidden"):
+                Example(name).run(result)
+            hide()
+        finally:
+            with self.assertRaisesRegex(RealAccountAccess, "outside a test"):
+                finish()
+        self.assertEqual(result.testsRun, 2)
+        self.assertEqual(result.errors, [])
+        ((failed, message),) = result.failures
+        self.assertEqual(failed.id().rpartition(".")[2], "test_hidden")
+        self.assertIn(str(self.state), message)
 
 
 if __name__ == "__main__":

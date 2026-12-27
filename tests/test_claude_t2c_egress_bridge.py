@@ -29,6 +29,9 @@ from unittest.mock import patch
 from oc_claude import t2c_egress, t2c_egress_bridge, t2c_holder, t2c_launch, t2c_namespace, t2c_pin
 from oc_egress.config import HostSnapshot, RouteLookupResult
 from oc_egress.tls_inspect import TLS_CONTENT_TYPE_HANDSHAKE, TLS_EXT_ALPN, read_and_validate_client_hello
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _make_client_hello_handshake(sni: str, *, alpn: bytes | None = None) -> bytes:

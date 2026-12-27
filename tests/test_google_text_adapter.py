@@ -31,6 +31,9 @@ from oc_providers.contracts import (
 )
 from oc_providers.prepared_route import PreparedRouteBinding, project_prepared_route
 from tests import google_tool_continuation_cases
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 # Collect the cases through the suite that the trusted coverage runner selects from main.
 TestToolContinuation = google_tool_continuation_cases.ToolContinuationTests

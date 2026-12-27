@@ -90,6 +90,15 @@ from oc_providers.contracts import (
 from oc_providers.registry import UnqualifiedProviderAdapter
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+
+
+def setUpModule():
+    # Not at the top: other programs load this file where the shared fixtures are missing.
+    from tests.fixtures.seccomp_profile import guard_real_accounts
+
+    guard_real_accounts()
+
+
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
     return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 
@@ -960,11 +969,14 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _prepare_stub_checkout(self) -> tuple[Path, Path, Path, Path]:
+        from tests.fixtures.seccomp_profile import launcher_uses_only_home
+
         checkout = self.root / "checkout"
         checkout.mkdir(mode=0o700)
         script_copy = checkout / "oc-sandbox"
         shutil.copy2(REPO_ROOT / "oc-sandbox", script_copy)
         script_copy.chmod(0o755)
+        launcher_uses_only_home(script_copy)
         for sibling in (
             "oc-bridge.py",
             "oc-bridge-unit.py",
@@ -1179,28 +1191,6 @@ esac
     def test_bare_without_toml_or_openai_state_stays_legacy_mode(self):
         script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
         home, env = self._prepare_home("legacy_home", script, stub_dir, with_toml=False)
-        # Patch detect_managed_mode inside the scratch copy to use scratch home as account_home
-        # so the test is independent of host developer state under real ~/.config/oc-sandbox.
-        py_stub = self.root / "acct_py"
-        py_stub.write_text(
-            "#!/usr/bin/python3 -IB\n"
-            "import os, pwd, sys, types\n"
-            "fake = os.environ['HOME']\n"
-            "orig = pwd.getpwuid\n"
-            "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=fake, pw_uid=orig(uid).pw_uid)\n"
-            "code = sys.stdin.read()\n"
-            "sys.argv = ['-', sys.argv[-1]]\n"
-            "exec(compile(code, '<detect>', 'exec'), {'__name__': '__main__'})\n",
-            encoding="utf-8",
-        )
-        py_stub.chmod(0o755)
-        orig_src = script.read_text(encoding="utf-8")
-        patched_src = orig_src.replace(
-            '/usr/bin/python3 -IB - "$HOME"', f'{py_stub} - "$HOME"', 1,
-        )
-        self.assertNotEqual(patched_src, orig_src)
-        script.write_text(patched_src, encoding="utf-8")
-        script.chmod(0o755)
         env["OC_OPENCODE_VERSION"] = "keep"
         res = subprocess.run(
             ["bash", str(script)],
@@ -1218,24 +1208,6 @@ esac
     def test_bare_claude_only_profiles_enter_managed_mode_and_ignore_only_regular_reg_lock(self):
         script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
         home, env = self._prepare_home("claude_only_home", script, stub_dir, with_toml=False)
-        py_stub = self.root / "acct_py_claude"
-        py_stub.write_text(
-            "#!/usr/bin/python3 -IB\n"
-            "import os, pwd, sys, types\n"
-            "fake = os.environ['HOME']\n"
-            "orig = pwd.getpwuid\n"
-            "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=fake, pw_uid=orig(uid).pw_uid)\n"
-            "code = sys.stdin.read()\n"
-            "sys.argv = ['-', sys.argv[-1]]\n"
-            "exec(compile(code, '<detect>', 'exec'), {'__name__': '__main__'})\n",
-            encoding="utf-8",
-        )
-        py_stub.chmod(0o755)
-        orig_src = script.read_text(encoding="utf-8")
-        patched_src = orig_src.replace('/usr/bin/python3 -IB - "$HOME"', f'{py_stub} - "$HOME"', 1)
-        self.assertNotEqual(patched_src, orig_src)
-        script.write_text(patched_src, encoding="utf-8")
-        script.chmod(0o755)
 
         profiles_dir = home / ".local" / "state" / "oc-sandbox" / "claude" / "profiles"
         profiles_dir.mkdir(parents=True, mode=0o700)

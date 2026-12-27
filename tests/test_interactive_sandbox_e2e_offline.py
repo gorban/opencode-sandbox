@@ -55,6 +55,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
+from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
 from oc_google.session_adapter import GoogleSessionAdapter
 from oc_openai import responses as openai_responses
 from oc_openai import session_relay
@@ -81,6 +82,9 @@ from oc_providers.contracts import (
     SelectionState,
 )
 from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts, launcher_checkout
+
+setUpModule = guard_real_accounts
 
 
 # Exact pinned model slug used by tests/e2e/stock_worker_tools_protocol.py.
@@ -718,6 +722,25 @@ def _make_profile_state_parent(stack: ExitStack, prefix: str) -> Path:
     return parent
 
 
+def _isolated_session_adapters(stack: ExitStack, backend: ProfileBackend) -> dict:
+    """The production adapter map, with an empty scratch account for Claude and for Google."""
+    account = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-e2e-account-")))
+    with account_home(account):
+        adapters = default_session_adapters(backend_factory=lambda: backend)
+
+    def no_start(**_kwargs):
+        raise AssertionError("no test here starts Claude Code")
+
+    isolated = {
+        "claude": ClaudeT2cSessionAdapter(home_dir=account, runner_factory=no_start),
+        "google": GoogleSessionAdapter(profile_loader=lambda: {}, hold_state_dir=account / "google"),
+    }
+    for kind, adapter in isolated.items():
+        if type(adapters[kind]) is not type(adapter):
+            raise AssertionError(f"the production adapter for {kind} is {type(adapters[kind]).__name__}")
+    return adapters | isolated
+
+
 def _open_fds() -> set[int]:
     return {int(name) for name in os.listdir("/proc/self/fd")}
 
@@ -954,7 +977,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
             backend.select("work")
 
             # 1. Production adapter map, interactive launch plan, and generated opencode.json.
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
             terminal = _AutoConfirmTerminal()
             plan = plan_interactive_launch(
                 instance_name="default",
@@ -1330,7 +1353,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                     browser.join()
             backend.select("work")
 
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
             dual_cfg = ProviderConfig(
                 instances=(
                     ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription"),
@@ -1869,10 +1892,9 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
 
         with ExitStack() as stack:
             backend, fake_net = self._make_connected_openai_backend(stack)
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
 
             # 1. Production registry binds claude to closed-route ClaudeT2cSessionAdapter and google to GoogleSessionAdapter.
-            from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
             claude_adapter = adapters["claude"]
             self.assertIsInstance(claude_adapter, ClaudeT2cSessionAdapter)
             self.assertFalse(claude_adapter.is_qualified("subscription", "sandbox"))
@@ -1911,7 +1933,6 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             # Google is now qualified via GoogleSessionAdapter (isolated empty loader -> disconnected when not connected).
             self.assertIsInstance(adapters["google"], GoogleSessionAdapter)
             self.assertTrue(adapters["google"].is_qualified("subscription", "sandbox"))
-            adapters["google"] = GoogleSessionAdapter(profile_loader=lambda: {})
 
             # 2. Narrowed launch with no label -> no_active_selection for both claude and unconnected google.
             for kind in ("claude", "google"):
@@ -2031,13 +2052,10 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
 
     def test_claude_and_gemini_refused_by_oc_sandbox_cli_option_parser(self):
         """Plain `oc-sandbox --provider claude` and invalid Google labels die before any container/Podman step."""
-        repo_root = Path(__file__).resolve().parent.parent
-        script = repo_root / "oc-sandbox"
-        self.assertTrue(script.is_file())
-
         with tempfile.TemporaryDirectory(prefix="oc-cli-home-") as base_str:
             base = Path(base_str)
             os.chmod(base, 0o700)
+            script = launcher_checkout(base)
             home = base / "home"
             tmp_dir = base / "tmp"
             stub_bin = base / "stub-bin"
@@ -2120,8 +2138,9 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                     f"Expected shell wrapper refusal for --ttl-days {bad_ttl}, got: {proc_ttl.stderr!r}",
                 )
                 self.assertFalse(stub_log.exists(), f"Host stub should not run for bad --ttl-days {bad_ttl}")
-            # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
-            # and refuses the mismatched scratch HOME before any host tool or network step.
+            # `oc-sandbox google connect work` goes to the Google CLI before any host tool or network step. The CLI is
+            # a stand-in here: the real one finds the account of the person who runs the tests, whatever HOME says.
+            # Its refusal of a HOME that is not the account's is in test_provider_config.
             proc_g = subprocess.run(
                 ["/bin/bash", str(script), "google", "connect", "work"],
                 env=env,
@@ -2135,12 +2154,8 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 f"Fail-closed host stub stopped `google connect work`: "
                 f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
             )
-            self.assertEqual(proc_g.returncode, 1, f"Expected rc=1 from standalone Google CLI: {proc_g.stderr}")
-            self.assertEqual(proc_g.stdout, "")
-            self.assertEqual(
-                proc_g.stderr.strip(),
-                "oc-sandbox google: HOME does not match workstation account",
-            )
+            self.assertEqual(proc_g.returncode, 0, proc_g.stderr)
+            self.assertEqual(json.loads(proc_g.stdout), ["oc_google/cli_entry.py", "local", "connect", "work"])
             for bad_google in (["google", "connect", "BAD_LABEL"], ["google", "recover-hold", "BAD_LABEL"]):
                 proc_bad = subprocess.run(
                     ["/bin/bash", str(script), *bad_google],

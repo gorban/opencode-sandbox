@@ -28,6 +28,9 @@ from oc_openai.responses import API_HOST, AUTH_HOST, MODELS, OpenAITransport, TO
 from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 from test_openai_live import Terminal, proposal_events
 from test_openai_worker import fixture_events
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class ProofTransport(FixtureTransport):

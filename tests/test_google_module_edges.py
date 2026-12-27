@@ -38,6 +38,9 @@ from oc_google.token_diagnostic import (
     LoadBodyReason, PostTokenDiagnostic, PostTokenStage, TokenDiagnostic, TokenStage,
 )
 from oc_openai.session_protocol import RequestRefused, StreamAborted
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 VALID_ENTRY = ["relay", "inc_" + "0" * 32, "1", "2", "8416"]

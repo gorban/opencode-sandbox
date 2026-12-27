@@ -36,6 +36,9 @@ from oc_google.token_diagnostic import (
     CurrentTierDetail, LoadBodyReason, OriginalProjectDetail, PostTokenDiagnostic, PostTokenStage, TokenDiagnostic,
     TokenStage, scoped_post_token,
 )
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class OfflineGuestGuardTest(unittest.TestCase):

@@ -19,6 +19,9 @@ from oc_google.oauth_exchange import OAuthExchangeError
 from google_registration_fixture import record_cold_observation, record_enrollment_retired
 from test_google_oauth_exchange import cold_credential, refresh_form
 from oc_google.metadata_destination import MetadataRoute
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 LABEL = "fixture"

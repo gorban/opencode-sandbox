@@ -44,6 +44,9 @@ from oc_providers.contracts import (
 )
 from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 @contextlib.contextmanager
@@ -446,7 +449,10 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
         spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
         preflight = InstancePreflight(spec, ReadinessState.READY, tuple(expected))
-        adapter = t2c_session_adapter.ClaudeT2cSessionAdapter()
+        adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+            home_dir=Path(self.enterContext(tempfile.TemporaryDirectory())),
+            runner_factory=lambda **_kw: self.fail("unexpected spawn"),
+        )
         allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug, "worker"): slug for slug in expected}
         stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
         sdk = {row["value"]: row for row in t2c_session_adapter._project_sdk_models(allowed_opaque)}
@@ -771,9 +777,9 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             # 1. default_session_adapters passes non-empty real mounted_homes (both explicit and default account_home).
             adapters_explicit = default_session_adapters(backend_factory=lambda: object(), sandbox_root=sbox)
             self.assertEqual(adapters_explicit["claude"]._mounted_homes, (sbox,))
-            adapters_default = default_session_adapters(backend_factory=lambda: object())
-            self.assertEqual(len(adapters_default["claude"]._mounted_homes), 1)
-            self.assertEqual(adapters_default["claude"]._mounted_homes[0].name, "opencode-sandbox")
+            with account_home(base):
+                adapters_default = default_session_adapters(backend_factory=lambda: object())
+            self.assertEqual(adapters_default["claude"]._mounted_homes, (base.resolve() / "opencode-sandbox",))
 
             # 2. Empty mounted_homes fails closed when scan_credentials=True.
             ad_empty = t2c_session_adapter.ClaudeT2cSessionAdapter(
@@ -5518,7 +5524,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 os.chmod(d, 0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+                home_dir=home, state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
             )
             install = root / "inst"
             install.mkdir(mode=0o700)
@@ -5773,7 +5779,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
             inst_src, _pin = _make_fake_claude_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state_root,
+                home_dir=home_dir, state_root=state_root,
                 sandbox_root=sbox_root,
                 allow_closed_live_route_for_testing=True,
             )
@@ -6126,7 +6132,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
             )
             mgr.connect(
                 "work",
@@ -6409,7 +6415,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
             )
             mgr.connect(
                 "work",
@@ -6679,7 +6685,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
             )
             rec = mgr.connect(
                 "work",
