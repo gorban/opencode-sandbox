@@ -25,14 +25,15 @@ import urllib.parse
 
 from oc_providers.signin_ui import SIGNIN_TIMEOUT_SECONDS, format_signin_window
 
-from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_egress_bridge import (
     CONTROL_SOCK_NAME,
     BrokerControlServer,
     EgressBridgeError,
     start_bridged_unit_process,
 )
-from .t2c_launch import CLAUDE_WIRE_COUNT_VERSION, PINNED_SDK_VERSION, T2cRefusal, T2cVersionRefusal, build_holder_env
+from .t2c_launch import (
+    CLAUDE_WIRE_COUNT_VERSION, INSTALL_ROOT_HELP, PINNED_SDK_VERSION, T2cRefusal, T2cVersionRefusal, build_holder_env,
+)
 from .t2c_namespace import (
     T2cNamespacePlan,
     cleanup_stale_oauth_refresh_lock,
@@ -185,7 +186,7 @@ def format_invalid_grant_message(label: str) -> str:
     """Build the clear user-facing re-sign-in message for an unrecoverable invalid_grant."""
     return (
         "Claude session expired or refresh token was invalidated (invalid_grant); "
-        f"sign in again with 'oc-sandbox claude connect {label}'."
+        f"sign in again with 'oc-sandbox claude connect {label} --install-root PATH'."
     )
 
 
@@ -693,12 +694,9 @@ def probe_confined_auth_status_signed_out(
     cfg_dir: Path,
     state_root: Path,
     sandbox_root: Path,
-    allow_closed_live_route_for_testing: bool = False,
     deps: SigninRuntimeDeps | None = None,
 ) -> bool:
     """Run confined `claude auth status --json` (zero `.credentials.json` opens) and report signed-out state."""
-    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
-        raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
     if not is_valid_instance_label(label):
         raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
     rt = SigninRuntimeDeps() if deps is None else deps
@@ -718,7 +716,6 @@ def probe_confined_auth_status_signed_out(
             entrypoint_relpath=entrypoint_relpath,
             passwd_home=rt.passwd_home_fn(),
             uid=uid,
-            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
             deps=rt,
         )
         _run_preflight_for_connect(ctx, connect_ns_root=ns_root)
@@ -761,12 +758,12 @@ def resolve_pinned_entrypoint_relpath(bin_dir: Path) -> str:
         except OSError:
             raise ClaudeProfileError(
                 "missing_pinned_entrypoint",
-                "Copied Claude installation does not contain an executable 'claude' entrypoint.",
+                f"Copied Claude installation does not contain an executable 'claude' entrypoint. {INSTALL_ROOT_HELP}",
             ) from None
         if not stat.S_ISREG(st.st_mode) or not (stat.S_IMODE(st.st_mode) & 0o100):
             raise ClaudeProfileError(
                 "non_executable_pinned_entrypoint",
-                "Copied Claude 'claude' entrypoint must be a regular executable file.",
+                f"Copied Claude 'claude' entrypoint must be a regular executable file. {INSTALL_ROOT_HELP}",
             )
     finally:
         os.close(dfd)
@@ -791,7 +788,7 @@ def verify_signin_claude_version(
     try:
         result = probe_version_fn(bin_dir, probe_pin, expected_uid=uid)
     except T2cRefusal as ref:
-        raise ClaudeProfileError(ref.code, f"Claude version verification failed ({ref.code}).") from None
+        raise ClaudeProfileError(ref.code, f"Claude version verification failed ({ref.code}). {INSTALL_ROOT_HELP}") from None
     if (
         type(result) is not tuple
         or len(result) != 2
@@ -928,7 +925,6 @@ class _SigninContext:
     entrypoint_relpath: str
     passwd_home: str
     uid: int
-    allow_closed_live_route_for_testing: bool
     deps: SigninRuntimeDeps
 
 
@@ -955,7 +951,6 @@ def _open_confined_step(
             passwd_home=ctx.passwd_home,
             runtime_max_sec=runtime_max_sec,
             popen_fn=ctx.deps.popen_fn,
-            allow_closed_live_route_for_testing=ctx.allow_closed_live_route_for_testing,
         )
     except T2cRefusal as ref:
         raise ClaudeProfileError("signin_launch_failed", f"Claude sign-in holder failed to start ({ref.code}).") from None
@@ -1740,12 +1735,9 @@ def run_interactive_claude_signin(
     cfg_dir: Path,
     state_root: Path,
     sandbox_root: Path,
-    allow_closed_live_route_for_testing: bool = False,
     deps: SigninRuntimeDeps | None = None,
 ) -> AuthStatusResult:
     """Execute full Variant A paste-code interactive Claude sign-in inside the isolated holder."""
-    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
-        raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
     if not is_valid_instance_label(label):
         raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
     rt = SigninRuntimeDeps() if deps is None else deps
@@ -1773,7 +1765,6 @@ def run_interactive_claude_signin(
             entrypoint_relpath=entrypoint_relpath,
             passwd_home=passwd_home,
             uid=uid,
-            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
             deps=rt,
         )
         _run_preflight_for_connect(ctx, connect_ns_root=connect_ns_root)
@@ -1820,7 +1811,6 @@ def make_interactive_auth_runner(
     label: str,
     state_root: Path,
     sandbox_root: Path,
-    allow_closed_live_route_for_testing: bool = False,
     deps: SigninRuntimeDeps | None = None,
 ) -> Callable[[Path, Path], AuthStatusResult]:
     """Bind run_interactive_claude_signin to the (bin_dir, cfg_dir) auth_runner callback shape."""
@@ -1832,7 +1822,6 @@ def make_interactive_auth_runner(
             cfg_dir=cfg_dir,
             state_root=state_root,
             sandbox_root=sandbox_root,
-            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
             deps=deps,
         )
 

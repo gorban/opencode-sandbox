@@ -528,7 +528,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: dict(signed_in),
                 runner_factory=_fake_runner_factory,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             oa_adapter = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
@@ -785,7 +784,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             ad_empty = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox, state_root=state_root, home_dir=base,
                 mounted_homes=(), profile_loader=lambda: {"work": snap},
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             pf_empty = ad_empty.preflight_instance(spec_w)
@@ -1113,7 +1111,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     mounted_homes=(),  # intentionally empty to prove run_interactive_session configures it BEFORE preflight!
                     profile_loader=lambda: {"work": snap},
                     runner_factory=_fake_runner_factory,
-                    allow_closed_live_route_for_testing=True,
                     version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 )
 
@@ -1564,7 +1561,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     mounted_homes=(),  # intentionally empty to prove admission configures it BEFORE preflight!
                     profile_loader=lambda: {"work": snap},
                     runner_factory=_fake_runner_factory,
-                    allow_closed_live_route_for_testing=True,
                     version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 )
 
@@ -1839,7 +1835,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox, state_root=state_root, home_dir=base,
                 mounted_homes=(sbox,), profile_loader=lambda: {"work": snap},
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             pf = ad.preflight_instance(spec_w)
@@ -2405,7 +2400,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             # 3. Point 12 + P3-5: ClaudeProfileManager connect persists feature_flag_state & preflight/broker catch live drift + single hash!
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, config_root=cfg_root, sandbox_root=sbox, state_root=state_root,
-                allow_closed_live_route_for_testing=True,
             )
             def _auth_with_flags(_b: Path, c: Path):
                 (c / "settings.json").write_text(json.dumps({"featureFlags": {"v2": True}}), encoding="utf-8")
@@ -2433,7 +2427,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     )
             ad_p12 = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=base, config_root=cfg_root, sandbox_root=sbox, state_root=state_root,
-                mounted_homes=(sbox,), allow_closed_live_route_for_testing=True,
+                mounted_homes=(sbox,),
                 version_probe_fn=_live_probe,
             )
             spec_p = ProviderInstanceSpec(kind="claude", label="personal", enabled=True, auth_mode="subscription")
@@ -2858,7 +2852,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 config_root=cfg_root,
                 sandbox_root=sbox,
                 state_root=state_root,
-                allow_closed_live_route_for_testing=True,
             )
 
             uid_by_label = {
@@ -2904,7 +2897,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 "sbox = Path(sys.argv[3])\n"
                 "ready_marker = Path(sys.argv[4])\n"
                 "child_pid_file = Path(sys.argv[5])\n"
-                "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base / 'cfg', state_root=state_root, sandbox_root=sbox, allow_closed_live_route_for_testing=True)\n"
+                "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base / 'cfg', state_root=state_root, sandbox_root=sbox)\n"
                 "rec = next(r for r in mgr.load_records() if r.label == 'work')\n"
                 "hs = OrdinaryHoldStore(state_root / 'holds', 'claude', require_scope_key=True, sandbox_root=sbox)\n"
                 "snap = t2c_session_adapter.ClaudeProfileSnapshot(\n"
@@ -3073,7 +3066,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             inst_src, _ = _make_fake_claude_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, config_root=cfg_root, sandbox_root=sbox, state_root=state_root,
-                allow_closed_live_route_for_testing=True,
             )
 
             # P1-4.1: connect HOLDS host-only lock across auth_runner (not probe-and-release)
@@ -3117,7 +3109,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 "from oc_claude import t2c_accounting, t2c_launch, t2c_pin, t2c_profiles, t2c_relay, t2c_session_adapter\n"
                 "from oc_providers.ordinary_holds import OrdinaryHoldStore\n"
                 "base, state_root, sbox, ready_p, go_p = map(Path, sys.argv[1:6])\n"
-                "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base / 'cfg', state_root=state_root, sandbox_root=sbox, allow_closed_live_route_for_testing=True)\n"
+                "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base / 'cfg', state_root=state_root, sandbox_root=sbox)\n"
                 "rec = next(r for r in mgr.load_records() if r.label == 'work')\n"
                 "hs = OrdinaryHoldStore(state_root / 'holds', 'claude', require_scope_key=True, sandbox_root=sbox)\n"
                 "snap = t2c_session_adapter.ClaudeProfileSnapshot(label='work', account_hold_key=rec.account_hold_key, install_root=rec.install_root, binary_pin=rec.binary_pin, observed_claude_version=rec.observed_claude_version, models=rec.models, config_dir=rec.config_dir)\n"
@@ -3495,7 +3487,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             "from oc_claude import t2c_accounting, t2c_launch, t2c_pin, t2c_profiles, t2c_relay, t2c_session_adapter\n"
             "from oc_providers.ordinary_holds import OrdinaryHoldStore\n"
             "base, state_root, sbox, ready_p = map(Path, sys.argv[1:5])\n"
-            "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base/'cfg', sandbox_root=sbox, state_root=state_root, allow_closed_live_route_for_testing=True)\n"
+            "mgr = t2c_profiles.ClaudeProfileManager(home_dir=base, config_root=base/'cfg', sandbox_root=sbox, state_root=state_root)\n"
             "rec = next(r for r in mgr.load_records() if r.label == 'work')\n"
             "hs = OrdinaryHoldStore(state_root / 'holds', 'claude', require_scope_key=True, sandbox_root=sbox)\n"
             "snap = t2c_session_adapter.ClaudeProfileSnapshot(label='work', account_hold_key=rec.account_hold_key, install_root=rec.install_root, config_dir=rec.config_dir, binary_pin=rec.binary_pin, observed_claude_version=rec.observed_claude_version, models=rec.models)\n"
@@ -4491,7 +4483,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertFalse((locks_dir / "personal.run-open").exists())
 
             # 2. Untrusted (non-empty) .oauth_refresh.lock dir -> refused with untrusted_oauth_refresh_lock
-            #    naming `oc-sandbox claude connect personal`, 0 spawns, NEITHER entry deleted; then running
+            #    naming `oc-sandbox claude connect personal --install-root PATH`, 0 spawns, NEITHER entry deleted; then running
             #    `cli_entry.run(["local", "connect", "personal", ...])` creates a clean cfg-* folder and the
             #    next broker start on that refreshed profile succeeds!
             import io
@@ -4506,7 +4498,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 d.mkdir(parents=True, mode=0o700, exist_ok=True)
             mgr_c = t2c_profiles.ClaudeProfileManager(
                 home_dir=home_c, config_root=cfg_root_c, sandbox_root=sbox_c, state_root=state_c,
-                allow_closed_live_route_for_testing=True,
             )
 
             def _auth_c(_bin_dir: Path, _cfg_dir: Path) -> t2c_profiles.AuthStatusResult:
@@ -4548,7 +4539,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             err_line = _read_frame(c2)
             c2.close()
             self.assertIn(b"untrusted_oauth_refresh_lock", err_line)
-            self.assertIn(b"oc-sandbox claude connect personal", err_line)
+            self.assertIn(b"oc-sandbox claude connect personal --install-root PATH", err_line)
             self.assertEqual(bad_spawns[0], 0)
             self.assertTrue((bad_cfg / ".oauth_refresh.lock" / "keep").exists())
             self.assertTrue((bad_cfg / ".oauth_refresh.lock.owner").exists())
@@ -4564,7 +4555,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     stdout=out_rc, stderr=err_rc,
                     manager_factory=lambda: mgr_c,
                     auth_runner=_auth_c,
-                    allow_closed_live_route_for_testing=True,
                 )
             self.assertEqual(rc_conn, 0, err_rc.getvalue())
             rec_c2 = next(r for r in mgr_c.load_records() if r.label == "personal")
@@ -4701,7 +4691,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             (src_inst / "claude").chmod(0o700)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
-                allow_closed_live_route_for_testing=True,
             )
             rec = mgr.connect(
                 "personal",
@@ -4934,7 +4923,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         from contextlib import nullcontext, suppress
         from hashlib import sha256
         import io
-        from oc_claude import live_route, t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
+        from oc_claude import t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
         from oc_openai import session_admission, session_broker
         from oc_openai.cli import StreamTerminal
         from oc_providers.config import load_managed_provider_config_with_digest
@@ -4955,7 +4944,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             (src_inst / "claude").chmod(0o700)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
-                allow_closed_live_route_for_testing=True,
             )
             mgr.connect(
                 "work",
@@ -5074,8 +5062,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
             try:
                 with _enter_patches([
-                    patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-                    patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
                     patch.object(session_broker, "check_devbox"),
                     patch.object(session_broker, "check_host"),
                     patch.object(
@@ -5129,7 +5115,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         import io
         import sys
         import time
-        from oc_claude import live_route, t2c_accounting, t2c_pin, t2c_profiles, t2c_session_adapter
+        from oc_claude import t2c_accounting, t2c_pin, t2c_profiles, t2c_session_adapter
         from oc_providers.contracts import ProviderInstanceSpec
         from oc_providers.launch_limits import LaunchBudgetCoordinator
 
@@ -5262,7 +5248,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             (src_inst / "claude").chmod(0o700)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
-                allow_closed_live_route_for_testing=True,
             )
             mgr.connect(
                 "work", install_root=src_inst,
@@ -5297,8 +5282,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
             orig_opts = t2c_session_adapter.ClaudeBrokerOptions
             with (
-                patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-                patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
                 patch.object(
                     t2c_session_adapter,
                     "ClaudeBrokerOptions",
@@ -5524,7 +5507,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 os.chmod(d, 0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home, state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+                home_dir=home, state_root=state, sandbox_root=sbox,
             )
             install = root / "inst"
             install.mkdir(mode=0o700)
@@ -5681,7 +5664,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 state_root=state,
                 home_dir=home,
                 mounted_homes=(sbox,),
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda _r, p: (p.claude_version, p.tree_sha256),
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True)
@@ -5781,7 +5763,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home_dir, state_root=state_root,
                 sandbox_root=sbox_root,
-                allow_closed_live_route_for_testing=True,
             )
             def _run_on_profile_slot(label: str, account_id: str, slot_tag: str, tok: str, run_fn) -> None:
                 mgr.connect(
@@ -5802,7 +5783,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     state_root=state_root,
                     mounted_homes=(sbox_root,),
                     runner_factory=_fake_runner_factory,
-                    allow_closed_live_route_for_testing=True,
                     version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 )
                 scoped = f"claude--{label}"
@@ -6132,7 +6112,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root,
             )
             mgr.connect(
                 "work",
@@ -6148,7 +6128,6 @@ for raw in sys.stdin:
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 mounted_homes=(sbox_root,), runner_factory=_fake_runner_factory,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on")
@@ -6415,7 +6394,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root,
             )
             mgr.connect(
                 "work",
@@ -6438,7 +6417,6 @@ for raw in sys.stdin:
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 mounted_homes=(sbox_root,), runner_factory=_runner_with_flag,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on")
@@ -6685,7 +6663,7 @@ for raw in sys.stdin:
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+                home_dir=home_dir, state_root=state_root, sandbox_root=sbox_root,
             )
             rec = mgr.connect(
                 "work",
@@ -6715,7 +6693,6 @@ for raw in sys.stdin:
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 mounted_homes=(sbox_root,), runner_factory=_runner_so,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             ad._auth_status_probe_fn = _probe_so
@@ -6962,7 +6939,7 @@ for raw in sys.stdin:
             # D. status, preflight, narrowed refusal, and multi-provider launch fallback!
             status_buf = io.StringIO()
             self.assertEqual(mgr.status(stream=status_buf), 0)
-            self.assertIn("- work: signed out | run `oc-sandbox claude connect work`", status_buf.getvalue())
+            self.assertIn("- work: signed out | run `oc-sandbox claude connect work --install-root PATH`", status_buf.getvalue())
 
             pf_so = ad.preflight_instance(claude_spec)
             self.assertEqual(pf_so.readiness, ReadinessState.DISCONNECTED)
@@ -6991,7 +6968,7 @@ for raw in sys.stdin:
             )
             self.assertEqual([item.spec.qualified_name for item in multi_plan.admitted], ["openai/personal"])
             self.assertEqual(len(multi_plan.excluded), 1)
-            self.assertTrue(any("claude/work" in line and "signed out" in line and "oc-sandbox claude connect work" in line for line in term_lines), term_lines)
+            self.assertTrue(any("claude/work" in line and "signed out" in line and "oc-sandbox claude connect work --install-root PATH" in line for line in term_lines), term_lines)
 
             with self.assertRaises(LaunchRefusedError) as narrow_err:
                 plan_interactive_launch(
@@ -6999,7 +6976,7 @@ for raw in sys.stdin:
                     config=cfg_multi, adapters={"claude": ad, "openai": _FakeOpenAiAdapter()}, terminal=_AutoTerminal(),
                 )
             self.assertIn("signed out", str(narrow_err.exception))
-            self.assertIn("oc-sandbox claude connect work", str(narrow_err.exception))
+            self.assertIn("oc-sandbox claude connect work --install-root PATH", str(narrow_err.exception))
 
     def test_after_interrupt_e2e_esc_permission_close_and_crash_retirement(self) -> None:
         """Esc and close settles without a hold. A native crash retires the broker with a recovery notice.

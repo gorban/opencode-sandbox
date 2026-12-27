@@ -786,11 +786,6 @@ class SessionBrokerTests(unittest.TestCase):
                 d.mkdir()
             shutil.copy2(SOURCE / "oc-sandbox", checkout / "oc-sandbox")
             launcher_uses_only_home(checkout / "oc-sandbox")
-            shutil.copytree(
-                SOURCE / "oc_claude",
-                checkout / "oc_claude",
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            )
             for cmd in ("podman", "systemctl", "distrobox-host-exec", "curl"):
                 p = stubs / cmd
                 p.write_text("#!/bin/sh\nexit 99\n")
@@ -806,7 +801,8 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-n"], "cannot be combined"),
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
-                (["--provider", "claude"], "Claude is not available yet: required protections are still missing."),
+                (["--provider", "claude", "-n"], "cannot be combined"),
+                (["--provider", "claude/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),

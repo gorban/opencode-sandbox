@@ -200,7 +200,7 @@ SUITES = (
     discover('Strict relay container observations', 'test_relay_launch_observation.py'),
     discover('Prepared provider routes and original worker sockets', 'test_prepared_provider_route.py'),
     discover('Mixed-provider launcher and synthetic proof contracts', 'test_mixed_provider_launch.py'),
-    discover('Closed Claude stock picker fixture', 'test_claude_picker_fixture.py'),
+    discover('Claude stock picker fixture with refused slots', 'test_claude_picker_fixture.py'),
     Suite(
         'Offline Claude picker source staging',
         'docs/prds/spikes/i4f/claude-picker/source-archive/test_materialize_source.py',
@@ -354,7 +354,6 @@ PYTHON_FILES = (
     'oc_claude/fixture.py',
     'oc_claude/fixture_custody.py',
     'oc_claude/fixture_protocol.py',
-    'oc_claude/live_route.py',
     'oc_claude/native_dispatch.py',
     'oc_claude/native_text.py',
     'oc_claude/session_adapter.py',

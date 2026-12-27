@@ -36,7 +36,7 @@ auth_mode = "subscription"
 
 
 class DiscoveryAdapter(_SyntheticPodAdapter):
-    """Supply the same model on two independently scoped, permanently closed routes."""
+    """Supply the same model on two independently scoped routes whose slots refuse every inference."""
 
     def __init__(self, kind, audit_path=None):
         spec = ProviderInstanceSpec(kind, "personal", True, "subscription")

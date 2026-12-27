@@ -2944,25 +2944,8 @@ remote_out=$(pathrun -- --remote --preflight -l)
 check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, --build-images, -l, -x, -d, pull-patch or pull-files' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight --provider openai)
 check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
-remote_out=$(pathrun -- --remote --provider claude/work)
-check "--remote refuses --provider claude when live route closed" bash -c 'grep -q "Claude is not available yet: required protections are still missing." <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
-stage0_home=$T/stage0-remote-home
-mkdir -p "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
-chmod 700 "$stage0_home" "$stage0_home/.config" "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
-printf 'authorized = true\nremote_authorized = true\n' > "$stage0_home/.config/oc-sandbox/claude-stage0.toml"
-chmod 600 "$stage0_home/.config/oc-sandbox/claude-stage0.toml"
-remote_local_only=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
-  "$SCRIPT" --remote --provider claude/work 2>&1 || true)
-check "--remote refuses --provider claude even when claude-stage0.toml enables both flags" bash -c 'grep -q "Claude is not available yet: required protections are still missing." <<<"$1"' _ "$remote_local_only"
-stage0_broken=$T/stage0-broken-script
-mkdir -p "$stage0_broken/oc_claude"
-cp "$SCRIPT" "$stage0_broken/oc-sandbox"
-chmod 755 "$stage0_broken/oc-sandbox"
-: > "$stage0_broken/oc_claude/__init__.py"
-printf 'raise RuntimeError("boom")\n' > "$stage0_broken/oc_claude/live_route.py"
-remote_broken=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
-  "$stage0_broken/oc-sandbox" --remote --provider claude/work 2>&1 || true)
-check "--remote distinguishes broken live-route check from closed refusal" bash -c 'grep -q "availability check failed" <<<"$1" && ! grep -q "Claude is not available yet" <<<"$1" && ! grep -q "RuntimeError" <<<"$1"' _ "$remote_broken"
+remote_out=$(pathrun -- --remote=work --provider claude/work)
+check "--remote --provider claude dispatches to remote mode without local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
 check "run_remote_mode uses env -i without forwarding XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS" bash -c '
   body=$(sed -n "/^run_remote_mode()/,/^}\$/p" "$1")
   grep -q "/usr/bin/env -i " <<<"$body" && ! grep -qE "XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS" <<<"$body"

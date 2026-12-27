@@ -5415,7 +5415,7 @@ for line in sys.stdin:
         self.assertEqual(o1.exit_reason, "profile_signed_out")
         self.assertFalse(o1.route_retired)
         self.assertEqual(so_settled, [({}, False)])
-        self.assertIn("oc-sandbox claude connect work", json.loads(so_out[-1].decode("utf-8"))["result"])
+        self.assertIn("oc-sandbox claude connect work --install-root PATH", json.loads(so_out[-1].decode("utf-8"))["result"])
         h_so2 = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
         h_so2._outcome.signed_out_trigger = "initialize_missing_subscription"
         h_so2._set_turn_claim_open(True)
@@ -5517,8 +5517,8 @@ for line in sys.stdin:
             ("broker:billing_expired", t2c_profiles.format_billing_refusal_message("work", "billing_attestation_expired")),
             ("broker:previous_run_not_finished", "Previous Claude run for 'work' did not finish cleanly; run `oc-sandbox claude recover-hold work`."),
             ("broker:run_marker_write_failed", "Claude could not create the pre-run safety marker for 'work' (host state folder may not be writable); refusing launch."),
-            ("broker:binary_pin_mismatch", "Claude binary pin mismatch (claude_version_pin_mismatch); update or re-verify the pinned installation before launching."),
-            ("broker:stale_oauth_lock", "Claude stale OAuth refresh lock refused (untrusted_refresh_lock) for 'work'; run `oc-sandbox claude connect work` to re-enroll a clean profile folder."),
+            ("broker:binary_pin_mismatch", f"Claude binary pin mismatch (claude_version_pin_mismatch). {t2c_launch.format_connect_help('work')}"),
+            ("broker:stale_oauth_lock", "Claude stale OAuth refresh lock refused (untrusted_refresh_lock) for 'work'; run `oc-sandbox claude connect work --install-root PATH` to re-enroll a clean profile folder."),
             ("broker:holder_launch_refused", "Claude holder launch refused (bwrap_missing); inspect host confinement before retrying."),
             ("broker:post_run_anomaly", "Claude post-run sentinel scan detected an unexpected workspace or scratch artifact (post_run_scan_error); run `oc-sandbox claude recover-hold work`."),
         ]

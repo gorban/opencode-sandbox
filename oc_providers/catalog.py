@@ -275,10 +275,17 @@ def _resolve_default_narrowed_label(
         )
     if config is not None and kind in config.provider_defaults:
         return config.provider_defaults[kind]
-    raise LaunchRefusedError(
-        "no_active_selection",
-        f"No active '{kind}' registration selected. Run `oc-sandbox {kind} connect <label>` first.",
-    )
+    command = f"Run `oc-sandbox {kind} connect <label>` first."
+    if kind == "claude":
+        registered = adapter.discover_instances()
+        if len(registered) == 1:
+            # It is not ready, or it would be selected. Its check gives the reason.
+            return registered[0].label
+        command = (
+            "Run `oc-sandbox claude connect <label> --install-root PATH` first, "
+            "or name a connected one with `--provider claude/<label>`."
+        )
+    raise LaunchRefusedError("no_active_selection", f"No active '{kind}' registration selected. {command}")
 
 
 def _resolve_narrowed_spec(
@@ -745,8 +752,9 @@ def plan_interactive_launch(
             )
         raise LaunchRefusedError(
             "no_admitted_providers",
-            "No enabled, qualified provider instances are ready. Connect a provider (for example "
-            "`oc-sandbox openai connect personal`) or enable one in ~/.config/oc-sandbox/providers.toml.",
+            "No enabled, qualified provider instances are ready. Connect a provider "
+            "(`oc-sandbox openai connect LABEL`, `oc-sandbox google connect LABEL` or "
+            "`oc-sandbox claude connect LABEL --install-root PATH`) or enable one in ~/.config/oc-sandbox/providers.toml.",
         )
 
     admitted, acknowledged = _resolve_exposure_holds(candidates, excluded, terminal, narrowed=narrowed)
@@ -1113,13 +1121,17 @@ def _adapter_accepts_display_label(adapter: ProviderSessionAdapter) -> bool:
 
 
 def snapshot_launch_selections(
-    provider_filter: str, adapters: Mapping[str, ProviderSessionAdapter]
+    provider_filter: str, adapters: Mapping[str, ProviderSessionAdapter], config: ProviderConfig | None,
 ) -> dict:
-    """Capture selections that can affect routing or the default model shown for approval."""
+    """Capture selections that can affect routing or the default model shown for approval.
+
+    A provider without an enabled instance in the configuration takes no part, so its accounts are not read.
+    """
     if provider_filter:
         kind, label = parse_provider_filter(provider_filter)
         return {kind: adapters[kind].selection_state()} if label is None and kind in adapters else {}
-    return {kind: adapter.selection_state() for kind, adapter in adapters.items()}
+    kinds = adapters.keys() if config is None else {spec.kind for spec in config.instances if spec.enabled}
+    return {kind: adapter.selection_state() for kind, adapter in adapters.items() if kind in kinds}
 
 
 def preflight_admission_route(adapter, spec, *, deadline, cancelled):

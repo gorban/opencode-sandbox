@@ -1,4 +1,4 @@
-"""Run the closed Claude picker through a projected public launcher in a disposable guest."""
+"""Run the Claude picker with refused slots through a projected public launcher in a disposable guest."""
 
 import argparse
 import hashlib

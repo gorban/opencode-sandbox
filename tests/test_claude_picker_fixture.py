@@ -1,4 +1,4 @@
-"""Portable contracts for the closed Claude picker composition."""
+"""Portable contracts for the Claude picker composition, whose slots refuse every inference."""
 
 from contextlib import ExitStack
 import errno
@@ -145,11 +145,11 @@ class ClaudePickerTests(unittest.TestCase):
                 self.assertEqual(entry["settings"]["apiKey"], TOKENS[scope])
                 self.assertEqual(entry["settings"]["baseURL"], f"http://127.0.0.1:{PORTS[scope]}/v1")
 
-    def test_production_claude_remains_unqualified(self):
+    def test_production_claude_qualifies_for_the_sandbox_and_a_remote_computer(self):
         with tempfile.TemporaryDirectory(prefix="oc-cl-home-") as scratch, account_home(scratch):
             claude = default_session_adapters(backend_factory=object)["claude"]
-            self.assertFalse(claude.is_qualified("subscription", "sandbox"))
-            self.assertFalse(claude.is_qualified("subscription", "orchestrator"))
+            for placement, qualified in (("sandbox", True), ("remote", True), ("orchestrator", False)):
+                self.assertIs(claude.is_qualified("subscription", placement), qualified, placement)
             self.assertEqual(claude.discover_instances(), ())
 
     def test_public_slot_hook_allows_discovery_and_refuses_every_inference(self):

@@ -959,7 +959,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 holder_env=ns_env,
                 passwd_home=_pwd.getpwuid(os.getuid()).pw_dir,
                 runtime_max_sec=30,
-                allow_closed_live_route_for_testing=True,
             )
             self.assertIn("--property=UMask=0077", plan.argv)
             try:
@@ -1073,7 +1072,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         "        entrypoint_relpath='claude', claude_config_dir=cfg,",
                         "        derived_workspace_path='/sandbox', holder_argv=('/run/oc-claude-bin/claude',),",
                         "        holder_env={'PATH': '/run/oc-claude-bin'}, passwd_home=sys.argv[5],",
-                        "        popen_fn=_popen, allow_closed_live_route_for_testing=True,",
+                        "        popen_fn=_popen,",
                         "    )",
                         "    kill_fn()",
                         "print(json.dumps(seen))",
@@ -1682,7 +1681,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         holder_env=env_r,
                         passwd_home="/home/tester",
                         popen_fn=lambda *a, **kw: SimpleNamespace(poll=lambda: 0),
-                        allow_closed_live_route_for_testing=True,
                     )
                     k_ok()
                     self.assertEqual(stopped_units, [pl_ok.unit])
@@ -1698,7 +1696,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         holder_env=env_r,
                         passwd_home="/home/tester",
                         popen_fn=lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn fail")),
-                        allow_closed_live_route_for_testing=True,
                     )
             install_r.chmod(0o700)
             (install_r / "claude").chmod(0o700)
@@ -3896,7 +3893,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     },
                     derived_cwd="/sandbox",
                     private_root=root,
-                    allow_closed_live_route_for_testing=True,
                 )
             cleanup.callback(spawned.close_control)
             self.assertTrue(prepare.call_args.kwargs.get("egress_bridge_required"))

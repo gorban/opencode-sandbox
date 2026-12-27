@@ -1,7 +1,7 @@
 """Default workstation provider session adapter registry.
 
-Production launches keep unqualified providers (Google, Claude) strictly closed and
-excluded until their respective enrollment, transport, and live gates clear separately.
+Each adapter states which sign-in method and placement it supports. The launcher excludes
+any other combination.
 """
 
 from collections.abc import Callable

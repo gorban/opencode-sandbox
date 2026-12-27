@@ -528,6 +528,38 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(planner.call_count, int(should_admit))
                 guarded_effects.assert_not_called()
 
+    def test_a_launch_asks_only_the_providers_it_can_use(self):
+        gpt = ProviderInstanceSpec("openai", "personal", True, "subscription")
+        intent = {**self.intent, "provider_filter": ""}
+        channel = SimpleNamespace(cancelled=threading.Event())
+        for title, others in (
+            ("not configured", ()), ("disabled", (ProviderInstanceSpec("claude", "work", False, "subscription"),)),
+        ):
+            openai = Mock(spec=("is_qualified", "active_label", "selection_state", "preflight_instance"))
+            openai.is_qualified.return_value = True
+            openai.active_label.return_value = "personal"
+            openai.selection_state.return_value = PersistedSelection(SelectionState.SELECTED, "personal")
+            openai.preflight_instance.return_value = InstancePreflight(
+                gpt, ReadinessState.READY, ("choice",), route_policy="subscription",
+            )
+            # Whatever a launch asks this adapter ends the test: it has no attribute at all.
+            adapters = {"openai": openai, "claude": Mock(spec=())}
+            loaded = ProviderConfig((gpt, *others), {}, LaunchDefaults()), "digest"
+            with (
+                self.subTest(title), patch.object(self.terminal, "confirm", return_value=True),
+                patch.object(admission, "load_managed_provider_config_with_digest", return_value=loaded),
+                patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=(adapters, self.state)),
+            ):
+                config, digest, used, _lock_dir, selection, plan = admission._plan_admitted_launch(
+                    intent, channel, self.terminal, time.monotonic() + 30.0, None,
+                )
+                self.assertEqual([item.spec for item in plan.admitted], [gpt])
+                admission._verify_admission_snapshot(intent, config, digest, used, selection)
+                openai.selection_state.return_value = PersistedSelection(SelectionState.SELECTED, "work")
+                with self.assertRaises(LaunchRefusedError) as drift:
+                    admission._verify_admission_snapshot(intent, config, digest, used, selection)
+                self.assertEqual(drift.exception.code, "launch_config_drift")
+
     def test_a_direct_start_outside_the_devbox_refuses_before_any_socket(self):
         def admit(provider_filter, terminal):
             with make_channel() as (channel, send, receive):

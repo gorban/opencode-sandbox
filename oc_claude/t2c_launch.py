@@ -66,6 +66,10 @@ EXPECTED_SDK_ENV_CONSTANTS: dict[str, str] = {
 HOLDER_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 HOLDER_CONNECTION_CLOSE_HEADER = "Connection: close"
 CLAUDE_WIRE_COUNT_VERSION = "2.1.355"
+INSTALL_ROOT_HELP = (
+    "PATH must be the absolute path of a folder that holds only the program file `claude` "
+    f"(version {CLAUDE_WIRE_COUNT_VERSION}): the program itself, not a link."
+)
 _HOLDER_HARDENING_ENV: dict[str, str] = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_UPDATES": "1",
@@ -160,6 +164,11 @@ class T2cRefusal(ValueError):
         }
 
 
+def format_connect_help(label: str) -> str:
+    """Say how to connect an account with the right program."""
+    return f"Run `oc-sandbox claude connect {label} --install-root PATH`. {INSTALL_ROOT_HELP}"
+
+
 class T2cVersionRefusal(T2cRefusal):
     """The pinned binary reports a version outside the counted route."""
 
@@ -169,7 +178,7 @@ class T2cVersionRefusal(T2cRefusal):
             f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}, but found {observed_version}."
             if len(observed_version) <= 64 and re.fullmatch(r"\d+\.\d+\.\d+[\w.-]{0,32}", observed_version, re.ASCII)
             else f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}. Its version could not be verified."
-        )
+        ) + f" {format_connect_help('LABEL')}"
 
 
 class T2cEffortLaunchRefusal(T2cRefusal):

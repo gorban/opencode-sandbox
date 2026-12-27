@@ -1134,7 +1134,7 @@ def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
     config, digest = load_managed_provider_config_with_digest()
     adapters, lock_dir = broker._resolve_adapters_and_lock_dir(None, None, None)
     broker._configure_claude_preflight_context_for_intent(adapters, intent)
-    selection = snapshot_launch_selections(intent["provider_filter"], adapters)
+    selection = snapshot_launch_selections(intent["provider_filter"], adapters, config)
     workspace = (
         f"/sandbox/{intent['cwd']}" if intent["workspace_mode"] == "explicit"
         else f"automatic selection for {ascii(intent['caller_cwd'])}"
@@ -1153,7 +1153,7 @@ def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
 
 def _verify_admission_snapshot(intent, config, digest, adapters, selection):
     if load_managed_provider_config_with_digest() != (config, digest) or snapshot_launch_selections(
-        intent["provider_filter"], adapters
+        intent["provider_filter"], adapters, config
     ) != selection:
         raise LaunchRefusedError("launch_config_drift", "Provider configuration or selection changed. Start a fresh launch.")
 

@@ -1277,7 +1277,7 @@ esac
         finally:
             profiles_dir.chmod(0o700)
 
-    def test_bare_and_mini_with_toml_handoff_exact_fd3_and_reject_google_flag(self):
+    def test_bare_mini_and_provider_with_toml_handoff_exact_fd3(self):
         script, stub_dir, capture_file, _podman_log = self._prepare_stub_checkout()
         home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
         (home / ".gitconfig").write_text(
@@ -1315,15 +1315,8 @@ esac
         for forbidden in ("OPENAI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"):
             self.assertNotIn(forbidden, captured_mini["env"])
 
-        # 3. `--provider claude` and `--provider claude/personal` fail closed with exit 2; `--provider google` passes through.
-        for argv in (["--provider", "claude"], ["--provider", "claude/personal"]):
-            res_c = subprocess.run(
-                ["bash", str(script), *argv],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
-            self.assertIn("Claude is not available yet: required protections are still missing.", res_c.stderr)
-        for target in ("google", "google/personal"):
+        # 3. `--provider` hands a Claude or Google target over unchanged.
+        for target in ("claude", "claude/personal", "google", "google/personal"):
             if capture_file.exists():
                 capture_file.unlink()
             res_g = subprocess.run(

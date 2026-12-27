@@ -2821,7 +2821,7 @@ class _RemoteAdmissionSnapshot:
                 config_dir=self.config_dir,
                 sandbox_dir=self.sandbox_root,
             ) != (self.config, self.config_digest)
-        ) or snapshot_launch_selections(self.provider_filter, adapters) != self.selection:
+        ) or snapshot_launch_selections(self.provider_filter, adapters, self.config) != self.selection:
             raise LaunchRefusedError(
                 "launch_config_drift",
                 "Provider configuration or selection changed. Start a fresh launch.",
@@ -2847,7 +2847,7 @@ def _plan_remote_slots_checked(
         injected_config=provider_config is not None,
         config=cfg,
         config_digest=cfg_digest,
-        selection=snapshot_launch_selections(intent.provider_filter, adapters),
+        selection=snapshot_launch_selections(intent.provider_filter, adapters, cfg),
     )
     saw_claude_ready = False
 

@@ -1088,7 +1088,7 @@ class _ModelFixture(unittest.TestCase):
         self.spec = ProviderInstanceSpec("claude", "work", True, "subscription")
         self.ready = InstancePreflight(self.spec, ReadinessState.READY, self.models, handle=self.snapshot)
         self.adapter = session.ClaudeT2cSessionAdapter(
-            home_dir=self.base, sandbox_root=self.sandbox, allow_closed_live_route_for_testing=True,
+            home_dir=self.base, sandbox_root=self.sandbox,
             profile_loader=lambda: {"work": self.snapshot}, version_probe_fn=lambda *_: self.fail("unexpected probe"),
             runner_factory=lambda **_kw: self.fail("unexpected spawn"),
         )
@@ -1287,10 +1287,9 @@ class TestClaudeModelAdmission(_ModelFixture):
             session._default_namespace_runner(
                 snapshot=snap, entrypoint=self.base / "claude", holder_argv=(),
                 holder_env={}, derived_cwd="/sandbox", private_root=self.base,
-                allow_closed_live_route_for_testing=True,
             )
         self.assertEqual(refused.exception.user_message,
-                         "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356.")
+                         "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356. " + t2c_launch.format_connect_help("LABEL"))
 
     def test_unmeasured_version_prelaunch_refusal_names_required_and_found_versions(self):
         broker = self.broker(self.models)
@@ -1303,7 +1302,25 @@ class TestClaudeModelAdmission(_ModelFixture):
             patch.object(broker, "_reply_pre_init_refusal") as reply,
         ):
             broker._run_under_profile_lock(None, launch, t2c_launch.PINNED_SDK_VERSION, self.opaque(_SHORT_MODEL), _SHORT_MODEL)
-        reply.assert_called_once_with(None, "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356.")
+        reply.assert_called_once_with(None, "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356. " + t2c_launch.format_connect_help("LABEL"))
+
+    def test_changed_program_files_refusal_names_the_command_and_its_folder(self):
+        broker = self.broker(self.models)
+        with (
+            patch.object(broker, "_check_previous_run_marker", return_value=False),
+            patch.object(broker, "_pre_spawn_refusal", return_value=None),
+            patch.object(broker, "_verify_installation_for_spawn", side_effect=t2c_launch.T2cRefusal("binary_tree_digest_mismatch")),
+            patch.object(broker, "_reply_pre_init_refusal") as reply,
+        ):
+            broker._run_under_profile_lock(
+                None, SimpleNamespace(), t2c_launch.PINNED_SDK_VERSION, self.opaque(_SHORT_MODEL), _SHORT_MODEL,
+            )
+        reply.assert_called_once_with(
+            None,
+            f"Claude binary pin mismatch (binary_tree_digest_mismatch). Run `oc-sandbox claude connect {broker._snapshot.label} "
+            "--install-root PATH`. PATH must be the absolute path of a folder that holds only the program file `claude` "
+            "(version 2.1.355): the program itself, not a link.",
+        )
 
     def test_previous_run_marker_refuses_before_pre_spawn_checks(self):
         broker = self.broker((_SHORT_MODEL,))
@@ -1789,7 +1806,7 @@ class TestClaudeModelAdmission(_ModelFixture):
         ):
             session._default_namespace_runner(
                 snapshot=snapshot, entrypoint=entrypoint, holder_argv=(str(entrypoint),), holder_env=host_env,
-                derived_cwd="/sandbox", private_root=self.base, allow_closed_live_route_for_testing=True,
+                derived_cwd="/sandbox", private_root=self.base,
             )
         self.assertEqual(refused.exception.code, "forbidden_holder_env")
         stage.assert_not_called()
@@ -7300,7 +7317,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
         self.assertEqual(t2c_session_adapter.claude_display_limits("claude-sonnet-4-6"), (200_000, 32_768))
         with self.assertRaises(t2c_launch.T2cRefusal):
             t2c_session_adapter.claude_reservation_limits("claude-future-9")
-        self.assertEqual(t2c_session_adapter._default_claude_profile_loader(), {})
         with tempfile.TemporaryDirectory() as scratch, account_home(scratch):
             self.assertEqual(t2c_session_adapter._account_home(), Path(scratch).resolve())
 
@@ -7464,7 +7480,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                             t2c_launch.HOLDER_CUSTOM_HEADERS_ENV: t2c_launch.HOLDER_CONNECTION_CLOSE_HEADER,
                         },
                         derived_cwd="/sandbox/app", private_root=base / f"priv-{idx}",
-                        allow_closed_live_route_for_testing=True,
                     )
                     try:
                         self.assertIsNotNone(sp.namespace_plan)
@@ -7528,7 +7543,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '16384',",
                         "                    t2c_launch.HOLDER_CUSTOM_HEADERS_ENV: t2c_launch.HOLDER_CONNECTION_CLOSE_HEADER},",
                         "        derived_cwd='/sandbox', private_root=priv,",
-                        "        allow_closed_live_route_for_testing=True,",
                         "    )",
                         "    if sp.close_control is not None:",
                         "        sp.close_control()",
@@ -7540,7 +7554,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )
             self.assertEqual(json.loads(env_i_probe.stdout), expected_bus_env)
 
-            # Closed live route -> unqualified, zero probes!
             from oc_claude import t2c_profiles as _t2c_prof
             (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
             (state_root / "profiles").chmod(0o700)
@@ -7551,32 +7564,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 ),
                 sandbox_root=sbox_root,
             )
-            probed = [False]
             def _load():
-                probed[0] = True
                 return {"work": snap}
             stub_runner = lambda **kw: None
-            ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(
-                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
-                profile_loader=_load, runner_factory=stub_runner,
-            )
-            self.assertFalse(ad_closed.is_qualified("api_key", "sandbox"))
-            self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
-            self.assertIsNone(ad_closed.active_label())
-            self.assertEqual(ad_closed.selection_state().state, SelectionState.UNSET)
-            self.assertEqual(ad_closed.discover_instances(), ())
             spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
-            self.assertEqual(ad_closed.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
-            self.assertFalse(probed[0])
-
-            # Offline test opt-in exercises qualified discovery & preflight
             def _stub_ver_probe(r, _p):
                 return "2.1.257", t2c_pin.compute_tree_digest(r)
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 mounted_homes=(sbox_root,),
                 profile_loader=_load, runner_factory=stub_runner,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
@@ -7584,7 +7581,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 mounted_homes=(sbox_root,),
                 profile_loader=_load,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             self.assertFalse(ad.is_qualified("api_key", "sandbox"))
@@ -7609,7 +7605,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_bad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": bad_snap},
-                allow_closed_live_route_for_testing=True,
             )
             self.assertEqual(ad_bad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
 
@@ -7626,7 +7621,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_mis = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": mismatch_snap},
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             pf_mis = ad_mis.preflight_instance(spec_work)
@@ -7639,7 +7633,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             (op_claude / ".credentials.json").write_text("{}", encoding="ascii")
             (home_dir / ".claude.json").write_text("{}", encoding="ascii")
             self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.READY)
-            # With the egress bridge attached as default runner, preflight is READY when the test opt-in is set
+            # With the egress bridge attached as default runner, preflight is READY
             pf_bridged = ad_no_bridge.preflight_instance(spec_work)
             self.assertEqual(pf_bridged.readiness, ReadinessState.READY)
 
@@ -7650,7 +7644,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(mounted_home,),
                 profile_loader=_load, runner_factory=stub_runner,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             pf_mounted = ad_mounted.preflight_instance(spec_work)
@@ -7663,7 +7656,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
                 home_dir=home_dir, mounted_homes=(clean_mounted,),
                 profile_loader=_load, runner_factory=stub_runner,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             self.assertEqual(ad_clean_mounted.preflight_instance(spec_work).readiness, ReadinessState.READY)
@@ -7879,7 +7871,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_noscan = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap}, runner_factory=stub_runner, scan_credentials=False,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold", "digest": "d" * 64, "recoverable": True})()):
@@ -7898,7 +7889,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=_stub_ver_probe,
             )
             ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
@@ -9167,7 +9157,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_dir, sandbox_root=sbox, state_root=state_dir,
                 mounted_homes=(sbox,),
                 profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             stop_event = threading.Event()
@@ -9533,7 +9522,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             from oc_claude import t2c_profiles as _t2c_prof_leak
@@ -9969,7 +9957,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 profile_loader=lambda: {"work": snap},
                 scan_credentials=False,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
-                allow_closed_live_route_for_testing=True,
             )
             intent = {
                 "instance": "default", "cwd": "construct", "provider_filter": "claude/work",
@@ -10698,7 +10685,8 @@ class TestClaudeAdapterCoverageGaps(_ModelFixture):
         self.assertEqual((refusal.direction, refusal.refusal_class, refusal.field), ("host", "sandbox", "claude_version"))
         self.assertEqual(
             message,
-            f"This version of oc-sandbox needs Claude Code {t2c_launch.CLAUDE_WIRE_COUNT_VERSION}, but found 2.1.257.",
+            f"This version of oc-sandbox needs Claude Code {t2c_launch.CLAUDE_WIRE_COUNT_VERSION}, but found 2.1.257. "
+            + t2c_launch.format_connect_help("LABEL"),
         )
 
     def test_defence_finishes_pending_revocation_without_a_timer(self):
