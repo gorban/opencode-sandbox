@@ -20,6 +20,42 @@ MANIFEST_NAME = "MANIFEST.sha256"
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
 MAX_BUNDLE_FILES = 256
 MAX_CONTROL_BOOTSTRAP_BYTES = 131_072
+_BUNDLE_FOLDERS = (
+    ("", "home", 0o022, "The remote home folder", "~"),
+    (".local", "local", 0o022, "The remote folder ~/.local", "~/.local"),
+    ("share", "share", 0o022, "The remote folder ~/.local/share", "~/.local/share"),
+    ("oc-sandbox-remote", "state", 0o077, "The remote folder ~/.local/share/oc-sandbox-remote",
+     "~/.local/share/oc-sandbox-remote"),
+    ("bundles", "bundles", 0o077, "The remote folder ~/.local/share/oc-sandbox-remote/bundles",
+     "~/.local/share/oc-sandbox-remote/bundles"),
+)
+BUNDLE_PATH_ERROR = "unsafe_bundle_path"
+_BUNDLE_PATH_RULES = tuple(
+    (segment, (mask, f"bundle_{key}_owner", f"bundle_{key}_mode"))
+    for segment, key, mask, _, _ in _BUNDLE_FOLDERS
+)
+BUNDLE_HOME_RULE = _BUNDLE_PATH_RULES[0][1]
+BUNDLE_DIRECTORY_RULES = _BUNDLE_PATH_RULES[1:]
+BUNDLE_PATH_FAILURES = {
+    BUNDLE_PATH_ERROR: (
+        "Cannot safely open the remote folder chain from the home folder to ~/.local/share/oc-sandbox-remote/bundles",
+        "Check the remote directory chain for symlinks, non-directory entries, or inaccessible folders",
+    ),
+    **{
+        f"bundle_{key}_owner": (
+            f"{label} does not belong to this account",
+            "Ask the remote administrator to correct ownership of this folder",
+        )
+        for _, key, _, label, _ in _BUNDLE_FOLDERS
+    },
+    **{
+        f"bundle_{key}_mode": (
+            f"{label} is {'writable by' if mask == 0o022 else 'accessible to'} the group or others",
+            f"On the remote host, run 'chmod {'go-w' if mask == 0o022 else '0700'} {path}'",
+        )
+        for _, key, mask, label, path in _BUNDLE_FOLDERS
+    },
+}
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _CMD_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
 _SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z", re.ASCII)
@@ -449,7 +485,7 @@ def install_bundle_tar(bundles_root: Path, bundle_hash: str, tar_bytes: bytes) -
 
 
 _BOOTSTRAP_TEMPLATE = """\
-import base64, hashlib, importlib.abc, importlib.machinery, io, json, os, pathlib, re, secrets, stat, sys, tarfile
+import base64, errno, hashlib, importlib.abc, importlib.machinery, io, json, os, pathlib, re, secrets, stat, sys, tarfile
 sys.dont_write_bytecode = True
 BUNDLE_HASH = {bundle_hash!r}
 COMMAND = {command!r}
@@ -462,6 +498,18 @@ RFLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 WFLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 MAX_BYTES = {max_bytes}
 MAX_FILES = {max_files}
+BUNDLE_HOME_RULE = {bundle_home_rule!r}
+BUNDLE_DIRECTORY_RULES = {bundle_directory_rules!r}
+BUNDLE_PATH_ERROR = {bundle_path_error!r}
+INTERNAL_DIR_ERROR = "unsafe dir"
+SYSTEM_FAILURE_REASON = "bundle_system_error"
+OS_FAILURE_REASONS = {{
+    errno.ENOSPC: "bundle_disk_full",
+    errno.EDQUOT: "bundle_quota_full",
+    errno.EROFS: "bundle_read_only",
+    errno.EACCES: "bundle_permission_denied",
+    errno.EPERM: "bundle_operation_not_permitted",
+}}
 
 def req(ok, msg):
     if not ok:
@@ -474,12 +522,20 @@ def vrel(p):
     req("/".join(parts) == p, "non-canonical path")
     return parts
 
-def opendir(target, dfd=None, private=True):
-    fd = os.open(target, DFLAGS, dir_fd=dfd)
+def opendir(target, dfd=None, rule=None):
+    mask, owner_error, mode_error = (0o077, INTERNAL_DIR_ERROR, INTERNAL_DIR_ERROR) if rule is None else rule
+    path_error = INTERNAL_DIR_ERROR if rule is None else BUNDLE_PATH_ERROR
+    try:
+        fd = os.open(target, DFLAGS, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SystemExit(path_error) from None
+        raise
     try:
         st = os.fstat(fd)
-        mask = 0o077 if private else 0o022
-        req(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and (stat.S_IMODE(st.st_mode) & mask) == 0, "unsafe dir")
+        req(stat.S_ISDIR(st.st_mode), path_error)
+        req(st.st_uid == os.geteuid(), owner_error)
+        req((stat.S_IMODE(st.st_mode) & mask) == 0, mode_error)
         out, fd = fd, -1
         return out
     finally:
@@ -489,12 +545,12 @@ def opendir(target, dfd=None, private=True):
 def ensure_chain_fd(root_fd, steps):
     cur = os.dup(root_fd)
     try:
-        for seg, mode, private in steps:
+        for seg, rule in steps:
             try:
-                os.mkdir(seg, mode, dir_fd=cur)
+                os.mkdir(seg, 0o700, dir_fd=cur)
             except FileExistsError:
                 pass
-            nxt = opendir(seg, cur, private=private)
+            nxt = opendir(seg, cur, rule)
             os.close(cur)
             cur = nxt
         out, cur = cur, -1
@@ -587,64 +643,70 @@ def exists_in(bfd, name):
     except FileNotFoundError:
         return False
 
+def load_bundle(home):
+    hfd = opendir(home, rule=BUNDLE_HOME_RULE)
+    try:
+        bfd = ensure_chain_fd(hfd, BUNDLE_DIRECTORY_RULES)
+    finally:
+        os.close(hfd)
+    try:
+        if exists_in(bfd, BUNDLE_HASH):
+            files = verify_child(bfd, BUNDLE_HASH)
+        else:
+            req(TAR_B64 is not None, "bundle not installed")
+            tbytes = base64.b64decode(TAR_B64)
+            req(len(tbytes) <= MAX_BYTES, "tar too large")
+            sname = f".stage-{{BUNDLE_HASH[:12]}}-{{secrets.token_hex(6)}}"
+            os.mkdir(sname, 0o700, dir_fd=bfd)
+            try:
+                sfd = opendir(sname, bfd)
+                seen, total = set(), 0
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(tbytes), mode="r:") as tf:
+                        for m in tf:
+                            req(len(seen) < MAX_FILES + 1, "too many tar members")
+                            req(not m.pax_headers and m.isfile(), "unsafe tar member")
+                            parts = vrel(m.name)
+                            req(m.name not in seen, "duplicate tar member")
+                            seen.add(m.name)
+                            total += m.size
+                            req(total <= MAX_BYTES, "expanded tar too large")
+                            ef = tf.extractfile(m)
+                            req(ef is not None, "unreadable tar member")
+                            data = ef.read(m.size + 1)
+                            req(len(data) == m.size, "truncated tar member")
+                            pfd = ensure_chain_fd(sfd, ((seg, None) for seg in parts[:-1]))
+                            try:
+                                wfd = os.open(parts[-1], WFLAGS, 0o600, dir_fd=pfd)
+                                with os.fdopen(wfd, "wb") as h:
+                                    h.write(data)
+                            finally:
+                                os.close(pfd)
+                finally:
+                    os.close(sfd)
+                # Btrfs can list the directory state from when the handle was opened.
+                verify_child(bfd, sname)
+                try:
+                    os.rename(sname, BUNDLE_HASH, src_dir_fd=bfd, dst_dir_fd=bfd)
+                except OSError:
+                    if exists_in(bfd, BUNDLE_HASH):
+                        rmtree_fd(bfd, sname)
+                    else:
+                        raise
+            except BaseException:
+                rmtree_fd(bfd, sname)
+                raise
+            files = verify_child(bfd, BUNDLE_HASH)
+    finally:
+        os.close(bfd)
+    return files
+
 home = pathlib.Path.home()
-hfd = opendir(home, private=False)
+bdir = home.joinpath(*(seg for seg, _ in BUNDLE_DIRECTORY_RULES), BUNDLE_HASH)
 try:
-    bfd = ensure_chain_fd(hfd, ((".local", 0o700, False), ("share", 0o700, False), ("oc-sandbox-remote", 0o700, True), ("bundles", 0o700, True)))
-finally:
-    os.close(hfd)
-broot = home / ".local" / "share" / "oc-sandbox-remote" / "bundles"
-bdir = broot / BUNDLE_HASH
-try:
-    if exists_in(bfd, BUNDLE_HASH):
-        files = verify_child(bfd, BUNDLE_HASH)
-    else:
-        req(TAR_B64 is not None, "bundle not installed")
-        tbytes = base64.b64decode(TAR_B64)
-        req(len(tbytes) <= MAX_BYTES, "tar too large")
-        sname = f".stage-{{BUNDLE_HASH[:12]}}-{{secrets.token_hex(6)}}"
-        os.mkdir(sname, 0o700, dir_fd=bfd)
-        try:
-            sfd = opendir(sname, bfd)
-            seen, total = set(), 0
-            try:
-                with tarfile.open(fileobj=io.BytesIO(tbytes), mode="r:") as tf:
-                    for m in tf:
-                        req(len(seen) < MAX_FILES + 1, "too many tar members")
-                        req(not m.pax_headers and m.isfile(), "unsafe tar member")
-                        parts = vrel(m.name)
-                        req(m.name not in seen, "duplicate tar member")
-                        seen.add(m.name)
-                        total += m.size
-                        req(total <= MAX_BYTES, "expanded tar too large")
-                        ef = tf.extractfile(m)
-                        req(ef is not None, "unreadable tar member")
-                        data = ef.read(m.size + 1)
-                        req(len(data) == m.size, "truncated tar member")
-                        pfd = ensure_chain_fd(sfd, tuple((seg, 0o700, True) for seg in parts[:-1]))
-                        try:
-                            wfd = os.open(parts[-1], WFLAGS, 0o600, dir_fd=pfd)
-                            with os.fdopen(wfd, "wb") as h:
-                                h.write(data)
-                        finally:
-                            os.close(pfd)
-            finally:
-                os.close(sfd)
-            # Btrfs can list the directory state from when the handle was opened.
-            verify_child(bfd, sname)
-            try:
-                os.rename(sname, BUNDLE_HASH, src_dir_fd=bfd, dst_dir_fd=bfd)
-            except OSError:
-                if exists_in(bfd, BUNDLE_HASH):
-                    rmtree_fd(bfd, sname)
-                else:
-                    raise
-        except BaseException:
-            rmtree_fd(bfd, sname)
-            raise
-        files = verify_child(bfd, BUNDLE_HASH)
-finally:
-    os.close(bfd)
+    files = load_bundle(home)
+except OSError as exc:
+    raise SystemExit(OS_FAILURE_REASONS.get(exc.errno, SYSTEM_FAILURE_REASON)) from None
 
 if COMMAND == "install-bundle":
     sys.stdout.write(json.dumps({{"ok": True, "bundle_hash": BUNDLE_HASH, "files": len(files)}}) + "\\n")
@@ -697,6 +759,9 @@ def build_stdin_bootstrap(
         tar_b64=tar_b64,
         max_bytes=MAX_BUNDLE_BYTES,
         max_files=MAX_BUNDLE_FILES,
+        bundle_home_rule=BUNDLE_HOME_RULE,
+        bundle_directory_rules=BUNDLE_DIRECTORY_RULES,
+        bundle_path_error=BUNDLE_PATH_ERROR,
     )
     encoded = base64.urlsafe_b64encode(source.encode("utf-8")).decode(_ENC_ASCII)
     line = f"import base64;exec(base64.urlsafe_b64decode(b'{encoded}'))\n".encode(_ENC_ASCII)

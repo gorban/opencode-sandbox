@@ -1,7 +1,7 @@
 """Hardened OpenSSH transport, DNS pinning, and SSH agent/Keeper PTY lifecycle."""
 
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import ipaddress
@@ -10,6 +10,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -35,6 +36,13 @@ _OPT_REQUEST_TTY_NO = "RequestTTY=no"
 _OPT_CLEAR_FWD_YES = "ClearAllForwardings=yes"
 _MAX_REMOTE_SOCK_BYTES = 95
 _MAX_PTY_CAPTURE_BYTES = 65_536
+_MAX_REMOTE_ERROR_BYTES = 65_536
+REMOTE_PYTHON_MISSING = "python3_missing"
+REMOTE_PYTHON_MISSING_REASON = "Python 3 is unavailable on the remote host"
+_REMOTE_PYTHON_EXEC = "/bin/sh -c " + shlex.quote(
+    f"command -v python3 >/dev/null 2>&1 || {{ printf '%s\\n' {REMOTE_PYTHON_MISSING} >&2; exit 127; }}; "
+    "exec python3 -IBS -"
+)
 _BUNDLE_HASH_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)
 _AUTH_SOCK_RE = re.compile(r"SSH_AUTH_SOCK=([^\s;'\"]+)[\s;'\"]")
@@ -271,8 +279,19 @@ def exec_ssh_argv(
         "-o", _OPT_CLEAR_FWD_YES,
         "--",
         f"{profile.user}@{profile.host}",
-        "python3 -IBS -",
+        _REMOTE_PYTHON_EXEC,
     ]
+
+
+def last_remote_error_line(stderr: bytes, known_lines: Collection[bytes]) -> bytes | None:
+    """Return the last exact, LF-terminated marker from the bounded stderr tail."""
+    start = max(0, len(stderr) - _MAX_REMOTE_ERROR_BYTES)
+    if start and stderr[start - 1] != 0x0A:
+        newline = stderr.find(b"\n", start)
+        if newline == -1:
+            return None
+        start = newline + 1
+    return next((line for line in reversed(stderr[start:].split(b"\n")[:-1]) if line in known_lines), None)
 
 
 def control_ssh_argv(

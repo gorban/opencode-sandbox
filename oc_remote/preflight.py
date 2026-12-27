@@ -18,7 +18,13 @@ import threading
 import time
 from typing import Protocol
 
-from .bundle import RemoteBundle
+from .bundle import (
+    BUNDLE_DIRECTORY_RULES,
+    BUNDLE_HOME_RULE,
+    BUNDLE_PATH_ERROR,
+    BUNDLE_PATH_FAILURES,
+    RemoteBundle,
+)
 from .image_ledger import (
     ALLOWED_ROLES,
     IMAGE_STATUS_CLOCK_SKEW,
@@ -35,7 +41,7 @@ from .image_ledger import (
     _WRITE_OPEN_FLAGS,
     validate_hex64 as _validate_hex64,
 )
-from .ssh import terminate_process_group
+from .ssh import REMOTE_PYTHON_MISSING, REMOTE_PYTHON_MISSING_REASON, last_remote_error_line, terminate_process_group
 
 DEFAULT_MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_RUNTIME_ROOT_LEN = 45
@@ -143,10 +149,13 @@ def _is_canonical_safe_abs(value: object) -> bool:
 
 def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
     """Return actionable OS-aware remediation for a remote preflight failure code."""
+    if code in BUNDLE_PATH_FAILURES:
+        return BUNDLE_PATH_FAILURES[code][1]
     pkg_cmd = "rpm-ostree install" if is_rpm_ostree else "sudo dnf install -y"
     table = {
         "unsupported_os": "Use a direct Linux host running rootless Podman with SELinux Enforcing.",
         "python_version": f"Install Python 3.11+ on the remote host ({pkg_cmd} python3).",
+        REMOTE_PYTHON_MISSING: "Install Python 3.11+ on the remote host, then retry preflight.",
         "pidfd_missing": "Upgrade the remote kernel and Python runtime so os.pidfd_open is available.",
         "libselinux_missing": f"Install libselinux on the remote host ({pkg_cmd} libselinux).",
         _ERR_PODMAN_MISSING: f"Install rootless Podman on the remote host ({pkg_cmd} podman).",
@@ -169,6 +178,9 @@ def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
 _REMOTE_PREFLIGHT_SCRIPT = """\
 import ctypes, json, os, pathlib, re, socket, stat, subprocess, sys, time
 cfg = json.loads({cfg_json!r})
+BUNDLE_HOME_RULE = {bundle_home_rule!r}
+BUNDLE_DIRECTORY_RULES = {bundle_directory_rules!r}
+BUNDLE_PATH_ERROR = {bundle_path_error!r}
 HEX64 = re.compile(r"\\A[0-9a-f]{{64}}\\Z", re.ASCII)
 DFLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 RFLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -333,22 +345,43 @@ free_bytes = min(free_vals)
 if free_bytes < cfg["min_free_bytes"]:
     fail("disk_low", f"only {{free_bytes}} bytes free")
 
-image_ids = {{}}
-def read_ledger_bytes():
-    cur = os.open(home_dir, DFLAGS)
+def open_bundle_path(path, rule, dfd=None):
+    mask, owner_error, mode_error = rule
     try:
-        for seg, mask in ((".local", 0o022), ("share", 0o022), ("oc-sandbox-remote", 0o077)):
-            try:
-                nxt = os.open(seg, DFLAGS, dir_fd=cur)
-            except FileNotFoundError:
+        fd = os.open(path, DFLAGS, dir_fd=dfd)
+    except FileNotFoundError:
+        if dfd is not None:
+            return None
+        fail(BUNDLE_PATH_ERROR, "unsafe remote bundle directory")
+    except OSError:
+        fail(BUNDLE_PATH_ERROR, "unsafe remote bundle directory")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            fail(BUNDLE_PATH_ERROR, "unsafe remote bundle directory")
+        if st.st_uid != os.geteuid():
+            fail(owner_error, "remote bundle directory owner mismatch")
+        if stat.S_IMODE(st.st_mode) & mask:
+            fail(mode_error, "unsafe remote bundle directory mode")
+        out, fd = fd, -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+def read_ledger_bytes():
+    cur = open_bundle_path(home_dir, BUNDLE_HOME_RULE)
+    try:
+        for seg, rule in BUNDLE_DIRECTORY_RULES[:-1]:
+            nxt = open_bundle_path(seg, rule, cur)
+            if nxt is None:
                 return None
-            except OSError as exc:
-                fail("ledger_corrupt", str(exc))
             os.close(cur)
             cur = nxt
-            st_d = os.fstat(cur)
-            if not stat.S_ISDIR(st_d.st_mode) or st_d.st_uid != ruid or (stat.S_IMODE(st_d.st_mode) & mask) != 0:
-                fail("ledger_corrupt", "unsafe ledger directory custody")
+        bundles_name, bundles_rule = BUNDLE_DIRECTORY_RULES[-1]
+        bundles_fd = open_bundle_path(bundles_name, bundles_rule, cur)
+        if bundles_fd is not None:
+            os.close(bundles_fd)
         try:
             lfd = os.open("image-ledger.json", RFLAGS, dir_fd=cur)
         except FileNotFoundError:
@@ -794,6 +827,17 @@ def _validate_preflight_payload(
     return runtime_root, podman_version, disk_free, image_ids, image_status
 
 
+def _preflight_script(cfg_json: str) -> str:
+    return _REMOTE_PREFLIGHT_SCRIPT.format(
+        cfg_json=cfg_json,
+        max_rt_len=MAX_RUNTIME_ROOT_LEN,
+        max_ledger=MAX_LEDGER_BYTES,
+        bundle_home_rule=BUNDLE_HOME_RULE,
+        bundle_directory_rules=BUNDLE_DIRECTORY_RULES,
+        bundle_path_error=BUNDLE_PATH_ERROR,
+    )
+
+
 def run_remote_preflight(
     ssh: SshTransport,
     bundle: RemoteBundle,
@@ -822,12 +866,12 @@ def run_remote_preflight(
         },
         separators=(",", ":"),
     )
-    script = _REMOTE_PREFLIGHT_SCRIPT.format(
-        cfg_json=cfg_json,
-        max_rt_len=MAX_RUNTIME_ROOT_LEN,
-        max_ledger=MAX_LEDGER_BYTES,
-    )
+    script = _preflight_script(cfg_json)
     res = ssh.run_exec(stdin_bytes=_wrap_single_line(script), timeout_s=timeout_s)
+    if res.returncode == 127 and last_remote_error_line(res.stderr, {REMOTE_PYTHON_MISSING.encode(_ENC_ASCII)}):
+        raise PreflightError(
+            REMOTE_PYTHON_MISSING, REMOTE_PYTHON_MISSING_REASON, remediation=format_remediation(REMOTE_PYTHON_MISSING),
+        )
     try:
         parsed = json.loads(res.stdout.decode(_ENC_UTF8))
     except ValueError:
@@ -845,7 +889,9 @@ def run_remote_preflight(
     is_ostree = bool(parsed.get("is_rpm_ostree", False))
     if res.returncode != 0 or parsed.get("ok") is not True:
         code = _sanitize_code(parsed.get("code"))
-        detail = _sanitize_ascii(parsed.get("detail")) or "remote prerequisite check failed"
+        path_failure = BUNDLE_PATH_FAILURES.get(code)
+        detail = path_failure[0] if path_failure else _sanitize_ascii(parsed.get("detail"))
+        detail = detail or "remote prerequisite check failed"
         raise PreflightError(code, detail, remediation=format_remediation(code, is_rpm_ostree=is_ostree))
 
     runtime_root, podman_version, disk_free, image_ids, image_status = _validate_preflight_payload(

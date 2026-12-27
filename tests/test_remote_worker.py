@@ -705,10 +705,8 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         )
         rfd, wfd = os.pipe()
         self._stack.callback(os.close, wfd)
-        now = [100.0]
-
-        def fake_clock() -> float:
-            return now[0]
+        # Deadline set at 100.0 for one second, then one look before it and one at it.
+        clock = iter([100.0, 100.9, 101.0])
 
         prep_req = json.dumps(
             {
@@ -722,16 +720,9 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         ).encode("utf-8") + b"\n"
         os.write(wfd, prep_req)
         out_ttl = io.BytesIO()
-
-        def advance_clock() -> None:
-            time.sleep(0.05)
-            now[0] = 105.0
-
-        adv = threading.Thread(target=advance_clock, daemon=True)
-        adv.start()
         with os.fdopen(rfd, "rb", buffering=0) as in_pipe:
-            serve_session_loop(sup_ttl, in_pipe, out_ttl, monotonic=fake_clock)
-        adv.join(timeout=1.0)
+            serve_session_loop(sup_ttl, in_pipe, out_ttl, monotonic=lambda: next(clock))
+        self.assertEqual(list(clock), [])
         self.assertTrue(sup_ttl.retired)
         self.assertTrue(json.loads(out_ttl.getvalue().splitlines()[0])["ok"])
 
