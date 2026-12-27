@@ -21,6 +21,7 @@ import tempfile
 import termios
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -1373,7 +1374,7 @@ class RemoteSessionTests(unittest.TestCase):
         cp_rev = mock.MagicMock(pid=999919, poll=mock.Mock(return_value=None))
         with mock.patch.object(sess_mod, "terminate_process_group"):
             rc_rev, reason_rev = sess_mod._run_attach_with_watchdog(ap_rev, tp_rev, cp_rev, [], all_revoked=tracker.all_revoked)
-        self.assertEqual((rc_rev, reason_rev), (1, "disconnected"))
+        self.assertEqual((rc_rev, reason_rev), (1, sess_mod._STATE_ACCOUNTS_REVOKED))
 
         # _report_exit_workspace_summary handles empty dir, listing match, and listing error
         ws_msgs: list[str] = []
@@ -3557,8 +3558,8 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertFalse(sim_pm.active_pods)
         self.assertEqual(read_local_session_records(self.state_dir, "default", sandbox_root=self.sb_dir), {})
 
-    def test_rc2_mid_turn_tunnel_drop_kills_claude_and_latches_ambiguous_send_hold(self):
-        from oc_claude import t2c_launch as _t2c_launch, t2c_session_adapter
+    def test_rc2_mid_turn_tunnel_drop_kills_claude_and_charges_the_possible_call(self):
+        from oc_claude import t2c_accounting, t2c_launch as _t2c_launch, t2c_session_adapter
         from oc_remote.worker import UnixSocketBridge, bind_mcs_unix_listener
 
         repo_root = Path(__file__).resolve().parents[1]
@@ -3626,7 +3627,7 @@ class RemoteSessionTests(unittest.TestCase):
 
             return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=_kill)
 
-        ad_claude, _, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",), runner_factory=_hang_runner)
+        ad_claude, snapshots, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",), runner_factory=_hang_runner)
         rt_base = work_d / "rt"
         rt_base.mkdir(mode=0o700)
         work_root = work_d / "work"
@@ -3812,7 +3813,7 @@ class RemoteSessionTests(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         _REAL_OS_KILL(sp.pid, signal.SIGKILL)
                     sp.wait(timeout=3.0)
-                # Wait briefly for broker to detect disconnect, kill fake claude, and persist durable hold
+                # Wait for the broker to detect the transport loss and stop the child.
                 kill_end = time.monotonic() + 5.0
                 while spawned and spawned[0].poll() is None and time.monotonic() < kill_end:
                     time.sleep(0.02)
@@ -3900,16 +3901,17 @@ class RemoteSessionTests(unittest.TestCase):
                         s.close()
 
         self.assertEqual(rc, 0)
-        self.assertTrue(any(line.startswith("[budget] ") and "ambiguous_send_hold" in line for line in drop_out_lines), msg=f"drop_out_lines={drop_out_lines}")
+        self.assertFalse(any("ambiguous_send_hold" in line for line in drop_out_lines), msg=f"drop_out_lines={drop_out_lines}")
         self.assertTrue(spawned)
         self.assertTrue(killed_flag[0] or spawned[0].poll() is not None)
         pref_after = ad_claude.for_remote_placement().preflight_instance(
             ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
         )
-        self.assertEqual(pref_after.readiness, ReadinessState.HELD)
-        self.assertIsNotNone(pref_after.ordinary_hold)
-        assert pref_after.ordinary_hold is not None
-        self.assertEqual(pref_after.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertEqual(pref_after.readiness, ReadinessState.READY)
+        self.assertIsNone(pref_after.ordinary_hold)
+        _, _, _, state = ad_claude._resolved_roots()
+        ledger = t2c_accounting.DurableRollingLedger(state / "rolling" / snapshots["work"].account_hold_key)
+        self.assertEqual(ledger.check_headroom(0), (1_032_768, 1_032_768))
 
     def test_remote_profile_sets_and_config_or_selection_drift(self) -> None:
         from oc_providers.catalog import LaunchRefusedError
@@ -5201,7 +5203,7 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertFalse(cleanup.is_alive())
         close_second_broker.assert_called_once_with()
 
-    def test_watchdog_classifies_simultaneous_transport_loss_and_attach_exit_as_disconnected(self) -> None:
+    def test_watchdog_classifies_transport_loss_and_account_revocation(self) -> None:
         """Deterministic forced-order test: tunnel/control loss or all_revoked beats attach rc=0 on the same poll."""
         cases = (
             ("tunnel_dead", 1, None, False),
@@ -5211,10 +5213,15 @@ class RemoteSessionTests(unittest.TestCase):
         for label, tun_rc, ctrl_rc, revoked_flag in cases:
             with self.subTest(case=label):
                 rev_events: list[str] = []
+                hold_notice = (
+                    "Claude account 'personal' is on hold (post_run_scan_error). "
+                    "Run `oc-sandbox claude recover-hold personal`."
+                )
                 handle = SlotHandle(
                     0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
                     revoke_grant=lambda ev=rev_events: ev.append("revoke"),
                     close_broker=lambda ev=rev_events: ev.append("close"),
+                    post_exit_notice=lambda: hold_notice,
                 )
                 att = mock.MagicMock(pid=999931, poll=mock.Mock(return_value=0), stdin=None, stdout=None, stderr=None)
                 tun = mock.MagicMock(pid=999932, poll=mock.Mock(return_value=tun_rc))
@@ -5222,10 +5229,17 @@ class RemoteSessionTests(unittest.TestCase):
                 all_rev = threading.Event()
                 if revoked_flag:
                     all_rev.set()
-                with mock.patch.object(sess_mod, "terminate_process_group") as term_mock:
+                with mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda *_a, **_kw: rev_events.append("attach exited")) as term_mock:
                     rc, reason = sess_mod._run_attach_with_watchdog(att, tun, ctrl, [handle], all_revoked=all_rev)
-                self.assertEqual((rc, reason), (1, sess_mod._STATE_DISCONNECTED))
-                self.assertEqual(rev_events, ["revoke", "close"])
+                sess_mod._write_attach_exit_notice(reason, [handle], rev_events.append, remote_flag="--remote", instance="test")
+                expected = sess_mod._STATE_ACCOUNTS_REVOKED if revoked_flag else sess_mod._STATE_DISCONNECTED
+                self.assertEqual((rc, reason), (1, expected))
+                self.assertEqual(rev_events[:3], ["revoke", "close", "attach exited"])
+                self.assertEqual(len(rev_events), 4)
+                if revoked_flag:
+                    self.assertEqual(rev_events[3], hold_notice)
+                else:
+                    self.assertIn("SSH connection lost", rev_events[3])
                 term_mock.assert_called_once()
 
 

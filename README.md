@@ -109,11 +109,13 @@ the launcher tries Sonnet 5.6, Sonnet 4.6, then the newest available other
 Sonnet, then Haiku. An account offering only Opus or Fable needs an
 explicit default. Reconnect to refresh the saved list of models.
 
-The picker shows a 200,000-token context window. For each call, the
-budget reserves 1,000,000 input tokens plus the requested output limit
-(up to 32,768 tokens). At the default output limit, every applicable
-budget needs at least 1,032,768 tokens remaining, including for Sonnet
-4.6 and Opus 4.6.
+The picker shows a 200,000-token context window. While Claude works, the
+broker reserves up to two further calls. It renews the reservation as
+calls finish and before dispatching a tool reply that needs a new claim.
+Each call allows up to 1,000,000 input tokens plus the requested output
+limit of up to 32,768 tokens. At the default output limit, the budget
+needs at least 2,065,536 tokens remaining, including for Sonnet 4.6 and
+Opus 4.6.
 
 ## Guides
 

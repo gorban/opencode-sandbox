@@ -2,7 +2,9 @@
 
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+import logging
 import os
 import select
 import subprocess
@@ -11,7 +13,10 @@ import time
 from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, format_effort_refusal
 from oc_providers.contracts import format_model_name
 
-from .t2c_accounting import extract_claude_usage_pair
+from .t2c_accounting import (
+    ClaudeStepUsage, ClaudeStepUsageRecords, extract_claude_usage_pair, native_claude_http_status,
+    format_hold_message, native_claude_refusal_is_free,
+)
 from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
 from .t2c_egress_bridge import EgressActivitySnapshot
 from .t2c_egress import (
@@ -32,15 +37,18 @@ from .t2c_egress import (
     omit_tool_result_media,
     strip_user_media_blocks,
 )
-from .t2c_launch import T2cRefusal
+from .t2c_launch import REFUSAL_NORMAL_STOP, T2cRefusal
 from .t2c_namespace import T2cNamespacePlan
 from .t2c_profiles import format_signed_out_message
 from .t2c_protocol import (
     HolderPrivatePaths,
     MAX_LINE_BYTES,
+    MAX_TURN_BYTES,
     PrivatePathTripwire,
     StreamByteBudget,
     UnsupportedEffortLevel,
+    _KEY_NOTIF_CANCEL,
+    _KEY_SESSION_ID,
     apply_error_result_message,
     decode_t2c_line,
     encode_control_error_response,
@@ -70,10 +78,20 @@ DEFAULT_OUT_BUF_HIGH_WATER = 1 * 1024 * 1024
 MAX_PRIORITY_NEXT_PER_TOOL_STEP = 8
 CHILD_EXITED_MESSAGE = "Claude stopped unexpectedly. Please send your message again."
 UNKNOWN_SERVICE_ERROR_MESSAGE = "Claude could not reach a needed service."
+# Only a measured bound may exclude encrypted bytes from possible-request evidence.
+# R9 with Sonnet 4.6 measured first writes without a request up to 1,801
+# bytes and title HTTP requests of at least 3,792 bytes on this version.
+_DISPATCH_WIRE_LIMIT_BY_VERSION = {"2.1.355": 2_048}
 TURN_WALL_TIMEOUT_MESSAGE = "Claude turn timed out; please send your message again."
 WRITE_STALL_MESSAGE = "Claude stopped responding while processing your message; please retry."
 TOOL_CALL_EXPIRED_MESSAGE = "Claude tool call timed out; please send your message again."
 STILL_ANSWERING_MESSAGE = "Claude is still answering. Please send your message again when it has finished."
+_NORMAL_STOP_REFUSALS = frozenset(("claude_route_revoked", "billing_attestation_expired"))
+_NON_FAULT_ACCOUNTING_REFUSALS = _NORMAL_STOP_REFUSALS | {"claude_retry_limit", "mid_dispatch_limit_reached"}
+_BOUNDED_STOP_REFUSALS = {
+    "sandbox_echoed_token_shape", ACCOUNT_EMAIL_BLOCKED_CODE, "missing_subscription_type",
+}
+_LOG = logging.getLogger(__name__)
 _ERR_MSG_SIGN_IN = "Claude needs you to sign in again on the host before continuing."
 _ERR_MSG_LIMIT = "Claude usage or billing limit was reached; please check your account or try again later."
 _ERR_MSG_OVERLOADED = "Claude is temporarily overloaded; please try again in a moment."
@@ -164,6 +182,25 @@ class HolderConfig:
     on_email_filter_inactive: Callable[[], None] | None = None
     profile_label: str = ""
     switch_fits_claim: Callable[[str], bool] | None = None
+    query_dispatch_egress: Callable[[bool], EgressActivitySnapshot | None] | None = None
+    begin_tool_wait_dispatch: Callable[[], EgressActivitySnapshot | None] | None = None
+    defer_closing_result: bool = False
+    on_route_retired: Callable[[], None] | None = None
+
+
+@dataclass(slots=True)
+class _NativeTerminalAccounting:
+    frame: dict[str, object]
+    native: Mapping[str, object]
+    count_failure: bool
+    before_init: bool
+    tool_wait_seq: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenToolWait:
+    sequence: int
+    requests: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -179,6 +216,9 @@ class HolderOutcome:
     turns_settled: int = 0
     account_email_filter_active: bool = False
     signed_out_trigger: str | None = None
+    closing_result: bytes | None = field(default=None, repr=False)
+    closing_output_complete: bool = True
+    child_stop_confirmed: bool = False
 
 
 @dataclass(slots=True)
@@ -305,6 +345,10 @@ def _format_refusal_user_message(refusal: T2cRefusal, *, route_retired: bool) ->
     return f"Claude conversation stopped ({refusal.code}); start a new turn or relaunch if the problem persists."
 
 
+def _is_normal_stop_refusal(refusal: T2cRefusal) -> bool:
+    return refusal.refusal_class == REFUSAL_NORMAL_STOP or refusal.code in _NORMAL_STOP_REFUSALS
+
+
 def _is_absent_subscription_type(frame: Mapping[str, object]) -> bool:
     """Return True iff an `initialize` response explicitly omits `subscriptionType` (absent or None)."""
     node: object = frame
@@ -327,7 +371,7 @@ def _is_opencode_tool_name(name: object) -> bool:
     return isinstance(name, str) and name.startswith("mcp__opencode__")
 
 
-def _classify_assistant_tool_uses(content: object) -> tuple[bool, bool]:
+def _classify_assistant_tool_uses(content: object, opencode_ids: set[str] | None = None) -> tuple[bool, bool]:
     if not isinstance(content, list):
         return False, False
     has_mcp = False
@@ -336,24 +380,24 @@ def _classify_assistant_tool_uses(content: object) -> tuple[bool, bool]:
         if isinstance(block, dict) and block.get(_KEY_TYPE) == "tool_use":
             if _is_opencode_tool_name(block.get("name")):
                 has_mcp = True
+                tool_id = block.get("id")
+                if opencode_ids is not None and isinstance(tool_id, str):
+                    opencode_ids.add(tool_id)
             else:
                 has_non_mcp = True
     return has_mcp, has_non_mcp
 
 
-def _classify_frame_tool_uses(clean: Mapping[str, object]) -> tuple[bool, bool]:
+def _classify_frame_tool_uses(clean: Mapping[str, object], opencode_ids: set[str] | None = None) -> tuple[bool, bool]:
     """Return (has_opencode_tool_use, has_non_opencode_tool_use) for a validated frame."""
     ftype = clean.get(_KEY_TYPE)
     if ftype == "stream_event":
         ev = clean.get("event")
         cb = ev.get("content_block") if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "content_block_start" else None
-        if isinstance(cb, dict) and cb.get(_KEY_TYPE) == "tool_use":
-            is_mcp = _is_opencode_tool_name(cb.get("name"))
-            return is_mcp, not is_mcp
-        return False, False
+        return _classify_assistant_tool_uses([cb], opencode_ids)
     if ftype == "assistant":
         msg = clean.get("message")
-        return _classify_assistant_tool_uses(msg.get("content") if isinstance(msg, dict) else None)
+        return _classify_assistant_tool_uses(msg.get("content") if isinstance(msg, dict) else None, opencode_ids)
     return False, False
 
 
@@ -424,7 +468,7 @@ class ClaudeT2cHolder:
         byte_budget: StreamByteBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
         on_turn_claim: Callable[[str], None] | None = None,
-        on_mid_dispatch_recheck: Callable[[str], None] | None = None,
+        on_mid_dispatch_recheck: Callable[[str], bool | None] | None = None,
         on_turn_settle: Callable[[Mapping[str, object], bool], None] | None = None,
         on_credential_leak: Callable[[T2cRefusal], None] | None = None,
         on_verdict_pending: Callable[[], None] | None = None,
@@ -455,6 +499,13 @@ class ClaudeT2cHolder:
         self._on_turn_state = on_turn_state
         self._consume_egress_refusal = consume_egress_refusal
         self._query_egress_snapshot = query_egress_snapshot
+        self._query_dispatch_egress = config.query_dispatch_egress
+        self._dispatch_possible_send = True
+        self._dispatch_tool_wait_seq: int | None = None
+        self._previous_claim_finished = True
+        self._post_stop_egress: EgressActivitySnapshot | None = None
+        self._running_subprocess = False
+        self._terminal_accounting: _NativeTerminalAccounting | None = None
 
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
@@ -468,6 +519,11 @@ class ClaudeT2cHolder:
         self._registered_hooks: dict[str, str] = {}
         self._discovered_tools: frozenset[str] | None = None
         self._interrupt_in_flight = False
+        self._interrupted_tool_wait_seq: int | None = None
+        self._completed_tool_message: str | None = None
+        self._opencode_tool_ids: set[str] = set()
+        self._tool_replies_handed = 0
+        self._open_tool_wait: _OpenToolWait | None = None
         self._post_interrupt_deadline: float | None = None
         self._turn_claim_open = False
         self._tool_step_window = False
@@ -475,6 +531,11 @@ class ClaudeT2cHolder:
         self._last_step_usage: tuple[int, int] | None = None
         self._current_step_msg_id: str | None = None
         self._seen_assistant_msg_ids: set[str] = set()
+        self._step_usage_records = ClaudeStepUsageRecords()
+        self.unreserved_call_seen = False
+        self.unreserved_retry_free: bool | None = None
+        self._finished_tool_step = False
+        self._drained_telemetry_fault = False
         self._step_stream_started = False
         self._step_delta_tool_use_final = False
         self._step_message_stopped = False
@@ -513,6 +574,65 @@ class ClaudeT2cHolder:
         self._current_step_msg_id = None
         return usage
 
+    def consume_call_usage(self) -> ClaudeStepUsage:
+        return self._step_usage_records.consume()
+
+    def snapshot_call_usage(self) -> ClaudeStepUsage:
+        return self._step_usage_records.snapshot()
+
+    @property
+    def has_call_usage(self) -> bool:
+        return self._step_usage_records.has_calls
+
+    @property
+    def has_unfinished_call(self) -> bool:
+        return self._step_usage_records.has_unfinished_call
+
+    def _possible_dispatch(self, snap: EgressActivitySnapshot | None) -> bool:
+        if self._dispatch_tool_wait_seq is not None:
+            return not self._tool_wait_proves_no_send(snap, self._dispatch_tool_wait_seq)
+        if snap is None or snap.dispatch_fresh_bytes is None or snap.dispatch_reused_bytes is None:
+            return True
+        measured_limit = _DISPATCH_WIRE_LIMIT_BY_VERSION.get(self._cfg.pinned_claude_version, 0)
+        return max(snap.dispatch_fresh_bytes, snap.dispatch_reused_bytes) > measured_limit
+
+    def _capture_dispatch_egress(self, *, begin: bool) -> None:
+        if begin:
+            self._dispatch_tool_wait_seq = None
+            self._dispatch_possible_send = not self._previous_claim_finished
+            self._post_stop_egress = None
+        if self._dispatch_possible_send:
+            return
+        try:
+            snap = self._query_dispatch_egress(begin) if self._query_dispatch_egress is not None else None
+        except (OSError, ValueError):
+            snap = None
+        self._dispatch_possible_send = self._possible_dispatch(snap)
+
+    def _capture_post_stop_dispatch(self) -> None:
+        if not self._dispatch_possible_send:
+            snap = self._post_stop_egress
+            self._dispatch_possible_send = self._possible_dispatch(snap if snap is not None and snap.workers_drained else None)
+
+    def _check_native_retry(self, frame: Mapping[str, object], *, draining: bool) -> bool:
+        if frame.get(_KEY_TYPE) != _TYPE_SYSTEM or frame.get(_KEY_SUBTYPE) != "api_retry":
+            return False
+        if frame.get(_KEY_SESSION_ID) != self._cfg.holder_session_id:
+            raise T2cRefusal("session_id_mismatch", direction=_DIR_H2S, message_type="system", field=_KEY_SESSION_ID,
+                             refusal_class="upstream")
+        if not self._turn_claim_open:
+            self.unreserved_retry_free = native_claude_refusal_is_free(frame)
+            raise T2cRefusal("retry_without_claim", direction=_DIR_H2S, message_type="system", refusal_class="upstream")
+        if not draining:
+            self._capture_dispatch_egress(begin=False)
+        unproven = self._step_usage_records.observe_retry(
+            frame, possible_send=self._dispatch_possible_send, after_tool_wait=self._dispatch_tool_wait_seq is not None,
+        )
+        if not draining and self._verdict_pending_token is None and unproven:
+            field = "http_status" if native_claude_http_status(frame) is not None else ""
+            raise T2cRefusal("claude_retry_limit", direction=_DIR_H2S, message_type="system", field=field, refusal_class="limit")
+        return True
+
     def _reset_tool_wait_state(self, *, handed_tool_result: bool = False) -> None:
         self._step_stream_started = False
         self._step_delta_tool_use_final = False
@@ -532,9 +652,12 @@ class ClaudeT2cHolder:
         if self._query_egress_snapshot is None:
             return None
         try:
-            return self._query_egress_snapshot(revoke)
+            snap = self._query_egress_snapshot(revoke)
         except Exception:
             return None
+        if revoke and snap is not None and snap.workers_drained:
+            self._post_stop_egress = snap
+        return snap
 
     def _maybe_complete_tool_wait_step(self) -> None:
         if (
@@ -656,6 +779,7 @@ class ClaudeT2cHolder:
     def _interrupt_turn(self, now: float) -> None:
         if self._turn_claim_open:
             self._interrupt_in_flight = True
+            self._interrupted_tool_wait_seq = self._current_tool_wait_seq(now) or self._interrupted_tool_wait_seq
         self._tool_step_window = False
         self._tool_step_next_count = 0
         self._reset_tool_wait_state(handed_tool_result=True)
@@ -718,10 +842,18 @@ class ClaudeT2cHolder:
         self._last_step_usage = None
         self._current_step_msg_id = None
         self._seen_assistant_msg_ids.clear()
+        self._step_usage_records = ClaudeStepUsageRecords()
+        self._interrupted_tool_wait_seq = None
+        self._completed_tool_message = None
+        self._open_tool_wait = None
+        self._opencode_tool_ids.clear()
+        self._tool_replies_handed = 0
+        self._finished_tool_step = False
         self._turn_disqualified_tool_wait_eof = False
         self._reset_tool_wait_state(handed_tool_result=False)
         if self._on_turn_claim is not None:
             self._on_turn_claim("user")
+        self._capture_dispatch_egress(begin=True)
         self._set_turn_claim_open(True)
         self._token_tripwire.record_sandbox_tree(clean)
         self._email_filter.observe_sandbox_user_frame(clean)
@@ -752,14 +884,25 @@ class ClaudeT2cHolder:
                 )
             self._discovered_tools = correlated.discovered_tools
         if correlated.triggers_upstream:
-            self._reset_tool_wait_state(handed_tool_result=True)
-            if self._on_mid_dispatch_recheck is not None:
-                self._on_mid_dispatch_recheck("mid_dispatch_reply")
-            self._set_turn_claim_open(True)
+            self._admit_tool_reply()
         self._token_tripwire.record_sandbox_tree(correlated.canonical_frame)
         self._email_filter.observe_sandbox_control_response(correlated.canonical_frame)
         write_child(encode_t2c_line(correlated.canonical_frame))
+        self._tool_replies_handed += int(correlated.answers_tool)
+        self._close_completed_tool_window(now)
         return True
+
+    def _admit_tool_reply(self) -> None:
+        self._finished_tool_step |= self._step_assistant_complete
+        self._reset_tool_wait_state(handed_tool_result=True)
+        if self._on_mid_dispatch_recheck is not None:
+            prior_finished = self.has_call_usage and not self._step_usage_records.snapshot().incomplete
+            if self._on_mid_dispatch_recheck("mid_dispatch_reply") is True:
+                self._previous_claim_finished = prior_finished
+                self._finished_tool_step = True
+                if self._dispatch_tool_wait_seq is None:
+                    self._capture_dispatch_egress(begin=True)
+        self._set_turn_claim_open(True)
 
     @staticmethod
     def _run_token_check(check_fn: Callable[[], None], echo_ref: T2cRefusal | None) -> T2cRefusal | None:
@@ -997,33 +1140,82 @@ class ClaudeT2cHolder:
         req_id = frame.get(_KEY_REQUEST_ID)
         if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
             raise T2cRefusal("invalid_holder_cancel_request", direction=_DIR_H2S, message_type=_TYPE_CTRL_CANCEL, refusal_class="upstream")
+        withdrawing_tool = req_id in self._correlator.open_tool_or_hook_requests(now=now)
         if self._correlator.cancel_holder_request(req_id, now=now):
             write_sandbox(encode_t2c_line({_KEY_TYPE: _TYPE_CTRL_CANCEL, _KEY_REQUEST_ID: req_id}))
+            if withdrawing_tool:
+                self._roll_if_no_tool_request(now)
         else:
             self._outcome.dropped_info_types.append("child_cancel_unmatched")
         return True
+
+    def _inspect_child_accounting(self, frame: Mapping[str, object]) -> tuple[bool, T2cRefusal | None]:
+        try:
+            native_retry = self._check_native_retry(frame, draining=False)
+            if not native_retry:
+                self._roll_before_native_start(frame)
+                self._observe_decoded_usage(frame)
+        except T2cRefusal as refusal:
+            if refusal.refusal_class != REFUSAL_NORMAL_STOP and refusal.code not in _NON_FAULT_ACCOUNTING_REFUSALS:
+                self._drained_telemetry_fault = True
+            return False, refusal
+        return native_retry, None
+
+    def _roll_native_claim(self) -> None:
+        if self._on_mid_dispatch_recheck is not None and self._on_mid_dispatch_recheck("native_followup"):
+            # Claude can already have sent its follow-up by this event.
+            self._previous_claim_finished = False
+            self._capture_dispatch_egress(begin=True)
+
+    def _roll_before_native_start(self, frame: Mapping[str, object]) -> None:
+        records = self._step_usage_records
+        if (
+            not self._turn_claim_open or not records.has_calls or frame.get(_KEY_SESSION_ID) != self._cfg.holder_session_id
+            or not records.is_new_root_start(frame) or records.snapshot().incomplete
+        ):
+            return
+        try:
+            self._roll_native_claim()
+        except T2cRefusal:
+            self._observe_decoded_usage(frame, draining=True)
+            raise
+
+    def _reset_for_stream_start(self, frame: Mapping[str, object]) -> None:
+        event = frame.get("event")
+        if not isinstance(event, dict) or event.get(_KEY_TYPE) != "message_start":
+            return
+        if frame.get("parent_tool_use_id") is not None:
+            self._disqualify_tool_wait_eof()
+            return
+        self._completed_tool_message = None
+        self._open_tool_wait = None
+        self._interrupted_tool_wait_seq = None
+        self._opencode_tool_ids.clear()
+        self._tool_replies_handed = 0
+        self._budget.reset_model_call()
+        self._tool_step_window = False
+        self._tool_step_next_count = 0
+        self._last_step_usage = None
+        self._current_step_msg_id = None
+        self._reset_tool_wait_state(handed_tool_result=False)
 
     def process_child_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
         """Process one NDJSON line from child `claude`. Returns False when (e0) exits cleanly."""
         now = self._clock()
         frame = self._decode_child_line(raw_line)
+        native_retry, accounting_refusal = self._inspect_child_accounting(frame)
         if self._verdict_pending_token is not None:
             return self._advance_verdict_pending(raw_line, frame, now=now)
         ftype = frame.get(_KEY_TYPE)
         if self._scan_child_frame_tokens(raw_line, frame, ftype, now=now):
             return True
+        # A credential verdict takes precedence over a billing or retry refusal.
+        if accounting_refusal is not None:
+            raise accounting_refusal
+        if native_retry:
+            return True
         if ftype == "stream_event":
-            ev = frame.get("event")
-            if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "message_start":
-                if frame.get("parent_tool_use_id") is None:
-                    self._budget.reset_model_call()
-                    self._tool_step_window = False
-                    self._tool_step_next_count = 0
-                    self._last_step_usage = None
-                    self._current_step_msg_id = None
-                    self._reset_tool_wait_state(handed_tool_result=False)
-                else:
-                    self._disqualify_tool_wait_eof()
+            self._reset_for_stream_start(frame)
         self._budget.record_to_sandbox(len(raw_line))
         if ftype == _TYPE_CTRL_RESP:
             return self._handle_child_ctrl_resp(frame, write_sandbox=write_sandbox)
@@ -1034,6 +1226,23 @@ class ClaudeT2cHolder:
         if ftype == _TYPE_CTRL_REQ:
             return self._handle_child_ctrl_req(frame, now=now, write_child=write_child, write_sandbox=write_sandbox)
         return self._handle_child_stream_or_result(frame, now=now, write_sandbox=write_sandbox)
+
+    def _observe_decoded_usage(self, frame: Mapping[str, object], *, draining: bool = False) -> None:
+        kind = frame.get(_KEY_TYPE)
+        event = frame.get("event")
+        call_event = kind == "stream_event" and isinstance(event, dict) and event.get(_KEY_TYPE) in (
+            "message_start", "message_delta", "message_stop",
+        )
+        if kind == "assistant" or call_event:
+            if frame.get(_KEY_SESSION_ID) != self._cfg.holder_session_id:
+                raise T2cRefusal("session_id_mismatch", direction=_DIR_H2S, message_type=str(kind),
+                                 field=_KEY_SESSION_ID, refusal_class="upstream")
+            if not self._turn_claim_open and call_event and event.get(_KEY_TYPE) == "message_start":
+                message = event.get("message")
+                self.unreserved_call_seen = not isinstance(message, dict) or message.get("model") != "<synthetic>"
+            self._step_usage_records.observe(
+                frame, claim_open=self._turn_claim_open, draining=draining or self._verdict_pending_token is not None,
+            )
 
     def _emit_email_flushes(
         self, items: Sequence[tuple[int, str, str]], write_sandbox: Callable[[bytes], None],
@@ -1192,7 +1401,7 @@ class ClaudeT2cHolder:
         if sub_raw == "hook_callback":
             raise T2cRefusal("hook_callback_before_init_predicate", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=sub_raw, refusal_class="upstream")
         msg_raw = req.get("message")
-        if sub_raw == _SUB_MCP_MSG and isinstance(msg_raw, dict) and msg_raw.get("method") in ("tools/call", "notifications/cancelled"):
+        if sub_raw == _SUB_MCP_MSG and isinstance(msg_raw, dict) and msg_raw.get("method") in ("tools/call", _KEY_NOTIF_CANCEL):
             raise T2cRefusal("mcp_call_before_init_predicate", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=str(msg_raw.get("method")), refusal_class="upstream")
 
     def _handle_child_ctrl_req(
@@ -1224,16 +1433,19 @@ class ClaudeT2cHolder:
         if sub == _SUB_MCP_MSG:
             msg = inner["message"]
             meth = msg["method"]
-            jrpc_id = msg["params"]["requestId"] if meth == "notifications/cancelled" else msg.get("id")
+            jrpc_id = msg["params"]["requestId"] if meth == _KEY_NOTIF_CANCEL else msg.get("id")
             self._correlator.register_holder_mcp_request(
                 request_id=req_id, method=meth, jsonrpc_id=jrpc_id, now=now,
             )
+            if meth == _KEY_NOTIF_CANCEL:
+                self._roll_if_no_tool_request(now)
         else:
             hook_inp = inner["input"]
             self._correlator.register_holder_hook_callback(
                 request_id=req_id, callback_id=inner["callback_id"],
                 hook_event=hook_inp["hook_event_name"], tool_use_id=inner["tool_use_id"], now=now,
             )
+        self._capture_tool_wait_dispatch(now)
         write_sandbox(encode_t2c_line(clean))
         return True
 
@@ -1310,8 +1522,17 @@ class ClaudeT2cHolder:
             self._check_outbound_email_frame(clean, message_type=str(clean[_KEY_TYPE]))
             if clean[_KEY_TYPE] in ("assistant", _TYPE_RESULT):
                 self._emit_email_flushes(self._email_filter.flush_all(), write_sandbox)
-        write_sandbox(encode_t2c_line(clean))
+        if clean[_KEY_TYPE] == _TYPE_RESULT and self._cfg.exit_after_normal_result:
+            self._write_closing_result(encode_t2c_line(clean), write_sandbox=write_sandbox)
+        else:
+            write_sandbox(encode_t2c_line(clean))
         return True
+
+    def _write_closing_result(self, line: bytes, *, write_sandbox: Callable[[bytes], None]) -> None:
+        if self._cfg.defer_closing_result:
+            self._outcome.closing_result = line
+        else:
+            write_sandbox(line)
 
     def _classify_error_result_message(self, frame: Mapping[str, object]) -> str:
         err_msg = classify_claude_error_message(frame)
@@ -1344,16 +1565,22 @@ class ClaudeT2cHolder:
             else:
                 self._outcome.signed_out_trigger = None
         if not init_ready:
-            return self._handle_pre_init_output(clean, now=now, write_sandbox=write_sandbox)
+            return self._handle_pre_init_output(clean, native=frame, now=now, write_sandbox=write_sandbox)
         self._observe_post_init_step_frame(clean)
         if not self._filter_and_write_stream_or_result(clean, write_sandbox=write_sandbox):
             return True
         if clean[_KEY_TYPE] != _TYPE_RESULT:
+            if self._step_usage_records.latest_stop_reason == "tool_use" and not self.has_unfinished_call:
+                self._completed_tool_message = self._step_usage_records.latest_message_id
+                self._close_completed_tool_window(now)
+                self._capture_tool_wait_dispatch(now)
+                self._roll_if_no_tool_request(now)
             return True
-        return self._settle_result_frame(clean, now=now)
+        return self._settle_result_frame(clean, native=frame, now=now)
 
     def _observe_post_init_step_frame(self, clean: Mapping[str, object]) -> None:
-        has_mcp_tool, has_non_mcp_tool = _classify_frame_tool_uses(clean)
+        opencode_ids = self._opencode_tool_ids if self._turn_claim_open and clean.get("parent_tool_use_id") is None else None
+        has_mcp_tool, has_non_mcp_tool = _classify_frame_tool_uses(clean, opencode_ids)
         if self._turn_claim_open and has_non_mcp_tool:
             self._disqualify_tool_wait_eof()
         if clean.get("parent_tool_use_id") is not None:
@@ -1367,43 +1594,137 @@ class ClaudeT2cHolder:
             self._record_assistant_usage(clean)
 
     def _handle_pre_init_output(
-        self, clean: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
+        self, clean: Mapping[str, object], *, native: Mapping[str, object], now: float, write_sandbox: Callable[[bytes], None],
     ) -> bool:
         if clean[_KEY_TYPE] == _TYPE_RESULT and _is_error_result_frame(clean):
             self._check_outbound_email_frame(clean, message_type=_TYPE_RESULT)
             self._emit_email_flushes(self._email_filter.flush_all(), write_sandbox)
             self._write_pre_init_control_error(str(clean[_TYPE_RESULT]), write_sandbox)
-            write_sandbox(encode_t2c_line(clean))
+            self._write_closing_result(encode_t2c_line(clean), write_sandbox=write_sandbox)
             self._interrupt_in_flight = False
             self._tool_step_window = False
             self._tool_step_next_count = 0
             self._turn_disqualified_tool_wait_eof = False
             self._reset_tool_wait_state(handed_tool_result=False)
             self._correlator.cancel_all_in_flight(now=now)
-            usage = clean.get("usage")
-            has_usage = isinstance(usage, dict) and "input_tokens" in usage and "output_tokens" in usage
             if self._turn_claim_open:
-                self._set_turn_claim_open(False)
-                if self._on_turn_settle is not None:
-                    self._on_turn_settle(clean, has_usage)
+                self._prepare_native_accounting(clean, native, user_interrupted=False, before_init=True)
             self._outcome.turns_settled += 1
             self._outcome.exit_reason = "pre_init_error_result"
             return False
         raise T2cRefusal("output_before_init_predicate", direction=_DIR_H2S, message_type=str(clean[_KEY_TYPE]), refusal_class="upstream")
 
-    def _settle_result_frame(self, clean: Mapping[str, object], *, now: float) -> bool:
+    def _capture_tool_wait_dispatch(self, now: float) -> None:
+        begin = self._cfg.begin_tool_wait_dispatch
+        if begin is None or self._completed_tool_message is None:
+            return
+        waiting = self._correlator.open_tool_or_hook_requests(now=now)
+        if not waiting:
+            return
+        if self._open_tool_wait is not None:
+            self._open_tool_wait = replace(self._open_tool_wait, requests=self._open_tool_wait.requests | waiting)
+            return
+        try:
+            snap = begin()
+        except (OSError, ValueError):
+            return
+        if snap is not None and snap.tool_wait_dispatch_seq is not None:
+            self._open_tool_wait = _OpenToolWait(snap.tool_wait_dispatch_seq, waiting)
+            self._dispatch_tool_wait_seq = snap.tool_wait_dispatch_seq
+            self._dispatch_possible_send = self._possible_dispatch(snap)
+
+    def _roll_if_no_tool_request(self, now: float) -> None:
+        if (
+            self._turn_claim_open and self._step_usage_records.latest_stop_reason == "tool_use"
+            and not self.snapshot_call_usage().incomplete and not self._correlator.unanswered_tool_or_hook_requests(now=now)
+        ):
+            self._open_tool_wait = None
+            self._roll_native_claim()
+
+    def _close_completed_tool_window(self, now: float) -> None:
+        if (
+            self._completed_tool_message is not None
+            and self._tool_replies_handed == len(self._opencode_tool_ids) > 0
+            and not self._turn_disqualified_tool_wait_eof
+            and not self._correlator.unanswered_tool_or_hook_requests(now=now)
+        ):
+            self._tool_step_window = False
+
+    def _current_tool_wait_seq(self, now: float) -> int | None:
+        tool_wait = self._open_tool_wait
+        if tool_wait is not None and tool_wait.requests & self._correlator.unanswered_tool_or_hook_requests(now=now):
+            return tool_wait.sequence
+        return None
+
+    def _post_stop_proves_tool_wait(self, sequence: int | None) -> bool:
+        snap = self._post_stop_egress
+        return sequence is not None and snap is not None and snap.workers_drained and self._tool_wait_proves_no_send(snap, sequence)
+
+    def _tool_wait_proves_no_send(self, snap: EgressActivitySnapshot | None, sequence: int) -> bool:
+        if snap is None or snap.tool_wait_dispatch_seq != sequence:
+            return False
+        limit = _DISPATCH_WIRE_LIMIT_BY_VERSION.get(self._cfg.pinned_claude_version, 0)
+        counts = snap.tool_wait_fresh_bytes, snap.tool_wait_reused_bytes
+        return all(count is not None and count <= limit for count in counts)
+
+    def _prepare_native_accounting(
+        self, clean: Mapping[str, object], native: Mapping[str, object], *, user_interrupted: bool,
+        before_init: bool = False,
+    ) -> bool:
+        if not self._turn_claim_open:
+            return False
+        records = self._step_usage_records
+        normal = native.get(_KEY_SUBTYPE) == "success" and native.get("is_error") is False
+        end_confirmed = native.get("is_error") is False and records.latest_stop_reason in ("end_turn", "stop_sequence", "max_tokens", "refusal")
+        sequence = self._current_tool_wait_seq(self._clock()) or self._interrupted_tool_wait_seq
+        normal_answer = normal and not user_interrupted
+        if normal_answer and not end_confirmed and records.has_calls:
+            _LOG.warning("Claude successful result had no confirmed native end reason for accounting.")
+        count_failure = not (end_confirmed or normal_answer or (normal and not records.has_calls and sequence is None))
+        frame = {**clean, "_normal_success": normal, "_failed_attempts_accounted": count_failure,
+                 "_user_interrupted": user_interrupted}
+        if native.get("is_error") is True:
+            frame.pop("usage", None)
+        terminal = _NativeTerminalAccounting(frame, native, count_failure, before_init, sequence)
+        if self._outcome.closing_result is not None or (self._running_subprocess and count_failure):
+            self._terminal_accounting = terminal
+            return True
+        self._count_terminal_failure(terminal)
+        self._finish_native_accounting(terminal)
+        return False
+
+    def _count_terminal_failure(self, terminal: _NativeTerminalAccounting) -> None:
+        if terminal.count_failure:
+            if self._post_stop_proves_tool_wait(terminal.tool_wait_seq):
+                terminal.frame.pop("usage", None)
+                return
+            self._capture_post_stop_dispatch()
+            self._step_usage_records.observe_failed_end(
+                terminal.native, possible_send=self._dispatch_possible_send,
+                after_tool_wait=self._dispatch_tool_wait_seq is not None,
+            )
+
+    def _finish_native_accounting(self, terminal: _NativeTerminalAccounting) -> None:
+        observed = self._step_usage_records.snapshot()
+        self._previous_claim_finished = self.has_call_usage and not observed.incomplete
+        if terminal.before_init and not self.has_call_usage and observed.incomplete:
+            self._settle_open_claim_unknown()
+            return
+        self._set_turn_claim_open(False)
+        if self._on_turn_settle is not None:
+            self._on_turn_settle(terminal.frame, True)
+
+    def _settle_result_frame(self, clean: Mapping[str, object], *, native: Mapping[str, object], now: float) -> bool:
         is_interrupt_result = self._interrupt_in_flight or clean.get("stop_reason") == "interrupted"
         self._interrupt_in_flight = False
-        self._set_turn_claim_open(False)
+        stop_for_accounting = self._prepare_native_accounting(clean, native, user_interrupted=is_interrupt_result)
         self._tool_step_window = False
         self._tool_step_next_count = 0
         self._turn_disqualified_tool_wait_eof = False
         self._reset_tool_wait_state(handed_tool_result=False)
         self._correlator.cancel_all_in_flight(now=now)
         self._outcome.turns_settled += 1
-        if self._on_turn_settle is not None:
-            self._on_turn_settle(clean, True)
-        if self._cfg.exit_after_normal_result:
+        if self._cfg.exit_after_normal_result or stop_for_accounting:
             self._outcome.exit_reason = "e0_normal_result_exit"
             return False
         if is_interrupt_result:
@@ -1438,6 +1759,11 @@ class ClaudeT2cHolder:
         final_snap = self._capture_egress_snapshot(revoke=True)
         if final_snap is None or not entry_snap.matches_unchanged_idle(final_snap):
             return None
+        observed = self._step_usage_records.snapshot()
+        if observed.incomplete:
+            return None
+        if observed.completed:
+            return observed.total()
         return self._step_final_usage
 
     def _settle_open_claim_known(self, usage_pair: tuple[int, int]) -> None:
@@ -1461,14 +1787,12 @@ class ClaudeT2cHolder:
 
     def _handle_sandbox_echoed_token(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+        settle_policy_stop: Callable[[], None] | None = None,
     ) -> HolderOutcome:
         try:
             kill_child()
         finally:
-            if self._turn_claim_open:
-                self._set_turn_claim_open(False)
-                if self._on_turn_settle is not None:
-                    self._on_turn_settle({}, True)
+            self._settle_policy_refusal(settle_policy_stop)
             self._outcome.exit_reason = "sandbox_echoed_token_shape"
             self._outcome.refusal_receipt = refusal.receipt()
             self._outcome.route_retired = True
@@ -1482,14 +1806,12 @@ class ClaudeT2cHolder:
 
     def _handle_account_email_blocked(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+        settle_policy_stop: Callable[[], None] | None = None,
     ) -> HolderOutcome:
         try:
             kill_child()
         finally:
-            if self._turn_claim_open:
-                self._set_turn_claim_open(False)
-                if self._on_turn_settle is not None:
-                    self._on_turn_settle({"_policy_stop": True}, True)
+            self._settle_policy_refusal(settle_policy_stop)
             self._outcome.exit_reason = ACCOUNT_EMAIL_BLOCKED_CODE
             self._outcome.refusal_receipt = refusal.receipt()
             self._outcome.route_retired = False
@@ -1503,14 +1825,12 @@ class ClaudeT2cHolder:
 
     def _handle_signed_out_refusal(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+        settle_policy_stop: Callable[[], None] | None = None,
     ) -> HolderOutcome:
         try:
             kill_child()
         finally:
-            if self._turn_claim_open:
-                self._set_turn_claim_open(False)
-                if self._on_turn_settle is not None:
-                    self._on_turn_settle({"_policy_stop": True}, True)
+            self._settle_policy_refusal(settle_policy_stop)
             self._outcome.exit_reason = "profile_signed_out"
             self._outcome.refusal_receipt = refusal.receipt()
             self._outcome.route_retired = False
@@ -1523,33 +1843,71 @@ class ClaudeT2cHolder:
                 pass
         return self._outcome
 
-    def handle_refusal(
+    def _settle_policy_refusal(self, settle_policy_stop: Callable[[], None] | None) -> None:
+        if self._turn_claim_open:
+            if settle_policy_stop is not None:
+                settle_policy_stop()
+            else:
+                self._settle_open_claim_unknown()
+
+    def _handle_retry_limit_refusal(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+        settle_policy_stop: Callable[[], None] | None,
     ) -> HolderOutcome:
-        """Execute normative Refusal Action: kill child, retire/latch leak first, settle ambiguity, enqueue 1-sentence error."""
-        if refusal.code == "sandbox_echoed_token_shape":
-            return self._handle_sandbox_echoed_token(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
-        if refusal.code == ACCOUNT_EMAIL_BLOCKED_CODE:
-            return self._handle_account_email_blocked(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
-        if refusal.code == "missing_subscription_type" and self._outcome.signed_out_trigger == "initialize_missing_subscription":
-            return self._handle_signed_out_refusal(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
-        is_cred_leak = refusal.code in ("credential_shape_leaked", "session_canary_leaked")
-        retired = self._strikes.record_refusal(refusal) or is_cred_leak
-        self._outcome.exit_reason = "refused"
-        self._outcome.refusal_receipt = refusal.receipt()
-        self._outcome.route_retired = retired
         try:
             kill_child()
         finally:
-            if is_cred_leak and self._on_credential_leak is not None:
-                try:
-                    self._on_credential_leak(refusal)
-                except Exception:
-                    pass
-            try:
-                self._settle_open_claim_unknown()
-            except Exception:
-                pass
+            self._settle_policy_refusal(settle_policy_stop)
+            self._outcome.exit_reason = refusal.code
+            self._outcome.refusal_receipt = refusal.receipt()
+            failure = ("Claude had a problem and stopped answering." if refusal.field == "http_status"
+                       else "The connection to Claude was lost.")
+            followup = "Send a message to continue." if self._finished_tool_step else "Send your message again."
+            with suppress(OSError):
+                write_sandbox(encode_error_result_line(f"{failure} {followup}", session_id=self._cfg.session_alias))
+        return self._outcome
+
+    def handle_refusal(
+        self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+        settle_policy_stop: Callable[[], None] | None = None,
+    ) -> HolderOutcome:
+        """Retire the route if needed, stop the child, settle the claim, and report the refusal."""
+        if refusal.code == "claude_retry_limit":
+            return self._handle_retry_limit_refusal(
+                refusal, kill_child=kill_child, write_sandbox=write_sandbox, settle_policy_stop=settle_policy_stop,
+            )
+        if refusal.code == "sandbox_echoed_token_shape":
+            return self._handle_sandbox_echoed_token(
+                refusal, kill_child=kill_child, write_sandbox=write_sandbox, settle_policy_stop=settle_policy_stop,
+            )
+        if refusal.code == ACCOUNT_EMAIL_BLOCKED_CODE:
+            return self._handle_account_email_blocked(
+                refusal, kill_child=kill_child, write_sandbox=write_sandbox, settle_policy_stop=settle_policy_stop,
+            )
+        if refusal.code == "missing_subscription_type" and self._outcome.signed_out_trigger == "initialize_missing_subscription":
+            return self._handle_signed_out_refusal(
+                refusal, kill_child=kill_child, write_sandbox=write_sandbox, settle_policy_stop=settle_policy_stop,
+            )
+        is_cred_leak = refusal.code in ("credential_shape_leaked", "session_canary_leaked")
+        normal_end = _is_normal_stop_refusal(refusal)
+        retired = not normal_end and (self._strikes.record_refusal(refusal) or is_cred_leak)
+        self._outcome.exit_reason = "refused"
+        self._outcome.refusal_receipt = refusal.receipt()
+        self._outcome.route_retired = retired
+        if retired and self._cfg.on_route_retired is not None:
+            self._cfg.on_route_retired()
+        try:
+            kill_child()
+        finally:
+            if not self._cfg.defer_closing_result:
+                self._notify_credential_refusal(refusal, is_cred_leak=is_cred_leak)
+            with suppress(Exception):
+                if self._cfg.defer_closing_result or normal_end or refusal.refusal_class == "limit":
+                    self._settle_policy_refusal(settle_policy_stop)
+                else:
+                    self._settle_open_claim_unknown()
+            if self._cfg.defer_closing_result:
+                self._notify_credential_refusal(refusal, is_cred_leak=is_cred_leak)
             self._outcome.stderr_bytes_captured = self._stderr.total_bytes
             user_msg = _format_refusal_user_message(refusal, route_retired=retired)
             try:
@@ -1559,6 +1917,24 @@ class ClaudeT2cHolder:
                 pass
         return self._outcome
 
+    def _notify_credential_refusal(self, refusal: T2cRefusal, *, is_cred_leak: bool) -> None:
+        if is_cred_leak and self._on_credential_leak is not None:
+            with suppress(Exception):
+                self._on_credential_leak(refusal)
+
+    def _stop_subprocess(
+        self, proc: subprocess.Popen[bytes], kill_fn: Callable[[], EgressActivitySnapshot | None] | None,
+    ) -> None:
+        try:
+            if kill_fn is not None:
+                snap = kill_fn()
+                if isinstance(snap, EgressActivitySnapshot) and snap.workers_drained:
+                    self._post_stop_egress = snap
+            elif proc.poll() is None:
+                proc.kill()
+        finally:
+            _wait_child_bounded(proc, timeout_s=self._cfg.child_wait_timeout_s)
+
     def run_subprocess_session(
         self,
         proc: subprocess.Popen[bytes],
@@ -1566,9 +1942,11 @@ class ClaudeT2cHolder:
         sandbox_rfd: int,
         sandbox_wfd: int,
         namespace_plan: T2cNamespacePlan | None = None,
-        kill_fn: Callable[[], None] | None = None,
+        kill_fn: Callable[[], EgressActivitySnapshot | None] | None = None,
         select_fn: Callable[..., tuple[list[int], list[int], list[int]]] = select.select,
         poll_timeout_s: float = 0.05,
+        stop_requested: Callable[[], bool] | None = None,
+        confirm_child_stop: Callable[[], None] | None = None,
     ) -> HolderOutcome:
         """Full-duplex non-blocking select loop bridging sandbox <-> child proc pipes with bounded buffers & clocks."""
         if namespace_plan is not None and kill_fn is None:
@@ -1585,44 +1963,91 @@ class ClaudeT2cHolder:
             started_at=now0, last_tick_at=now0, idle_since=now0,
         )
         stopped = [False]
+        stopped_cleanly = False
 
         def _stop_child() -> None:
+            nonlocal stopped_cleanly
             if stopped[0]:
                 return
             stopped[0] = True
-            try:
-                if kill_fn is not None:
-                    kill_fn()
-                elif proc.poll() is None:
-                    proc.kill()
-            finally:
-                _wait_child_bounded(proc, timeout_s=self._cfg.child_wait_timeout_s)
+            self._stop_subprocess(proc, kill_fn)
+            stopped_cleanly = True
+            if confirm_child_stop is not None and proc.poll() is not None:
+                confirm_child_stop()
 
         tool_wait_usage: tuple[int, int] | None = None
+        normal_transport_end = False
+        self._running_subprocess = True
         try:
-            self._run_io_loop(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
+            self._run_io_loop(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s, stop_requested=stop_requested)
             if self._verdict_pending_token is not None:
                 self._clear_verdict_pending()
                 raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_eof", refusal_class="upstream")
             tool_wait_usage = self._verify_and_freeze_tool_wait_settlement(io)
+            normal_transport_end = self._outcome.exit_reason in (
+                "sandbox_closed", "sandbox_write_stall", "child_write_stall", "turn_wall_timeout",
+                "idle_timeout", "first_message_timeout", "post_interrupt_wait_timeout", "priority_next_while_answering",
+                "tool_call_expired", "foreign_set_model_exit", "provider_revoked",
+            )
         except T2cRefusal as ref:
-            self.handle_refusal(ref, kill_child=_stop_child, write_sandbox=lambda b: io.enqueue_sandbox(b, self._clock()))
+            self.handle_refusal(
+                ref, kill_child=_stop_child, write_sandbox=lambda b: self._enqueue_refusal_output(io, b),
+                settle_policy_stop=lambda: self._settle_stopped_policy_claim(
+                    io, reaped=stopped_cleanly and proc.poll() is not None,
+                    retry_limit=ref.code == "claude_retry_limit",
+                    transport_closed=_is_normal_stop_refusal(ref),
+                    force_hold=ref.refusal_class != "limit" and ref.code not in _BOUNDED_STOP_REFUSALS
+                    and not _is_normal_stop_refusal(ref),
+                ),
+            )
+        except KeyboardInterrupt:
+            normal_transport_end = True
+            raise
+        except BaseException:
+            self._terminal_accounting = None
+            raise
         finally:
+            self._running_subprocess = False
             try:
                 _stop_child()
             finally:
-                try:
-                    if self._outcome.exit_reason != "sandbox_write_stall":
-                        self._bounded_flush_sandbox(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
-                    for stream in (proc.stdin, proc.stdout, proc.stderr):
-                        stream.close()
-                finally:
-                    if tool_wait_usage is not None:
-                        self._settle_open_claim_known(tool_wait_usage)
-                    else:
-                        self._settle_open_claim_unknown()
+                self._finalize_subprocess_io(
+                    io, proc, reaped=stopped_cleanly and proc.poll() is not None, tool_wait_usage=tool_wait_usage,
+                    normal_transport_end=normal_transport_end, select_fn=select_fn, poll_timeout_s=poll_timeout_s,
+                )
         self._outcome.stderr_bytes_captured = self._stderr.total_bytes
         return self._outcome
+
+    def _enqueue_refusal_output(self, io: _LoopIO, raw: bytes) -> None:
+        frame = self._decode_child_line(raw)
+        if frame.get(_KEY_TYPE) == _TYPE_RESULT:
+            self._write_closing_result(raw, write_sandbox=lambda b: io.enqueue_sandbox(b, self._clock()))
+        else:
+            io.enqueue_sandbox(raw, self._clock())
+
+    def _finalize_subprocess_io(
+        self, io: _LoopIO, proc: subprocess.Popen[bytes], *, reaped: bool, tool_wait_usage: tuple[int, int] | None,
+        normal_transport_end: bool = False,
+        select_fn: Callable[..., tuple[list[int], list[int], list[int]]], poll_timeout_s: float,
+    ) -> None:
+        self._outcome.child_stop_confirmed = reaped
+        try:
+            if self._turn_claim_open:
+                terminal = self._terminal_accounting
+                without_native_result = terminal is None and tool_wait_usage is None
+                self._settle_stopped_policy_claim(
+                    io, reaped=reaped, tool_wait_usage=tool_wait_usage, terminal=terminal,
+                    transport_closed=without_native_result and normal_transport_end,
+                    unexpected_exit=without_native_result and not normal_transport_end,
+                )
+        finally:
+            try:
+                if self._outcome.exit_reason != "sandbox_write_stall":
+                    self._bounded_flush_sandbox(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
+            finally:
+                self._outcome.closing_output_complete = not io.to_sandbox and io.s_w_open
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    stream.close()
 
     def _build_select_sets(self, io: _LoopIO) -> tuple[list[int], list[int]]:
         rlist: list[int] = []
@@ -1699,8 +2124,12 @@ class ClaudeT2cHolder:
 
     def _run_io_loop(
         self, io: _LoopIO, *, select_fn: Callable[..., tuple[list[int], list[int], list[int]]], poll_timeout_s: float,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         while True:
+            if stop_requested is not None and stop_requested():
+                self._outcome.exit_reason = "provider_revoked"
+                return
             now = self._clock()
             clock_reason = self._check_loop_clocks(io, now)
             if clock_reason is not None:
@@ -1825,6 +2254,75 @@ class ClaudeT2cHolder:
             io.idle_since = None
             io.turn_wall_elapsed = 0.0
         return keep
+
+    def _record_drained_usage(self, raw_line: bytes) -> bool:
+        try:
+            frame = self._decode_child_line(raw_line)
+            if not self._check_native_retry(frame, draining=True):
+                self._observe_decoded_usage(frame, draining=True)
+        except T2cRefusal:
+            self._drained_telemetry_fault = True
+        return True
+
+    def _drain_stopped_child(self, io: _LoopIO) -> bool:
+        for _ in range(MAX_TURN_BYTES // 65_536 + 1):
+            _drain_buffer_lines(io.c_out_buf, direction=_DIR_H2S, handler=self._record_drained_usage)
+            chunk = os.read(io.c_out_fd, 65_536)
+            if not chunk:
+                if io.c_out_buf:
+                    self._step_usage_records.note_cut_line(bytes(io.c_out_buf))
+                    io.c_out_buf.clear()
+                return True
+            io.c_out_buf.extend(chunk)
+        return False
+
+    def _drain_confirmed_child(self, io: _LoopIO, *, reaped: bool) -> bool:
+        try:
+            return reaped and self._drain_stopped_child(io)
+        except (T2cRefusal, OSError):
+            return False
+
+    def _settle_failed_stop(self) -> None:
+        self._settle_open_claim_unknown()
+        if self._cfg.defer_closing_result and self._outcome.closing_result is not None:
+            self._outcome.closing_result = encode_error_result_line(
+                format_hold_message(self._cfg.profile_label, "ambiguous_send_hold"), session_id=self._cfg.session_alias,
+            )
+
+    def _settle_stopped_policy_claim(
+        self, io: _LoopIO, *, reaped: bool, retry_limit: bool = False, transport_closed: bool = False,
+        force_hold: bool = False,
+        unexpected_exit: bool = False, tool_wait_usage: tuple[int, int] | None = None,
+        terminal: _NativeTerminalAccounting | None = None,
+    ) -> bool:
+        self._capture_post_stop_dispatch()
+        if terminal is not None:
+            self._count_terminal_failure(terminal)
+        confirmed = self._drain_confirmed_child(io, reaped=reaped)
+        if not confirmed or self._drained_telemetry_fault or unexpected_exit or force_hold:
+            self._settle_failed_stop()
+            return False
+        if tool_wait_usage is not None:
+            return self._settle_confirmed_tool_wait(tool_wait_usage)
+        if terminal is not None:
+            self._finish_native_accounting(terminal)
+            return True
+        tool_seq = self._current_tool_wait_seq(self._clock()) or self._interrupted_tool_wait_seq or self._dispatch_tool_wait_seq
+        no_followup = self._post_stop_proves_tool_wait(tool_seq)
+        if retry_limit or (transport_closed and not no_followup):
+            self._step_usage_records.observe_failed_end({}, possible_send=self._dispatch_possible_send, force_paid=retry_limit)
+        self._set_turn_claim_open(False)
+        if self._on_turn_settle is not None:
+            self._on_turn_settle({"_failed_attempts_accounted": True} if (retry_limit or transport_closed) else {"_policy_stop": True}, True)
+        return True
+
+    def _settle_confirmed_tool_wait(self, usage: tuple[int, int]) -> bool:
+        observed = self.snapshot_call_usage()
+        if observed.incomplete:
+            self._settle_failed_stop()
+            return False
+        self._settle_open_claim_known(observed.total() or usage)
+        return True
 
     def _drain_remaining_stderr(self, io: _LoopIO) -> None:
         while io.c_err_open:

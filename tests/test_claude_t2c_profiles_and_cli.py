@@ -2723,7 +2723,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             )
             self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "billing_attestation_expired" for f in frames_a), frames_a)
             self.assertFalse(any(f.get("type") == "result" for f in frames_a), frames_a)
-            self.assertTrue(hold_store.inspect_account(ak).held)
+            self.assertFalse(hold_store.inspect_account(ak).held)
             holds_b_dir = base / "holds_b"
             holds_b_dir.mkdir(mode=0o700)
             hold_store_b = OrdinaryHoldStore(holds_b_dir, "claude", require_scope_key=True, sandbox_root=sbox)

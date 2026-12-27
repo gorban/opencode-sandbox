@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import threading
@@ -18,12 +19,13 @@ from oc_providers.launch_limits import BudgetClaim, InstanceRequestBudget
 from oc_providers.ordinary_holds import (
     OrdinaryHoldActiveError,
     OrdinaryHoldError,
+    OrdinaryHoldLockBusyError,
     OrdinaryHoldRecord,
     OrdinaryHoldStore,
     PendingSendEntry,
 )
 
-from .t2c_launch import DEFAULT_RESERVED_OUTPUT_TOKENS, T2cRefusal, resolve_effective_output_tokens
+from .t2c_launch import DEFAULT_RESERVED_OUTPUT_TOKENS, REFUSAL_NORMAL_STOP, T2cRefusal, resolve_effective_output_tokens
 
 
 MAX_CALLS_PER_DISPATCH = 100
@@ -38,6 +40,18 @@ ROLLING_7D_WINDOW_S = 7 * 86400
 LEDGER_BUCKET_S = 60
 DEFAULT_5H_TOKEN_CAP = 150_000_000
 DEFAULT_7D_TOKEN_CAP = 1_000_000_000
+CLAUDE_STEP_CALLS = 2
+MAX_FREE_CLAUDE_REQUESTS = 32
+_CALL_MESSAGE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z", re.ASCII)
+_PARTIAL_STREAM_VIEW = re.compile(
+    rb'^\s*\{\s*"type"\s*:\s*"stream_event"\s*,\s*"event"\s*:\s*\{\s*"type"\s*:\s*'
+    rb'"(?:message_delta|message_stop|content_block_start|content_block_delta|content_block_stop)"'
+)
+_USAGE_TOKEN_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+# Native refusal statuses with no observed start are assumed to have used no tokens.
+# Claude Code can report 529 for an overloaded_error on an HTTP 200 stream.
+_NO_USAGE_STATUSES = frozenset((400, 401, 402, 403, 404, 413, 429, 529))
+_NATIVE_STATUS_FIELDS = ("api_error_status", "http_status", "status_code", "http_status_code", "error_status", "status")
 MAX_SETTLEMENT_CLOCK_BACKSTEP_S = 5
 CANCEL_GRACE_DEADLINE_S = 10.0
 
@@ -124,23 +138,311 @@ def _strict_nonneg_int(val: object) -> int | None:
     return None
 
 
-def extract_claude_usage_pair(frame: Mapping[str, object]) -> tuple[int, int] | None:
-    """Extract (total_input_tokens, output_tokens) from a result/assistant/stream frame usage dict."""
+def _native_usage(frame: Mapping[str, object]) -> dict | None:
     usage = frame.get("usage")
     if type(usage) is not dict:
         msg = frame.get("message")
         usage = msg.get("usage") if type(msg) is dict else None
-    if type(usage) is not dict:
+    return usage if type(usage) is dict else None
+
+
+def extract_claude_usage_pair(frame: Mapping[str, object]) -> tuple[int, int] | None:
+    """Extract (total_input_tokens, output_tokens) from a result/assistant/stream frame usage dict."""
+    usage = _native_usage(frame)
+    if usage is None:
         return None
-    inp = _strict_nonneg_int(usage.get("input_tokens"))
+    inp = _native_input_tokens(usage)
     out = _strict_nonneg_int(usage.get("output_tokens"))
     if inp is None or out is None:
         return None
+    return inp, out
+
+
+def _native_input_tokens(usage: Mapping[str, object]) -> int | None:
+    inp = _strict_nonneg_int(usage.get("input_tokens"))
     cache_create = _strict_nonneg_int(usage.get("cache_creation_input_tokens", 0))
     cache_read = _strict_nonneg_int(usage.get("cache_read_input_tokens", 0))
-    if cache_create is None or cache_read is None:
+    if inp is None or cache_create is None or cache_read is None:
         return None
-    return inp + cache_create + cache_read, out
+    return inp + cache_create + cache_read
+
+
+def native_claude_http_status(frame: Mapping[str, object]) -> int | None:
+    statuses = {
+        value for key in _NATIVE_STATUS_FIELDS
+        if type(value := frame.get(key)) is int and 400 <= value <= 599
+    }
+    return next(iter(statuses)) if len(statuses) == 1 else None
+
+
+def native_claude_refusal_is_free(frame: Mapping[str, object]) -> bool:
+    return native_claude_http_status(frame) in _NO_USAGE_STATUSES
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeStepUsage:
+    """Completed calls and the count of incomplete calls observed in one claim."""
+
+    completed: tuple[tuple[int, int], ...]
+    incomplete: int
+    incomplete_inputs: tuple[int | None, ...] = ()
+    zero_usage_attempts: int = 0
+    observed_record_count: int = 0
+
+    def total(self) -> tuple[int, int] | None:
+        if not self.completed:
+            return None
+        return sum(pair[0] for pair in self.completed), sum(pair[1] for pair in self.completed)
+
+
+@dataclass(slots=True)
+class _CallUsage:
+    usage: tuple[int, int] | None = None
+    stop_reason: str | None = None
+    known_input: int | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.stop_reason is not None
+
+    def observe(self, usage: tuple[int, int] | None, *, stop_reason: object = None, input_tokens: int | None = None) -> None:
+        if usage is not None:
+            if self.usage is None:
+                self.usage = usage
+            else:
+                self.usage = (max(self.usage[0], usage[0]), max(self.usage[1], usage[1]))
+            input_tokens = usage[0]
+        if input_tokens is not None:
+            self.known_input = input_tokens if self.known_input is None else max(self.known_input, input_tokens)
+        if usage is not None and isinstance(stop_reason, str) and self.stop_reason is None:
+            self.stop_reason = stop_reason
+
+
+class ClaudeStepUsageRecords:
+    """Track native call usage by message ID through assistant and stream frames."""
+
+    def __init__(self) -> None:
+        self._current: dict[str | None, str] = {}
+        self._calls: dict[str, _CallUsage] = {}
+        self._prior_step_ids: set[str] = set()
+        self._started_ids: set[str] = set()
+        self._latest_attempt: dict[str | None, str] = {}
+        self._cut_line_count = 0
+        self._unseen_attempts = 0
+        self._zero_usage_attempts = 0
+        self._end_counted = False
+
+    @property
+    def has_calls(self) -> bool:
+        return bool(self._calls)
+
+    @property
+    def has_unfinished_call(self) -> bool:
+        return any(
+            not self._calls[message_id].finished or self._calls[message_id].usage is None
+            for message_id in self._latest_attempt.values()
+        )
+
+    @property
+    def latest_message_id(self) -> str | None:
+        return self._latest_attempt.get(None)
+
+    @property
+    def latest_stop_reason(self) -> str | None:
+        message_id = self.latest_message_id
+        call = self._calls.get(message_id) if message_id is not None else None
+        return call.stop_reason if call is not None and call.finished and call.usage is not None else None
+
+    def is_new_root_start(self, frame: Mapping[str, object]) -> bool:
+        if frame.get("type") != "stream_event" or frame.get("parent_tool_use_id") is not None:
+            return False
+        event = frame.get("event")
+        if not isinstance(event, dict) or event.get("type") != "message_start":
+            return False
+        message = event.get("message")
+        message_id = self._message_id(message)
+        return (
+            isinstance(message, dict) and message.get("model") != "<synthetic>" and message_id is not None
+            and message_id not in self._calls and message_id not in self._prior_step_ids
+        )
+    @staticmethod
+    def _fault(field: str) -> T2cRefusal:
+        return T2cRefusal("invalid_claude_call_telemetry", direction=_DIR_HOST, field=field, refusal_class=_REFUSAL_UPSTREAM)
+
+    @staticmethod
+    def _message_id(message: object) -> str | None:
+        value = message.get("id") if isinstance(message, dict) else None
+        return value if type(value) is str and len(value) <= 256 and _CALL_MESSAGE_ID.fullmatch(value) else None
+
+    def _call_usage(self, message_id: str) -> _CallUsage:
+        if message_id not in self._calls and len(self._calls) >= 64:
+            raise T2cRefusal("too_many_claude_usage_records", direction=_DIR_HOST, refusal_class=_REFUSAL_UPSTREAM)
+        return self._calls.setdefault(message_id, _CallUsage())
+
+    @staticmethod
+    def _has_positive_usage(frame: Mapping[str, object]) -> bool:
+        usage = _native_usage(frame) or {}
+        return any((_strict_nonneg_int(usage.get(key)) or 0) > 0 for key in _USAGE_TOKEN_KEYS)
+
+    def _is_synthetic(self, frame: Mapping[str, object]) -> bool:
+        message = frame.get("message")
+        if not isinstance(message, dict) or message.get("model") != "<synthetic>":
+            return False
+        if self._has_positive_usage(frame):
+            raise self._fault("synthetic_usage")
+        return True
+
+    def observe(self, frame: Mapping[str, object], *, claim_open: bool = True, draining: bool = False) -> None:
+        kind = frame.get("type")
+        if kind not in ("assistant", "stream_event"):
+            return
+        parent = frame.get("parent_tool_use_id")
+        if parent is not None and type(parent) is not str:
+            raise self._fault("parent_tool_use_id")
+        if kind == "assistant":
+            if not self._is_synthetic(frame) and claim_open:
+                self._observe_assistant(frame)
+            return
+        event = frame.get("event")
+        if type(event) is dict:
+            self._observe_stream(event, parent, claim_open=claim_open, draining=draining)
+
+    def _observe_assistant(self, frame: Mapping[str, object]) -> None:
+        message = frame.get("message")
+        use = extract_claude_usage_pair(frame)
+        message_id = self._message_id(message)
+        if message_id in self._prior_step_ids:
+            return
+        if "error" in frame:
+            call = self._calls.get(message_id)
+            if call is not None:
+                if not call.finished:
+                    call.observe(use, input_tokens=_native_input_tokens(_native_usage(frame) or {}))
+            elif self._has_positive_usage(frame):
+                raise self._fault("unattributed_error_usage")
+            return
+        if message_id is None:
+            raise self._fault("message_id")
+        already_seen = message_id in self._calls
+        call = self._call_usage(message_id)
+        call.observe(use, stop_reason=message.get("stop_reason"),
+                     input_tokens=_native_input_tokens(_native_usage(frame) or {}))
+        parent = frame.get("parent_tool_use_id")
+        if not already_seen and parent not in self._current:
+            self._latest_attempt[parent] = message_id
+
+    def _observe_start(self, event: Mapping[str, object], parent: str | None, *, claim_open: bool, draining: bool) -> None:
+        self._current.pop(parent, None)
+        if self._is_synthetic(event):
+            return
+        if not claim_open:
+            raise self._fault("start_without_claim")
+        message_id = self._message_id(event.get("message"))
+        if message_id is None or message_id in self._prior_step_ids or message_id in self._started_ids:
+            raise self._fault("message_id")
+        earlier_id = self._latest_attempt.get(parent)
+        call = self._call_usage(message_id)
+        self._current[parent] = message_id
+        self._latest_attempt[parent] = message_id
+        self._started_ids.add(message_id)
+        call.observe(extract_claude_usage_pair(event), input_tokens=_native_input_tokens(_native_usage(event) or {}))
+        if not draining and earlier_id is not None and message_id != earlier_id and not self._calls[earlier_id].finished:
+            raise T2cRefusal("claude_retry_limit", direction=_DIR_HOST, message_type="stream_event", refusal_class=_REFUSAL_LIMIT)
+
+    def _observe_stream(self, event: Mapping[str, object], parent: str | None, *, claim_open: bool, draining: bool) -> None:
+        kind = event.get("type")
+        if kind == "message_start":
+            self._observe_start(event, parent, claim_open=claim_open, draining=draining)
+        elif kind == "message_delta":
+            message_id = self._current.get(parent)
+            if message_id is not None:
+                self._observe_delta(self._calls[message_id], event)
+        elif kind == "message_stop":
+            self._current.pop(parent, None)
+
+    @staticmethod
+    def _observe_delta(call: _CallUsage, event: Mapping[str, object]) -> None:
+        usage = event.get("usage")
+        delta = event.get("delta")
+        if not isinstance(usage, dict) or not isinstance(delta, dict):
+            return
+        output = _strict_nonneg_int(usage.get("output_tokens"))
+        pair = extract_claude_usage_pair(event)
+        if pair is None and call.known_input is not None and output is not None:
+            pair = (call.known_input, output)
+        call.observe(pair, stop_reason=delta.get("stop_reason"))
+
+    def _observe_failed_attempt(self, parent: str | None, *, free: bool) -> bool:
+        message_id = self._latest_attempt.pop(parent, None)
+        self._current.pop(parent, None)
+        if message_id is not None:
+            call = self._calls[message_id]
+            if not call.finished or call.usage is None:
+                return True
+        if free and self._zero_usage_attempts < MAX_FREE_CLAUDE_REQUESTS:
+            self._zero_usage_attempts += 1
+            return False
+        self._unseen_attempts += 1
+        return True
+
+    def observe_retry(self, frame: Mapping[str, object], *, possible_send: bool, after_tool_wait: bool = False) -> bool:
+        parent = frame.get("parent_tool_use_id")
+        if parent is not None and type(parent) is not str:
+            raise self._fault("parent_tool_use_id")
+        free = native_claude_refusal_is_free(frame) or (not possible_send and (after_tool_wait or not self.has_calls))
+        return self._observe_failed_attempt(parent, free=free)
+
+    def observe_failed_end(
+        self, frame: Mapping[str, object], *, possible_send: bool, force_paid: bool = False, after_tool_wait: bool = False,
+    ) -> None:
+        """Count the terminal attempt even when a zero-usage error came without a start or retry line."""
+        if not self._end_counted:
+            self._end_counted = True
+            if not self._cut_line_count:
+                no_send = not possible_send and (after_tool_wait or not self.has_calls)
+                free = not force_paid and (native_claude_refusal_is_free(frame) or no_send)
+                self._observe_failed_attempt(None, free=free)
+
+    def snapshot(self) -> ClaudeStepUsage:
+        complete = tuple(call.usage for call in self._calls.values() if call.finished and call.usage is not None)
+        incomplete_inputs = tuple(
+            call.known_input
+            for call in self._calls.values() if not call.finished or call.usage is None
+        )
+        return ClaudeStepUsage(
+            complete, len(incomplete_inputs) + self._cut_line_count + self._unseen_attempts, incomplete_inputs,
+            self._zero_usage_attempts, len(self._calls),
+        )
+
+    def note_cut_line(self, raw: bytes) -> None:
+        try:
+            frame = json.loads(raw)
+        except (ValueError, RecursionError):
+            frame = None
+        if type(frame) is dict:
+            if frame.get("type") == "assistant" and self._message_id(frame.get("message")) in self._calls:
+                return
+            event = frame.get("event")
+            parent = frame.get("parent_tool_use_id")
+            if (frame.get("type") == "stream_event" and type(event) is dict and event.get("type") != "message_start"
+                and (parent is None or type(parent) is str) and parent in self._current):
+                return
+        elif len(self._current) == 1 and _PARTIAL_STREAM_VIEW.match(raw):
+            return
+        self._cut_line_count += 1
+
+    def consume(self) -> ClaudeStepUsage:
+        usage = self.snapshot()
+        self._prior_step_ids.update(self._calls)
+        self._current.clear()
+        self._calls.clear()
+        self._started_ids.clear()
+        self._latest_attempt.clear()
+        self._cut_line_count = 0
+        self._unseen_attempts = 0
+        self._zero_usage_attempts = 0
+        self._end_counted = False
+        return usage
 
 
 def compute_claude_call_reservation(
@@ -450,13 +752,31 @@ class DurableRollingLedger:
 
         return self._run_locked(_check)
 
-    def reserve(self, claim_id: str, reserved_tokens: int) -> tuple[int, int]:
+    def require_capacity(self, reserved_tokens: int) -> None:
+        if reserved_tokens > self._cap_5h:
+            raise T2cRefusal("rolling_5h_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+        if reserved_tokens > self._cap_7d:
+            raise T2cRefusal("rolling_7d_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+
+    def reserve(
+        self, claim_id: str, reserved_tokens: int, *, retrospective: bool = False,
+        replacing: tuple[str, int] | None = None,
+    ) -> tuple[int, int]:
         """Atomically check and persist a durable worst-case reservation before dispatch."""
         if type(claim_id) is not str or not claim_id or _strict_nonneg_int(reserved_tokens) is None:
             raise T2cRefusal("invalid_token_count", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
 
         def _res(now: int, pruned: list[list[int]], reserved: dict[str, list[int]]) -> tuple[int, int]:
-            used_5h, used_7d, res_total = self._assert_headroom(now, pruned, reserved, reserved_tokens)
+            replacement_cost = reserved_tokens
+            if replacing is not None:
+                old_id, charged_tokens = replacing
+                old = reserved.get(old_id)
+                if old is None:
+                    raise T2cRefusal("missing_turn_reservation", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+                replacement_cost += charged_tokens - old[1]
+            used_5h, used_7d, res_total = (
+                self._totals(now, pruned, reserved) if retrospective else self._assert_headroom(now, pruned, reserved, replacement_cost)
+            )
             reserved[claim_id] = [now, reserved_tokens]
             self._persist(now, pruned, reserved)
             return used_5h + res_total + reserved_tokens, used_7d + res_total + reserved_tokens
@@ -710,7 +1030,7 @@ class SpawnRateLimiter:
 
 @dataclass(slots=True)
 class ActiveCallClaim:
-    """Single active in-flight model call claim (attempts=1) awaiting settlement."""
+    """One active Claude user or tool-reply claim awaiting settlement."""
 
     claim: BudgetClaim
     model: str
@@ -754,6 +1074,7 @@ class ClaudeCallAccountant:
         max_calls_per_dispatch: int = MAX_CALLS_PER_DISPATCH,
         max_calls_per_job: int = MAX_CALLS_PER_JOB,
         job_call_counter: SharedJobCallCounter | None = None,
+        calls_per_claim: int = 1,
         wall_clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self._label = label
@@ -767,11 +1088,13 @@ class ClaudeCallAccountant:
         self._max_calls_per_job = max_calls_per_job
         self._job_counter = job_call_counter or SharedJobCallCounter(max_calls_per_job)
         self._wall_clock = wall_clock
+        self._calls_per_claim = calls_per_claim
         self._dispatch_calls = 0
         self._turn_settled_in = 0
         self._turn_settled_out = 0
         self._turn_earlier_out_headroom = 0
         self._active: ActiveCallClaim | None = None
+        self._last_definitive: ActiveCallClaim | None = None
 
     def reset_dispatch_count(self) -> None:
         self._dispatch_calls = 0
@@ -785,6 +1108,62 @@ class ClaudeCallAccountant:
         self._ledger.release_reservation(claim_id)
         self._job_counter.release_slot()
 
+    def recheck_active_call(self) -> None:
+        active = self._active
+        if active is None:
+            raise T2cRefusal("missing_turn_reservation", direction=_DIR_HOST, refusal_class=_REFUSAL_UPSTREAM)
+        try:
+            with self._hold_store.write_fence(self._account_key, wait=0.5) as acct:
+                self._hold_store.check_dispatch_allowed_locked(acct, own_slot_live_id=self._slot_live_id)
+                self._budget.recheck_reserved_claim(active.claim)
+                self._ledger.check_headroom(0)
+        except (OrdinaryHoldActiveError, OrdinaryHoldLockBusyError) as exc:
+            raise T2cRefusal(exc.code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=REFUSAL_NORMAL_STOP) from None
+        except OrdinaryHoldError as exc:
+            self._budget.latch_hold(exc.code, account_key=self._account_key)
+            raise T2cRefusal(exc.code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+        except T2cRefusal:
+            raise
+        except Exception as exc:
+            raise T2cRefusal("mid_dispatch_limit_reached", direction=_DIR_HOST, message_type=_MSG_ACCT,
+                             field=type(exc).__name__, refusal_class=_REFUSAL_LIMIT) from None
+
+    def charge_unconfirmed_retirement(self) -> None:
+        if self._active is not None:
+            self.settle_active_call(usage_pair=None, upstream_completed=False)
+            return
+        earlier, self._last_definitive = self._last_definitive, None
+        if earlier is not None:
+            claim = earlier.claim
+            self.charge_unreserved_call(
+                model=earlier.model, reserved_input=claim.worst_case_input,
+                reserved_output=claim.worst_case_output, attempts=claim.reserved_attempts,
+            )
+
+    def charge_unreserved_call(self, *, model: str, reserved_input: int, reserved_output: int, attempts: int) -> None:
+        self._last_definitive = None
+        reason = "ambiguous_send_hold"
+        units = reserved_input + reserved_output
+        record = OrdinaryHoldRecord(
+            provider="claude", account_key=self._account_key, reason=reason, created_at_unix=self._wall_clock(),
+            launch_id=self._launch_id, slot_live_id=self._slot_live_id, operation_id=secrets.token_hex(16), model=model,
+            worst_case_input=reserved_input, worst_case_output=reserved_output, worst_case_units=units,
+            observed_input=reserved_input, observed_output=reserved_output, consecutive_missing_usage=0,
+        )
+        self._budget.record_retirement_charge(tokens=units, attempts=attempts)
+        self._budget.latch_hold(reason, account_key=self._account_key)
+        try:
+            self._ledger.reserve(record.operation_id, units, retrospective=True)
+        finally:
+            self._hold_store.settle_pending_send(
+                self._account_key, operation_id=record.operation_id, settlement_outcome="uncertain_charged",
+                hold_on_ambiguity=True, hold_record=record,
+            )
+        self._ledger.settle_reservation(record.operation_id, units)
+
+    def record_unreserved_free_request(self) -> None:
+        self._budget.record_unreserved_free_request()
+
     def claim_next_call(
         self,
         *,
@@ -793,10 +1172,13 @@ class ClaudeCallAccountant:
         requested_max_output: int | None = None,
         model_max_output: int = DEFAULT_RESERVED_OUTPUT_TOKENS,
         is_mid_dispatch: bool = False,
+        completed_step: ClaudeStepUsage | None = None,
     ) -> ActiveCallClaim:
-        """Reserve rolling ledger + claim attempts=1 + persist PendingSendEntry before writing stdin to `claude`."""
-        if self._active is not None:
+        """Debit both budgets and persist the reservation before writing stdin to Claude."""
+        old = self._active
+        if old is not None and completed_step is None:
             raise T2cRefusal("nested_active_call_claim", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        replacement = self._replacement_credit(old, completed_step)
         if self._dispatch_calls >= self._max_calls_per_dispatch or not self._job_counter.try_reserve_slot():
             code = "mid_dispatch_limit_reached" if is_mid_dispatch else "call_cap_reached"
             raise T2cRefusal(code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
@@ -813,22 +1195,23 @@ class ClaudeCallAccountant:
             with self._hold_store.write_fence(self._account_key, wait=0.5) as acct:
                 self._hold_store.check_dispatch_allowed_locked(acct, own_slot_live_id=self._slot_live_id)
                 claim = self._budget.claim_before_write(
-                    attempt_state, worst_case_input=w_in, worst_case_output=w_out, attempts=1,
-                    claim_id=claim_id,
+                    attempt_state, worst_case_input=w_in, worst_case_output=w_out, attempts=self._calls_per_claim,
+                    claim_id=claim_id, replacing=replacement,
                 )
-                self._ledger.reserve(claim_id, w_units)
+                ledger_credit = (replacement[0].claim_id, replacement[1]) if replacement is not None else None
+                self._ledger.reserve(claim_id, w_units * self._calls_per_claim, replacing=ledger_credit)
                 entry = PendingSendEntry(
                     operation_id=claim.claim_id, launch_id=self._launch_id, slot_live_id=self._slot_live_id,
-                    model=model, worst_case_input=w_in, worst_case_output=w_out,
-                    worst_case_units=w_units, created_at_unix=self._wall_clock(),
+                    model=model, worst_case_input=claim.worst_case_input, worst_case_output=claim.worst_case_output,
+                    worst_case_units=claim.worst_case_units, created_at_unix=self._wall_clock(),
                 )
                 self._hold_store.record_pending_send_locked(acct, entry)
         except T2cRefusal:
             self._abort_unwritten(attempt_state, claim_id)
             raise
-        except OrdinaryHoldActiveError as exc:
+        except (OrdinaryHoldActiveError, OrdinaryHoldLockBusyError) as exc:
             self._abort_unwritten(attempt_state, claim_id)
-            raise T2cRefusal(exc.code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
+            raise T2cRefusal(exc.code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=REFUSAL_NORMAL_STOP) from None
         except OrdinaryHoldError as exc:
             self._budget.latch_hold(exc.code, account_key=self._account_key)
             self._abort_unwritten(attempt_state, claim_id)
@@ -838,18 +1221,76 @@ class ClaudeCallAccountant:
             code = "mid_dispatch_limit_reached" if is_mid_dispatch else "launch_budget_refused"
             raise T2cRefusal(code, direction=_DIR_HOST, message_type=_MSG_ACCT, field=type(exc).__name__, refusal_class=_REFUSAL_LIMIT) from None
         self._dispatch_calls += 1
-        self._active = ActiveCallClaim(claim=claim, model=model, attempt_state=attempt_state)
-        return self._active
+        active = ActiveCallClaim(claim=claim, model=model, attempt_state=attempt_state)
+        self._activate_claim(active, completed_step)
+        return active
 
-    def settle_mid_step(self, *, usage_pair: tuple[int, int] | None) -> str:
+    def _activate_claim(self, active: ActiveCallClaim, completed_step: ClaudeStepUsage | None) -> None:
+        try:
+            if completed_step is not None:
+                settled = self.settle_mid_step(usage_pair=None, observed_step=completed_step)
+                if settled != "ok":
+                    raise T2cRefusal("mid_dispatch_limit_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+        finally:
+            self._active = active
+
+    def _replacement_credit(
+        self, old: ActiveCallClaim | None, step: ClaudeStepUsage | None,
+    ) -> tuple[BudgetClaim, int, int] | None:
+        if step is None:
+            return None
+        if old is None or step.incomplete or not step.completed:
+            raise T2cRefusal("missing_turn_reservation", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
+        usage, calls = self._account_observed_calls(None, step)
+        if usage is None or calls is None or calls > old.claim.reserved_attempts or sum(usage) > old.claim.worst_case_units:
+            raise T2cRefusal("mid_dispatch_limit_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+        if usage[0] > old.claim.worst_case_input or usage[1] > old.claim.worst_case_output:
+            raise T2cRefusal("mid_dispatch_limit_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
+        return old.claim, sum(usage), calls + step.zero_usage_attempts
+
+    def settle_mid_step(self, *, usage_pair: tuple[int, int] | None, observed_step: ClaudeStepUsage | None = None) -> str:
         """Settle a completed mid-dispatch model step and accumulate its totals for final turn reconciliation."""
         active = self._active
-        result = self.settle_active_call(usage_pair=usage_pair, upstream_completed=True)
+        usage_pair, observed_calls = self._account_observed_calls(usage_pair, observed_step)
+        result = self.settle_active_call(
+            usage_pair=usage_pair, upstream_completed=True, observed_calls=observed_calls,
+            free_requests=observed_step.zero_usage_attempts if observed_step is not None else 0,
+        )
         if active is not None and usage_pair is not None:
             self._turn_settled_in += usage_pair[0]
             self._turn_settled_out += usage_pair[1]
-            self._turn_earlier_out_headroom += max(0, active.claim.worst_case_output - usage_pair[1])
+            if active.claim.reserved_attempts == 1:
+                self._turn_earlier_out_headroom += max(0, active.claim.worst_case_output - usage_pair[1])
         return result
+
+    def _account_observed_calls(
+        self, fallback: tuple[int, int] | None, usage: ClaudeStepUsage | None, *, policy_stop: bool = False,
+        user_interrupted: bool = False,
+    ) -> tuple[tuple[int, int] | None, int | None]:
+        if usage is None or self._active is None:
+            return fallback, None
+        claim = self._active.claim
+        finished = len(usage.completed)
+        incomplete = usage.incomplete
+        if policy_stop:
+            incomplete = max(1, incomplete, claim.reserved_attempts - finished)
+        if not finished and not incomplete and not usage.zero_usage_attempts:
+            return fallback, None
+        actual_in, actual_out = usage.total() or (0, 0)
+        input_bound = claim.worst_case_input // claim.reserved_attempts
+        bound_in = actual_in + incomplete * input_bound
+        if user_interrupted:
+            bound_in += sum(known - input_bound for known in usage.incomplete_inputs if known is not None)
+        else:
+            bound_in += sum(max(0, known - input_bound) for known in usage.incomplete_inputs if known is not None)
+        bound_out = actual_out + incomplete * (claim.worst_case_output // claim.reserved_attempts)
+        return (bound_in, bound_out), finished + incomplete
+
+    def settle_policy_stop(self, usage: ClaudeStepUsage) -> str:
+        """Use complete call records and reserve full usage for possibly incomplete sends."""
+        pair, observed_calls = self._account_observed_calls(None, usage, policy_stop=True)
+        return self.settle_active_call(usage_pair=pair, upstream_completed=True, observed_calls=observed_calls,
+                                       free_requests=usage.zero_usage_attempts)
 
     def _settle_missing_turn_usage(
         self,
@@ -858,9 +1299,10 @@ class ClaudeCallAccountant:
         last_step_usage: tuple[int, int] | None,
         upstream_completed: bool,
         policy_stop: bool,
+        free_requests: int,
     ) -> str:
         if not (policy_stop and upstream_completed):
-            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed, free_requests=free_requests)
         cons_in = (
             last_step_usage[0]
             if (last_step_usage is not None and last_step_usage[0] <= active.claim.worst_case_input)
@@ -869,6 +1311,7 @@ class ClaudeCallAccountant:
         return self.settle_active_call(
             usage_pair=(cons_in, active.claim.worst_case_output),
             upstream_completed=True,
+            free_requests=free_requests,
         )
 
     def settle_turn_result(
@@ -876,68 +1319,170 @@ class ClaudeCallAccountant:
         *,
         usage_pair: tuple[int, int] | None,
         last_step_usage: tuple[int, int] | None = None,
+        observed_step: ClaudeStepUsage | None = None,
         upstream_completed: bool,
         policy_stop: bool = False,
+        user_interrupted: bool = False,
+        failed_attempts_accounted: bool = False,
+        normal_success: bool = False,
     ) -> str:
         """Settle the final call of a turn safely for both cumulative and last-call-only result.usage shapes."""
         active = self._active
         if active is None:
             return "no_active_call"
+        free_requests = observed_step.zero_usage_attempts if observed_step is not None else 0
+        last_step_usage, observed_calls = self._account_observed_calls(
+            last_step_usage, observed_step, user_interrupted=user_interrupted,
+        )
+        if not upstream_completed:
+            known_usage = last_step_usage if usage_pair is None else self._remaining_turn_usage(usage_pair, last_step_usage)
+            return self._settle_unconfirmed_turn(active.claim, known_usage, observed_calls, free_requests)
+        if failed_attempts_accounted:
+            return self._settle_reported_failure(usage_pair, last_step_usage, observed_calls, free_requests)
+        no_record = not (observed_step and observed_step.observed_record_count)
+        if normal_success and (no_record or usage_pair == (0, 0)):
+            return self._settle_minimum_success(
+                active.claim, usage_pair, last_step_usage, observed_calls, free_requests, no_record=no_record,
+            )
         if usage_pair is None:
+            if self._use_observed_usage_without_result(active.claim, observed_step, observed_calls, user_interrupted):
+                return self.settle_active_call(
+                    usage_pair=last_step_usage, upstream_completed=upstream_completed, observed_calls=observed_calls,
+                    free_requests=free_requests,
+                )
             return self._settle_missing_turn_usage(
                 active, last_step_usage=last_step_usage, upstream_completed=upstream_completed, policy_stop=policy_stop,
+                free_requests=free_requests,
             )
-        if self._turn_settled_in == 0 and self._turn_settled_out == 0:
-            eff = usage_pair
-            if last_step_usage is not None:
-                eff = (max(eff[0], last_step_usage[0]), max(eff[1], last_step_usage[1]))
-            return self.settle_active_call(usage_pair=eff, upstream_completed=upstream_completed)
-        res_in, res_out = usage_pair
-        if (
-            last_step_usage is not None
-            and res_in == last_step_usage[0]
-            and res_in < self._turn_settled_in + last_step_usage[0]
-        ):
-            rem_in, rem_out = res_in, max(res_out, last_step_usage[1])
+        return self._settle_reported_turn_usage(active.claim, usage_pair, last_step_usage, observed_calls, free_requests)
+
+    @staticmethod
+    def _use_observed_usage_without_result(
+        claim: BudgetClaim, observed: ClaudeStepUsage | None, observed_calls: int | None, user_interrupted: bool,
+    ) -> bool:
+        return observed_calls is not None and (
+            observed_calls > claim.reserved_attempts or user_interrupted or (observed is not None and observed.incomplete == 0)
+        )
+
+    def _settle_reported_failure(
+        self, usage_pair: tuple[int, int] | None, last_step_usage: tuple[int, int] | None,
+        observed_calls: int | None, free_requests: int,
+    ) -> str:
+        spent_in, spent_out = last_step_usage or (0, 0)
+        if usage_pair is not None and any(usage_pair):
+            actual_in, actual_out = self._remaining_turn_usage(usage_pair, last_step_usage)
+            if (actual_in or actual_out) and not observed_calls:
+                observed_calls = 1
+                free_requests = max(0, free_requests - 1)
+            spent_in, spent_out = max(spent_in, actual_in), max(spent_out, actual_out)
+        return self.settle_active_call(
+            usage_pair=(spent_in, spent_out), upstream_completed=True, observed_calls=observed_calls or 0,
+            free_requests=free_requests,
+        )
+
+    def _settle_minimum_success(
+        self, claim: BudgetClaim, result_usage: tuple[int, int] | None, usage: tuple[int, int] | None,
+        observed_calls: int | None, free_requests: int, *, no_record: bool,
+    ) -> str:
+        single_in = claim.worst_case_input // claim.reserved_attempts
+        single_out = claim.worst_case_output // claim.reserved_attempts
+        known_in, known_out = usage or (0, 0)
+        calls = observed_calls or 0
+        if no_record:
+            used_in, used_out = self._remaining_turn_usage(result_usage, usage) if result_usage is not None else (0, 0)
+            known_in, known_out = max(known_in + single_in, used_in), max(known_out + single_out, used_out)
+            calls += 1
         else:
-            rem_in = max(0, res_in - self._turn_settled_in)
-            rem_out = max(0, res_out - self._turn_settled_out)
-            if last_step_usage is not None:
-                rem_in = max(rem_in, last_step_usage[0])
-                rem_out = max(rem_out, last_step_usage[1])
-        extra_out = rem_out - active.claim.worst_case_output
+            known_in, known_out = max(known_in, single_in), max(known_out, single_out)
+        return self.settle_active_call(
+            usage_pair=(known_in, known_out), upstream_completed=True, observed_calls=calls, free_requests=free_requests,
+        )
+
+    def _settle_reported_turn_usage(
+        self, claim: BudgetClaim, usage_pair: tuple[int, int], last_step_usage: tuple[int, int] | None,
+        observed_calls: int | None, free_requests: int,
+    ) -> str:
+        rem_in, rem_out = self._remaining_turn_usage(usage_pair, last_step_usage)
+        extra_out = rem_out - claim.worst_case_output
         if (
             extra_out > 0
             and extra_out <= self._turn_earlier_out_headroom
-            and rem_in <= active.claim.worst_case_input
+            and rem_in <= claim.worst_case_input
         ):
             result = self.settle_active_call(
-                usage_pair=(rem_in, active.claim.worst_case_output),
-                upstream_completed=upstream_completed,
+                usage_pair=(rem_in, claim.worst_case_output),
+                upstream_completed=True,
+                free_requests=free_requests,
             )
             self._budget.record_settled_output_correction(extra_out)
             self._ledger.record_tokens(extra_out)
             return result
-        return self.settle_active_call(usage_pair=(rem_in, rem_out), upstream_completed=upstream_completed)
+        return self.settle_active_call(
+            usage_pair=(rem_in, rem_out), upstream_completed=True,
+            observed_calls=self._verified_attempt_count(claim, (rem_in, rem_out), observed_calls),
+            free_requests=free_requests,
+        )
+
+    def _settle_unconfirmed_turn(
+        self, claim: BudgetClaim, usage: tuple[int, int] | None, observed_calls: int | None, free_requests: int,
+    ) -> str:
+        known_in, known_out = usage or (0, 0)
+        attempts = max(claim.reserved_attempts, observed_calls or 0)
+        charged = (max(claim.worst_case_input, known_in), max(claim.worst_case_output, known_out))
+        if sum(charged) == claim.worst_case_units and attempts == claim.reserved_attempts:
+            return self.settle_active_call(usage_pair=None, upstream_completed=False, free_requests=free_requests)
+        return self.settle_active_call(usage_pair=charged, upstream_completed=False, observed_calls=attempts, free_requests=free_requests)
+
+    def _remaining_turn_usage(
+        self, usage_pair: tuple[int, int], last_step_usage: tuple[int, int] | None,
+    ) -> tuple[int, int]:
+        result_in, result_out = usage_pair
+        if last_step_usage is not None and result_in == last_step_usage[0] and self._turn_settled_in > 0:
+            return result_in, max(result_out, last_step_usage[1])
+        remaining_in = max(0, result_in - self._turn_settled_in)
+        remaining_out = max(0, result_out - self._turn_settled_out)
+        if last_step_usage is not None:
+            remaining_in = max(remaining_in, last_step_usage[0])
+            remaining_out = max(remaining_out, last_step_usage[1])
+        return remaining_in, remaining_out
+
+    @staticmethod
+    def _verified_attempt_count(
+        claim: BudgetClaim, usage: tuple[int, int], observed_calls: int | None,
+    ) -> int | None:
+        if observed_calls is None or observed_calls >= claim.reserved_attempts:
+            return observed_calls
+        if (
+            usage[0] > observed_calls * (claim.worst_case_input // claim.reserved_attempts)
+            or usage[1] > observed_calls * (claim.worst_case_output // claim.reserved_attempts)
+        ):
+            return None
+        return observed_calls
 
     def settle_active_call(
-        self, *, usage_pair: tuple[int, int] | None, upstream_completed: bool,
+        self, *, usage_pair: tuple[int, int] | None, upstream_completed: bool, observed_calls: int | None = None,
+        free_requests: int = 0,
     ) -> str:
         """Settle the single active call claim (normal completion, Item 4a Esc, or ambiguity hold)."""
         active = self._active
         if active is None:
             return "no_active_call"
         self._active = None
+        self._last_definitive = active if upstream_completed else None
         claim = active.claim
         result = self._budget.record_completed_usage(
             claim, actual_usage=usage_pair, upstream_completed=upstream_completed,
+            observed_attempts=observed_calls, free_requests=free_requests,
         )
         hold_reason: str | None = None
         if result in ("overage_hold", "telemetry_missing_hold"):
             hold_reason = result
         elif result == "uncertain_charged":
             hold_reason = "ambiguous_send_hold"
-        hold_record = self._build_hold_record(active, hold_reason, usage_pair) if hold_reason is not None else None
+        charged_pair = usage_pair
+        if result == "overage_hold" and usage_pair is not None and sum(usage_pair) < claim.worst_case_units:
+            charged_pair = (claim.worst_case_units - usage_pair[1], usage_pair[1])
+        hold_record = self._build_hold_record(active, hold_reason, charged_pair) if hold_reason is not None else None
         try:
             self._hold_store.settle_pending_send(
                 self._account_key,
@@ -951,7 +1496,7 @@ class ClaudeCallAccountant:
             raise T2cRefusal(exc.code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM) from None
         if hold_reason is not None:
             self._budget.latch_hold(hold_reason, account_key=self._account_key)
-        charged_tokens = (usage_pair[0] + usage_pair[1]) if usage_pair is not None else claim.worst_case_units
+        charged_tokens = sum(charged_pair) if charged_pair is not None else claim.worst_case_units
         self._ledger.settle_reservation(claim.claim_id, charged_tokens)
         return result
 

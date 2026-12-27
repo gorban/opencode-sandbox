@@ -6,7 +6,7 @@ import array
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
 import json
@@ -114,6 +114,9 @@ _TYPE_EGRESS_REFUSED = "egress_refused"
 _TYPE_SNAPSHOT_EGRESS = "snapshot_egress"
 _TYPE_REVOKE_AND_SNAPSHOT = "revoke_and_snapshot"
 _TYPE_EGRESS_SNAPSHOT = "egress_snapshot"
+_TYPE_DISPATCH_BEGIN = "dispatch_begin"
+_TYPE_DISPATCH_SNAPSHOT = "dispatch_snapshot"
+_TYPE_TOOL_WAIT_DISPATCH_BEGIN = "tool_wait_dispatch_begin"
 _KEY_TYPE = "type"
 _KEY_NONCE = "nonce"
 _KEY_REQ_ID = "req_id"
@@ -360,6 +363,11 @@ class EgressActivitySnapshot:
     baseline_seq: int = 0
     server_close_notify_exempt_u2c: int = 0
     workers_drained: bool = False
+    dispatch_fresh_bytes: int | None = None
+    dispatch_reused_bytes: int | None = None
+    tool_wait_dispatch_seq: int | None = None
+    tool_wait_fresh_bytes: int | None = None
+    tool_wait_reused_bytes: int | None = None
 
     def is_idle(self) -> bool:
         return (
@@ -383,7 +391,7 @@ class EgressActivitySnapshot:
         )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        data = {
             "conns_started_seq": self.conns_started_seq,
             "c2u_bytes": self.c2u_bytes,
             "u2c_bytes": self.u2c_bytes,
@@ -396,6 +404,12 @@ class EgressActivitySnapshot:
             "server_close_notify_exempt_u2c": self.server_close_notify_exempt_u2c,
             "workers_drained": self.workers_drained,
         }
+        if self.dispatch_fresh_bytes is not None and self.dispatch_reused_bytes is not None:
+            data.update(dispatch_fresh_bytes=self.dispatch_fresh_bytes, dispatch_reused_bytes=self.dispatch_reused_bytes)
+        if self.tool_wait_dispatch_seq is not None and self.tool_wait_fresh_bytes is not None and self.tool_wait_reused_bytes is not None:
+            data.update(tool_wait_dispatch_seq=self.tool_wait_dispatch_seq, tool_wait_fresh_bytes=self.tool_wait_fresh_bytes,
+                        tool_wait_reused_bytes=self.tool_wait_reused_bytes)
+        return data
 
     @classmethod
     def from_dict(cls, raw: object) -> EgressActivitySnapshot | None:
@@ -413,6 +427,12 @@ class EgressActivitySnapshot:
             "baseline_seq",
             "server_close_notify_exempt_u2c",
         )
+        dispatch_keys = ("dispatch_fresh_bytes", "dispatch_reused_bytes")
+        if all(key in raw for key in dispatch_keys):
+            int_keys += dispatch_keys
+        tool_wait_keys = ("tool_wait_dispatch_seq", "tool_wait_fresh_bytes", "tool_wait_reused_bytes")
+        if all(key in raw for key in tool_wait_keys):
+            int_keys += tool_wait_keys
         if set(raw) != {*int_keys, "workers_drained"}:
             return None
         vals: dict[str, int] = {}
@@ -436,7 +456,20 @@ class EgressActivitySnapshot:
             baseline_seq=vals["baseline_seq"],
             server_close_notify_exempt_u2c=vals["server_close_notify_exempt_u2c"],
             workers_drained=drained,
+            dispatch_fresh_bytes=vals.get("dispatch_fresh_bytes"),
+            dispatch_reused_bytes=vals.get("dispatch_reused_bytes"),
+            tool_wait_dispatch_seq=vals.get("tool_wait_dispatch_seq"),
+            tool_wait_fresh_bytes=vals.get("tool_wait_fresh_bytes"),
+            tool_wait_reused_bytes=vals.get("tool_wait_reused_bytes"),
         )
+
+
+@dataclass(slots=True)
+class _DispatchConnection:
+    sent: int = 0
+    waiting: int = 0
+    opening_sent: int | None = None
+    tool_wait_sent: int | None = None
 
 
 @dataclass(slots=True)
@@ -461,6 +494,7 @@ class _SpliceState:
     post_baseline_u2c: bytearray = field(default_factory=bytearray)
     post_baseline_u2c_overflow: bool = False
     close_notify_credited: bool = False
+    sent_c2u: int = 0
 
     def record_post_baseline_u2c(self, chunk: bytes) -> None:
         if self.baseline_seq == 0 or self.post_baseline_u2c_overflow:
@@ -524,7 +558,7 @@ class ClaudeEgressBridge:
         self._conn_threads_lock = threading.Lock()
         self._conn_threads: set[threading.Thread] = set()
         self._listeners: list[socket.socket] = []
-        self._activity_lock = threading.Lock()
+        self._activity_lock = threading.RLock()
         self._conns_started_seq = 0
         self._c2u_bytes = 0
         self._c2u_discarded_bytes = 0
@@ -534,6 +568,53 @@ class ClaudeEgressBridge:
         self._active_handshakes = 0
         self._next_splice_id = 0
         self._active_splices: dict[int, _SpliceState] = {}
+        self._dispatch_connections: dict[socket.socket, _DispatchConnection] = {}
+        self._dispatch_fresh_bytes = 0
+        self._dispatch_reused_bytes = 0
+        self._dispatch_accounting_started = False
+        self._dispatch_unknown_write = False
+        self._tool_wait_dispatch_seq = 0
+        self._tool_wait_fresh_bytes = 0
+        self._tool_wait_reused_bytes = 0
+        self._tool_wait_unknown_write = False
+
+    def _retain_dispatch_progress_locked(self, connection: _DispatchConnection) -> None:
+        transferred = connection.sent + connection.waiting
+        if connection.opening_sent is None:
+            self._dispatch_fresh_bytes = max(self._dispatch_fresh_bytes, transferred)
+        else:
+            self._dispatch_reused_bytes = max(self._dispatch_reused_bytes, transferred - connection.opening_sent)
+        if connection.tool_wait_sent is None:
+            self._tool_wait_fresh_bytes = max(self._tool_wait_fresh_bytes, transferred)
+        else:
+            self._tool_wait_reused_bytes = max(self._tool_wait_reused_bytes, transferred - connection.tool_wait_sent)
+
+    def begin_tool_wait_dispatch(self) -> EgressActivitySnapshot:
+        with self._activity_lock:
+            self._tool_wait_dispatch_seq += 1
+            self._tool_wait_fresh_bytes = 0
+            self._tool_wait_reused_bytes = 0
+            self._tool_wait_unknown_write = False
+            for connection in self._dispatch_connections.values():
+                connection.tool_wait_sent = connection.sent
+                self._tool_wait_reused_bytes = max(self._tool_wait_reused_bytes, connection.waiting)
+            return self.snapshot_egress_activity()
+
+    def snapshot_dispatch_egress(self, *, begin: bool) -> EgressActivitySnapshot:
+        """Snapshot the largest per-connection byte counts since the claim opened."""
+        with self._activity_lock:
+            if begin:
+                self._dispatch_fresh_bytes = 0
+                self._dispatch_reused_bytes = 0
+                self._dispatch_accounting_started = True
+                self._dispatch_unknown_write = False
+                for connection in self._dispatch_connections.values():
+                    connection.opening_sent = connection.sent
+                    self._retain_dispatch_progress_locked(connection)
+            snap = self.snapshot_egress_activity()
+            if not self._dispatch_accounting_started or self._dispatch_unknown_write:
+                return snap
+            return replace(snap, dispatch_fresh_bytes=self._dispatch_fresh_bytes, dispatch_reused_bytes=self._dispatch_reused_bytes)
 
     def _stamp_baseline_locked(self) -> None:
         self._baseline_seq += 1
@@ -560,6 +641,7 @@ class ClaudeEgressBridge:
             pending_c2u = sum(s.pending_c2u for s in self._active_splices.values())
             pending_u2c = sum(s.pending_u2c for s in self._active_splices.values())
             awaiting = sum(1 for s in self._active_splices.values() if s.awaiting_reply or s.pending_c2u > 0)
+            tool_wait_valid = self._tool_wait_dispatch_seq > 0 and not self._tool_wait_unknown_write
             return EgressActivitySnapshot(
                 conns_started_seq=self._conns_started_seq,
                 c2u_bytes=self._c2u_bytes,
@@ -572,6 +654,9 @@ class ClaudeEgressBridge:
                 baseline_seq=self._baseline_seq,
                 server_close_notify_exempt_u2c=self._server_close_notify_exempt_u2c,
                 workers_drained=workers_drained,
+                tool_wait_dispatch_seq=self._tool_wait_dispatch_seq if tool_wait_valid else None,
+                tool_wait_fresh_bytes=self._tool_wait_fresh_bytes if tool_wait_valid else None,
+                tool_wait_reused_bytes=self._tool_wait_reused_bytes if tool_wait_valid else None,
             )
 
     def revoke_and_snapshot(self, *, join_timeout_s: float = _REVOKE_JOIN_TIMEOUT_S) -> EgressActivitySnapshot:
@@ -591,7 +676,7 @@ class ClaudeEgressBridge:
             and all(not t.is_alive() for t in workers)
             and not remaining
         )
-        return self.snapshot_egress_activity(workers_drained=drained)
+        return replace(self.snapshot_dispatch_egress(begin=False), workers_drained=drained)
 
     def begin_turn(self) -> None:
         with self._turn_lock:
@@ -723,17 +808,28 @@ class ClaudeEgressBridge:
                 return
             with self._activity_lock:
                 self._c2u_bytes += len(raw_records)
+                dispatch = _DispatchConnection(waiting=len(raw_records))
+                self._dispatch_connections[upstream] = dispatch
+                self._retain_dispatch_progress_locked(dispatch)
             try:
                 upstream.settimeout(self._connect_timeout_s)
                 upstream.sendall(raw_records)
             except OSError:
+                with self._activity_lock:
+                    self._dispatch_unknown_write = True
+                    self._tool_wait_unknown_write = True
                 self._record_refusal(expected_host, "upstream_send_failed")
                 return
+            with self._activity_lock:
+                dispatch.sent = len(raw_records)
+                dispatch.waiting = 0
             self._splice_bidirectional(
                 client, upstream, initial_bytes=len(raw_records), expected_host=expected_host,
                 handshake_released=handshake_released,
             )
         finally:
+            with self._activity_lock:
+                self._dispatch_connections.pop(upstream, None)
             self._registry.unregister_and_close(upstream)
 
     def handle_connection(
@@ -856,8 +952,14 @@ class ClaudeEgressBridge:
         now: float,
         expected_host: str,
     ) -> bool:
-        moved, n_c, n_u, n_c_discarded, u_chunks = self._step_splice_io(client, upstream, state, r_ready, w_ready)
-        self._record_splice_activity(state, n_c=n_c, n_u=n_u, n_c_discarded=n_c_discarded, u_chunks=u_chunks)
+        with self._activity_lock:
+            moved, n_c, n_u, n_c_discarded, u_chunks = self._step_splice_io(client, upstream, state, r_ready, w_ready)
+            self._record_splice_activity(state, n_c=n_c, n_u=n_u, n_c_discarded=n_c_discarded, u_chunks=u_chunks)
+            dispatch = self._dispatch_connections.get(upstream)
+            if dispatch is not None:
+                dispatch.sent = state.sent_c2u
+                dispatch.waiting = state.pending_c2u
+                self._retain_dispatch_progress_locked(dispatch)
         if moved > 0:
             state.total_bytes += moved
             state.last_activity_at = now
@@ -920,6 +1022,7 @@ class ClaudeEgressBridge:
             to_upstream=bytearray(), to_client=bytearray(),
             total_bytes=initial_bytes, started_at=now0, last_activity_at=now0,
             awaiting_reply=True,
+            sent_c2u=initial_bytes,
         )
         splice_id = self._register_active_splice(state, handshake_released)
         try:
@@ -989,8 +1092,9 @@ class ClaudeEgressBridge:
         w_ready: Sequence[socket.socket],
     ) -> tuple[int, int, int, int, list[bytes]]:
         n_u, u_chunks = cls._read_upstream_and_probe_eof(upstream, state, r_ready)
-        moved = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state) if state.u_open else 0
-        moved += cls._flush_splice_write(client, state.to_client, w_ready, state)
+        sent = cls._flush_splice_write(upstream, state.to_upstream, w_ready, state) if state.u_open else 0
+        state.sent_c2u += sent
+        moved = sent + cls._flush_splice_write(client, state.to_client, w_ready, state)
         n_c, n_c_discarded = cls._read_client_or_discard(client, state, r_ready)
         return moved + n_c + n_u, n_c, n_u, n_c_discarded, u_chunks
 
@@ -1012,6 +1116,9 @@ class BrokerControlServer:
         self._refusals: list[tuple[str, str]] = []
         self._pending_cmds: list[dict[str, object]] = []
         self._pending_snapshots: dict[str, tuple[threading.Event, list[EgressActivitySnapshot | None]]] = {}
+        self._cut_lock = threading.Lock()
+        self._cut_finished = False
+        self._cut_snapshot: EgressActivitySnapshot | None = None
 
     def start(self) -> None:
         if self.sock_path.is_symlink():
@@ -1110,6 +1217,18 @@ class BrokerControlServer:
 
     def query_egress_snapshot(self, revoke: bool = False, *, timeout_s: float = _SNAPSHOT_TIMEOUT_S) -> EgressActivitySnapshot | None:
         """Query the starter process for a host-proven egress activity snapshot (optionally revoking first)."""
+        cmd_type = _TYPE_REVOKE_AND_SNAPSHOT if revoke else _TYPE_SNAPSHOT_EGRESS
+        return self._query_activity(cmd_type, timeout_s=timeout_s)
+
+    def query_dispatch_egress(self, begin: bool) -> EgressActivitySnapshot | None:
+        """Open an accounting baseline or read it without changing the tool-wait baseline."""
+        command = _TYPE_DISPATCH_BEGIN if begin else _TYPE_DISPATCH_SNAPSHOT
+        return self._query_activity(command, timeout_s=_SNAPSHOT_TIMEOUT_S)
+
+    def begin_tool_wait_dispatch(self) -> EgressActivitySnapshot | None:
+        return self._query_activity(_TYPE_TOOL_WAIT_DISPATCH_BEGIN, timeout_s=_SNAPSHOT_TIMEOUT_S)
+
+    def _query_activity(self, cmd_type: str, *, timeout_s: float) -> EgressActivitySnapshot | None:
         if self._stop.is_set() or not self._connected.is_set():
             return None
         req_id = secrets.token_hex(12)
@@ -1117,7 +1236,6 @@ class BrokerControlServer:
         box: list[EgressActivitySnapshot | None] = []
         with self._lock:
             self._pending_snapshots[req_id] = (ev, box)
-        cmd_type = _TYPE_REVOKE_AND_SNAPSHOT if revoke else _TYPE_SNAPSHOT_EGRESS
         sent = False
         with self._send_lock:
             if self._conn is not None:
@@ -1146,6 +1264,16 @@ class BrokerControlServer:
 
     def send_revoke(self) -> None:
         self._send_command({_KEY_TYPE: _TYPE_REVOKE})
+
+    def revoke_for_holder(self) -> EgressActivitySnapshot | None:
+        """Cut this holder's egress once and share the evidence with its reaper."""
+        with self._cut_lock:
+            if not self._cut_finished:
+                self._cut_snapshot = self.query_egress_snapshot(revoke=True)
+                if self._cut_snapshot is None or not self._cut_snapshot.workers_drained:
+                    self.send_revoke()
+                self._cut_finished = True
+            return self._cut_snapshot
 
     def consume_egress_refusal(self) -> tuple[str, str] | None:
         with self._lock:
@@ -1178,6 +1306,8 @@ class StarterControlClient:
         on_turn_state: Callable[[bool], None],
         on_revoke: Callable[[], None],
         on_snapshot_egress: Callable[[bool], Mapping[str, object]] | None = None,
+        on_dispatch_egress: Callable[[bool], Mapping[str, object]] | None = None,
+        on_tool_wait_dispatch: Callable[[bool], Mapping[str, object]] | None = None,
         on_after_revoke_snapshot: Callable[[], None] | None = None,
         expected_uid: int | None = None,
     ) -> None:
@@ -1186,6 +1316,8 @@ class StarterControlClient:
         self._on_turn_state = on_turn_state
         self._on_revoke = on_revoke
         self._on_snapshot_egress = on_snapshot_egress
+        self._on_dispatch_egress = on_dispatch_egress
+        self._on_tool_wait_dispatch = on_tool_wait_dispatch
         self._on_after_revoke_snapshot = on_after_revoke_snapshot
         self._expected_uid = os.getuid() if expected_uid is None else expected_uid
         self._stop = threading.Event()
@@ -1214,10 +1346,15 @@ class StarterControlClient:
         self._thread = threading.Thread(target=self._read_loop, args=(sock, buf), name="oc-claude-ctl-cli", daemon=True)
         self._thread.start()
 
-    def _reply_egress_snapshot(self, req_id: object, *, revoke: bool) -> None:
-        if type(req_id) is not str or self._on_snapshot_egress is None:
+    def _reply_egress_snapshot(
+        self, req_id: object, *, revoke: bool, dispatch_begin: bool | None = None, tool_wait: bool = False,
+    ) -> None:
+        snapshot = self._on_snapshot_egress if dispatch_begin is None else self._on_dispatch_egress
+        if tool_wait:
+            snapshot = self._on_tool_wait_dispatch
+        if type(req_id) is not str or snapshot is None:
             return
-        snap = self._on_snapshot_egress(revoke)
+        snap = snapshot(revoke if dispatch_begin is None else dispatch_begin)
         with self._send_lock:
             if self._sock is not None and not self._stop.is_set():
                 with suppress(OSError):
@@ -1236,6 +1373,10 @@ class StarterControlClient:
         elif ftype == _TYPE_REVOKE_AND_SNAPSHOT:
             self._reply_egress_snapshot(frame.get(_KEY_REQ_ID), revoke=True)
             return False
+        elif ftype in (_TYPE_DISPATCH_BEGIN, _TYPE_DISPATCH_SNAPSHOT):
+            self._reply_egress_snapshot(frame.get(_KEY_REQ_ID), revoke=False, dispatch_begin=ftype == _TYPE_DISPATCH_BEGIN)
+        elif ftype == _TYPE_TOOL_WAIT_DISPATCH_BEGIN:
+            self._reply_egress_snapshot(frame.get(_KEY_REQ_ID), revoke=False, tool_wait=True)
         elif ftype == _TYPE_REVOKE:
             self._on_revoke()
             return False
@@ -1728,6 +1869,8 @@ def run_starter_session(
             on_turn_state=lambda active: bridge.begin_turn() if active else bridge.end_turn(),
             on_revoke=_on_revoke,
             on_snapshot_egress=_on_snapshot_egress,
+            on_dispatch_egress=lambda begin: bridge.snapshot_dispatch_egress(begin=begin).to_dict(),
+            on_tool_wait_dispatch=lambda _revoke: bridge.begin_tool_wait_dispatch().to_dict(),
             on_after_revoke_snapshot=_on_after_revoke_snapshot,
         )
         bridge = bridge_factory(on_egress_refusal=control.report_egress_refusal)
@@ -1799,7 +1942,7 @@ def start_bridged_unit_process(
     runtime_max_sec: int = DEFAULT_RUNTIME_MAX_SEC,
     popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
     allow_closed_live_route_for_testing: bool = False,
-) -> tuple[subprocess.Popen[bytes], T2cNamespacePlan, BrokerControlServer, Callable[[], None]]:
+) -> tuple[subprocess.Popen[bytes], T2cNamespacePlan, BrokerControlServer, Callable[[], EgressActivitySnapshot | None]]:
     """Prepare egress-bridged namespace, start BrokerControlServer, and launch systemd-run starter."""
     if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
         raise EgressBridgeError(CLAUDE_UNAVAILABLE_MESSAGE)
@@ -1833,10 +1976,12 @@ def start_bridged_unit_process(
         raise
     unit_stopper = make_unit_stopper(plan.unit)
 
-    def _kill() -> None:
-        control_srv.send_revoke()
-        control_srv.close()
-        unit_stopper()
+    def _kill() -> EgressActivitySnapshot | None:
+        try:
+            return control_srv.revoke_for_holder()
+        finally:
+            control_srv.close()
+            unit_stopper()
 
     return proc, plan, control_srv, _kill
 

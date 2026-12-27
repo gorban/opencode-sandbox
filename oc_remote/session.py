@@ -192,6 +192,7 @@ _REMOTE_CLAUDE_DISCLOSURE = (
 )
 _NEXT_CLEANUP = "inspect remote instances with --remote -l or clean up with --remote -i <INST> -d"
 _STATE_DISCONNECTED = "disconnected"
+_STATE_ACCOUNTS_REVOKED = "accounts_revoked"
 _SESSIONS_SUBDIR = "remote-sessions"
 _FATAL_PUSH_RETIRED_CODES = frozenset({"workspace_push_failed", "workspace_push_desync", "invalid_tar_bytes"})
 _PULL_TOTAL_TIMEOUT_S = 1800.0
@@ -1319,15 +1320,12 @@ def _run_attach_with_watchdog(
     """Wait for interactive attach while monitoring tunnel, control, and revocations; fail closed."""
     try:
         while True:
-            if (
-                tunnel_proc.poll() is not None
-                or control_proc.poll() is not None
-                or (all_revoked is not None and all_revoked.is_set())
-            ):
+            revoked = all_revoked is not None and all_revoked.is_set()
+            if revoked or tunnel_proc.poll() is not None or control_proc.poll() is not None:
                 _revoke_and_close_slots(handles)
                 terminate_process_group(attach_proc, grace_s=1.0)
                 _close_proc_pipes(attach_proc)
-                return 1, _STATE_DISCONNECTED
+                return 1, _STATE_ACCOUNTS_REVOKED if revoked else _STATE_DISCONNECTED
             rc = attach_proc.poll()
             if rc is not None:
                 if rc == 255:
@@ -1364,6 +1362,24 @@ _BUNDLE_INSTALL_FAILURE_REASONS = {
     b"unreadable tar member": "Unreadable entry in the bundle archive",
     b"truncated tar member": "Truncated entry in the bundle archive",
 }
+
+
+def _write_attach_exit_notice(
+    reason: str, handles: Sequence[SlotHandle], out_write: Callable[[str], None],
+    *, remote_flag: str, instance: str,
+) -> None:
+    if reason == _STATE_ACCOUNTS_REVOKED:
+        for handle in handles:
+            notice = handle.post_exit_notice() if handle.post_exit_notice is not None else None
+            if notice:
+                out_write(notice)
+    elif reason == _STATE_DISCONNECTED:
+        out_write(
+            "SSH connection lost; workstation inference revoked. "
+            f"Inspect with 'oc-sandbox {remote_flag} -l', "
+            f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
+            f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
+        )
 
 
 def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> None:
@@ -3183,13 +3199,6 @@ def _execute_remote_launch(
                     handles,
                     all_revoked=revocations.all_revoked,
                 )
-                if disconnect_reason == _STATE_DISCONNECTED:
-                    out_write(
-                        "SSH connection lost; workstation inference revoked. "
-                        f"Inspect with 'oc-sandbox {remote_flag} -l', "
-                        f"shell with 'oc-sandbox {remote_flag} -i {instance} -x', "
-                        f"or clean up with 'oc-sandbox {remote_flag} -i {instance} -d'."
-                    )
                 return rc
             finally:
                 sig_guard.begin_cleanup()
@@ -3209,6 +3218,7 @@ def _execute_remote_launch(
                 )
                 if launch_state.attach_proc is not None and disconnect_reason != "normal_exit":
                     _restore_terminal_after_attach(terminal)
+                _write_attach_exit_notice(disconnect_reason, handles, out_write, remote_flag=remote_flag, instance=instance)
                 if not retire_clean:
                     _notify_incomplete_retire(
                         host=conn.profile.host,

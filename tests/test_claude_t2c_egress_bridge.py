@@ -1081,7 +1081,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 def __init__(self, *a, **kw):
                     self.active_real_model = "claude-sonnet-4-6"
                 def run_subprocess_session(self, *a, **kw):
-                    return SimpleNamespace(route_retired=False, signed_out_trigger=None)
+                    return t2c_holder.HolderOutcome(exit_reason="child_exited")
 
             c_sock, s_sock = socket.socketpair()
             try:
@@ -1114,6 +1114,11 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 fake_broker._auth_status_signed_out_fn = None
                 fake_broker._stopped = threading.Event()
                 fake_broker._revoked = threading.Event()
+                fake_broker._lock = threading.Lock()
+                fake_broker._holder_streams = {}
+                fake_broker._revoke_notice_pending = False
+                fake_broker._on_revoke = None
+                fake_broker._active_account_hold = lambda: None
                 fake_broker.revoke = lambda: None
                 fake_broker._runner_factory = lambda **kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, stdin=None, stdout=None, stderr=None),
@@ -1551,7 +1556,11 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             def _query_sn_soon():
                 srv_sn._connected.wait(timeout=2.0)
                 sn_results.append(srv_sn.query_egress_snapshot(False, timeout_s=1.0))
-                sn_results.append(srv_sn.query_egress_snapshot(True, timeout_s=1.0))
+                sn_results.append(srv_sn.begin_tool_wait_dispatch())
+                sn_results.append(srv_sn.query_dispatch_egress(begin=True))
+                sn_results.append(srv_sn.query_dispatch_egress(begin=False))
+                sn_results.append(srv_sn.revoke_for_holder())
+                sn_results.append(srv_sn.revoke_for_holder())
 
             t_sn = threading.Thread(target=_query_sn_soon, daemon=True)
             t_sn.start()
@@ -1576,10 +1585,17 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 srv_sn.close()
             self.assertEqual(rc_sn, -9)
             self.assertTrue(sn_killed.is_set())
-            self.assertEqual(len(sn_results), 2)
-            self.assertIsNotNone(sn_results[0])
-            self.assertIsNotNone(sn_results[1])
-            self.assertTrue(sn_results[0].matches_unchanged_idle(sn_results[1]))  # type: ignore[union-attr]
+            self.assertEqual(len(sn_results), 6)
+            before, tool_mark, opening, progress, frozen, reaper_snapshot = sn_results
+            self.assertIsNotNone(before)
+            self.assertIsNotNone(tool_mark)
+            self.assertIsNotNone(frozen)
+            self.assertIs(reaper_snapshot, frozen)
+            self.assertEqual(tool_mark.tool_wait_dispatch_seq, 1)
+            self.assertEqual((opening.dispatch_fresh_bytes, opening.dispatch_reused_bytes), (0, 0))
+            self.assertEqual((progress.dispatch_fresh_bytes, progress.dispatch_reused_bytes), (0, 0))
+            self.assertEqual(frozen.tool_wait_dispatch_seq, tool_mark.tool_wait_dispatch_seq)
+            self.assertTrue(before.matches_unchanged_idle(frozen))
 
             # 12. start_bridged_unit_process success + _kill() AND Popen failure closes control_srv
             install_r = base / "ib"
@@ -2826,6 +2842,90 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 self.assertEqual(t2c_egress_bridge.main([str(valid_spec), valid_sha], allowed_root=allowed), 0)
             mock_run.assert_called_once()
 
+    def test_failed_first_write_invalidates_the_frozen_dispatch_snapshot(self) -> None:
+        from ipaddress import ip_address
+        from oc_claude import t2c_egress_bridge as bridge_module
+
+        refused = []
+        bridge = bridge_module.ClaudeEgressBridge(
+            host_view=_FakeHostView(), on_egress_refusal=lambda host, reason: refused.append((host, reason)),
+        )
+        bridge.snapshot_dispatch_egress(begin=True)
+        client, upstream = socket.socketpair()
+        try:
+            client.close()
+            bridge._forward_and_splice(
+                client, upstream, expected_host="api.anthropic.com", pinned_ip=ip_address("192.0.2.1"),
+                raw_records=b"synthetic first write", handshake_released=[False],
+            )
+            snap = bridge.revoke_and_snapshot()
+            self.assertTrue(snap.workers_drained)
+            self.assertIsNone(snap.dispatch_fresh_bytes)
+            self.assertIsNone(snap.dispatch_reused_bytes)
+            self.assertEqual(refused, [("api.anthropic.com", "upstream_send_failed")])
+        finally:
+            upstream.close()
+            bridge.close()
+
+    def test_real_splice_updates_the_dispatch_maximum_through_close(self) -> None:
+        from ipaddress import ip_address
+        from oc_claude import t2c_egress_bridge as bridge_module
+
+        bridge = bridge_module.ClaudeEgressBridge(host_view=_FakeHostView())
+        bridge.snapshot_dispatch_egress(begin=True)
+        client, app = socket.socketpair()
+        upstream, provider = socket.socketpair()
+        worker = threading.Thread(target=bridge._forward_and_splice, args=(client, upstream), kwargs={
+            "expected_host": "api.anthropic.com", "pinned_ip": ip_address("192.0.2.1"),
+            "raw_records": b"hello", "handshake_released": [True],
+        })
+        try:
+            provider.settimeout(2.0)
+            worker.start()
+            self.assertEqual(provider.recv(5, socket.MSG_WAITALL), b"hello")
+            payload = b"native bytes" * 230
+            app.sendall(payload)
+            self.assertEqual(provider.recv(len(payload), socket.MSG_WAITALL), payload)
+            app.shutdown(socket.SHUT_WR)
+            provider.shutdown(socket.SHUT_WR)
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            snap = bridge.snapshot_dispatch_egress(begin=False)
+            self.assertEqual(snap.dispatch_fresh_bytes, len(payload) + 5)
+            self.assertEqual(snap.dispatch_reused_bytes, 0)
+        finally:
+            bridge.close()
+            for sock in (client, app, upstream, provider):
+                sock.close()
+            worker.join(timeout=2.0)
+
+    def test_dispatch_traffic_preserves_the_largest_closed_connection_and_tool_baseline(self) -> None:
+        from oc_claude import t2c_egress_bridge as bridge_module
+
+        bridge = bridge_module.ClaudeEgressBridge(host_view=_FakeHostView())
+        with socket.socket() as previous_socket, socket.socket() as new_socket, socket.socket() as other_socket:
+            previous = bridge_module._DispatchConnection(sent=100, waiting=20)
+            bridge._dispatch_connections[previous_socket] = previous
+            tool_snapshot = bridge.snapshot_egress_activity(mark_baseline=True)
+            beginning = bridge.snapshot_dispatch_egress(begin=True)
+            self.assertEqual((beginning.dispatch_fresh_bytes, beginning.dispatch_reused_bytes), (0, 20))
+            previous.sent += 20
+            previous.waiting = 0
+            bridge._retain_dispatch_progress_locked(previous)
+            for sock, sent in ((new_socket, 500), (other_socket, 350)):
+                connection = bridge_module._DispatchConnection(sent=sent)
+                bridge._dispatch_connections[sock] = connection
+                bridge._retain_dispatch_progress_locked(connection)
+                bridge._dispatch_connections.pop(sock)
+            latest = bridge.snapshot_dispatch_egress(begin=False)
+            self.assertEqual((latest.dispatch_fresh_bytes, latest.dispatch_reused_bytes), (500, 20))
+            self.assertEqual(latest.baseline_seq, tool_snapshot.baseline_seq)
+            self.assertEqual(bridge_module.EgressActivitySnapshot.from_dict(latest.to_dict()), latest)
+            bridge._dispatch_unknown_write = True
+            self.assertIsNone(bridge.snapshot_dispatch_egress(begin=False).dispatch_fresh_bytes)
+            replacement = bridge.snapshot_dispatch_egress(begin=True)
+            self.assertEqual((replacement.dispatch_fresh_bytes, replacement.dispatch_reused_bytes), (0, 0))
+
     def test_egress_activity_snapshot_and_control_rpc(self) -> None:
         """Host-proven EgressActivitySnapshot, pending_to_client, deterministic worker.join, and send-before-kill RPC."""
         from oc_claude import t2c_egress_bridge
@@ -2918,12 +3018,33 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             self.assertTrue(snap_idle.is_idle(), snap_idle)
             self.assertGreater(snap_idle.u2c_bytes, 0)
 
+            with tempfile.TemporaryDirectory(prefix="oc-eb-tool-mark-") as td:
+                control_path = Path(td) / "control.sock"
+                nonce = "cd" * 32
+                broker = t2c_egress_bridge.BrokerControlServer(control_path, nonce)
+                starter = t2c_egress_bridge.StarterControlClient(
+                    control_path, nonce, on_turn_state=lambda _active: None, on_revoke=lambda: None,
+                    on_tool_wait_dispatch=lambda _revoke: bridge.begin_tool_wait_dispatch().to_dict(),
+                )
+                broker.start()
+                try:
+                    starter.connect()
+                    mark = broker.begin_tool_wait_dispatch()
+                    self.assertIsNotNone(mark)
+                    self.assertEqual(mark.tool_wait_dispatch_seq, 1)
+                    self.assertEqual((mark.tool_wait_fresh_bytes, mark.tool_wait_reused_bytes), (0, 0))
+                finally:
+                    starter.close()
+                    broker.close()
+
             # Sending 1 byte on the existing keep-alive socket MUST dirty c2u_bytes & awaiting_reply!
             cli.sendall(b"X")
             self.assertEqual(up_peer.recv(16), b"X")
             snap_after_ka = bridge.snapshot_egress_activity()
             self.assertGreater(snap_after_ka.c2u_bytes, snap_idle.c2u_bytes)
             self.assertEqual(snap_after_ka.awaiting_reply_conns, 1)
+            self.assertEqual(snap_after_ka.tool_wait_dispatch_seq, 1)
+            self.assertEqual((snap_after_ka.tool_wait_fresh_bytes, snap_after_ka.tool_wait_reused_bytes), (0, 1))
             self.assertFalse(snap_idle.matches_unchanged_idle(snap_after_ka))
 
             # Reply again so socket is idle, then revoke_and_snapshot while splice worker is still active!
@@ -2938,6 +3059,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 self.assertEqual(len(bridge._conn_threads), 1)
             frozen = bridge.revoke_and_snapshot()
             self.assertTrue(frozen.workers_drained)
+            self.assertEqual(frozen.tool_wait_reused_bytes, 1)
             self.assertTrue(snap_idle2.matches_unchanged_idle(frozen))
         finally:
             for s in (cli, up_peer, upstream_srv):

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import hashlib
+from itertools import permutations
 from io import StringIO
 import json
 import os
@@ -11,9 +12,11 @@ from pathlib import Path
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -23,7 +26,7 @@ from claude_offline_upstream import (
     DIAGNOSTIC_MARKER, MAX_INPUT, MAX_OUTPUT, OfflineUpstream, Operation, PENDING, REFUSED, RESULT_MARKER, Route,
     _Holder,
 )
-from oc_claude import t2c_accounting, t2c_holder, t2c_launch, t2c_pin, t2c_profiles, t2c_protocol
+from oc_claude import t2c_accounting, t2c_egress_bridge, t2c_holder, t2c_launch, t2c_pin, t2c_profiles, t2c_protocol
 from oc_claude import t2c_session_adapter as session
 from oc_providers import catalog
 from oc_providers.config import load_provider_config
@@ -1101,6 +1104,77 @@ class _ModelFixture(unittest.TestCase):
 
 
 class TestClaudeModelAdmission(_ModelFixture):
+    def test_real_slot_capacity_uses_minimum_then_authenticated_output_cap(self):
+        minimum = 2_002_048
+        ready = replace(self.ready, models=(_SHORT_MODEL,))
+        slot_args = dict(
+            slot_index=0, slot_root=self.base / "capacity-slot", port=8401, worker_token="token",
+            acknowledged_exposure_digest=None, on_revoke=lambda _slot: None,
+        )
+        below = LaunchBudgetCoordinator(max_total_usage_tokens=minimum - 1).budget_for("claude--work", "claude/work")
+        with self.assertRaises(ProviderIntegrityError) as refused, self.adapter.open_slot(
+            ready, request_budget=below, **slot_args,
+        ):
+            self.fail("underfunded slot opened")
+        self.assertEqual(refused.exception.code, "insufficient_claim_capacity")
+
+        exact = LaunchBudgetCoordinator(max_total_usage_tokens=minimum).budget_for("claude--work", "claude/work")
+        for setting in ("rolling_5h_tokens", "rolling_7d_tokens"):
+            short_window = replace(ready, spec=replace(ready.spec, **{setting: minimum - 1}))
+            with self.subTest(setting=setting), self.assertRaises(ProviderIntegrityError) as refused:
+                with self.adapter.open_slot(short_window, request_budget=exact, **slot_args):
+                    self.fail("slot opened below its rolling floor")
+            self.assertEqual(refused.exception.code, "insufficient_claim_capacity")
+            self.assertIn(setting, str(refused.exception))
+        with (
+            patch.object(self.adapter, "_make_hold_store", return_value=self.store),
+            self.adapter.open_slot(ready, request_budget=exact, **slot_args) as handle,
+        ):
+            broker = handle.broker
+            broker._locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+            def request(cap):
+                return {
+                    "argv": ["shim", f"--model={self.opaque(_SHORT_MODEL)}"], "cwd": "/sandbox",
+                    "env": {
+                        **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                        "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(cap),
+                    },
+                }
+
+            with (
+                patch.object(broker, "_lease_active", return_value=True),
+                patch.object(broker, "_check_billing_attestation", return_value=(None, float("inf"))),
+                patch.object(broker, "_verify_installation_for_spawn", return_value=self.snapshot.install_root / "claude"),
+                patch.object(session, "cleanup_stale_oauth_refresh_lock"),
+                patch.object(broker, "_run_holder_session") as spawn,
+                patch.object(broker, "_reply_pre_init_refusal") as notify,
+            ):
+                broker._handle_authenticated_stream(None, request(1_024))
+                self.assertEqual(spawn.call_args.args[2].max_output_tokens, 1_024)
+                spawn.reset_mock()
+                broker._handle_authenticated_stream(None, request(32_768))
+                spawn.assert_not_called()
+                self.assertIn("launch_budget_refused", notify.call_args.args[1])
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+                funded = LaunchBudgetCoordinator(max_total_usage_tokens=10_000_000).budget_for("claude--work", "claude/work")
+                for five_hours, seven_days, expected in (
+                    (minimum, 10_000_000, "rolling_5h_cap_reached"),
+                    (10_000_000, minimum, "rolling_7d_cap_reached"),
+                ):
+                    ledger = t2c_accounting.DurableRollingLedger(
+                        self.base / expected, cap_5h=five_hours, cap_7d=seven_days,
+                    )
+                    with (
+                        patch.object(broker, "_request_budget", funded),
+                        patch.object(broker, "_rolling_ledger", ledger),
+                    ):
+                        broker._handle_authenticated_stream(None, request(32_768))
+                    spawn.assert_not_called()
+                    self.assertIn(expected, notify.call_args.args[1])
+
     def test_picker_and_reservation_pairs_are_independent(self):
         picker = self.adapter.provider_config_entry(self.ready, port=0, worker_token="token")["models"]
         self.assertEqual(tuple(picker), tuple(map(self.opaque, self.models)))
@@ -1238,6 +1312,8 @@ class TestClaudeModelAdmission(_ModelFixture):
 
 class TestClaudeTurnReservations(_ModelFixture):
     peer_input = 1_000_000
+    two_calls = 2_065_536
+    small_budget = two_calls + 17_232
 
     def use_mixed_windows(self):
         self.peer_input = 200_000
@@ -1252,7 +1328,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.snapshot = replace(self.snapshot, account_hold_key=self.key)
         limits = dict.fromkeys(("launch", "instance", "5h", "7d"), 10_000_000)
         if cap:
-            limits[cap] = 1_050_000
+            limits[cap] = self.small_budget
         self.coord = LaunchBudgetCoordinator(max_total_usage_tokens=limits["launch"])
         self.budget = self.coord.budget_for("claude--work", "claude/work", max_usage_tokens=limits["instance"])
         self.budget.bind_account_key(self.key)
@@ -1275,6 +1351,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.io = t2c_holder._LoopIO(-1, -1, -1, -1, -1, 1.0, 1.0)
         self.writes = []
         self.steps = 0
+        self.results = 0
 
     def capture_holder(self, model, requested):
         """Capture the real broker's holder and callbacks at the subprocess boundary."""
@@ -1317,15 +1394,26 @@ class TestClaudeTurnReservations(_ModelFixture):
         body = {"subtype": "success", "response": {}} if success else {"subtype": "error", "error": "busy"}
         return t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"request_id": rid, **body}})
 
-    def tool_reply(self, used=0):
+    def tool_reply(self, *, hook=True):
         self.steps += 1
         rid = f"tool-{self.steps}"
-        self.holder._last_step_usage = (used, 0)
         self.holder._tool_step_window = True
-        self.holder._correlator.register_holder_hook_callback(
-            request_id=rid, callback_id="post", hook_event="PostToolUse", tool_use_id=rid, now=1.0,
+        if hook:
+            self.holder._correlator.register_holder_hook_callback(
+                request_id=rid, callback_id="post", hook_event="PostToolUse", tool_use_id=rid, now=1.0,
+            )
+            return self.response(rid)
+        self.holder._correlator.register_holder_mcp_request(
+            request_id=rid, method="tools/call", jsonrpc_id=self.steps, now=1.0,
         )
-        return self.response(rid)
+        return t2c_protocol.encode_t2c_line({
+            "type": "control_response", "response": {"subtype": "success", "request_id": rid,
+                "response": {"mcp_response": {"jsonrpc": "2.0", "id": self.steps, "result": {
+                    "content": [{"type": "text", "text": "synthetic tool result"}],
+                    "isError": False,
+                }}},
+            },
+        })
 
     def pending(self):
         with self.store.write_fence(self.key) as account:
@@ -1347,6 +1435,12 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertTrue(self.holder._dispatch_child_line(self.io, line))
 
     def finish(self, used=0):
+        if not self.holder.has_call_usage:
+            spent_before_last_step = self.accountant._turn_settled_in
+            input_tokens = max(1, used - spent_before_last_step)
+            self.results += 1
+            self.child(self.usage_line(f"msg_fixture_result_{self.results}", input_tokens, 0))
+            used = spent_before_last_step + input_tokens
         self.child(t2c_protocol.encode_t2c_line({
             "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
             "is_error": False, "stop_reason": "end_turn", "result": "ok",
@@ -1362,13 +1456,1804 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.assertIn(frame["type"], ("user", "control_response"))
         entry, = pending
         inputs = self.peer_input if model in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
-        units = inputs + out
+        units = 2 * (inputs + out)
         self.assertEqual((entry.model, entry.worst_case_input, entry.worst_case_output, entry.worst_case_units),
-                         (model, inputs, out, units))
+                         (model, 2 * inputs, 2 * out, units))
         self.assertEqual((instance, total, *windows), (spent + units,) * 4)
         self.assertEqual(self.accountant._active.claim.claim_id, entry.operation_id)
         self.assertEqual(self.pending(), pending)
         self.assertIsNone(self.budget._held_reason)
+
+    def usage_line(self, message_id, inputs, outputs, *, started=False):
+        message = {
+            "id": message_id, "role": "assistant", "model": _SHORT_MODEL,
+            "stop_reason": None if started else "end_turn",
+            "usage": {"input_tokens": inputs, "output_tokens": outputs},
+        }
+        native = {"session_id": self.holder._cfg.holder_session_id}
+        if started:
+            native.update(type="stream_event", event={"type": "message_start", "message": message})
+        else:
+            native.update(type="assistant", message=message)
+        return t2c_protocol.encode_t2c_line(native)
+
+    def retry_line(self, status=None):
+        frame = {"type": "system", "subtype": "api_retry", "session_id": self.holder._cfg.holder_session_id}
+        if status is not None:
+            frame["error_status"] = status
+        return t2c_protocol.encode_t2c_line(frame)
+
+    def stream_event(self, event):
+        return t2c_protocol.encode_t2c_line({
+            "type": "stream_event", "session_id": self.holder._cfg.holder_session_id, "event": event,
+        })
+
+    def complete_stream(self, message_id, inputs, outputs, *, reason="end_turn", message_stop=True):
+        assistant = json.loads(self.usage_line(message_id, inputs, 1))
+        assistant["message"]["stop_reason"] = None
+        self.child(t2c_protocol.encode_t2c_line(assistant))
+        self.child(self.stream_event({
+            "type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": outputs},
+        }))
+        if message_stop:
+            self.child(self.stream_event({"type": "message_stop"}))
+
+    def finish_error(self, status=None):
+        frame = {
+            "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "error_during_execution",
+            "is_error": True, "result": "Synthetic network failure", "usage": {"input_tokens": 0, "output_tokens": 0},
+        }
+        if status is not None:
+            frame["api_error_status"] = status
+        self.child(t2c_protocol.encode_t2c_line(frame))
+
+    def use_dispatch_snapshot(self, traffic, *, reused=None):
+        def snapshot(_begin):
+            return t2c_egress_bridge.EgressActivitySnapshot(
+                0, 0, 0, 0, 0, 0, dispatch_fresh_bytes=traffic[0],
+                dispatch_reused_bytes=reused[0] if reused is not None else 0,
+            )
+
+        self.holder._query_dispatch_egress = snapshot
+
+    @staticmethod
+    def closed_dispatch_snapshot(sent, *, drained=True):
+        return t2c_egress_bridge.EgressActivitySnapshot(
+            0, 0, 0, 0, 0, 0, workers_drained=drained, dispatch_fresh_bytes=sent, dispatch_reused_bytes=0,
+        )
+
+    def retire_retry(self, refusal, *, buffered=b""):
+        read_fd, write_fd = os.pipe()
+        self.io.c_out_fd = read_fd
+        replies = []
+        try:
+            self.assertLessEqual(len(buffered), 4096)
+            if buffered:
+                os.write(write_fd, buffered)
+            self.holder.handle_refusal(
+                refusal, kill_child=lambda: os.close(write_fd), write_sandbox=replies.append,
+                settle_policy_stop=lambda: self.holder._settle_stopped_policy_claim(self.io, reaped=True, retry_limit=True),
+            )
+        finally:
+            os.close(read_fd)
+        return json.loads(replies[0])["result"]
+
+    def test_mcp_and_hook_receipts_share_one_reservation_until_a_new_call_is_seen(self):
+        for tools in (2, 3):
+            for order in sorted(set(permutations((True, False) * tools))):
+                with self.subTest(tools=tools, order=order):
+                    self.start(_SHORT_MODEL)
+                    self.send(self.user())
+                    self.child(self.usage_line("msg_before_tools", 20, 10))
+                    claim_id = None
+                    for hook in order:
+                        self.send(self.tool_reply(hook=hook))
+                        entry, = self.pending()
+                        if claim_id is None:
+                            claim_id = entry.operation_id
+                        self.assertEqual(entry.operation_id, claim_id)
+                        self.assertEqual(self.budget.consecutive_missing_usage, 0)
+                    self.child(self.usage_line("msg_after_tools", 15, 5))
+                    self.finish(35)
+                    self.assertEqual(self.budget._used, 2)
+                    self.assertEqual(self.ledger.check_headroom(0), (50, 50))
+
+    def test_proven_retries_cost_request_slots_without_charging_tokens(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        for _ in range(2):
+            self.child(self.retry_line(429))
+        self.child(self.usage_line("msg_recovered", 20, 10))
+        self.finish(20)
+        self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_fast_tool_and_hook_keep_the_unfinished_call_claim_open(self):
+        self.start(_SHORT_MODEL)
+        queries = []
+        def dispatch_snapshot(begin):
+            queries.append(begin)
+            return self.closed_dispatch_snapshot(0, drained=False)
+        self.holder._query_dispatch_egress = dispatch_snapshot
+        self.send(self.user())
+        self.child(self.usage_line("msg_fast_first_tool", 20, 0, started=True))
+        current_claim, = self.pending()
+
+        for hook in (False, True):
+            self.send(self.tool_reply(hook=hook))
+            self.assertEqual(self.pending(), (current_claim,))
+            self.assertEqual(self.budget._usage_used, current_claim.worst_case_units)
+            self.assertEqual(queries, [True])
+
+        self.complete_stream("msg_fast_first_tool", 20, 10, reason="tool_use")
+        next_claim, = self.pending()
+        self.assertNotEqual(next_claim.operation_id, current_claim.operation_id)
+        self.send(self.tool_reply(hook=False))
+        self.assertEqual(self.pending(), (next_claim,))
+        self.child(self.usage_line("msg_after_tools", 22, 7))
+        self.finish(42)
+
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.budget._usage_used, 59)
+        self.assertEqual(self.ledger.check_headroom(0), (59, 59))
+
+    def test_many_overload_retries_and_final_rejection_use_no_tokens(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        for _ in range(8):
+            self.child(self.retry_line(529))
+        self.finish_error(529)
+        self.assertEqual((self.budget._used, self.coord._total_used), (9, 9))
+        self.assertEqual(self.ledger.check_headroom(0), (0, 0))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_empty_stream_terminal_error_with_and_without_outbound_traffic(self):
+        for sent_bytes, expected_calls in ((25_000, 1), (0, 0)):
+            with self.subTest(sent_bytes=sent_bytes):
+                self.start(_SHORT_MODEL)
+                traffic = [0]
+                self.use_dispatch_snapshot(traffic)
+                self.send(self.user())
+                traffic[0] = sent_bytes
+                session_id = self.holder._cfg.holder_session_id
+                diagnostic = "API Error: Stream ended without receiving any events"
+                empty_usage = {"input_tokens": 0, "output_tokens": 0}
+                self.child(t2c_protocol.encode_t2c_line({
+                    "type": "assistant", "session_id": session_id, "parent_tool_use_id": None,
+                    "error": "unknown", "is_api_error_message": True,
+                    "message": {
+                        "id": "msg_native_error", "role": "assistant", "model": "<synthetic>",
+                        "stop_reason": "stop_sequence", "content": [{"type": "text", "text": diagnostic}],
+                        "usage": empty_usage,
+                    },
+                }))
+                self.assertFalse(self.holder.has_call_usage)
+                self.holder._post_stop_egress = self.closed_dispatch_snapshot(sent_bytes)
+                self.child(t2c_protocol.encode_t2c_line({
+                    "type": "result", "session_id": session_id, "subtype": "success",
+                    "is_error": True, "stop_reason": "stop_sequence", "api_error_status": None,
+                    "result": diagnostic, "usage": empty_usage,
+                }))
+
+                expected_tokens = expected_calls * (self.two_calls // 2)
+                self.assertEqual(self.pending(), ())
+                self.assertEqual((self.budget._used, self.coord._total_used), (1, 1))
+                self.assertEqual(
+                    (self.budget._usage_used, self.coord._total_usage_used), (expected_tokens, expected_tokens),
+                )
+                self.assertEqual(self.ledger.check_headroom(0), (expected_tokens, expected_tokens))
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_terminal_error_uses_native_completion_evidence(self):
+        for started, expected_tokens in ((True, self.two_calls // 2), (False, 30)):
+            with self.subTest(started=started):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                self.child(self.usage_line("msg_before_terminal_error", 20, 10, started=started))
+                self.child(t2c_protocol.encode_t2c_line({
+                    "type": "result", "session_id": self.holder._cfg.holder_session_id,
+                    "subtype": "success", "is_error": True, "stop_reason": "stop_sequence",
+                    "api_error_status": 529, "result": "Synthetic overload",
+                    "usage": {"input_tokens": 3_000_000, "output_tokens": 0},
+                }))
+                self.assertEqual(self.budget._used, 1 if started else 2)
+                self.assertEqual(self.ledger.check_headroom(0), (expected_tokens, expected_tokens))
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_529_retry_charges_a_started_call_even_after_message_stop(self):
+        for message_stop in (False, True):
+            with self.subTest(message_stop=message_stop):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                self.child(self.usage_line("msg_interrupted_by_529", 20, 0, started=True))
+                if message_stop:
+                    self.child(t2c_protocol.encode_t2c_line({
+                        "type": "stream_event", "session_id": self.holder._cfg.holder_session_id,
+                        "event": {"type": "message_stop"},
+                    }))
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+                    self.child(self.retry_line(529))
+                self.retire_retry(stopped.exception)
+                self.assertEqual(self.budget._used, 2)
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_thirty_third_token_free_retry_hard_stops_the_claim(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        for _ in range(32):
+            self.child(self.retry_line(429))
+
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.retry_line(429))
+        self.retire_retry(stopped.exception)
+
+        self.assertEqual(self.pending(), ())
+        self.assertEqual((self.budget._used, self.coord._total_used), (34, 34))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_free_requests_preserve_existing_pending_and_rolling_file_fields(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.retry_line(429))
+        with self.store.write_fence(self.key) as account:
+            pending, raw = self.store._read_pending_locked(account.dir_fd, self.key)
+        self.assertEqual(len(pending), 1)
+        doc = json.loads(raw)
+        self.assertEqual(set(doc), {"version", "provider", "account_key", "entries"})
+        self.assertEqual(set(next(iter(doc["entries"].values()))), {
+            "launch_id", "slot_live_id", "model", "worst_case_input", "worst_case_output", "worst_case_units", "created_at_unix",
+        })
+        self.finish_error(429)
+        ledger = self.ledger._dir / t2c_accounting._LEDGER_FILENAME
+        self.assertEqual(set(json.loads(ledger.read_bytes())), {"last_unix_ts", "entries", "reserved"})
+        self.assertEqual(t2c_accounting.DurableRollingLedger(self.ledger._dir).check_headroom(0), (0, 0))
+
+    def test_offline_retry_decisions_stay_free_after_the_connection_returns(self):
+        self.start(_SHORT_MODEL)
+        traffic = [0]
+        self.use_dispatch_snapshot(traffic)
+        self.send(self.user())
+        for _ in range(3):
+            self.child(self.retry_line())
+        traffic[0] = 10_000
+        self.child(self.usage_line("msg_online", 20, 10))
+        self.finish(20)
+        self.assertEqual(self.budget._used, 4)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_proving_retry_after_a_completed_call_adds_a_free_attempt(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_finished_before_retry", 20, 10))
+        self.child(self.retry_line(529))
+        self.child(self.usage_line("msg_recovered_after_retry", 10, 5))
+        self.finish(30)
+
+        self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+        self.assertEqual(self.ledger.check_headroom(0), (45, 45))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_unproven_retry_after_completed_call_stops_and_holds(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_before_tools", 20, 0, started=True))
+        self.send(self.tool_reply(hook=False))
+        self.complete_stream("msg_before_tools", 20, 10, message_stop=False)
+
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.retry_line(503))
+        self.retire_retry(stopped.exception)
+
+        self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls + 30,) * 2)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "overage_hold")
+
+    def test_terminal_error_after_completed_call_charges_a_new_attempt(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_before_tool", 20, 0, started=True))
+        self.send(self.tool_reply(hook=True))
+        self.complete_stream("msg_before_tool", 20, 10, reason="tool_use")
+        self.finish_error()
+
+        self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_finished_tool_use_replaces_claim_using_the_finished_call_credit(self):
+        self.start(_SHORT_MODEL, cap="launch")
+        self.send(self.user())
+        original, = self.pending()
+        self.child(self.usage_line("msg_automatic_followup", 20, 0, started=True))
+        self.complete_stream("msg_automatic_followup", 20, 10, reason="tool_use")
+
+        replacement, = self.pending()
+        self.assertNotEqual(original.operation_id, replacement.operation_id)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls + 30,) * 2)
+        self.send(self.tool_reply(hook=True))
+        self.assertEqual(self.pending(), (replacement,))
+        self.child(self.usage_line("msg_followup", 10, 5))
+        self.finish(30)
+        self.assertEqual(self.ledger.check_headroom(0), (45, 45))
+
+    def test_fallback_rolls_the_reservation_before_recording_another_start(self):
+        self.start(_SHORT_MODEL, cap="launch")
+        self.send(self.user())
+        original, = self.pending()
+        self.child(self.usage_line("msg_before_automatic_followup", 20, 10))
+        self.child(self.usage_line("msg_next_start", 10, 0, started=True))
+
+        replacement, = self.pending()
+        self.assertNotEqual(original.operation_id, replacement.operation_id)
+        self.assertTrue(self.holder.has_unfinished_call)
+        self.complete_stream("msg_next_start", 10, 5)
+        self.finish(30)
+        self.assertEqual(self.ledger.check_headroom(0), (45, 45))
+
+    def test_automatic_roll_has_no_offline_exemption_until_a_tool_wait_is_proven(self):
+        self.start(_SHORT_MODEL)
+        self.use_dispatch_snapshot([0])
+        self.send(self.user())
+        self.child(self.usage_line("msg_auto_tool", 20, 0, started=True))
+        self.complete_stream("msg_auto_tool", 20, 10, reason="tool_use")
+
+        # The earlier connection baseline predates the renewal.
+        self.holder._post_stop_egress = self.closed_dispatch_snapshot(0)
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, transport_closed=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
+
+    def test_tool_request_after_automatic_roll_preserves_known_usage_on_esc(self):
+        self.start(_SHORT_MODEL)
+        baseline = replace(
+            self.closed_dispatch_snapshot(0, drained=False),
+            tool_wait_dispatch_seq=7, tool_wait_fresh_bytes=0, tool_wait_reused_bytes=0,
+        )
+        self.holder._cfg = replace(self.holder._cfg, begin_tool_wait_dispatch=lambda: baseline)
+        self.send(self.user())
+        old, = self.pending()
+        self.child(self.usage_line("msg_tool_first", 20, 0, started=True))
+        self.complete_stream("msg_tool_first", 20, 10, reason="tool_use")
+        rolled, = self.pending()
+        self.assertNotEqual(old.operation_id, rolled.operation_id)
+        self.holder._correlator.register_holder_mcp_request(
+            request_id="late-tool", method="tools/call", jsonrpc_id=15, now=1.0,
+        )
+        self.holder._capture_tool_wait_dispatch(1.0)
+        self.holder._interrupt_turn(1.0)
+        self.holder._post_stop_egress = replace(baseline, workers_drained=True)
+        self.finish_error()
+
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def tool_wait_snapshot(self):
+        live = replace(
+            self.closed_dispatch_snapshot(0, drained=False),
+            tool_wait_dispatch_seq=7, tool_wait_fresh_bytes=0, tool_wait_reused_bytes=0,
+        )
+        self.holder._cfg = replace(self.holder._cfg, begin_tool_wait_dispatch=lambda: live)
+        self.holder._query_dispatch_egress = lambda _begin: live
+        return replace(live, workers_drained=True)
+
+    def test_tool_request_does_not_mark_dispatch_before_final_usage(self):
+        self.start(_SHORT_MODEL)
+        self.tool_wait_snapshot()
+        self.send(self.user())
+        self.child(self.usage_line("msg_request_before_usage", 20, 0, started=True))
+        self.tool_reply(hook=False)
+        begin = self.holder._cfg.begin_tool_wait_dispatch
+        with patch.object(self.holder, "_cfg", replace(self.holder._cfg, begin_tool_wait_dispatch=unittest.mock.Mock(wraps=begin))):
+            self.holder._capture_tool_wait_dispatch(1.0)
+            self.holder._cfg.begin_tool_wait_dispatch.assert_not_called()
+            self.complete_stream("msg_request_before_usage", 20, 10, reason="tool_use")
+            self.holder._cfg.begin_tool_wait_dispatch.assert_called_once_with()
+
+    def test_priority_next_window_closes_on_last_tool_reply_before_native_start(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_priority_window", 20, 0, started=True))
+        self.declare_opencode_tool("toolu_first", 0)
+        self.send(self.tool_reply(hook=False), self.user(priority="next"))
+        self.declare_opencode_tool("toolu_second", 1)
+        second = self.tool_reply(hook=False)
+        self.complete_stream("msg_priority_window", 20, 10, reason="tool_use")
+        self.send(second)
+        written = len(self.writes)
+
+        allowed = self.holder.process_sandbox_line(
+            self.user(priority="next"), write_child=lambda raw: self.writes.append(raw),
+            write_sandbox=self.io.to_sandbox.extend,
+        )
+
+        self.assertFalse(allowed)
+        self.assertEqual(len(self.writes), written)
+        self.assertIn(t2c_holder.STILL_ANSWERING_MESSAGE.encode("ascii"), self.io.to_sandbox)
+
+    def declare_opencode_tool(self, tool_id, index):
+        name = "mcp__opencode__read"
+        self.holder._correlator._frozen_tools = frozenset({"read"})
+        self.child(self.stream_event({
+            "type": "content_block_start", "index": index,
+            "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}},
+        }))
+
+    def test_priority_next_window_stays_open_when_claude_answers_its_own_tool(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_native_tool_answer", 20, 0, started=True))
+        self.declare_opencode_tool("toolu_native", 0)
+        self.complete_stream("msg_native_tool_answer", 20, 10, reason="tool_use")
+        self.send(self.user(priority="next"))
+        self.assertEqual(self.writes[-1][0].get("priority"), "next")
+
+    def test_open_tool_wait_proof_includes_later_requests_and_survives_second_esc(self):
+        self.start(_SHORT_MODEL)
+        frozen = self.tool_wait_snapshot()
+        self.send(self.user())
+        first = self.tool_reply(hook=False)
+        self.child(self.usage_line("msg_esc_twice", 20, 0, started=True))
+        self.complete_stream("msg_esc_twice", 20, 10, reason="tool_use")
+        self.tool_reply(hook=False)
+        self.holder._capture_tool_wait_dispatch(1.0)
+        self.send(first)
+        self.holder._interrupt_turn(1.0)
+        self.holder._interrupt_turn(1.0)
+        self.assertEqual(self.holder._interrupted_tool_wait_seq, frozen.tool_wait_dispatch_seq)
+        self.holder._post_stop_egress = frozen
+        self.finish_error()
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+        self.assertEqual(self.budget._used, 1)
+
+    def test_offline_retry_and_terminal_failure_after_tool_do_not_charge_an_extra_call(self):
+        for rolled in (False, True):
+            with self.subTest(rolled=rolled):
+                self.start(_SHORT_MODEL)
+                frozen = self.tool_wait_snapshot()
+                self.send(self.user())
+                self.child(self.usage_line("msg_tool_retry", 20, 0, started=True))
+                reply = None if rolled else self.tool_reply(hook=False)
+                self.complete_stream("msg_tool_retry", 20, 10, reason="tool_use")
+                if reply is None:
+                    reply = self.tool_reply(hook=False)
+                    self.holder._capture_tool_wait_dispatch(1.0)
+                self.send(reply)
+                self.child(self.retry_line())
+                self.holder._post_stop_egress = frozen
+                self.finish_error()
+                self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+                self.assertFalse(self.store.inspect_account(self.key).held)
+                self.assertEqual(self.pending(), ())
+
+    def test_revoked_or_expired_tool_reply_settles_through_holder_shutdown(self):
+        cases = (
+            ("revoked", False, True), ("revoked", True, True), ("revoked", False, False),
+            ("billing", False, True), ("tool_expired", False, True), ("foreign_model", False, True),
+        )
+        for reason, rolled, confirmed in cases:
+            with self.subTest(reason=reason, rolled=rolled, confirmed=confirmed):
+                self.start(_SHORT_MODEL)
+                frozen = self.tool_wait_snapshot()
+                self.send(self.user())
+                self.child(self.usage_line("msg_normal_host_stop", 20, 0, started=True))
+                reply = None if rolled else self.tool_reply(hook=False)
+                self.complete_stream("msg_normal_host_stop", 20, 10, reason="tool_use")
+                if reply is None:
+                    reply = self.tool_reply(hook=False)
+                    self.holder._capture_tool_wait_dispatch(1.0)
+                if reason == "revoked":
+                    self.brk._lease_active = lambda: False
+                if reason == "tool_expired":
+                    self.holder._clock = lambda: 7_200.0
+                    self.assertEqual(self.holder._current_tool_wait_seq(7_200.0), frozen.tool_wait_dispatch_seq)
+                if reason == "foreign_model":
+                    reply = t2c_protocol.encode_t2c_line({
+                        "type": "control_request", "request_id": "switch",
+                        "request": {"subtype": "set_model", "model": "oc-personal-sonnet"},
+                    })
+                failure = t2c_launch.T2cRefusal("billing_attestation_expired", direction="host", refusal_class="upstream")
+                with (
+                    patch.object(self.brk, "_check_billing_attestation", side_effect=failure if reason == "billing" else None,
+                                 wraps=self.brk._check_billing_attestation),
+                    patch.object(self.holder._strikes, "record_refusal", wraps=self.holder._strikes.record_refusal) as strike,
+                ):
+                    self.run_host_stop(reply, frozen, confirmed=confirmed)
+                strike.assert_not_called()
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.store.inspect_account(self.key).held, not confirmed)
+                if confirmed:
+                    self.assertEqual(self.budget._used, 1)
+                    self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_account_fence_refusals_settle_the_old_claim_without_a_new_hold(self):
+        for paused_elsewhere in (False, True):
+            with self.subTest(paused_elsewhere=paused_elsewhere):
+                self.start(_SHORT_MODEL)
+                frozen = self.tool_wait_snapshot()
+                self.send(self.user())
+                reply = self.tool_reply(hook=False)
+                self.child(self.usage_line("msg_account_fence", 20, 0, started=True))
+                self.complete_stream("msg_account_fence", 20, 10, reason="tool_use")
+                old, = self.pending()
+                if paused_elsewhere:
+                    reason = "post_run_state_anomaly"
+                    hold = t2c_accounting.OrdinaryHoldRecord(
+                        provider="claude", account_key=self.key, reason=reason, created_at_unix=1, launch_id="e" * 32,
+                        slot_live_id=old.slot_live_id, operation_id="f" * 32, model=old.model,
+                        worst_case_input=old.worst_case_input, worst_case_output=old.worst_case_output,
+                        worst_case_units=old.worst_case_units, observed_input=None, observed_output=None,
+                        consecutive_missing_usage=0, finding_kind="post_run_scan_error",
+                    )
+                    self.store.settle_pending_send(
+                        self.key, operation_id=hold.operation_id, settlement_outcome=reason,
+                        hold_on_ambiguity=True, hold_record=hold,
+                    )
+                    self.run_host_stop(reply, frozen, confirmed=True)
+                    self.assertEqual(self.store.inspect_account(self.key).record, hold)
+                else:
+                    real_fence = self.store.write_fence
+                    busy = t2c_accounting.OrdinaryHoldLockBusyError("ordinary_hold_lock_busy")
+                    with patch.object(self.store, "write_fence", side_effect=[busy, real_fence(self.key)]):
+                        self.run_host_stop(reply, frozen, confirmed=True)
+                    self.assertFalse(self.store.inspect_account(self.key).held)
+                self.assertIsNone(self.budget._held_reason)
+                self.assertEqual(self.budget._used, 1)
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_account_recheck_distinguishes_busy_storage_from_an_integrity_failure(self):
+        for failure, held in (
+            (t2c_accounting.OrdinaryHoldLockBusyError("ordinary_hold_lock_busy"), False),
+            (t2c_accounting.OrdinaryHoldError("hold_store_io_error"), True),
+        ):
+            with self.subTest(failure=failure.code):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                self.child(self.usage_line("msg_inflight_recheck", 20, 0, started=True))
+                reply = self.tool_reply(hook=False)
+                with patch.object(self.store, "write_fence", side_effect=failure):
+                    self.run_host_stop(reply, self.closed_dispatch_snapshot(4_096), confirmed=True)
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.store.inspect_account(self.key).held, held)
+                if not held:
+                    self.assertEqual(self.budget._used, 1)
+
+    def test_active_holder_honors_broker_revocation_without_an_ambiguity_hold(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_cut_by_broker", 20, 0, started=True))
+        stop = threading.Event()
+        stop.set()
+        outcome = self.run_host_stop(
+            b"", self.closed_dispatch_snapshot(4_096), confirmed=True, stop_requested=stop.is_set,
+        )
+        self.assertEqual(outcome.exit_reason, "provider_revoked")
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.pending(), ())
+
+    def test_normal_result_becomes_a_hold_if_holder_shutdown_cannot_be_confirmed(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, defer_closing_result=True, exit_after_normal_result=True)
+        output = self.usage_line("msg_before_unconfirmed_stop", 20, 10) + t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
+            "is_error": False, "stop_reason": "end_turn", "result": "synthetic success",
+            "usage": {"input_tokens": 20, "output_tokens": 10},
+        })
+
+        outcome = self.run_host_stop(
+            self.user(), self.closed_dispatch_snapshot(4_096), confirmed=False, child_output=output,
+        )
+
+        self.assertFalse(outcome.child_stop_confirmed)
+        result = json.loads(outcome.closing_result)
+        self.assertTrue(result["is_error"])
+        self.assertIn("oc-sandbox claude recover-hold work", result["result"])
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+        self.assertEqual(self.pending(), ())
+
+    def run_host_stop(self, reply, frozen, *, confirmed, stop_requested=None, child_output=None):
+        script = "import time; time.sleep(10)"
+        if child_output is not None:
+            script = f"import os, sys, time; sys.stdin.buffer.readline(); os.write(1, {child_output!r}); time.sleep(10)"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        stop = self.holder._stop_subprocess
+
+        def stop_child(child, kill_fn):
+            if confirmed:
+                stop(child, kill_fn)
+
+        def cut():
+            proc.kill()
+            return frozen
+
+        try:
+            os.write(in_w, reply)
+            with patch.object(self.holder, "_stop_subprocess", side_effect=stop_child):
+                return self.holder.run_subprocess_session(
+                    proc, sandbox_rfd=in_r, sandbox_wfd=out_w, kill_fn=cut, stop_requested=stop_requested,
+                )
+        finally:
+            for fd in (in_r, in_w, out_r, out_w):
+                os.close(fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_withdrawal_of_last_tool_request_rolls_the_claim(self):
+        for cancel in (
+            {"type": "control_cancel_request", "request_id": "cancel-me"},
+            {
+                "type": "control_request", "request_id": "cancel-notice",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 15}}},
+            },
+        ):
+            with self.subTest(cancel=cancel["type"]):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                old, = self.pending()
+                self.child(self.usage_line("msg_cancelled_tool", 20, 0, started=True))
+                self.holder._correlator.register_holder_mcp_request(
+                    request_id="cancel-me", method="tools/call", jsonrpc_id=15, now=1.0,
+                )
+                self.complete_stream("msg_cancelled_tool", 20, 10, reason="tool_use")
+                self.assertEqual(self.pending(), (old,))
+                self.child(t2c_protocol.encode_t2c_line(cancel))
+                rolled, = self.pending()
+                self.assertNotEqual(old.operation_id, rolled.operation_id)
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls + 30,) * 2)
+
+    def test_refused_roll_retains_the_old_reservation_for_the_possible_followup(self):
+        self.small_budget = self.two_calls
+        self.start(_SHORT_MODEL, cap="launch")
+        self.send(self.user())
+        original, = self.pending()
+        self.child(self.usage_line("msg_before_refused_roll", 20, 0, started=True))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "mid_dispatch_limit_reached") as refused:
+            self.complete_stream("msg_before_refused_roll", 20, 10, reason="tool_use")
+        self.assertEqual(self.pending(), (original,))
+
+        read_fd, write_fd = os.pipe()
+        self.io.c_out_fd = read_fd
+        try:
+            self.holder.handle_refusal(
+                refused.exception, kill_child=lambda: os.close(write_fd), write_sandbox=lambda _line: None,
+                settle_policy_stop=lambda: self.holder._settle_stopped_policy_claim(self.io, reaped=True),
+            )
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.pending(), ())
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_rolling_write_failure_keeps_the_old_durable_claim(self):
+        for operation in ("reserve", "record_pending_send_locked"):
+            with self.subTest(operation=operation):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                old, = self.pending()
+                self.child(self.usage_line("msg_before_write_failure", 20, 0, started=True))
+                storage = self.ledger if operation == "reserve" else self.store
+
+                with (
+                    patch.object(self.budget, "claim_before_write", wraps=self.budget.claim_before_write) as admit,
+                    patch.object(storage, operation, side_effect=OSError("synthetic write failure")) as write,
+                ):
+                    with self.assertRaisesRegex(t2c_launch.T2cRefusal, "mid_dispatch_limit_reached"):
+                        self.complete_stream("msg_before_write_failure", 20, 10, reason="tool_use")
+                admit.assert_called_once()
+                write.assert_called_once()
+                self.assertNotEqual(admit.call_args.kwargs["claim_id"], old.operation_id)
+                self.assertEqual(self.pending(), (old,))
+                self.assertEqual(self.accountant._active.claim.claim_id, old.operation_id)
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+
+    def test_missing_replacement_credit_does_not_remove_the_pending_claim(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        old, = self.pending()
+        self.ledger.release_reservation(old.operation_id)
+        self.child(self.usage_line("msg_without_rolling_credit", 20, 0, started=True))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "missing_turn_reservation"):
+            self.complete_stream("msg_without_rolling_credit", 20, 10, reason="tool_use")
+        self.assertEqual(self.pending(), (old,))
+        self.assertEqual(self.accountant._active.claim.claim_id, old.operation_id)
+
+    def test_completed_end_turn_does_not_add_a_call_for_late_esc(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_end_turn", 20, 0, started=True))
+        self.holder._interrupt_turn(1.0)
+        self.complete_stream("msg_end_turn", 20, 10)
+        self.finish(20)
+
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_success_with_native_refusal_stop_and_known_usage_keeps_one_call(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_model_refusal", 20, 0, started=True))
+        self.complete_stream("msg_model_refusal", 20, 10, reason="refusal")
+        self.finish(20)
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_esc_uses_the_frozen_tool_wait_dispatch_baseline(self):
+        for sent, drained, charged in ((2_048, True, False), (2_049, True, True), (0, False, True)):
+            with self.subTest(sent=sent, drained=drained):
+                self.start(_SHORT_MODEL)
+                baseline = replace(
+                    self.closed_dispatch_snapshot(0, drained=False),
+                    tool_wait_dispatch_seq=7, tool_wait_fresh_bytes=0, tool_wait_reused_bytes=0,
+                )
+                self.holder._cfg = replace(
+                    self.holder._cfg, pinned_claude_version="2.1.355", begin_tool_wait_dispatch=lambda: baseline,
+                )
+                self.send(self.user())
+                self.child(self.usage_line("msg_tool_wait", 20, 0, started=True))
+                self.holder._correlator.register_holder_mcp_request(
+                    request_id="unanswered-tool", method="tools/call", jsonrpc_id=17, now=1.0,
+                )
+                self.complete_stream("msg_tool_wait", 20, 10, reason="tool_use")
+                self.holder._interrupt_turn(1.0)
+                self.holder._post_stop_egress = replace(baseline, workers_drained=drained, tool_wait_reused_bytes=sent)
+                self.finish_error()
+
+                self.assertEqual(self.budget._used, 2 if charged else 1)
+                self.assertEqual(self.ledger.check_headroom(0), (30 + (self.two_calls // 2 if charged else 0),) * 2)
+
+    def test_native_max_tokens_result_ends_the_claim_without_another_attempt(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_capped", 20, 0, started=True))
+        self.complete_stream("msg_capped", 20, 10, reason="max_tokens")
+        self.child(t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
+            "is_error": False, "stop_reason": "max_tokens", "usage": {"input_tokens": 20, "output_tokens": 10},
+        }))
+
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+
+    def test_host_stop_after_cap_counts_one_possible_followup(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_capped", 20, 0, started=True))
+        self.complete_stream("msg_capped", 20, 10, reason="max_tokens", message_stop=False)
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, transport_closed=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
+
+    def test_success_without_native_usage_charges_at_least_one_full_call(self):
+        for has_record in (False, True):
+            with self.subTest(has_record=has_record):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                if has_record:
+                    self.child(self.usage_line("msg_zero_usage", 0, 0))
+                self.child(t2c_protocol.encode_t2c_line({
+                    "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
+                    "is_error": False, "stop_reason": "end_turn", "usage": {"input_tokens": 0, "output_tokens": 0},
+                }))
+
+                self.assertEqual((self.budget._used, self.coord._total_used), (1, 1))
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2,) * 2)
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_terminal_error_uses_egress_after_revocation(self):
+        for snapshot, expected_tokens in (
+            (self.closed_dispatch_snapshot(0), 0),
+            (self.closed_dispatch_snapshot(3_000), self.two_calls // 2),
+            (self.closed_dispatch_snapshot(0, drained=False), self.two_calls // 2),
+            (None, self.two_calls // 2),
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.start(_SHORT_MODEL)
+                live_bytes = [0]
+                self.use_dispatch_snapshot(live_bytes)
+                error = t2c_protocol.encode_t2c_line({
+                    "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
+                    "is_error": True, "stop_reason": "stop_sequence", "result": "Synthetic empty stream",
+                })
+                script = f"import os, sys, time; sys.stdin.buffer.readline(); os.write(1, {error!r}); time.sleep(5)"
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                stdin_read, stdin_write = os.pipe()
+                stdout_read, stdout_write = os.pipe()
+
+                def revoke_and_stop():
+                    self.assertEqual(len(self.pending()), 1)
+                    proc.kill()
+                    return snapshot
+
+                try:
+                    os.write(stdin_write, self.user())
+                    self.holder.run_subprocess_session(
+                        proc, sandbox_rfd=stdin_read, sandbox_wfd=stdout_write, kill_fn=revoke_and_stop,
+                    )
+                finally:
+                    for fd in (stdin_read, stdin_write, stdout_read, stdout_write):
+                        os.close(fd)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.budget._used, 1)
+                self.assertEqual(self.ledger.check_headroom(0), (expected_tokens,) * 2)
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_retry_drained_after_stop_uses_post_revoke_snapshot(self):
+        self.start(_SHORT_MODEL)
+        self.use_dispatch_snapshot([0])
+        self.send(self.user())
+        self.holder._post_stop_egress = self.closed_dispatch_snapshot(3_000)
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, self.retry_line())
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, transport_closed=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+
+    def test_unexpected_error_holds_even_with_a_clear_bridge_snapshot(self):
+        self.start(_SHORT_MODEL)
+        self.use_dispatch_snapshot([0])
+        self.send(self.user())
+        self.holder._post_stop_egress = self.closed_dispatch_snapshot(0)
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertFalse(self.holder._settle_stopped_policy_claim(self.io, reaped=True, unexpected_exit=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_ctrl_c_and_unexpected_io_error_settle_differently(self):
+        for error, held in ((KeyboardInterrupt(), False), (RuntimeError("synthetic I/O failure"), True)):
+            with self.subTest(error=type(error).__name__):
+                self.start(_SHORT_MODEL)
+                self.use_dispatch_snapshot([0])
+                self.send(self.user())
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                stdin_read, stdin_write = os.pipe()
+                stdout_read, stdout_write = os.pipe()
+
+                def stop_child():
+                    proc.kill()
+                    return self.closed_dispatch_snapshot(0)
+
+                try:
+                    with (
+                        patch.object(self.holder, "_run_io_loop", side_effect=error),
+                        self.assertRaises(type(error)),
+                    ):
+                        self.holder.run_subprocess_session(
+                            proc, sandbox_rfd=stdin_read, sandbox_wfd=stdout_write, kill_fn=stop_child,
+                        )
+                finally:
+                    for fd in (stdin_read, stdin_write, stdout_read, stdout_write):
+                        os.close(fd)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.budget._used, 2 if held else 1)
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls if held else 0,) * 2)
+                self.assertEqual(self.store.inspect_account(self.key).held, held)
+
+    def test_retry_checks_the_measured_limit_per_connection(self):
+        self.assertEqual(
+            t2c_holder._DISPATCH_WIRE_LIMIT_BY_VERSION.get("2.1.355"), 2_048,
+            "Remeasure fresh and reused request sizes before exempting bytes for a new Claude Code pin.",
+        )
+        for fresh_bytes, reused_bytes in ((2_049, 2_048), (2_048, 2_049)):
+            with self.subTest(fresh_bytes=fresh_bytes, reused_bytes=reused_bytes):
+                self.start(_SHORT_MODEL)
+                self.holder._cfg = replace(self.holder._cfg, pinned_claude_version="2.1.355")
+                fresh = [0]
+                reused = [0]
+                self.use_dispatch_snapshot(fresh, reused=reused)
+                self.send(self.user())
+                fresh[0] = reused[0] = 2_048
+                self.child(self.retry_line())
+
+                fresh[0] = fresh_bytes
+                reused[0] = reused_bytes
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+                    self.child(self.retry_line())
+                self.retire_retry(stopped.exception)
+                self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_unknown_write_ends_the_measured_offline_exemption(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, pinned_claude_version="2.1.355")
+        fresh = [0]
+        self.use_dispatch_snapshot(fresh)
+        self.send(self.user())
+        fresh[0] = None
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit"):
+            self.child(self.retry_line())
+
+    def test_unmeasured_claude_version_does_not_inherit_the_wire_limit(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, pinned_claude_version="2.1.356")
+        fresh = [0]
+        self.use_dispatch_snapshot(fresh)
+        self.send(self.user())
+        fresh[0] = 1
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit"):
+            self.child(self.retry_line())
+
+    def test_retry_after_first_traffic_stops_once_and_counts_the_inflight_attempt(self):
+        self.start(_SHORT_MODEL)
+        traffic = [0]
+        self.use_dispatch_snapshot(traffic)
+        self.send(self.user())
+        self.child(self.retry_line())
+        traffic[0] = 10_000
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.retry_line())
+        self.assertEqual(self.retire_retry(stopped.exception), "The connection to Claude was lost. Send your message again.")
+        self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_retry_displays_distinct_http_status_and_completed_tool_followup_text(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_used_a_tool", 12, 4))
+        self.send(self.tool_reply())
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.retry_line(503))
+        self.assertEqual(self.retire_retry(stopped.exception), "Claude had a problem and stopped answering. Send a message to continue.")
+
+    def test_silent_repeat_stops_and_charges_both_started_requests(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_interrupted", 20, 1, started=True))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.usage_line("msg_silent_repeat", 25, 1, started=True))
+        self.retire_retry(stopped.exception)
+        self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_retry_in_the_drained_pipe_contributes_to_an_excess_call_hold(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_started", 20, 1, started=True))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit") as stopped:
+            self.child(self.retry_line())
+        self.retire_retry(stopped.exception, buffered=self.retry_line())
+        self.assertEqual(self.budget._used, 3)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "overage_hold")
+
+    def test_broker_finalization_accounts_for_unconfirmed_stop_and_unreserved_start(self):
+        for unreserved in (False, True):
+            with self.subTest(unreserved=unreserved):
+                self.start(_SHORT_MODEL)
+                opaque = self.opaque(_SHORT_MODEL)
+                launch = t2c_launch.LaunchInputs(opaque, _SHORT_MODEL, None, None, None, "/sandbox", False, False, ())
+                spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+                sender, receiver = socket.socketpair()
+
+                def run(holder, _proc, **_kwargs):
+                    holder._init_done = True
+                    holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+                    session_id = holder._cfg.holder_session_id
+
+                    def deliver(frame):
+                        return holder.process_child_line(
+                            t2c_protocol.encode_t2c_line({**frame, "session_id": session_id}),
+                            write_child=lambda _line: None, write_sandbox=lambda _line: None,
+                        )
+
+                    usage = json.loads(self.usage_line("msg_actual_broker", 20, 10, started=unreserved))
+                    if unreserved:
+                        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "start_without_claim"):
+                            deliver(usage)
+                    else:
+                        holder.process_sandbox_line(self.user(), write_child=lambda _line: None, write_sandbox=lambda _line: None)
+                        deliver(usage)
+                        deliver({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+                                 "usage": {"input_tokens": 20, "output_tokens": 10}})
+                    return holder._outcome
+
+                with (
+                    sender, receiver,
+                    patch.object(self.brk, "_runner_factory", return_value=spawned),
+                    patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", autospec=True, side_effect=run),
+                    patch.object(self.brk, "_ensure_holder_reaped", return_value=unreserved),
+                ):
+                    receiver.shutdown(socket.SHUT_WR)
+                    self.brk._run_holder_session(sender, self.base / "claude", launch, opaque, _SHORT_MODEL)
+
+                self.assertEqual(self.budget._used, 2 if unreserved else 3)
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls + (0 if unreserved else 30),) * 2)
+                self.assertTrue(self.store.inspect_account(self.key).held)
+
+    def test_closing_result_waits_for_real_child_stop_drain_and_charge(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, exit_after_normal_result=True)
+        session_id = self.holder._cfg.holder_session_id
+        native_result = t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": session_id, "subtype": "success",
+            "is_error": False, "stop_reason": "end_turn", "result": "ok",
+            "usage": {"input_tokens": 20, "output_tokens": 10},
+        })
+        child_frames = (
+            self.usage_line("msg_before_stop", 20, 10)
+            + native_result
+            + self.usage_line("msg_in_drained_pipe", 7, 2)
+        )
+        child_script = (
+            f"import os, sys, time; sys.stdin.buffer.readline(); os.write(1, {child_frames!r}); time.sleep(10)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        stdin_read, stdin_write = os.pipe()
+        stdout_read, stdout_write = os.pipe()
+        events = []
+        result_seen_at = []
+        drain = self.holder._drain_stopped_child
+        settle = self.holder._on_turn_settle
+        process_child_line = self.holder.process_child_line
+
+        def observe_child_line(raw, **kwargs):
+            if raw.rstrip(b"\n") == native_result.rstrip(b"\n"):
+                result_seen_at.append(time.monotonic())
+            return process_child_line(raw, **kwargs)
+
+        def stop_child():
+            self.assertEqual(len(self.pending()), 1)
+            events.append("revoke")
+            proc.kill()
+            events.append("stop")
+
+        def drain_child(io):
+            self.assertIsNotNone(proc.poll())
+            events.append("confirm")
+            result = drain(io)
+            self.assertTrue(result)
+            events.append("drain")
+            return result
+
+        def settle_claim(frame, completed):
+            events.append("charge")
+            settle(frame, completed)
+
+        try:
+            os.write(stdin_write, self.user())
+            with (
+                patch.object(self.holder, "_drain_stopped_child", side_effect=drain_child),
+                patch.object(self.holder, "_on_turn_settle", side_effect=settle_claim),
+                patch.object(self.holder, "process_child_line", side_effect=observe_child_line),
+            ):
+                outcome = self.holder.run_subprocess_session(
+                    proc, sandbox_rfd=stdin_read, sandbox_wfd=stdout_write, kill_fn=stop_child,
+                )
+            self.assertEqual(events, ["revoke", "stop", "confirm", "drain", "charge"])
+            self.assertTrue(outcome.closing_output_complete)
+            self.assertEqual(json.loads(outcome.closing_result)["result"], "ok")
+            self.assertEqual(len(result_seen_at), 1)
+            closing_delay = time.monotonic() - result_seen_at[0]
+            slow = " (over one second)" if closing_delay > 1 else ""
+            print(f"Claude native result to closing result: {closing_delay:.3f}s{slow}", file=sys.stderr)
+            self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+            self.assertEqual(self.pending(), ())
+        finally:
+            os.close(stdin_read)
+            os.close(stdin_write)
+            os.close(stdout_write)
+            with os.fdopen(stdout_read, "rb") as forwarded:
+                self.assertNotIn(b'"type":"result"', forwarded.read())
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_credential_refusal_cuts_peers_before_stop_and_notifies_hold_after_settlement(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        events = []
+        self.holder._cfg = replace(
+            self.holder._cfg, defer_closing_result=True,
+            on_route_retired=lambda: events.append("cut_peers"),
+        )
+
+        def settle():
+            self.assertEqual(len(self.pending()), 1)
+            self.holder._settle_open_claim_unknown()
+            events.append("settled")
+
+        def hold(_refusal):
+            self.assertEqual(self.pending(), ())
+            events.append("credential_hold")
+
+        refusal = t2c_launch.T2cRefusal(
+            "credential_shape_leaked", direction="host_to_sandbox", refusal_class="upstream",
+        )
+        with patch.object(self.holder, "_on_credential_leak", side_effect=hold):
+            self.holder.handle_refusal(
+                refusal, kill_child=lambda: events.append("stop_child"), write_sandbox=lambda _raw: None,
+                settle_policy_stop=settle,
+            )
+        self.assertEqual(events, ["cut_peers", "stop_child", "settled", "credential_hold"])
+
+    def test_deferred_native_error_keeps_known_usage_and_charges_the_next_attempt(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, exit_after_normal_result=True, defer_closing_result=True)
+        self.send(self.user())
+        self.child(self.usage_line("msg_before_deferred_error", 20, 10))
+        error = t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": self.holder._cfg.holder_session_id,
+            "subtype": "success", "is_error": True, "result": "Synthetic overload",
+            "usage": {"input_tokens": 3_000_000, "output_tokens": 0},
+        })
+
+        self.assertFalse(self.holder._dispatch_child_line(self.io, error))
+        self.assertTrue(json.loads(self.holder._outcome.closing_result)["is_error"])
+        self.assertEqual(len(self.pending()), 1)
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        try:
+            self.io.c_out_fd = read_fd
+            self.assertTrue(self.holder._settle_stopped_policy_claim(
+                self.io, reaped=True, terminal=self.holder._terminal_accounting,
+            ))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.pending(), ())
+        self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_broker_delivers_the_hold_before_notifying_a_single_slot_session(self):
+        self.start(_SHORT_MODEL)
+        alias = self.holder._cfg.session_alias
+        opaque = self.opaque(_SHORT_MODEL)
+        launch = t2c_launch.LaunchInputs(opaque, _SHORT_MODEL, None, None, alias, "/sandbox", False, False, ())
+        spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+        outcome = t2c_holder.HolderOutcome(
+            "e0_normal_result_exit", closing_result=b'{"type":"result","subtype":"success"}\n',
+            child_stop_confirmed=True,
+        )
+        finding = "post_run_scan_error"
+        label = self.brk._snapshot.label
+        hold_message = t2c_accounting.format_hold_message(label, "post_run_state_anomaly", finding_kind=finding)
+        sender, receiver = socket.socketpair()
+        notified = []
+
+        def latch_finding(*_args, **kwargs):
+            persisted = self.brk._latch_post_run_hold(
+                _SHORT_MODEL, out_w=-1, message=hold_message, finding_kind=finding, report_hold=kwargs["report_hold"],
+            )
+            self.assertTrue(self.brk._revoked.is_set())
+            self.assertEqual(notified, [])
+            return persisted
+
+        def end_remote_session():
+            with receiver.makefile("rb") as stream:
+                size = struct.unpack("!I", stream.read(4))[0]
+                frame = json.loads(stream.read(size))
+                self.assertEqual(stream.read(1), b"")
+            self.assertTrue(frame["is_error"])
+            self.assertEqual(frame["result"], hold_message)
+            self.assertEqual(frame["session_id"], alias)
+            notified.append(True)
+
+        with (
+            sender, receiver,
+            patch.object(self.brk, "_runner_factory", return_value=spawned),
+            patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", return_value=outcome),
+            patch.object(self.brk, "_finalize_holder_post_run", side_effect=latch_finding),
+            patch.object(self.brk, "_on_revoke", side_effect=end_remote_session),
+        ):
+            receiver.settimeout(1.0)
+            receiver.shutdown(socket.SHUT_WR)
+            self.brk._run_holder_session(sender, self.base / "claude", launch, opaque, _SHORT_MODEL)
+            self.brk.revoke()
+        self.assertEqual(notified, [True])
+        self.assertEqual(self.store.inspect_account(self.key).reason, "post_run_state_anomaly")
+        self.assertEqual(self.brk.post_exit_notice(), hold_message)
+
+    def test_external_hold_does_not_replace_a_completed_answer(self):
+        self.start(_SHORT_MODEL)
+        self.assertTrue(self.brk._latch_durable_slot_hold(_SHORT_MODEL, reason="ambiguous_send_hold"))
+        sender, receiver = socket.socketpair()
+        with sender, receiver, receiver.makefile("rb") as received:
+            receiver.settimeout(1.0)
+            answer = b'{"type":"result","subtype":"success","is_error":false}\n'
+            self.brk._close_holder_stream(sender, answer, marker_removable=True, session_alias="session")
+            size = struct.unpack("!I", received.read(4))[0]
+            self.assertEqual(received.read(size), answer)
+            self.assertEqual(received.read(1), b"")
+
+    def test_broker_omits_closing_result_when_prior_output_was_incomplete(self):
+        self.start(_SHORT_MODEL)
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            receiver.settimeout(1.0)
+            self.brk._close_holder_stream(
+                sender, b'{"type":"result"}\n', marker_removable=True, session_alias="session", output_complete=False,
+            )
+            self.assertEqual(receiver.recv(1), b"")
+
+    def test_real_relay_passes_the_closing_result_and_shim_exits_with_stdin_open(self):
+        from oc_claude import t2c_relay, t2c_shim
+
+        self.start(_SHORT_MODEL)
+        host, relay_host = socket.socketpair()
+        relay_worker, worker = socket.socketpair()
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        proof = b"p" * t2c_relay.PROOF_SIZE
+        answer = b'{"type":"result","subtype":"success","is_error":false}\n'
+
+        def run_relay():
+            with relay_worker, relay_host:
+                t2c_relay.forward_framed_stream(relay_worker, relay_host, lambda: True, proof, poll_timeout_s=0.02)
+
+        def run_shim():
+            with worker:
+                return t2c_shim._pump_shim_loop(
+                    worker, stdin_fd=in_r, stdout_fd=out_w, select_fn=select.select, poll_timeout_s=0.02,
+                )
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            relay = pool.submit(run_relay)
+            shim = pool.submit(run_shim)
+            host.settimeout(2.0)
+            with host.makefile("rb") as stream:
+                self.assertEqual(stream.read(len(t2c_relay.PROOF_PREFIX) + len(proof)), t2c_relay.PROOF_PREFIX + proof)
+            self.brk._close_holder_stream(host, answer, marker_removable=True, session_alias="session")
+            self.assertEqual(shim.result(timeout=2.0), 0)
+            relay.result(timeout=2.0)
+            self.assertEqual(os.read(out_r, len(answer)), answer)
+        finally:
+            for sock in (host, relay_host, relay_worker, worker):
+                sock.close()
+            for fd in (in_r, in_w, out_r, out_w):
+                os.close(fd)
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def test_broker_revokes_two_active_streams_before_notifying_the_slot(self):
+        self.start(_SHORT_MODEL)
+        opaque = self.opaque(_SHORT_MODEL)
+        launches = [
+            t2c_launch.LaunchInputs(opaque, _SHORT_MODEL, None, None, f"session-{index}", "/sandbox", False, False, ())
+            for index in range(2)
+        ]
+        entered = [threading.Event(), threading.Event()]
+        stopped = [threading.Event(), threading.Event()]
+        egress_cut = [threading.Event(), threading.Event()]
+        released = [threading.Event(), threading.Event()]
+        notified = threading.Event()
+        peers = [socket.socketpair(), socket.socketpair()]
+
+        def spawn(*, holder_argv, **_kwargs):
+            spawn_index = next(index for index, event in enumerate(entered) if not event.is_set())
+            entered[spawn_index].set()
+            return session.SpawnedClaudeProcess(
+                unittest.mock.Mock(), lambda: None, revoke_egress=egress_cut[spawn_index].set,
+            )
+
+        def run(holder, _proc, *, stop_requested, **_kwargs):
+            index = int(holder._cfg.session_alias.rsplit("-", 1)[1])
+            deadline = time.monotonic() + 2.0
+            while not stop_requested() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(stop_requested())
+            stopped[index].set()
+            self.assertTrue(released[index].wait(timeout=2.0))
+            return t2c_holder.HolderOutcome("provider_revoked", child_stop_confirmed=True)
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            with (
+                patch.object(self.brk, "_spawn_with_run_marker", side_effect=spawn),
+                patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", autospec=True, side_effect=run),
+                patch.object(self.brk, "_on_revoke", side_effect=notified.set),
+            ):
+                futures = []
+                for (sender, receiver), launch, ready in zip(peers, launches, entered, strict=True):
+                    receiver.shutdown(socket.SHUT_WR)
+                    futures.append(pool.submit(
+                        self.brk._run_holder_session, sender, self.base / "claude", launch, opaque, _SHORT_MODEL,
+                    ))
+                    self.assertTrue(ready.wait(timeout=2.0))
+                self.brk.revoke()
+                for cut, stop in zip(egress_cut, stopped, strict=True):
+                    self.assertTrue(cut.wait(timeout=2.0))
+                    self.assertTrue(stop.wait(timeout=2.0))
+
+                released[0].set()
+                futures[0].result(timeout=2.0)
+                self.assertFalse(notified.is_set())
+                released[1].set()
+                futures[1].result(timeout=2.0)
+                self.assertTrue(notified.is_set())
+        finally:
+            for event in released:
+                event.set()
+            for pair in peers:
+                for sock in pair:
+                    sock.close()
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def test_revoke_deadline_marks_unconfirmed_stream_held(self):
+        self.start(_SHORT_MODEL)
+        opaque = self.opaque(_SHORT_MODEL)
+        launch = t2c_launch.LaunchInputs(opaque, _SHORT_MODEL, None, None, None, "/sandbox", False, False, ())
+        begun = threading.Event()
+        released = threading.Event()
+        settling = threading.Event()
+        allow_settlement = threading.Event()
+        settled = threading.Event()
+        notified = threading.Event()
+        sender, receiver = socket.socketpair()
+        spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None, revoke_egress=lambda: None)
+
+        def run(holder, _proc, **_kwargs):
+            holder._init_done = True
+            holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            holder.process_sandbox_line(self.user(), write_child=lambda _line: None, write_sandbox=lambda _line: None)
+            begun.set()
+            self.assertTrue(released.wait(timeout=2.0))
+            return t2c_holder.HolderOutcome("provider_revoked", child_stop_confirmed=True)
+
+        settle_expired = self.brk._settle_expired_streams
+
+        def settle_after_notification(streams):
+            settling.set()
+            try:
+                self.assertTrue(allow_settlement.wait(timeout=2.0))
+                settle_expired(streams)
+            finally:
+                settled.set()
+
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            with (
+                sender, receiver,
+                patch.object(session, "_HOLDER_REVOCATION_TIMEOUT_S", 0.05),
+                patch.object(self.brk, "_spawn_with_run_marker", return_value=spawned),
+                patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", autospec=True, side_effect=run),
+                patch.object(self.brk, "_settle_expired_streams", side_effect=settle_after_notification),
+                patch.object(self.brk, "_on_revoke", side_effect=notified.set) as on_revoke,
+            ):
+                receiver.shutdown(socket.SHUT_WR)
+                active = worker.submit(self.brk._run_holder_session, sender, self.base / "claude", launch, opaque, _SHORT_MODEL)
+                self.assertTrue(begun.wait(timeout=2.0))
+                self.brk.revoke()
+                self.assertTrue(settling.wait(timeout=2.0))
+                self.assertTrue(notified.wait(timeout=2.0))
+                self.assertIn("holder_termination_unconfirmed", self.brk.post_exit_notice())
+                self.assertEqual(len(self.pending()), 1)
+                allow_settlement.set()
+                self.assertTrue(settled.wait(timeout=2.0))
+                self.assertTrue(self.store.inspect_account(self.key).held)
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+                released.set()
+                active.result(timeout=2.0)
+                on_revoke.assert_called_once_with()
+        finally:
+            allow_settlement.set()
+            released.set()
+            worker.shutdown(wait=True, cancel_futures=True)
+
+    def test_completed_result_then_unconfirmed_reap_charges_one_additional_reservation(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_finished", 20, 10))
+        self.finish(20)
+        spawn = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+        with patch.object(self.brk, "_ensure_holder_reaped", return_value=False):
+            self.brk._finalize_holder_post_run(spawn, out_w=-1, model=_SHORT_MODEL, accountant=self.accountant)
+        charged = self.two_calls + 30
+        self.assertEqual((self.budget._used, self.coord._total_used), (3, 3))
+        self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (charged, charged))
+        self.assertEqual(self.ledger.check_headroom(0), (charged, charged))
+        self.assertEqual(self.store.inspect_account(self.key).record.worst_case_units, self.two_calls)
+
+    def test_esc_after_message_start_charges_known_input_and_reserved_output(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_esc", 20, 1, started=True))
+        self.holder._interrupt_in_flight = True
+        self.finish_error()
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (32_788, 32_788))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_counts_usage_before_the_outbound_token_check_can_refuse(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        with patch.object(self.holder, "_scan_child_frame_tokens", side_effect=t2c_launch.T2cRefusal("sandbox_echoed_token_shape")):
+            with self.assertRaisesRegex(t2c_launch.T2cRefusal, "sandbox_echoed_token_shape"):
+                self.child(self.usage_line("msg_blocked", 13, 7))
+        self.assertEqual(self.holder.consume_call_usage().completed, ((13, 7),))
+
+    def test_unreserved_stream_start_is_a_protocol_fault(self):
+        self.start(_SHORT_MODEL)
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "start_without_claim"):
+            self.child(self.usage_line("msg_unreserved", 7, 1, started=True))
+        self.assertTrue(self.holder.unreserved_call_seen)
+        self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+        self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_retry_without_claim_stops_and_accounts_one_request(self):
+        for status, held in ((429, False), (503, True)):
+            with self.subTest(status=status):
+                self.start(_SHORT_MODEL)
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, "retry_without_claim"):
+                    self.child(self.retry_line(status))
+                self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+                self.assertEqual((self.budget._used, self.coord._total_used), (1, 1))
+                self.assertEqual(self.ledger.check_headroom(0), ((self.two_calls // 2 if held else 0),) * 2)
+                self.assertEqual(self.store.inspect_account(self.key).held, held)
+
+    def test_accounting_rejects_nontext_parent_tool_id(self):
+        records = t2c_accounting.ClaudeStepUsageRecords()
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "parent_tool_use_id"):
+            records.observe({"type": "assistant", "parent_tool_use_id": 5, "message": {"id": "msg_parent"}})
+
+    def test_shared_reservation_rechecks_lease_limits_and_model_before_forwarding(self):
+        for blocker, code in (
+            ("lease", "claude_route_revoked"), ("budget", "mid_dispatch_limit_reached"), ("model", "model_exceeds_turn_reservation"),
+        ):
+            with self.subTest(blocker=blocker):
+                self.use_mixed_windows()
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                before = self.pending()
+                if blocker == "lease":
+                    self.brk._lease_active = lambda: False
+                elif blocker == "budget":
+                    self.budget.latch_hold("overage_hold", account_key=self.key)
+                else:
+                    self.holder._active_real_model = _LONG_MODEL
+
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, code):
+                    self.send(self.tool_reply(hook=True))
+                self.assertEqual(len(self.writes), 1)
+                self.assertEqual(self.pending(), before)
+
+    def test_slot_rejects_configured_capacity_below_one_reservation(self):
+        spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        preflight = InstancePreflight(spec, ReadinessState.READY, models=(_SHORT_MODEL,))
+        budget = LaunchBudgetCoordinator(max_total_usage_tokens=2_002_047).budget_for("claude--work", "claude/work")
+        with self.assertRaises(ProviderIntegrityError) as refused:
+            session.ClaudeT2cSessionAdapter._validate_slot_budget(preflight, budget, discovery_only=False)
+        self.assertEqual(refused.exception.code, "insufficient_claim_capacity")
+
+    def test_unfinished_previous_claim_prevents_reused_connection_exemption(self):
+        self.start(_SHORT_MODEL)
+        self.holder._cfg = replace(self.holder._cfg, pinned_claude_version="2.1.355")
+        reused = [0]
+        self.use_dispatch_snapshot([0], reused=reused)
+        self.send(self.user())
+        self.child(self.usage_line("msg_abandoned", 20, 0, started=True))
+        self.finish_error(529)
+
+        self.send(self.user(uuid="33333333-3333-4333-8333-333333333334"))
+        reused[0] = 2_048
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "claude_retry_limit"):
+            self.child(self.retry_line())
+
+    def test_only_a_known_call_accepts_a_positive_error_usage_report(self):
+        for known in (False, True):
+            records = t2c_accounting.ClaudeStepUsageRecords()
+            message = {"id": "msg_error_view", "usage": {"input_tokens": 20, "output_tokens": 10}}
+            error = {"type": "assistant", "error": "upstream_error", "message": message}
+            if not known:
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, "unattributed_error_usage"):
+                    records.observe(error)
+                continue
+            records.observe({"type": "stream_event", "event": {"type": "message_start", "message": message}})
+            records.observe(error)
+            self.assertEqual(records.snapshot().incomplete, 1)
+            self.assertEqual(records.snapshot().incomplete_inputs, (20,))
+
+    def test_synthetic_assistant_does_not_create_usage_and_positive_synthetic_usage_refuses(self):
+        records = t2c_accounting.ClaudeStepUsageRecords()
+        frame = {"type": "assistant", "message": {"model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0}}}
+        records.observe(frame)
+        self.assertFalse(records.has_calls)
+        frame["message"]["usage"]["output_tokens"] = 1
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "synthetic_usage"):
+            records.observe(frame)
+
+    def test_record_limit_stops_the_sixty_fifth_distinct_call(self):
+        records = t2c_accounting.ClaudeStepUsageRecords()
+        for index in range(64):
+            records.observe({"type": "assistant", "message": {"id": f"msg_record_{index}"}})
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "too_many_claude_usage_records"):
+            records.observe({"type": "assistant", "message": {"id": "msg_record_64"}})
+
+    def test_aggregate_above_one_call_retains_both_reserved_request_slots(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_only_observed", 20, 10))
+        self.finish(1_100_000)
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (1_100_010, 1_100_010))
+
+    def test_cut_last_line_after_confirmed_stop_is_one_incomplete_call(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_confirmed", 20, 10))
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b'{"type":"stream_event","event":{"type":"message_start",')
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, transport_closed=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (1_032_798, 1_032_798))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_cut_usage_view_of_started_call_does_not_add_an_attempt(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_with_cut_delta", 20, 0, started=True))
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b'{"type":"stream_event","event":{"type":"message_delta","usage":')
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, transport_closed=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2,) * 2)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_cut_second_assistant_view_preserves_a_completed_call(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_complete_cut_view", 20, 10))
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, self.usage_line("msg_complete_cut_view", 20, 12).rstrip(b"\n"))
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True, tool_wait_usage=(20, 10)))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (30, 30))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_partial_native_records_preserve_known_usage_and_do_not_invent_attempts(self):
+        self.start(_SHORT_MODEL)
+        records = t2c_accounting.ClaudeStepUsageRecords()
+        synthetic = json.loads(self.usage_line("msg_synthetic", 0, 0, started=True))
+        synthetic["event"]["message"]["model"] = "<synthetic>"
+        records.observe(synthetic)
+        records.observe({"type": "other_control"})
+        records.observe({"type": "stream_event", "event": []})
+        self.assertFalse(records.has_calls)
+
+        records.observe(json.loads(self.usage_line("msg_partial_native", 20, 0, started=True)))
+        records.observe({"type": "stream_event", "event": {"type": "message_delta", "delta": {}}})
+        error = json.loads(self.usage_line("msg_partial_native", 20, 2))
+        error["message"]["stop_reason"] = None
+        error["error"] = "synthetic transient error"
+        records.observe(error)
+        self.assertEqual(records.snapshot().incomplete_inputs, (20,))
+        delta = self.stream_event({
+            "type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10},
+        })
+        records.note_cut_line(delta.rstrip(b"\n"))
+        self.assertEqual(records.snapshot().incomplete, 1)
+        records.observe(json.loads(delta))
+        records.observe(error)
+        records.observe({"type": "stream_event", "event": {"type": "message_stop"}})
+        self.assertEqual(records.snapshot().completed, ((20, 10),))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "parent_tool_use_id"):
+            records.observe_retry({"parent_tool_use_id": []}, possible_send=True)
+        records.observe_failed_end({}, possible_send=True)
+        records.observe_failed_end({}, possible_send=True)
+        self.assertEqual(records.snapshot().incomplete, 1)
+
+    def test_unconfirmed_retirement_charges_open_claim_only_once(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.assertEqual(len(self.pending()), 1)
+        self.assertTrue(self.brk._charge_unconfirmed_retirement(self.accountant))
+        self.assertEqual(self.pending(), ())
+        self.assertTrue(self.brk._charge_unconfirmed_retirement(self.accountant))
+        self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_full_window_usage_sums_across_four_tool_steps(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        for index, seen_input in enumerate((300_000, 310_000, 325_000)):
+            self.child(self.usage_line(f"msg_step_{index}", seen_input, 100))
+            self.send(self.tool_reply())
+        self.child(self.usage_line("msg_step_final", 350_000, 0))
+        self.finish(1_285_000)
+        self.assertEqual(self.budget._usage_used, 1_285_300)
+        self.assertEqual(self.budget._used, 4)
+
+    def test_two_finished_calls_stay_in_their_tool_step(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        self.child(self.usage_line("msg_first", 600_000, 100))
+        self.child(self.usage_line("msg_second", 640_000, 100))
+        self.child(self.usage_line("msg_second", 640_000, 100))
+        self.send(self.tool_reply())
+        self.check_write(_SHORT_MODEL, spent=1_240_200)
+        self.child(self.usage_line("msg_tool_step", 660_000, 0))
+        self.finish(1_900_000)
+        self.assertEqual(self.budget._usage_used, 1_900_200)
+        self.assertEqual(self.budget._used, 3)
+
+    def test_stream_and_assistant_independently_refuse_unusable_message_ids(self):
+        for started in (False, True):
+            for message_id in (None, "bad id", 1):
+                with self.subTest(started=started, message_id=message_id):
+                    self.start(_SHORT_MODEL)
+                    self.send(self.user())
+                    with self.assertRaisesRegex(t2c_launch.T2cRefusal, "invalid_claude_call_telemetry") as fault:
+                        self.child(self.usage_line(message_id, 0, 0, started=started))
+                    self.holder.handle_refusal(fault.exception, kill_child=lambda: None, write_sandbox=lambda _: None)
+                    self.assertEqual(self.budget._used, 2)
+                    self.assertEqual(self.budget._usage_used, self.two_calls)
+                    self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_reused_native_message_id_refuses_each_second_start(self):
+        for earlier_step in (False, True):
+            with self.subTest(earlier_step=earlier_step):
+                records = t2c_accounting.ClaudeStepUsageRecords()
+                start = {"type": "stream_event", "event": {"type": "message_start", "message": {
+                    "id": "msg_reused", "usage": {"input_tokens": 20, "output_tokens": 1},
+                }}}
+                end = {"type": "stream_event", "event": {
+                    "type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10},
+                }}
+                records.observe(start)
+                records.observe(end)
+                if earlier_step:
+                    self.assertEqual(records.consume().completed, ((20, 10),))
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, "invalid_claude_call_telemetry"):
+                    records.observe(start)
+                self.assertEqual(records.consume().completed, () if earlier_step else ((20, 10),))
+
+    def test_policy_stops_count_the_followup_still_in_the_pipe(self):
+        for code in ("sandbox_echoed_token_shape", "account_email_blocked", "missing_subscription_type"):
+            with self.subTest(code=code):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                self.child(self.usage_line("msg_finished", 20, 10))
+                if code == "missing_subscription_type":
+                    self.holder._outcome.signed_out_trigger = "initialize_missing_subscription"
+                read_fd, write_fd = os.pipe()
+                self.io.c_out_fd = read_fd
+                buffered = self.usage_line("msg_buffered_one", 12, 1) + self.usage_line("msg_buffered_two", 13, 2)
+                self.assertLessEqual(len(buffered), 4096)
+                try:
+                    os.write(write_fd, buffered)
+                    self.holder.handle_refusal(
+                        t2c_launch.T2cRefusal(code),
+                        kill_child=lambda: os.close(write_fd),
+                        write_sandbox=lambda _: None,
+                        settle_policy_stop=lambda: self.holder._settle_stopped_policy_claim(self.io, reaped=True),
+                    )
+                finally:
+                    os.close(read_fd)
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+                self.assertEqual(self.budget._used, 4)
+                self.assertEqual(self.store.inspect_account(self.key).reason, "overage_hold")
+
+    def test_policy_stop_holds_if_finished_and_assumed_calls_exceed_reservation(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        for index in range(3):
+            self.child(self.usage_line(f"msg_done_{index}", 20, 10))
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertTrue(self.holder._settle_stopped_policy_claim(self.io, reaped=True))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._used, 4)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls, self.two_calls))
+        self.assertEqual(self.budget._usage_used, self.two_calls)
+        self.assertEqual(self.coord._total_usage_used, self.two_calls)
+        hold = self.store.inspect_account(self.key).record
+        self.assertEqual(hold.observed_input + hold.observed_output, self.two_calls)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "overage_hold")
+
+    def test_unconfirmed_policy_stop_charges_full_reservation_and_holds(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.io.c_out_fd = read_fd
+        try:
+            self.assertFalse(self.holder._settle_stopped_policy_claim(self.io, reaped=False))
+        finally:
+            os.close(read_fd)
+        self.assertEqual(self.budget._usage_used, self.two_calls)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_unconfirmed_stop_with_excess_call_count_keeps_full_charge(self):
+        for inputs, charge in ((20, self.two_calls), (800_000, 2_465_536)):
+            with self.subTest(inputs=inputs):
+                self.start(_SHORT_MODEL)
+                self.send(self.user())
+                entry, = self.pending()
+                self.assertEqual(entry.worst_case_units, self.two_calls)
+                for index in range(3):
+                    self.child(self.usage_line(f"msg_counted_{index}", inputs, 10))
+                self.holder._settle_open_claim_unknown()
+                self.assertEqual(self.pending(), ())
+                self.assertEqual(self.budget._usage_used, charge)
+                self.assertEqual(self.coord._total_usage_used, charge)
+                self.assertEqual(self.ledger.check_headroom(0), (charge, charge))
+                hold = self.store.inspect_account(self.key).record
+                self.assertEqual(hold.observed_input + hold.observed_output, charge)
+
+    def test_late_duplicate_does_not_replace_current_step_usage(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user())
+        earlier = self.usage_line("msg_earlier", 10, 1000)
+        self.child(earlier)
+        self.send(self.tool_reply())
+        self.child(self.usage_line("msg_now", 10, 1, started=True))
+        self.child(self.usage_line("msg_now", 10, 1))
+        self.child(earlier)
+        self.finish(20)
+        self.assertEqual(self.budget._usage_used, 1_021)
+        self.assertEqual(self.ledger.check_headroom(0), (1_021, 1_021))
 
     def assert_switch_refusal(self, rid="change"):
         self.assertTrue(self.io.to_sandbox, "missing local switch refusal")
@@ -1426,7 +3311,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         if tool:
             self.send(self.user())
         self.send_after_claim(self.tool_reply() if tool else self.user(), target, form)
-        self.assertEqual(self.budget._used, 1 + int(tool))
+        self.assertEqual(self.budget._used, 2)
         self.assertEqual(self.holder.active_real_model, source)
         if target == _LONG_MODEL:
             self.assert_switch_refusal()
@@ -1434,7 +3319,7 @@ class TestClaudeTurnReservations(_ModelFixture):
             self.check_write(source)
             self.finish()
             self.send(self.user())
-            self.check_write(source)
+            self.check_write(source, spent=1)
             self.finish()
             self.assertFalse(any(f["type"] == "control_request" for f, *_ in self.writes))
             self.send(self.switch(target, "retry"))
@@ -1446,7 +3331,7 @@ class TestClaudeTurnReservations(_ModelFixture):
             self.finish()
         self.send(self.user())
         self.assertEqual(self.holder.active_real_model, target)
-        self.check_write(target)
+        self.check_write(target, spent=2 if target == _LONG_MODEL else 1)
         self.finish()
 
     def test_peak_survives_tool_rechecks_priority_next_and_failed_switch(self):
@@ -1460,7 +3345,7 @@ class TestClaudeTurnReservations(_ModelFixture):
                 self.send(self.switch(_SHORT_MODEL))
                 self.child(self.response("change", success=success))
                 self.send(self.user(priority="next"))
-                self.assertEqual(self.budget._used, 1)
+                self.assertEqual(self.budget._used, 2)
                 self.send(tool)
                 self.check_write(_LONG_MODEL)
                 self.send(self.tool_reply())
@@ -1471,7 +3356,7 @@ class TestClaudeTurnReservations(_ModelFixture):
                     self.child(self.response("again"))
                 self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
                 self.send(self.user())
-                self.check_write(_SHORT_MODEL if success else _LONG_MODEL)
+                self.check_write(_SHORT_MODEL if success else _LONG_MODEL, spent=1)
                 self.finish()
 
     def test_switch_back_during_a_large_claim_uses_the_turn_maximum(self):
@@ -1514,7 +3399,7 @@ class TestClaudeTurnReservations(_ModelFixture):
                 self.check_write(_LONG_MODEL)
                 self.finish()
                 self.send(self.user())
-                self.check_write(_LONG_MODEL)
+                self.check_write(_LONG_MODEL, spent=1)
                 self.finish()
 
     def test_unrelated_and_duplicate_ids_keep_their_original_requests(self):
@@ -1552,7 +3437,7 @@ class TestClaudeTurnReservations(_ModelFixture):
             self.finish()
 
 
-    def assert_cap_refusal(self, data, code, spent):
+    def assert_cap_refusal(self, data, code, spent, *, retained=()):
         before = len(self.writes)
         with self.assertRaises(t2c_launch.T2cRefusal) as caught:
             self.send(data)
@@ -1562,11 +3447,12 @@ class TestClaudeTurnReservations(_ModelFixture):
             f"Claude conversation stopped ({code}); start a new turn or relaunch if the problem persists.",
         )
         self.assertEqual(len(self.writes), before)
-        self.assertEqual(self.pending(), ())
-        self.assertEqual(self.ledger.check_headroom(0), (spent, spent))
-        self.assertFalse(self.budget._unsettled_claims)
+        self.assertEqual(self.pending(), retained)
+        headroom = spent + sum(entry.worst_case_units for entry in retained)
+        self.assertEqual(self.ledger.check_headroom(0), (headroom, headroom))
+        self.assertEqual(bool(self.budget._unsettled_claims), bool(retained))
         self.assertEqual(self.budget._inflight, 0)
-        self.assertIsNone(self.accountant._active)
+        self.assertEqual(self.accountant._active is not None, bool(retained))
 
     def test_46_default_output_requires_the_full_window(self):
         for model in (_SHORT_MODEL, _PEER_MODEL):
@@ -1578,8 +3464,8 @@ class TestClaudeTurnReservations(_ModelFixture):
                 self.send(self.user())
                 entry, = self.pending()
                 self.assertEqual((entry.model, entry.worst_case_input, entry.worst_case_units),
-                                 (model, 1_000_000, 1_032_768))
-                self.assertEqual(self.ledger.check_headroom(0), (1_050_000, 1_050_000))
+                                 (model, 2_000_000, self.two_calls))
+                self.assertEqual(self.ledger.check_headroom(0), (self.small_budget, self.small_budget))
                 self.finish()
 
     def test_minimum_cap_boundary_on_user_and_tool(self):
@@ -1594,7 +3480,8 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.send(self.user())
         self.check_write(_LONG_MODEL)
         if tool:
-            data = self.tool_reply(used)
+            self.child(self.usage_line("msg_capacity_first", used, 0))
+            data = self.tool_reply()
         else:
             self.finish(used)
             data = self.user()
@@ -1606,8 +3493,10 @@ class TestClaudeTurnReservations(_ModelFixture):
             code = "mid_dispatch_limit_reached" if tool else "launch_budget_refused"
             if cap in ("5h", "7d"):
                 code = f"rolling_{cap}_cap_reached"
-            self.assert_cap_refusal(data, code, used)
-        self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (used, used))
+            retained = self.pending() if tool else ()
+            self.assert_cap_refusal(data, code, 0 if tool else used, retained=retained)
+        total = self.two_calls if tool and used == 17_233 else used + int(used == 17_232)
+        self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (total, total))
 
     def test_pending_increase_cannot_dispatch_with_only_standard_headroom(self):
         self.use_mixed_windows()
@@ -1656,8 +3545,9 @@ class TestClaudeTurnReservations(_ModelFixture):
                     self.assertFalse(self.leak_unpersisted[0])
                     self.assertEqual(record.model, _LONG_MODEL)
                     out = 1024 if claimed else 32_768
+                    calls = 2 if claimed else 1
                     self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
-                                     (1_000_000, out, 1_000_000 + out))
+                                     (calls * 1_000_000, calls * out, calls * (1_000_000 + out)))
                     spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
                     self.assertTrue(self.brk._finalize_holder_post_run(spawned, out_w=-1, model=_SHORT_MODEL))
 
@@ -1865,10 +3755,15 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             err_buf = io.StringIO()
             self.assertEqual(t2c_shim.main(["shim"], env={}, cwd="/s", routes_path=base / "nope", stderr_stream=err_buf), 2)
             self.assertIn("routes_unavailable", err_buf.getvalue())
-            with patch.object(sys, "argv", ["t2c_shim"]), patch.object(sys, "stderr", io.StringIO()):
+            with (
+                patch.object(sys, "argv", ["t2c_shim"]),
+                patch.object(sys, "stderr", io.StringIO()),
+                patch.object(os, "_exit", side_effect=SystemExit(2)) as exit_shim,
+            ):
                 with self.assertRaises(SystemExit) as se:
                     runpy.run_module("oc_claude.t2c_shim", run_name="__main__")
                 self.assertEqual(se.exception.code, 2)
+                exit_shim.assert_called_once_with(2)
 
     def test_t2c_relay_full_unit_and_branch_coverage(self):
         import io
@@ -3261,11 +5156,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             }).encode("ascii") + b"\n"
             h_w.process_sandbox_line(user_ok, write_child=lambda _: None, write_sandbox=sb_w.append)
             if mode == "whole":
-                line_echo = json.dumps({"type": "assistant", "session_id": "11111111-1111-4111-8111-111111111111", "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": ws_tok}]}}).encode("ascii") + b"\n"
+                line_echo = json.dumps({"type": "assistant", "session_id": "11111111-1111-4111-8111-111111111111", "message": {"id": "msg_workspace_echo", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": ws_tok}]}}).encode("ascii") + b"\n"
                 with self.assertRaises(t2c_launch.T2cRefusal) as rw:
                     h_w.process_child_line(line_echo, write_child=lambda _: None, write_sandbox=sb_w.append)
             elif mode == "escaped":
-                line_echo = b'{"type":"assistant","session_id":"11111111-1111-4111-8111-111111111111","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"\\u0073k-ant-api03-EXAMPLE01"}]}}\n'
+                line_echo = b'{"type":"assistant","session_id":"11111111-1111-4111-8111-111111111111","message":{"id":"msg_workspace_echo","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"\\u0073k-ant-api03-EXAMPLE01"}]}}\n'
                 with self.assertRaises(t2c_launch.T2cRefusal) as rw:
                     h_w.process_child_line(line_echo, write_child=lambda _: None, write_sandbox=sb_w.append)
             else:
@@ -3275,11 +5170,19 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 with self.assertRaises(t2c_launch.T2cRefusal) as rw:
                     h_w.process_child_line(c2, write_child=lambda _: None, write_sandbox=sb_w.append)
             self.assertEqual(rw.exception.code, "sandbox_echoed_token_shape")
-            out_w = h_w.handle_refusal(rw.exception, kill_child=lambda: None, write_sandbox=sb_w.append)
+            read_fd, write_fd = os.pipe()
+            io = t2c_holder._LoopIO(-1, -1, -1, read_fd, -1, 1.0, 1.0)
+            try:
+                out_w = h_w.handle_refusal(
+                    rw.exception, kill_child=lambda: os.close(write_fd), write_sandbox=sb_w.append,
+                    settle_policy_stop=lambda: h_w._settle_stopped_policy_claim(io, reaped=True),
+                )
+            finally:
+                os.close(read_fd)
             self.assertEqual(out_w.exit_reason, "sandbox_echoed_token_shape")
             self.assertTrue(out_w.route_retired)
             self.assertEqual(leaks_w, [])
-            self.assertEqual(settled_w, [({}, True)])
+            self.assertEqual(settled_w, [({"_policy_stop": True}, True)])
             self.assertFalse(any(ws_tok.encode("ascii") in line for line in sb_w))
             self.assertTrue(any(t2c_egress.SANDBOX_ECHOED_TOKEN_MESSAGE.encode("ascii") in line for line in sb_w))
 
@@ -4376,11 +6279,17 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             tok = "tok-leak"
             oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
             revoked: list[int] = []
+            revoke_notified = threading.Event()
+
+            def on_revoke(slot_index):
+                revoked.append(slot_index)
+                revoke_notified.set()
+
             self.assertFalse(hold_store.inspect_account(ak).held)
 
             with adapter.open_slot(
                 pf, slot_index=0, slot_root=base / "slot0", port=8401, worker_token=tok,
-                acknowledged_exposure_digest=None, on_revoke=revoked.append,
+                acknowledged_exposure_digest=None, on_revoke=on_revoke,
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
             ) as handle:
                 handle.activate_route()
@@ -4424,9 +6333,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                             break
                         received.extend(chunk)
                 self.assertNotIn(leak_secret.encode("ascii"), bytes(received))
-                deadline = time.monotonic() + 2.0
-                while not handle.broker._revoked.is_set() and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                self.assertTrue(revoke_notified.wait(timeout=2.0))
                 self.assertTrue(handle.broker._revoked.is_set())
                 self.assertEqual(revoked, [0])
 

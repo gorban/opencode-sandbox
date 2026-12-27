@@ -2361,7 +2361,12 @@ for line in sys.stdin:
             sys.exit(2)
         if mode == "INTERRUPT_ONLY":
             sys.stdout.write(json.dumps({{
-                "type": "result", "subtype": "error_during_execution", "is_error": True,
+                "type": "assistant", "session_id": "{_C2_HOLDER_SID}",
+                "message": {{"id": "msg_late_esc", "role": "assistant", "model": "{_C2_REAL_SONNET}",
+                            "stop_reason": "end_turn", "usage": {{"input_tokens": 12, "output_tokens": 3}}}},
+            }}) + "\\n")
+            sys.stdout.write(json.dumps({{
+                "type": "result", "subtype": "success", "is_error": False,
                 "stop_reason": "interrupted", "session_id": "{_C2_HOLDER_SID}",
             }}) + "\\n")
             sys.stdout.flush()
@@ -2571,9 +2576,11 @@ for line in sys.stdin:
         h7._init_done = True
         h7._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
         c7, s7 = [], []
+        h7.process_sandbox_line(_c2_user_line("exercise frame count"), write_child=c7.append, write_sandbox=s7.append)
         ms_frame = t2c_protocol.encode_t2c_line({
             "type": "stream_event", "session_id": _C2_HOLDER_SID,
-            "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET, "content": []}},
+            "event": {"type": "message_start", "message": {"id": "msg_reset_first", "role": "assistant",
+                "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
         })
         delta_frame = t2c_protocol.encode_t2c_line({
             "type": "stream_event", "session_id": _C2_HOLDER_SID,
@@ -2582,7 +2589,12 @@ for line in sys.stdin:
         self.assertTrue(h7.process_child_line(ms_frame, write_child=c7.append, write_sandbox=s7.append))
         self.assertTrue(h7.process_child_line(delta_frame, write_child=c7.append, write_sandbox=s7.append))
         self.assertEqual(budget7.turn_frames_to_sandbox, 2)
-        self.assertTrue(h7.process_child_line(ms_frame, write_child=c7.append, write_sandbox=s7.append))
+        h7.process_child_line(t2c_protocol.encode_t2c_line({
+            "type": "stream_event", "session_id": _C2_HOLDER_SID,
+            "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}},
+        }), write_child=c7.append, write_sandbox=s7.append)
+        next_frame = ms_frame.replace(b"msg_reset_first", b"msg_reset_second")
+        self.assertTrue(h7.process_child_line(next_frame, write_child=c7.append, write_sandbox=s7.append))
         self.assertEqual(budget7.turn_frames_to_sandbox, 1)
         with self.assertRaises(t2c_launch.T2cRefusal):
             h7.process_child_line(
@@ -2638,7 +2650,7 @@ for line in sys.stdin:
                 driver=lambda sw, _sr, close_fd: (os.write(sw, _c2_user_line("hi")), close_fd(sw)),
             )
             self.assertEqual(out.exit_reason, "sandbox_closed")
-            self.assertEqual(settled, [False])
+            self.assertEqual(settled, [True])
 
         # Case 3: claude exits 1 while sandbox waits -> child_exited + readable error + settled once
         out3, settled3, sbox3 = _run_case(
@@ -2675,7 +2687,7 @@ for line in sys.stdin:
             driver=lambda sw, _sr, _close_fd: os.write(sw, _c2_user_line("flood")),
         )
         self.assertEqual(out5.exit_reason, "sandbox_write_stall")
-        self.assertEqual(settled5, [False])
+        self.assertEqual(settled5, [True])
 
         # Case 6: claude does not read stdin, sandbox sends large payload -> child_write_stall + readable error
         s_in_r6, s_in_w6 = os.pipe()
@@ -2721,7 +2733,7 @@ for line in sys.stdin:
             if s_out_w6 >= 0:
                 os.close(s_out_w6)
         self.assertEqual(out6.exit_reason, "child_write_stall")
-        self.assertEqual(settled6, [False])
+        self.assertEqual(settled6, [True])
         self.assertIn(t2c_holder.WRITE_STALL_MESSAGE.encode("ascii"), sbox6)
 
         # Case 7: sandbox opens and says nothing -> first_message_timeout
@@ -3318,24 +3330,24 @@ for line in sys.stdin:
             write_child=c_out.append, write_sandbox=s_out.append,
         )
         h.process_child_line(
-            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET}}}),
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"id": "msg_priority_tool", "role": "assistant", "model": _C2_REAL_SONNET}}}),
             write_child=c_out.append, write_sandbox=s_out.append,
         )
         self.assertFalse(h._tool_step_window)
         self.assertEqual(h._tool_step_next_count, 0)
         # Assistant frame with tool_use opens window cleanly
         h.process_child_line(
-            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"role": "assistant", "model": _C2_REAL_SONNET, "content": [{"type": "tool_use", "id": "tu_3", "name": "mcp__opencode__read", "input": {}}]}}),
+            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"id": "msg_priority_tool", "role": "assistant", "model": _C2_REAL_SONNET, "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 2}, "content": [{"type": "tool_use", "id": "tu_3", "name": "mcp__opencode__read", "input": {}}]}}),
             write_child=c_out.append, write_sandbox=s_out.append,
         )
         self.assertTrue(h._tool_step_window)
         # Pure text answer (after message_start, no tool_use): priority="next" exits cleanly with ZERO strikes, NOT forwarded, exact STILL_ANSWERING_MESSAGE!
         h.process_child_line(
-            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET}}}),
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"id": "msg_priority_text", "role": "assistant", "model": _C2_REAL_SONNET}}}),
             write_child=c_out.append, write_sandbox=s_out.append,
         )
         h.process_child_line(
-            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"role": "assistant", "model": _C2_REAL_SONNET}}),
+            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"id": "msg_priority_text", "role": "assistant", "model": _C2_REAL_SONNET}}),
             write_child=c_out.append, write_sandbox=s_out.append,
         )
         c_before_pt = len(c_out)
@@ -4635,6 +4647,7 @@ for line in sys.stdin:
 
         # Active filter: flush held prefix before content_block_stop, index change, and message_delta
         h_fl, c_fl, s_fl = _boot_holder(target)
+        h_fl.process_sandbox_line(_c2_user_line("exercise split email"), write_child=c_fl.append, write_sandbox=s_fl.append)
         self.assertTrue(h_fl._outcome.account_email_filter_active)
         for ev in (
             {"type": "message_start", "message": {"id": "m1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
@@ -4661,6 +4674,7 @@ for line in sys.stdin:
 
         # Interleaved blocks (block 0 partial -> block 1 delta -> block 0 completion) MUST still catch without leaking!
         h_il, c_il, s_il = _boot_holder(target)
+        h_il.process_sandbox_line(_c2_user_line("exercise interleaved email"), write_child=c_il.append, write_sandbox=s_il.append)
         for ev in (
             {"type": "message_start", "message": {"id": "m_il", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
@@ -4700,7 +4714,7 @@ for line in sys.stdin:
             self.assertEqual(serr.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
             self.assertEqual(len(s_s), before_n)
 
-        # handle_refusal for account_email_blocked: zero hold (completed=True), zero strike, route_retired=False, fixed non-PII message
+        # Without reaping evidence a direct refusal call settles as unknown and emits the fixed message.
         settled: list[tuple[dict, bool]] = []
         strikes = t2c_correlator.JobStrikeTracker()
         h_ref, c_r, s_r = _boot_holder(target, settled=settled, strikes=strikes)
@@ -4724,7 +4738,7 @@ for line in sys.stdin:
         self.assertEqual(out_r.exit_reason, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
         self.assertFalse(out_r.route_retired)
         self.assertEqual(strikes.strikes, 0)
-        self.assertEqual(settled, [({"_policy_stop": True}, True)])
+        self.assertEqual(settled, [({}, False)])
         err_fr = json.loads(s_r[-1].decode("utf-8"))
         self.assertEqual(err_fr["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
         self.assertIn("write the address in your question", err_fr["result"])
@@ -4805,6 +4819,7 @@ for line in sys.stdin:
                 }),
                 write_child=c_out.append, write_sandbox=s_out.append,
             )
+            h.process_sandbox_line(_c2_user_line("exercise streaming email filtering"), write_child=c_out.append, write_sandbox=s_out.append)
             return h, c_out, s_out
 
         # 1. P2-1a: SSE ping between split deltas MUST NOT flush held prefix and MUST block email with 0 bytes leaked
@@ -4944,7 +4959,7 @@ for line in sys.stdin:
         self.assertTrue(flt_list.configure_from_initialize_frame({"response": {"response": {"account": {"email": target}}}}))
         self.assertTrue(flt_list.is_exempt)
 
-    def test_signed_out_refusal_helper_settles_policy_stop(self) -> None:
+    def test_signed_out_refusal_without_reaping_evidence_settles_unknown(self) -> None:
         """P2-1: only absent/None subscriptionType routes to zero-strike signed-out; disallowed/malformed values strike."""
         from dataclasses import replace as _dc_replace
         so_settled: list[tuple[dict, bool]] = []
@@ -4956,7 +4971,7 @@ for line in sys.stdin:
         o1 = h_so1.handle_refusal(so_ref, kill_child=lambda: None, write_sandbox=so_out.append)
         self.assertEqual(o1.exit_reason, "profile_signed_out")
         self.assertFalse(o1.route_retired)
-        self.assertEqual(so_settled, [({"_policy_stop": True}, True)])
+        self.assertEqual(so_settled, [({}, False)])
         self.assertIn("oc-sandbox claude connect work", json.loads(so_out[-1].decode("utf-8"))["result"])
         h_so2 = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
         h_so2._outcome.signed_out_trigger = "initialize_missing_subscription"
@@ -5173,9 +5188,13 @@ for line in sys.stdin:
             ("t2c_holder.py", "_handle_sandbox_echoed_token", "encode_error_result_line"),
             ("t2c_holder.py", "_handle_account_email_blocked", "encode_error_result_line"),
             ("t2c_holder.py", "_handle_signed_out_refusal", "encode_error_result_line"),
+            ("t2c_holder.py", "_handle_retry_limit_refusal", "encode_error_result_line"),
+            ("t2c_holder.py", "_settle_failed_stop", "encode_error_result_line"),
             ("t2c_session_adapter.py", "_synthetic_error_line", "encode_error_result_line"),
+            ("t2c_session_adapter.py", "_close_holder_stream", "encode_error_result_line"),
             ("t2c_session_adapter.py", "_send_pre_init_refusal", "_synthetic_error_line"),
             ("t2c_session_adapter.py", "_reply_pre_init_refusal", "_send_pre_init_refusal"),
+            ("t2c_session_adapter.py", "_admit_stream_claim_capacity", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_serve_client", "_reply_pre_init_refusal"),
             ("t2c_session_adapter.py", "_serve_client", "_synthetic_error_line"),
             ("t2c_session_adapter.py", "_latch_post_run_hold", "_synthetic_error_line"),
@@ -5764,14 +5783,14 @@ for line in sys.stdin:
         self.assertTrue(h_mix._turn_disqualified_tool_wait_eof)
         self.assertFalse(h_mix._step_assistant_complete)
 
-        # (n) Error assistant frame after step completion MUST invalidate the completed step snapshot -> HOLD!
+        # (n) An error assistant without usage still invalidates the completed step snapshot.
         err_assistant = {
             "type": "assistant", "session_id": _C2_HOLDER_SID, "parent_tool_use_id": None,
             "error": "rate_limit",
             "message": {
                 "id": "msg_tw_err", "type": "message", "role": "assistant", "model": _C2_REAL_SONNET,
                 "content": [{"type": "text", "text": "err"}],
-                "usage": {"input_tokens": 120, "output_tokens": 42},
+                "usage": {"input_tokens": 0, "output_tokens": 0},
             },
         }
         self.assertEqual(
@@ -5782,7 +5801,7 @@ for line in sys.stdin:
             [({}, False)],
         )
 
-        # (o) Multi-step turns: Step 2 (both streaming and non-streaming) MUST settle cleanly with Step 2 usage!
+        # (o) Both calls stay in the open claim and their final usage is charged.
         step2_entry = _dc_replace(idle_entry, c2u_bytes=900, u2c_bytes=2100)
         step2_final = _dc_replace(idle_final, c2u_bytes=900, u2c_bytes=2100)
         step2_stream_frames: list[dict[str, object]] = [
@@ -5823,8 +5842,8 @@ for line in sys.stdin:
             }},
         ]
         for step2_label, step1_fr, step2_fr, expected_usage in (
-            ("streaming_step2", streaming_tool_frames, step2_stream_frames, {"input_tokens": 240, "output_tokens": 55}),
-            ("nonstreaming_step2", nonstream_frames, step2_nonstream_frames, {"input_tokens": 260, "output_tokens": 33}),
+            ("streaming_step2", streaming_tool_frames, step2_stream_frames, {"input_tokens": 360, "output_tokens": 97}),
+            ("nonstreaming_step2", nonstream_frames, step2_nonstream_frames, {"input_tokens": 348, "output_tokens": 52}),
         ):
             with self.subTest(multi_step=step2_label):
                 snaps_ms = iter([idle_entry, step2_entry, step2_final])

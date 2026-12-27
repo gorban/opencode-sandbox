@@ -125,6 +125,9 @@ _DISABLED_BUILTIN_PLUGINS: tuple[str, ...] = (
 )
 
 
+REFUSAL_NORMAL_STOP = "normal_stop"
+
+
 class T2cRefusal(ValueError):
     """Redacted protocol or launch refusal carrying only structural metadata, never values."""
 

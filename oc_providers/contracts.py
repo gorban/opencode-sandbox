@@ -341,6 +341,7 @@ class SlotHandle:
     route_state: Callable[[], SlotRouteState] | None = None
     is_revoked: Callable[[], bool] | None = None
     has_active_clients: Callable[[], bool] | None = None
+    post_exit_notice: Callable[[], str | None] | None = None
 
 
 class ProofApprovalProtocol(Protocol):

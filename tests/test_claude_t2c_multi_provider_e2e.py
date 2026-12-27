@@ -5888,27 +5888,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
                 self.assertFalse(any(fr.get("type") == "result" for fr in extra_frames))
 
-                # 3b. Follow-up turn on the same held profile refuses at initialize with ambiguous_send_hold
+                # 3b. The accounting hold retires the broker before another initialize.
                 held_frames = _run_shim_turn(
                     routes_path=routes_path,
                     opaque_model=opaque_sonnet,
                     prompt="AFTER_EXTRA_HOLD",
                     cwd="/sandbox/app",
                 )
-                held_init = [
-                    fr for fr in held_frames
-                    if fr.get("type") == "control_response"
-                    and isinstance(fr.get("response"), dict)
-                    and fr["response"].get("request_id") == "init1"
-                ]
-                self.assertEqual(len(held_init), 1, held_frames)
-                self.assertEqual(held_init[0]["response"].get("subtype"), "error", held_frames)
-                self.assertIn("ambiguous_send_hold", str(held_init[0]["response"].get("error", "")), held_frames)
-                held_res = [fr for fr in held_frames if fr.get("type") == "result"]
-                self.assertEqual(len(held_res), 1, held_frames)
-                self.assertTrue(held_res[0].get("is_error"), held_frames)
-                self.assertIn("ambiguous_send_hold", str(held_res[0].get("result", "")), held_frames)
-                self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in held_frames))
+                self.assertEqual(held_frames, [])
 
             def _run_missing_tool_turn(routes_path: Path, opaque_sonnet: str) -> None:
                 # 4. Missing tool in system/init on a fresh unheld profile and slot -> refused with exact code!
@@ -6952,8 +6939,8 @@ for raw in sys.stdin:
             self.assertIn("signed out", str(narrow_err.exception))
             self.assertIn("oc-sandbox claude connect work", str(narrow_err.exception))
 
-    def test_after_interrupt_e2e_esc_permission_close_no_hold_and_durable_hold_pre_init_surface(self) -> None:
-        """E2E: Esc on permission prompt + close settles without hold; active bridge send still latches durable hold & surfaces recover-hold pre-init.
+    def test_after_interrupt_e2e_esc_permission_close_and_crash_retirement(self) -> None:
+        """Esc and close settles without a hold. A native crash retires the broker with a recovery notice.
 
         measured where: measured with OpenCode 2.3.0 (@176289122, @178128000-@178129600):
         Permission.reply("reject") leaves tools/call open with zero sandbox frames and arms EK=300000ms;
@@ -7059,13 +7046,16 @@ for raw in sys.stdin:
                 "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_delta','delta':{'stop_reason':'tool_use'},'usage':{'output_tokens':35}}})\n"
                 "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_stop'}})\n"
                 "        emit({'type':'control_request','request_id':'tc_e2e','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'read','arguments':{}}}}})\n"
+                "        if '--fixture-crash-after-tool' in sys.argv: sys.exit(2)\n"
                 "        time.sleep(30)\n"
             )
             bridge_dirty = [False]
+            crash_after_tool = [False]
 
             def _runner(*, holder_argv, **_kw) -> SpawnedClaudeProcess:
+                fixture_args = ("--fixture-crash-after-tool",) if crash_after_tool[0] else ()
                 proc = subprocess.Popen(
-                    [sys.executable, "-u", "-c", fake_claude_code, *holder_argv[1:]],
+                    [sys.executable, "-u", "-c", fake_claude_code, *holder_argv[1:], *fixture_args],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 def _snap(revoke: bool):
@@ -7074,11 +7064,19 @@ for raw in sys.stdin:
                         conns_started_seq=1, c2u_bytes=c2u, u2c_bytes=1000,
                         active_handshakes=0, pending_to_upstream=0, awaiting_reply_conns=0,
                         workers_drained=revoke,
+                        tool_wait_dispatch_seq=1, tool_wait_fresh_bytes=0,
+                        tool_wait_reused_bytes=1 if revoke and bridge_dirty[0] else 0,
                     )
+                def _kill():
+                    final = _snap(True)
+                    if proc.poll() is None:
+                        proc.kill()
+                    return final
                 return SpawnedClaudeProcess(
                     proc=proc,
-                    kill_fn=lambda p=proc: p.kill() if p.poll() is None else None,
+                    kill_fn=_kill,
                     query_egress_snapshot=_snap,
+                    begin_tool_wait_dispatch=lambda: _snap(False),
                 )
 
             brk = ClaudeT2cBroker(
@@ -7105,7 +7103,7 @@ for raw in sys.stdin:
             (base / "work").mkdir(mode=0o700)
             brk.start()
             try:
-                def _open_and_wait_tool() -> None:
+                def _open_and_wait_tool(*, wait_for_crash: bool = False) -> None:
                     cli = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
                     try:
                         cli.connect(str(sock_path))
@@ -7163,6 +7161,10 @@ for raw in sys.stdin:
                             fr = _recv_framed(cli)
                             if fr.get("type") == "control_request" and fr.get("request", {}).get("subtype") == "mcp_message":
                                 break
+                        if wait_for_crash:
+                            with self.assertRaises(EOFError):
+                                while True:
+                                    _recv_framed(cli)
                         # Simulate OpenCode closing after Esc on permission prompt (zero sandbox reply, EOF!)
                     finally:
                         cli.close()
@@ -7177,43 +7179,24 @@ for raw in sys.stdin:
                 used_5h, _ = ledger.check_headroom(0)
                 self.assertEqual(used_5h, 145)
 
-                # Case 2: Bridge observed 1 outbound byte before revoke -> MUST latch ambiguous_send_hold!
+                # Case 2: This unmeasured pin sent a new byte. Closing books the possible follow-up.
                 bridge_dirty[0] = True
                 _open_and_wait_tool()
+                self.assertFalse(hold_store.inspect_account(ak).held)
+                used_5h, _ = ledger.check_headroom(0)
+                self.assertEqual(used_5h, 2 * 145 + 1_032_768)
+
+                # Case 3: An unexplained native exit must still leave a durable hold.
+                crash_after_tool[0] = True
+                _open_and_wait_tool(wait_for_crash=True)
                 insp_held = hold_store.inspect_account(ak)
                 self.assertTrue(insp_held.held)
                 self.assertEqual(insp_held.reason, "ambiguous_send_hold")
 
-                # Case 3 (Req 4): Subsequent OpenCode initialize on held profile surfaces hold reason + recover-hold!
-                cli_held = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-                try:
-                    cli_held.connect(str(sock_path))
-                    payload = json.dumps({
-                        "worker_token": tok,
-                        "argv": ["shim", f"--model={opaque}"],
-                        "cwd": "/sandbox",
-                        "env": {
-                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
-                            "CLAUDE_AGENT_SDK_VERSION": t2c_launch.PINNED_SDK_VERSION,
-                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
-                        },
-                    }).encode("utf-8")
-                    cli_held.sendall(t2c_relay.PROOF_PREFIX + proof + struct.pack("!I", len(payload)) + payload)
-                    _send_framed(cli_held, {
-                        "type": "control_request", "request_id": "init-held-e2e",
-                        "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
-                    })
-                    f_ctl = _recv_framed(cli_held)
-                    f_res = _recv_framed(cli_held)
-                    self.assertEqual(f_ctl["type"], "control_response")
-                    self.assertEqual(f_ctl["response"]["subtype"], "error")
-                    self.assertEqual(f_ctl["response"]["request_id"], "init-held-e2e")
-                    self.assertIn("ambiguous_send_hold", f_ctl["response"]["error"])
-                    self.assertIn("oc-sandbox claude recover-hold work", f_ctl["response"]["error"])
-                    self.assertEqual(f_res["type"], "result")
-                    self.assertEqual(f_res["errors"], [f_ctl["response"]["error"]])
-                finally:
-                    cli_held.close()
+                self.assertTrue(brk._revoked.is_set())
+                notice = brk.post_exit_notice()
+                self.assertIn("ambiguous_send_hold", notice)
+                self.assertIn("oc-sandbox claude recover-hold work", notice)
             finally:
                 brk.close()
 

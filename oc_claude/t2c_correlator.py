@@ -76,6 +76,7 @@ class CorrelatedReply:
     triggers_upstream: bool
     discovered_tools: frozenset[str] | None = None
     receipt_code: str = ""
+    answers_tool: bool = False
 
 
 def _refuse(code: str, *, subtype: str = "", field: str = "") -> NoReturn:
@@ -144,6 +145,16 @@ class ReplyCorrelator:
         """Return True iff an uncancelled `tools/call` is currently parked awaiting sandbox reply (M1c Path B)."""
         self._evict_expired(now)
         return any(e.kind == _SUB_MCP_MSG and e.mcp_method == _KEY_TOOLS_CALL for e in self._active.values())
+
+    def open_tool_or_hook_requests(self, *, now: float) -> frozenset[str]:
+        self._evict_expired(now)
+        return frozenset(
+            rid for rid, pending in self._active.items()
+            if pending.kind == _SUB_HOOK_CB or (pending.kind == _SUB_MCP_MSG and pending.mcp_method == _KEY_TOOLS_CALL)
+        )
+
+    def unanswered_tool_or_hook_requests(self, *, now: float) -> frozenset[str]:
+        return self.open_tool_or_hook_requests(now=now) | frozenset(self._expired_long)
 
     def reset_for_new_process(self) -> None:
         """Clear all active entries and tombstones on process exit so stale IDs are rejected."""
@@ -438,10 +449,11 @@ class ReplyCorrelator:
             _KEY_TYPE: _TYPE_CTRL_RESP,
             _KEY_RESPONSE: {_KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: entry.request_id, _KEY_ERROR: err_text},
         }
-        triggers = (entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL) or (
+        answers_tool = entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL
+        triggers = answers_tool or (
             entry.kind == _SUB_HOOK_CB and entry.hook_event in ("PreToolUse", "PostToolUse")
         )
-        return CorrelatedReply("forward", canonical, triggers_upstream=triggers)
+        return CorrelatedReply("forward", canonical, triggers_upstream=triggers, answers_tool=answers_tool)
 
     def _correlate_success_variant(self, entry: PendingRequest, resp: Mapping[str, object]) -> CorrelatedReply:
         if set(resp) != {_KEY_SUBTYPE, _KEY_REQUEST_ID, _KEY_RESPONSE} or type(resp[_KEY_RESPONSE]) is not dict:
@@ -481,6 +493,7 @@ class ReplyCorrelator:
                 canonical,
                 triggers_upstream=entry.mcp_method == _KEY_TOOLS_CALL,
                 discovered_tools=tools,
+                answers_tool=entry.mcp_method == _KEY_TOOLS_CALL,
             )
         clean_hook = validate_hook_callback_response(body, hook_event=entry.hook_event or "")
         canonical = {
