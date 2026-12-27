@@ -1472,7 +1472,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 self.assertIs(rewritten["is_error"], False)
                 self.assertEqual(rewritten["errors"], ["rate_limit_error", "api_error"])
             if good_h2s["type"] == "result" and "permission_denials" in good_h2s:
-                self.assertNotIn("/home/alice", str(rewritten["permission_denials"]))
+                self.assertNotIn("permission_denials", rewritten)
                 self.assertEqual(list(rewritten["modelUsage"].keys()), [_T2C_OPAQUE_WORK])
                 self.assertNotIn("canonicalModel", rewritten["modelUsage"][_T2C_OPAQUE_WORK])
 
@@ -1484,8 +1484,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A,
             opaque_model_id=_T2C_OPAQUE_WORK, real_model_slug=_T2C_REAL_SONNET, tripwire=tw_only,
         )
-        self.assertNotIn("/home/alice", str(res_inherited["permission_denials"]))
-        self.assertNotIn("a1b2c3d4e5f67890", str(res_inherited["permission_denials"]))
+        self.assertNotIn("permission_denials", res_inherited)
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             t2c_proto.validate_stream_or_result_frame(
                 {"type": "result", "session_id": _T2C_UUID_B, "subtype": "success", "is_error": False},

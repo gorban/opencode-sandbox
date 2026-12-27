@@ -1,7 +1,7 @@
 """One-use Claude fake-upstream acceptance with a real local holder journal."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 import hashlib
 from itertools import permutations, product
@@ -1731,6 +1731,19 @@ class TestClaudeModelAdmission(_ModelFixture):
                 broker._run_holder_session(sender, self.base / "claude", launch, opaque, _SHORT_MODEL)
         self.assertEqual(refused_proxy.exception.code, "forbidden_holder_env")
         start.assert_not_called()
+    def test_namespace_launch_sets_model_access_fallback_guard(self):
+        variable = "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK"
+        host_env = {
+            session.HOLDER_CUSTOM_HEADERS_ENV: session.HOLDER_CONNECTION_CLOSE_HEADER,
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "1024",
+            variable: "0",
+        }
+
+        holder_env = session._build_namespace_holder_env(self.snapshot, host_env)
+
+        self.assertEqual(holder_env.get(variable), "1")
+        t2c_namespace.validate_holder_env_for_bwrap(holder_env)
+
     def test_namespace_holder_env_rechecks_the_rebuilt_environment(self):
         original_env = session.build_holder_env
         host_env = {
@@ -1914,11 +1927,12 @@ class TestClaudeTurnReservations(_ModelFixture):
                             self.coord._total_usage_used, self.ledger.check_headroom(0)))
         io.to_child.extend(data)
 
-    def send(self, *chunks):
+    def send(self, *chunks, keep_going=True):
         with patch.object(t2c_holder, "_read_nonblocking", side_effect=[(c, False) for c in chunks]):
             with patch.object(t2c_holder._LoopIO, "enqueue_child", autospec=True, side_effect=self.capture_write):
-                for _ in chunks:
-                    self.assertTrue(self.holder._read_sandbox_stdin(self.io))
+                for i in range(len(chunks)):
+                    expect_continue = keep_going or i < len(chunks) - 1
+                    self.assertIs(self.holder._read_sandbox_stdin(self.io), expect_continue)
 
     def child(self, line):
         self.assertTrue(self.holder._dispatch_child_line(self.io, line))
@@ -3790,6 +3804,43 @@ time.sleep(10)
                 self.assertFalse(self.store.inspect_account(self.key).held)
                 self.assertEqual(self.budget._used, 1)
 
+    def test_terminal_result_omits_native_permission_denial_text(self):
+        planted = "NATIVE_PERMISSION_DENIAL_FIXTURE_TEXT"
+        for native_error in (False, True):
+            with self.subTest(native_error=native_error):
+                self.start(_SHORT_MODEL, wire=[1])
+                self.holder._cfg = replace(self.holder._cfg, defer_closing_result=True, exit_after_normal_result=True)
+                native = self.usage_line("msg_permission_denial_fixture", 20, 8)
+                native += t2c_protocol.encode_t2c_line({
+                    "type": "result", "session_id": self.holder._cfg.holder_session_id,
+                    "subtype": "error_during_execution" if native_error else "success",
+                    "is_error": native_error, "stop_reason": "end_turn",
+                    "result": "synthetic terminal result",
+                    "permission_denials": [{"tool_name": "Read", "reason": planted}],
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                })
+
+                outcome = self.run_host_stop(self.user(), self.wire_snapshot(1), confirmed=True, child_output=native)
+
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertTrue(outcome.closing_output_complete)
+                sender, receiver = socket.socketpair()
+                with sender, receiver:
+                    self.brk._close_holder_stream(
+                        sender, outcome.closing_result, marker_removable=True,
+                        session_alias=self.holder._cfg.session_alias,
+                    )
+                    receiver.settimeout(2.0)
+                    with receiver.makefile("rb") as source:
+                        size, = struct.unpack("!I", source.read(4))
+                        raw = source.read(size)
+                        self.assertEqual(source.read(), b"")
+                terminal = json.loads(raw)
+                self.assertEqual(terminal["is_error"], native_error)
+                self.assertNotIn(planted.encode("ascii"), raw)
+                self.assertNotIn("permission_denials", terminal)
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
     def test_normal_result_becomes_a_hold_if_holder_shutdown_cannot_be_confirmed(self):
         self.start(_SHORT_MODEL, wire=[1])
         self.holder._cfg = replace(self.holder._cfg, defer_closing_result=True, exit_after_normal_result=True)
@@ -4013,7 +4064,11 @@ time.sleep(10)
                     proc.kill()
                     proc.wait(timeout=2.0)
 
-    def run_host_stop(self, reply, frozen, *, confirmed, stop_requested=None, child_output=None):
+    def run_host_stop(
+        self, reply, frozen, *, confirmed, stop_requested=None, child_output=None,
+        input_eof=False, sandbox_output=None, holder=None,
+    ):
+        holder = self.holder if holder is None else holder
         script = "import time; time.sleep(10)"
         if child_output is not None:
             script = f"import os, sys, time; sys.stdin.buffer.readline(); os.write(1, {child_output!r}); time.sleep(10)"
@@ -4023,25 +4078,36 @@ time.sleep(10)
         )
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
-        stop = self.holder._stop_subprocess
+        stop = holder._stop_subprocess
 
         def stop_child(child, kill_fn):
             if confirmed:
                 stop(child, kill_fn)
 
         def cut():
-            proc.kill()
-            return frozen
+            try:
+                return frozen() if callable(frozen) else frozen
+            finally:
+                proc.kill()
 
         try:
             os.write(in_w, reply)
-            with patch.object(self.holder, "_stop_subprocess", side_effect=stop_child):
-                return self.holder.run_subprocess_session(
+            if input_eof:
+                os.close(in_w)
+                in_w = None
+            with patch.object(holder, "_stop_subprocess", side_effect=stop_child):
+                outcome = holder.run_subprocess_session(
                     proc, sandbox_rfd=in_r, sandbox_wfd=out_w, kill_fn=cut, stop_requested=stop_requested,
                 )
+            if sandbox_output is not None:
+                os.set_blocking(out_r, False)
+                with suppress(BlockingIOError):
+                    sandbox_output.extend(os.read(out_r, 65_536).splitlines(keepends=True))
+            return outcome
         finally:
             for fd in (in_r, in_w, out_r, out_w):
-                os.close(fd)
+                if fd is not None:
+                    os.close(fd)
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -4993,15 +5059,38 @@ time.sleep(10)
             self.assertEqual(receiver.recv(1), b"")
 
     def test_real_relay_passes_the_closing_result_and_shim_exits_with_stdin_open(self):
+        self.start(_SHORT_MODEL)
+        answer = b'{"type":"result","subtype":"success","is_error":false}\n'
+        self.assert_shim_closes_after_host_frames([answer])
+
+    def test_model_refusal_reaches_the_shim_once_and_ends_it(self):
+        self.start(_SHORT_MODEL, wire=[0])
+        history = "Earlier question and answer"
+        self.send(self.user(message={"role": "user", "content": [{"type": "text", "text": history}]}))
+        replies = []
+        outcome = self.run_host_stop(
+            self.switch(_LONG_MODEL), self.wire_snapshot(0), confirmed=True, sandbox_output=replies,
+        )
+        self.assertEqual(outcome.exit_reason, "set_model_refused")
+        refusal, = replies
+        self.assertEqual(json.loads(refusal)["response"]["error"],
+                         "Claude could not change the model. If your question was not answered, send it again.")
+        self.assert_shim_closes_after_host_frames(replies)
+
+        self.start(_LONG_MODEL, wire=[1])
+        replay = f"<conversation-checkpoint>\n{history}\n</conversation-checkpoint>\nNext question"
+        self.send(self.user(message={"role": "user", "content": [{"type": "text", "text": replay}]}))
+        self.assertEqual(self.writes[0][0]["message"]["content"][0]["text"], replay)
+        self.check_write(_LONG_MODEL)
+
+    def assert_shim_closes_after_host_frames(self, frames):
         from oc_claude import t2c_relay, t2c_shim
 
-        self.start(_SHORT_MODEL)
         host, relay_host = socket.socketpair()
         relay_worker, worker = socket.socketpair()
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
         proof = b"p" * t2c_relay.PROOF_SIZE
-        answer = b'{"type":"result","subtype":"success","is_error":false}\n'
 
         def run_relay():
             with relay_worker, relay_host:
@@ -5020,10 +5109,13 @@ time.sleep(10)
             host.settimeout(2.0)
             with host.makefile("rb") as stream:
                 self.assertEqual(stream.read(len(t2c_relay.PROOF_PREFIX) + len(proof)), t2c_relay.PROOF_PREFIX + proof)
-            self.brk._close_holder_stream(host, answer, marker_removable=True, session_alias="session")
+            for frame in frames:
+                session._send_framed_line(host, frame)
+            self.brk._close_holder_stream(host, None, marker_removable=True, session_alias="session")
             self.assertEqual(shim.result(timeout=2.0), 0)
             relay.result(timeout=2.0)
-            self.assertEqual(os.read(out_r, len(answer)), answer)
+            os.set_blocking(out_r, False)
+            self.assertEqual(os.read(out_r, 65_536), b"".join(frames))
         finally:
             for sock in (host, relay_host, relay_worker, worker):
                 sock.close()
@@ -5385,6 +5477,308 @@ time.sleep(10)
         self.assertEqual((self.budget._used, self.coord._total_used), (2, 2))
         self.assertEqual(self.ledger.check_headroom(0), (self.two_calls,) * 2)
         self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_idle_stop_uses_control_cut_evidence_across_launch_and_transport_ends(self):
+        cases = (
+            ("starter rejected before authentication", "sandbox_closed", False, False),
+            ("revoked during start", "provider_revoked", False, False),
+            ("stdin closed by OpenCode or shim", "sandbox_closed", True, False),
+            ("model change", "set_model_refused", True, False),
+            ("starter already exited", "sandbox_closed", True, True),
+        )
+        for index, (case, expected_end, authenticate, starter_exited) in enumerate(cases):
+            with self.subTest(case=case), ExitStack() as cleanup:
+                self.start(_SHORT_MODEL, wire=[0])
+                control = t2c_egress_bridge.BrokerControlServer(self.base / f"idle-{index}.sock", "9a" * 32)
+                control.start()
+                cleanup.callback(control.close)
+                if authenticate:
+                    starter = t2c_egress_bridge.StarterControlClient(
+                        control.sock_path, "9a" * 32, on_turn_state=lambda _: None, on_revoke=lambda: None,
+                        on_snapshot_egress=lambda revoke: self.wire_snapshot(0, drained=revoke).to_dict(),
+                    )
+                    starter.connect()
+                    cleanup.callback(starter.close)
+                    if starter_exited:
+                        starter.publish_final_egress()
+                        starter.close()
+                with self.assertNoLogs(t2c_holder._LOG.name, level="WARNING"):
+                    outcome = self.run_host_stop(
+                        self.switch(_LONG_MODEL) if expected_end == "set_model_refused" else b"",
+                        control.revoke_for_holder, confirmed=True,
+                        input_eof=expected_end == "sandbox_closed",
+                        stop_requested=(lambda: True) if expected_end == "provider_revoked" else None,
+                    )
+                    self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+                self.assertEqual(outcome.exit_reason, expected_end)
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertEqual(self.holder._post_stop_egress.message_connections, 0)
+                self.assertEqual(self.holder.unreserved_wire_attempts, (0, 0))
+                self.assertEqual(self.budget._used, 0)
+                self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_authenticated_starter_without_counter_causes_an_idle_hold(self):
+        self.start(_SHORT_MODEL, wire=[0])
+        control = t2c_egress_bridge.BrokerControlServer(self.base / "counter-lost.sock", "ab" * 32)
+        control.start()
+        self.addCleanup(control.close)
+        starter = t2c_egress_bridge.StarterControlClient(
+            control.sock_path, "ab" * 32, on_turn_state=lambda _: None, on_revoke=lambda: None,
+        )
+        starter.connect()
+        starter.close()
+        self.assertTrue(control._connected.is_set())
+
+        with self.assertLogs(t2c_holder._LOG.name, level="WARNING") as logged:
+            outcome = self.run_host_stop(b"", control.revoke_for_holder, confirmed=True, input_eof=True)
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertIsNone(self.holder._post_stop_egress)
+        self.assertIn("counter unavailable at confirmed idle holder stop", logged.output[0])
+        self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+
+    def test_idle_cut_during_slow_dns_has_no_charge(self):
+        self.assert_idle_cut_worker_accounting("dns")
+
+    def test_idle_cut_during_slow_dial_has_no_charge(self):
+        self.assert_idle_cut_worker_accounting("dial")
+
+    def test_idle_cut_counts_greeting_if_send_finishes_before_deadline(self):
+        for phase in ("greeting", "sending"):
+            with self.subTest(phase=phase):
+                self.assert_idle_cut_worker_accounting(phase)
+
+    def assert_idle_cut_worker_accounting(self, phase):
+        from ipaddress import ip_address
+
+        from test_claude_t2c_egress_bridge import _make_client_hello_handshake, _wrap_tls_records
+
+        host = "api.anthropic.com"
+        ip = ip_address("160.79.104.1")
+        hello = _wrap_tls_records(_make_client_hello_handshake(host))
+        with ExitStack() as cleanup:
+            self.start(_SHORT_MODEL, wire=[0])
+            waiting = threading.Event()
+            release = threading.Event()
+            sent = bytearray()
+
+            def wait_for_cut(point):
+                if phase == point:
+                    waiting.set()
+                    release.wait(timeout=5.0)
+
+            def resolve(hostname, port):
+                wait_for_cut("dns")
+                return [ip]
+
+            def send(data):
+                wait_for_cut("greeting")
+                wait_for_cut("sending")
+                if phase == "sending":
+                    raise OSError("injected socket shutdown during send")
+                sent.extend(data)
+
+            upstream = unittest.mock.Mock()
+            upstream.sendall.side_effect = send
+            if phase == "greeting":
+                upstream.shutdown.side_effect = lambda _: release.set()
+
+            def dial(ip_address, port, timeout_s):
+                wait_for_cut("dial")
+                return upstream
+
+            bridge = t2c_egress_bridge.ClaudeEgressBridge(
+                host_view=unittest.mock.Mock(), dns_resolver=resolve, dial_fn=dial,
+                authorize_fn=lambda *_: (host, str(ip)), filter_dns_fn=lambda *_, **__: ([ip], None),
+            )
+            cleanup.callback(bridge.close)
+            cleanup.callback(release.set)
+            listener = socket.socket()
+            cleanup.enter_context(listener)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            bridge.start_listeners([(host, listener)])
+            client = cleanup.enter_context(socket.create_connection(listener.getsockname(), timeout=2.0))
+            client.sendall(hello)
+            self.assertTrue(waiting.wait(timeout=2.0), phase)
+
+            result = self.run_host_stop(b"", bridge.revoke_and_snapshot, confirmed=True, input_eof=True)
+            self.assertTrue(result.child_stop_confirmed)
+            self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+            release.set()
+            bridge.close()
+            if phase == "sending":
+                upstream.sendall.assert_called_once_with(hello)
+                self.assertIsNone(self.holder._post_stop_egress)
+                self.assertEqual(self.budget._used, 2)
+                self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+                return
+            if phase == "greeting":
+                upstream.sendall.assert_called_once_with(hello)
+                self.assertEqual(sent, hello)
+                self.assertIsNotNone(self.holder._post_stop_egress, "Completed first greeting was treated as unknown")
+                self.assertEqual(self.holder._post_stop_egress.c2u_bytes, len(hello))
+            else:
+                upstream.sendall.assert_not_called()
+            self.assertEqual(self.budget._used, 0, "Idle cut charged attempts before an upstream message")
+            self.assertFalse(self.store.inspect_account(self.key).held)
+            self.assertIsNotNone(self.holder._post_stop_egress)
+            self.assertTrue(self.holder._post_stop_egress.workers_drained)
+            self.assertEqual(self.holder._post_stop_egress.message_connections, 0)
+
+    def test_unconfirmed_idle_stop_defers_unknown_count_to_retirement(self):
+        self.start(_SHORT_MODEL, wire=[0])
+        with self.assertNoLogs(t2c_holder._LOG.name, level="WARNING"):
+            outcome = self.run_host_stop(b"", None, confirmed=False, input_eof=True)
+        self.assertFalse(outcome.child_stop_confirmed)
+        self.assertIsNone(self.holder.unreserved_wire_attempts)
+        self.assertEqual(self.budget._used, 0)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_idle_stop_keeps_native_send_evidence_when_counter_reports_zero(self):
+        for stream_start, attempts in ((True, 2), (False, 1)):
+            with self.subTest(stream_start=stream_start):
+                self.start(_SHORT_MODEL, wire=[0])
+                native = self.usage_line("msg_idle_without_claim", 1, 0, started=True) if stream_start else self.retry_line(503)
+                code = "start_without_claim" if stream_start else "retry_without_claim"
+                with self.assertRaisesRegex(t2c_launch.T2cRefusal, code):
+                    self.child(native)
+                outcome = self.run_host_stop(b"", self.wire_snapshot(0), confirmed=True, input_eof=True)
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertEqual(self.holder.unreserved_wire_attempts, (attempts, 0))
+                self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+                self.assertEqual(self.budget._used, attempts)
+                self.assertTrue(self.store.inspect_account(self.key).held)
+
+    def test_unreserved_wire_hold_save_failure_revokes_running_session(self):
+        self.start(_SHORT_MODEL, wire=[1])
+        result = self.run_host_stop(b"", self.wire_snapshot(1), confirmed=True, input_eof=True)
+        self.assertTrue(result.child_stop_confirmed)
+        self.assertEqual(self.holder.unreserved_wire_attempts, (1, 0))
+        peer_stream = session._HolderStream(_SHORT_MODEL)
+        peer_holder = t2c_holder.ClaudeT2cHolder(self.holder._cfg)
+        running = threading.Event()
+        release = threading.Event()
+
+        def peer_should_stop():
+            running.set()
+            return peer_stream.stop.is_set() or release.is_set()
+
+        host, peer = socket.socketpair()
+        with host, peer, ThreadPoolExecutor(max_workers=1) as worker:
+            self.brk._register_holder_stream(host, peer_stream)
+            try:
+                self.brk._start_holder_spawn(peer_stream)
+                peer_outcome = worker.submit(
+                    self.run_host_stop, b"", None, confirmed=True, stop_requested=peer_should_stop, holder=peer_holder,
+                )
+                self.assertTrue(running.wait(timeout=2.0))
+                self.assertFalse(peer_stream.stop.is_set())
+                spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+                with patch.object(self.store, "settle_pending_send", side_effect=OSError("injected save failure")):
+                    removable = self.brk._finalize_spawned_holder(
+                        spawned, [self.holder], self.accountant, model=_SHORT_MODEL, max_output=32_768,
+                        leak_unpersisted=False, child_stop_confirmed=True,
+                    )
+                self.assertFalse(removable)
+                self.assertTrue(peer_stream.stop.is_set(), "Failed usage persistence left the peer holder running")
+                self.assertTrue(self.brk._revoked.is_set())
+                self.assertEqual(self.brk._retirement_reason, "accounting_storage_failure")
+                stopped = peer_outcome.result(timeout=2.0)
+                self.assertEqual(stopped.exit_reason, "provider_revoked")
+                self.assertTrue(stopped.child_stop_confirmed)
+            finally:
+                release.set()
+                self.brk._finish_holder_stream(host)
+
+    def test_idle_stop_after_failed_start_has_no_holder_or_accounting_charge(self):
+        self.start(_SHORT_MODEL, wire=[0])
+        failure = t2c_launch.T2cRefusal("synthetic_starter_launch_failed")
+        opaque = self.opaque(_SHORT_MODEL)
+        launch = t2c_launch.LaunchInputs(opaque, _SHORT_MODEL, None, None, None, "/sandbox", False, False, ())
+        sender, peer = socket.socketpair()
+        with (
+            sender, peer, patch.object(self.brk, "_runner_factory", side_effect=failure),
+            patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session") as run,
+            self.assertNoLogs(t2c_holder._LOG.name, level="WARNING"),
+        ):
+            with self.assertRaisesRegex(t2c_launch.T2cRefusal, "synthetic_starter_launch_failed"):
+                self.brk._run_holder_session(sender, self.base / "claude", launch, opaque, _SHORT_MODEL)
+        run.assert_not_called()
+        self.assertEqual(self.budget._used, 0)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+        self.assertFalse(session.check_profile_run_open_marker(self.brk._locks_dir, "work"))
+
+    def test_frozen_message_count_is_reconciled_when_holder_ends_without_a_claim(self):
+        for connections, attempts in ((0, 0), (1, 1), (None, 2)):
+            with self.subTest(connections=connections):
+                self.start(_SHORT_MODEL, wire=[0])
+                self.assertFalse(self.holder._turn_claim_open)
+                self.assertEqual(self.pending(), ())
+                with (
+                    self.assertLogs(t2c_holder._LOG.name, level="WARNING") if connections is None
+                    else self.assertNoLogs(t2c_holder._LOG.name, level="WARNING")
+                ):
+                    outcome = self.run_host_stop(
+                        self.switch(_LONG_MODEL), self.wire_snapshot(connections), confirmed=True,
+                    )
+                self.assertEqual(outcome.exit_reason, "set_model_refused")
+                self.assertTrue(outcome.child_stop_confirmed)
+                self.assertTrue(outcome.closing_output_complete)
+                notices = []
+                self.assertTrue(self.brk._charge_unreserved_holder_call(
+                    self.holder, self.accountant, 32_768, report_hold=notices.append,
+                ))
+                self.assertEqual(self.budget._used, attempts)
+                expected_units = attempts * self.two_calls // 2
+                self.assertEqual(self.ledger.check_headroom(0), (expected_units, expected_units))
+                self.assertEqual(self.store.inspect_account(self.key).held, bool(attempts))
+                self.assertEqual(self.brk._revoked.is_set(), bool(attempts))
+                self.assertEqual(len(notices), int(bool(attempts)))
+
+    def test_set_model_refusal_ends_open_claim_with_one_frozen_settlement(self):
+        self.start(_SHORT_MODEL, wire=[1])
+        self.send(self.user())
+        self.child(self.usage_line("msg_before_model_refusal", 20, 8))
+        outcome = self.run_host_stop(
+            self.switch(_LONG_MODEL), self.wire_snapshot(1), confirmed=True,
+        )
+        self.assertEqual(outcome.exit_reason, "set_model_refused")
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertTrue(outcome.closing_output_complete)
+        self.assertIsNone(self.holder.unreserved_wire_attempts)
+        self.assertEqual(self.pending(), ())
+        self.assertEqual(self.budget._used, 1)
+        self.assertEqual(self.ledger.check_headroom(0), (28, 28))
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_idle_stop_charges_only_connections_above_booked_usage(self):
+        self.start(_SHORT_MODEL, wire=[3])
+        counts = self.holder._lifetime_usage
+        counts.observe_retry(3, refused=True)
+        counts.settle_claim(t2c_accounting.ClaudeStepUsage(
+            completed=((20, 8),), incomplete=1, zero_usage_attempts=1, wire_counted=True,
+        ))
+        outcome = self.run_host_stop(
+            b"", self.wire_snapshot(4), confirmed=True, stop_requested=lambda: True,
+        )
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertEqual(self.holder.unreserved_wire_attempts, (1, 0))
+
+    def test_idle_stop_counts_a_proven_free_retry_separately(self):
+        self.start(_SHORT_MODEL, wire=[2])
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "retry_without_claim"):
+            self.child(self.retry_line(429))
+        outcome = self.run_host_stop(
+            b"", self.wire_snapshot(2), confirmed=True, stop_requested=lambda: True,
+        )
+        self.assertTrue(outcome.child_stop_confirmed)
+        self.assertEqual(self.holder.unreserved_wire_attempts, (1, 1))
+        self.assertTrue(self.brk._charge_unreserved_holder_call(self.holder, self.accountant, 32_768))
+        self.assertEqual(self.budget._used, 2)
+        self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2,) * 2)
+        self.assertTrue(self.store.inspect_account(self.key).held)
 
     def test_retry_without_claim_stops_and_accounts_one_request(self):
         for status, held in ((429, False), (503, True)):
@@ -5826,204 +6220,142 @@ time.sleep(10)
         self.assertEqual(self.budget._usage_used, 1_021)
         self.assertEqual(self.ledger.check_headroom(0), (1_021, 1_021))
 
-    def assert_switch_refusal(self, rid="change"):
+    def assert_switch_refusal(self, source, rid="change"):
         self.assertTrue(self.io.to_sandbox, "missing local switch refusal")
         self.assertEqual(json.loads(self.io.to_sandbox), {
             "type": "control_response", "response": {
                 "request_id": rid, "subtype": "error",
-                "error": "Wait until Claude has finished this answer, then change the model.",
+                "error": "Claude could not change the model. If your question was not answered, send it again.",
             },
         })
         self.assertNotIn(rid, self.holder._correlator._sandbox_requests)
-        self.assertNotIn(rid, self.holder._pending_set_model)
-        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+        self.assertEqual(self.holder.reservation_models, (source,))
+        self.assertEqual(self.holder._outcome.exit_reason, "set_model_refused")
         self.assertEqual(self.holder._strikes.strikes, 0)
         self.assertFalse(self.store.inspect_account(self.key).held)
 
-    def test_switch_before_data_in_same_read(self):
-        self.use_mixed_windows()
+    def test_switch_before_data_in_same_read_does_not_forward_data(self):
         for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL)):
             for tool in (False, True):
                 with self.subTest(source=source, tool=tool):
                     self.start(source)
                     if tool:
                         self.send(self.user())
+                    claim = self.pending()
                     data = self.tool_reply() if tool else self.user()
-                    self.send(self.switch(target) + data)
-                    if tool and source == _SHORT_MODEL:
-                        self.assert_switch_refusal()
-                        self.assertEqual(len(self.writes), 2)
-                        self.check_write(_SHORT_MODEL)
-                    else:
-                        self.assertEqual(self.writes[-2][0]["request"]["model"], target)
-                        self.assertEqual(self.holder.active_real_model, source)
-                        self.check_write(_LONG_MODEL)
-                        self.assertIn(target, self.holder.reservation_models)
-                        self.child(self.response("change"))
-                        self.assertEqual(self.holder.active_real_model, target)
-                        self.check_write(_LONG_MODEL)
-                    self.finish()
+                    self.send(self.switch(target) + data, keep_going=False)
+                    self.assert_switch_refusal(source)
+                    self.assertEqual(len(self.writes), int(tool))
+                    self.assertEqual(self.pending(), claim)
 
-    def send_after_claim(self, data, target, form):
-        switch = self.switch(target)
-        chunks = {"together": (data + switch,), "separate": (data, switch), "split": (data + switch[:19], switch[19:])}
-        self.send(*chunks[form])
-
-    def test_switch_after_claim_in_either_order_of_limits(self):
+    def test_switch_after_claim_does_not_change_reservation_or_reach_native(self):
         self.use_mixed_windows()
         for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL), (_SHORT_MODEL, _PEER_MODEL)):
             for tool in (False, True):
                 for form in ("together", "separate", "split"):
                     with self.subTest(source=source, target=target, tool=tool, form=form):
-                        self.check_switch_after_claim(source, target, tool, form)
+                        self.start(source)
+                        if tool:
+                            self.send(self.user())
+                        data = self.tool_reply() if tool else self.user()
+                        change = self.switch(target)
+                        chunks = {
+                            "together": (data + change,),
+                            "separate": (data, change),
+                            "split": (data + change[:19], change[19:]),
+                        }
+                        self.send(*chunks[form], keep_going=False)
+                        self.assert_switch_refusal(source)
+                        self.assertEqual(len(self.writes), 1 + int(tool))
+                        self.assertEqual(self.budget._used, 2)
+                        self.check_write(source)
 
-    def check_switch_after_claim(self, source, target, tool, form):
-        self.start(source)
-        if tool:
-            self.send(self.user())
-        self.send_after_claim(self.tool_reply() if tool else self.user(), target, form)
-        self.assertEqual(self.budget._used, 2)
-        self.assertEqual(self.holder.active_real_model, source)
-        if target == _LONG_MODEL:
-            self.assert_switch_refusal()
-            self.assertEqual(len(self.writes), 1 + int(tool))
-            self.check_write(source)
-            self.finish()
-            self.send(self.user())
-            self.check_write(source, spent=1)
-            self.finish()
-            self.assertFalse(any(f["type"] == "control_request" for f, *_ in self.writes))
-            self.send(self.switch(target, "retry"))
-            self.child(self.response("retry"))
-        else:
-            self.assertEqual(self.writes[-1][0]["request"]["model"], target)
-            self.child(self.response("change"))
-            self.check_write(source, index=-2)
-            self.finish()
-        self.send(self.user())
-        self.assertEqual(self.holder.active_real_model, target)
-        self.check_write(target, spent=2 if target == _LONG_MODEL else 1)
-        self.finish()
-
-    def test_peak_survives_tool_rechecks_priority_next_and_failed_switch(self):
-        self.use_mixed_windows()
-        for success in (True, False):
-            with self.subTest(success=success):
-                self.start(_LONG_MODEL)
-                self.send(self.user())
-                self.check_write(_LONG_MODEL)
-                tool = self.tool_reply()
-                self.send(self.switch(_SHORT_MODEL))
-                reservation_before = self.pending()
-                candidates_before = set(self.holder.reservation_models)
-                self.child(self.response("change", success=success))
-                if not success:
-                    self.assertEqual(json.loads(self.io.to_sandbox), {
-                        "type": "control_response",
-                        "response": {
-                            "subtype": "error", "request_id": "change",
-                            "error": "Claude could not change the model. If your question was not answered, send it again.",
-                        },
-                    })
-                    self.assertNotIn(b"busy", self.io.to_sandbox)
-                    self.assertEqual(self.holder.active_real_model, _LONG_MODEL)
-                    self.assertEqual(set(self.holder.reservation_models), candidates_before)
-                    self.assertEqual(candidates_before, {_SHORT_MODEL, _LONG_MODEL})
-                    self.assertEqual(self.pending(), reservation_before)
-                    self.assertEqual(self.holder._strikes.strikes, 0)
-                    self.assertFalse(self.store.inspect_account(self.key).held)
-                self.send(self.user(priority="next"))
-                self.assertEqual(self.budget._used, 2)
-                self.send(tool)
-                self.check_write(_LONG_MODEL)
-                self.send(self.tool_reply())
-                self.check_write(_LONG_MODEL)
-                self.finish()
-                if not success:
-                    self.send(self.switch(_SHORT_MODEL, "again"))
-                    self.child(self.response("again"))
-                self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
-                self.send(self.user())
-                self.check_write(_SHORT_MODEL if success else _LONG_MODEL, spent=1)
-                self.finish()
-
-    def test_switch_back_during_a_large_claim_uses_the_turn_maximum(self):
+    def test_same_model_keeps_pending_claim_through_priority_next_and_tool_rechecks(self):
         self.use_mixed_windows()
         self.start(_LONG_MODEL)
-        self.send(self.user(), self.switch(_SHORT_MODEL))
-        self.child(self.response("change"))
-        self.send(self.switch(_LONG_MODEL, "back"))
-        self.assertEqual(self.writes[-1][0]["request"]["model"], _LONG_MODEL)
-        self.child(self.response("back"))
+        self.send(self.user())
+        claim = self.pending()
+        tool = self.tool_reply()
+        self.send(self.switch(_LONG_MODEL))
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.pending(), claim)
+        self.assertEqual(json.loads(self.io.to_sandbox)["response"], {
+            "request_id": "change", "subtype": "success", "response": {},
+        })
+        self.send(self.user(priority="next"))
+        self.assertEqual(self.budget._used, 2)
+        self.send(tool)
+        self.check_write(_LONG_MODEL)
         self.send(self.tool_reply())
         self.check_write(_LONG_MODEL)
         self.finish()
 
-    def test_malformed_response_does_not_commit_or_drop_a_pending_target(self):
-        self.start(_SHORT_MODEL)
-        self.send(self.switch(_LONG_MODEL))
-        invalid = t2c_protocol.encode_t2c_line({
-            "type": "control_response",
-            "response": {"request_id": "change", "subtype": "success", "response": "bad"},
-        })
-        with self.assertRaises(t2c_launch.T2cRefusal):
-            self.child(invalid)
-        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
-        self.assertEqual(self.holder._pending_set_model["change"][1], _LONG_MODEL)
+    def test_r2_measured_context_and_effort_controls_keep_forwarding(self):
+        # Real Claude Code 2.1.355 r2 recorded no extra message request in
+        # r2-before-first-context, r2-before-first-effort, r2-tool-context and r2-tool-effort.
+        self.start(_SHORT_MODEL, wire=[0])
+        requests = (
+            {"subtype": "get_context_usage", "detail": "summary"},
+            {"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}},
+        )
+        for tool_waiting in (False, True):
+            with self.subTest(tool_waiting=tool_waiting):
+                if tool_waiting:
+                    self.send(self.user())
+                    self.tool_reply(hook=False)
+                    self.assertTrue(self.holder._correlator.has_active_tools_call(now=1.0))
+                claim, used = self.pending(), self.budget._used
+                for index in range(32):
+                    for request in requests:
+                        request_id = f"{request['subtype']}-{index}"
+                        frame = {"type": "control_request", "request_id": request_id, "request": request}
+                        self.send(t2c_protocol.encode_t2c_line(frame))
+                        self.assertEqual(self.writes[-1][0], frame)
+                        self.assertFalse(self.io.to_sandbox)
+                        self.child(self.response(request_id))
+                        self.assertEqual(json.loads(self.io.to_sandbox), json.loads(self.response(request_id)))
+                        self.io.to_sandbox.clear()
+                self.assertEqual(self.pending(), claim)
+                self.assertEqual(self.budget._used, used)
 
-    def test_pending_failed_and_overlapping_switches_keep_the_larger_amount(self):
-        self.use_mixed_windows()
-        for action in ("unanswered", "failure", "overlap"):
-            with self.subTest(action=action):
-                self.start(_SHORT_MODEL)
-                self.send(self.switch(_LONG_MODEL))
-                if action == "failure":
-                    self.child(self.response("change", success=False))
-                elif action == "overlap":
-                    self.send(self.switch(_SHORT_MODEL, "other"))
-                    self.child(self.response("change"))
-                    self.child(self.response("other"))
-                self.send(self.user())
-                self.check_write(_LONG_MODEL)
-                self.finish()
-                self.send(self.user())
-                self.check_write(_LONG_MODEL, spent=1)
-                self.finish()
-
-    def test_unrelated_and_duplicate_ids_keep_their_original_requests(self):
-        self.use_mixed_windows()
+    def test_duplicate_model_request_id_keeps_the_original_native_request(self):
         self.start(_SHORT_MODEL)
-        self.send(self.user(), self.switch(_PEER_MODEL, "other"))
+        self.send(t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "context",
+            "request": {"subtype": "get_context_usage", "detail": "summary"},
+        }))
         with self.assertRaisesRegex(t2c_launch.T2cRefusal, "duplicate_sandbox_request_id"):
-            self.send(self.switch(_LONG_MODEL, "other"))
-        self.send(self.switch(_LONG_MODEL))
-        self.assert_switch_refusal()
-        self.child(self.response("other"))
-        self.assertEqual(self.holder.active_real_model, _PEER_MODEL)
-        self.finish()
+            self.send(self.switch(_SHORT_MODEL, "context"))
+        self.assertEqual(self.holder._correlator._sandbox_requests["context"], "get_context_usage")
+        self.child(self.response("context", success=False))
+        self.io.to_sandbox.clear()
+        self.send(self.switch(_SHORT_MODEL, "context"))
+        self.assertEqual(json.loads(self.io.to_sandbox)["response"]["subtype"], "success")
+        self.assertEqual(len(self.writes), 1)
 
     def test_discovery_and_missing_budgeted_claim_are_distinct(self):
         self.use_mixed_windows()
         self.start(_SHORT_MODEL, discovery=True)
-        self.send(self.user(), self.switch(_LONG_MODEL))
+        self.send(self.user(), self.switch(_SHORT_MODEL))
         self.send(self.tool_reply())
-        self.assertEqual(self.writes[1][0]["request"]["model"], _LONG_MODEL)
+        self.assertEqual([frame["type"] for frame, *_ in self.writes], ["user", "control_response"])
         self.assertEqual(self.pending(), ())
         self.start(_SHORT_MODEL)
         self.holder._turn_claim_open = True
         with self.assertRaisesRegex(t2c_launch.T2cRefusal, "missing_turn_reservation"):
-            self.send(self.switch(_LONG_MODEL))
+            self.send(self.tool_reply())
         self.assertEqual(self.writes, [])
         with self.assertRaises(t2c_launch.T2cRefusal):
             session._largest_reservation(())
 
-    def test_requested_output_clamp_and_pending_tie(self):
-        for requested, effective in ((64_000, 32_768), (1_024, 1_024)):
-            self.start(_SHORT_MODEL, requested=requested)
-            self.send(self.switch(_PEER_MODEL) + self.user())
-            self.check_write(_PEER_MODEL, out=effective)
-            self.finish()
-
+    def test_requested_output_clamp_on_new_holder(self):
+        for source in (_SHORT_MODEL, _PEER_MODEL):
+            for requested, effective in ((64_000, 32_768), (1_024, 1_024)):
+                with self.subTest(source=source, requested=requested):
+                    self.start(source, requested=requested)
+                    self.send(self.user())
+                    self.check_write(source, out=effective)
+                    self.finish()
 
     def assert_cap_refusal(self, data, code, spent, *, retained=()):
         before = len(self.writes)
@@ -6086,14 +6418,13 @@ time.sleep(10)
         total = self.two_calls if tool and used == 17_233 else used + int(used == 17_232)
         self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (total, total))
 
-    def test_pending_increase_cannot_dispatch_with_only_standard_headroom(self):
+    def test_large_launch_model_cannot_dispatch_with_only_standard_headroom(self):
         self.use_mixed_windows()
-        self.start(_SHORT_MODEL, cap="5h", spent=817_232)
-        self.send(self.switch(_LONG_MODEL))
+        self.start(_LONG_MODEL, cap="5h", spent=817_232)
         self.assert_cap_refusal(self.user(), "rolling_5h_cap_reached", 817_232)
         self.assertEqual(self.budget._usage_used, 0)
         self.assertEqual(self.coord._total_usage_used, 0)
-        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+        self.assertEqual(self.holder.active_real_model, _LONG_MODEL)
 
     def test_failed_lookup_blocks_user_and_tool_before_forwarding(self):
         for tool in (False, True):
@@ -6160,10 +6491,9 @@ time.sleep(10)
         self.use_mixed_windows()
         for claimed in (False, True):
             with self.subTest(claimed=claimed):
-                self.start(_SHORT_MODEL, requested=1024)
+                self.start(_LONG_MODEL if claimed else _SHORT_MODEL, requested=1024)
                 if claimed:
-                    self.send(self.switch(_LONG_MODEL) + self.user())
-                    self.child(self.response("change", success=False))
+                    self.send(self.user())
                 else:
                     self.refs.clear()
                 events = []

@@ -3195,20 +3195,23 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 cli_ctl.close()
                 srv.close()
 
-            # Deterministic coverage of worker.join inside revoke_and_snapshot (zero timing flakiness)
+            # The cut waits for an admitted dispatch to finish within the drain bound.
             worker_gate = threading.Event()
             worker_in = threading.Event()
             b_det = t2c_egress_bridge.ClaudeEgressBridge(host_view=_AllowHostView())  # type: ignore[arg-type]
 
+            sending = unittest.mock.Mock()
+
             def _blocked_worker() -> None:
-                worker_in.set()
+                with b_det._dispatch_drained:
+                    b_det._dispatch_connections[sending] = t2c_egress_bridge._DispatchConnection(sent=1)
+                    worker_in.set()
                 worker_gate.wait(timeout=5.0)
-                with b_det._conn_threads_lock:
-                    b_det._conn_threads.discard(threading.current_thread())
+                with b_det._dispatch_drained:
+                    b_det._dispatch_connections.pop(sending)
+                    b_det._dispatch_drained.notify_all()
 
             w_thread = threading.Thread(target=_blocked_worker, daemon=True)
-            with b_det._conn_threads_lock:
-                b_det._conn_threads.add(w_thread)
             w_thread.start()
             self.assertTrue(worker_in.wait(timeout=2.0))
             orig_revoke = b_det.revoke_all
@@ -3220,22 +3223,24 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             with patch.object(b_det, "revoke_all", side_effect=_revoke_then_unblock):
                 det_snap = b_det.revoke_and_snapshot(join_timeout_s=1.5)
             self.assertTrue(det_snap.workers_drained)
+            w_thread.join(timeout=2.0)
             b_det.close()
 
-            # Undrained worker past join budget returns workers_drained=False
+            # An admitted dispatch still outstanding at the deadline leaves the count uncertain.
             stuck_gate = threading.Event()
             stuck_in = threading.Event()
             b_stuck = t2c_egress_bridge.ClaudeEgressBridge(host_view=_AllowHostView())  # type: ignore[arg-type]
 
             def _stuck_worker() -> None:
-                stuck_in.set()
+                with b_stuck._dispatch_drained:
+                    b_stuck._dispatch_connections[sending] = t2c_egress_bridge._DispatchConnection(sent=1)
+                    stuck_in.set()
                 stuck_gate.wait(timeout=5.0)
-                with b_stuck._conn_threads_lock:
-                    b_stuck._conn_threads.discard(threading.current_thread())
+                with b_stuck._dispatch_drained:
+                    b_stuck._dispatch_connections.pop(sending)
+                    b_stuck._dispatch_drained.notify_all()
 
             s_thread = threading.Thread(target=_stuck_worker, daemon=True)
-            with b_stuck._conn_threads_lock:
-                b_stuck._conn_threads.add(s_thread)
             s_thread.start()
             self.assertTrue(stuck_in.wait(timeout=2.0))
             try:
@@ -3917,6 +3922,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             observed_bridge = SimpleNamespace(
                 begin_turn=begin_turn, end_turn=end_turn, close=bridge.close,
                 revoke_all=bridge.revoke_all, start_listeners=bridge.start_listeners,
+                revoke_and_snapshot=bridge.revoke_and_snapshot,
             )
 
             def drive_turn_and_stop():
@@ -4094,6 +4100,173 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 client.close()
                 broker.close()
 
+
+    def test_pre_auth_cut_prevents_a_late_starter_from_opening_egress(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            path = Path(directory) / "control.sock"
+            nonce = "ab" * 32
+            broker = t2c_egress_bridge.BrokerControlServer(path, nonce)
+            broker.start()
+            self.addCleanup(broker.close)
+
+            cut = broker.revoke_for_holder()
+            self.assertIsNotNone(cut)
+            self.assertTrue(cut.workers_drained)
+            self.assertEqual(cut.message_connections, 0)
+            self.assertIs(broker.revoke_for_holder(), cut)
+
+            starter = t2c_egress_bridge.StarterControlClient(
+                path, nonce, on_turn_state=lambda _: None, on_revoke=lambda: None,
+            )
+            self.addCleanup(starter.close)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "control_auth_eof"):
+                starter.connect()
+            self.assertFalse(broker._connected.is_set())
+
+    def test_early_cut_leaves_another_authenticated_session_running(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            root = Path(directory)
+            first = t2c_egress_bridge.BrokerControlServer(root / "one.sock", "ab" * 32)
+            second = t2c_egress_bridge.BrokerControlServer(root / "two.sock", "cd" * 32)
+            for broker in (first, second):
+                broker.start()
+                self.addCleanup(broker.close)
+            client = t2c_egress_bridge.StarterControlClient(
+                second.sock_path, "cd" * 32, on_turn_state=lambda _: None, on_revoke=self.fail,
+                on_snapshot_egress=lambda revoke: t2c_egress_bridge.EgressActivitySnapshot(
+                    0, 0, 0, 0, 0, 0, workers_drained=revoke, message_connections=0,
+                ).to_dict(),
+            )
+            client.connect()
+            self.addCleanup(client.close)
+            self.assertEqual(first.revoke_for_holder().message_connections, 0)
+            self.assertFalse(second.query_egress_snapshot().workers_drained)
+            self.assertEqual(second.revoke_for_holder().message_connections, 0)
+
+    def test_starter_publishes_final_count_on_natural_exit(self):
+        with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
+            path = Path(directory) / "control.sock"
+            nonce = "ab" * 32
+            broker = t2c_egress_bridge.BrokerControlServer(path, nonce)
+            broker.start()
+            self.addCleanup(broker.close)
+            bwrap = unittest.mock.Mock()
+            bwrap.poll.return_value = None
+            bwrap.wait.return_value = 0
+
+            def spawn(_argv, **kwargs):
+                self.addCleanup(os.close, os.dup(kwargs["pass_fds"][1]))
+                return bwrap
+
+            with (
+                patch.object(t2c_egress_bridge, "_verify_host_bwrap_before_start", return_value=["/usr/bin/bwrap"]),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=spawn),
+                patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                patch.object(t2c_egress_bridge, "_open_verified_child_netns",
+                             side_effect=lambda *_: os.open(os.devnull, os.O_RDONLY)),
+            ):
+                result = t2c_egress_bridge.run_starter_session(
+                    bwrap_argv=["/usr/bin/bwrap"], control_sock=path, control_nonce=nonce,
+                    bridge_factory=lambda **kw: t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView(), **kw),
+                    bind_fn=lambda _: [],
+                )
+            self.assertEqual(result, 0)
+            broker._thread.join(timeout=2.0)
+            self.assertFalse(broker._thread.is_alive())
+            cut = broker.revoke_for_holder()
+            self.assertIsNotNone(cut)
+            self.assertTrue(cut.workers_drained)
+            self.assertEqual(cut.message_connections, 0)
+            bwrap.kill.assert_not_called()
+
+    def test_late_final_snapshot_is_read_once_before_cut_returns(self):
+        control = t2c_egress_bridge.BrokerControlServer(Path("/unused"), "ab" * 32)
+        control._connected.set()
+        release = threading.Event()
+        snapshot = t2c_egress_bridge.EgressActivitySnapshot(3, 11_000, 0, 0, 0, 0, workers_drained=True, message_connections=3)
+
+        def read_buffered_final():
+            if release.wait(timeout=1.0):
+                control._handle_control_event({"type": "egress_snapshot", "final": True, "snapshot": snapshot.to_dict()})
+
+        reader = threading.Thread(target=read_buffered_final, daemon=True)
+        control._thread = reader
+        reader.start()
+        join = reader.join
+
+        def finish_reading(timeout):
+            release.set()
+            join(timeout)
+
+        try:
+            with (
+                patch.object(reader, "join", side_effect=finish_reading) as grace,
+                patch.object(control, "query_egress_snapshot", return_value=None) as query,
+                patch.object(control, "send_revoke") as revoke,
+            ):
+                self.assertEqual(control.revoke_for_holder(), snapshot)
+                self.assertEqual(control.revoke_for_holder(), snapshot)
+            query.assert_called_once_with(revoke=True)
+            grace.assert_called_once_with(timeout=t2c_egress_bridge._FINAL_SNAPSHOT_GRACE_S)
+            revoke.assert_not_called()
+        finally:
+            release.set()
+            join(1.0)
+
+    def test_late_final_snapshot_grace_uses_the_existing_rpc_deadline(self):
+        control = t2c_egress_bridge.BrokerControlServer(Path("/unused"), "ab" * 32)
+        control._connected.set()
+        control._thread = reader = unittest.mock.Mock()
+        with (
+            patch.object(t2c_egress_bridge.time, "monotonic", side_effect=[0.0, t2c_egress_bridge._SNAPSHOT_TIMEOUT_S]),
+            patch.object(control, "query_egress_snapshot", return_value=None),
+            patch.object(control, "send_revoke") as revoke,
+        ):
+            self.assertIsNone(control.revoke_for_holder())
+        reader.join.assert_not_called()
+        revoke.assert_called_once_with()
+
+    def test_final_egress_is_not_written_if_control_closes_during_capture(self):
+        client_sock, peer = socket.socketpair()
+        starter = None
+
+        def capture(revoke):
+            self.assertTrue(revoke)
+            starter.close()
+            return t2c_egress_bridge.EgressActivitySnapshot(0, 0, 0, 0, 0, 0, workers_drained=True).to_dict()
+
+        with client_sock, peer:
+            starter = t2c_egress_bridge.StarterControlClient(
+                Path("/unused"), "ab" * 32, on_turn_state=lambda _: None, on_revoke=self.fail,
+                on_snapshot_egress=capture,
+            )
+            starter._sock = client_sock
+            with patch.object(t2c_egress_bridge, "_send_json_line") as send:
+                starter.publish_final_egress()
+            send.assert_not_called()
+            self.assertEqual(peer.recv(1), b"")
+
+    def test_starter_closes_bound_listeners_if_bridge_creation_fails(self):
+        argv = ["/usr/bin/bwrap"]
+        bwrap = unittest.mock.Mock()
+        bwrap.poll.return_value = None
+        listener = unittest.mock.Mock()
+        failure = t2c_egress_bridge.EgressBridgeError("injected bridge creation failure")
+        with (
+            patch.object(t2c_egress_bridge, "_verify_host_bwrap_before_start", return_value=argv),
+            patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=bwrap),
+            patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+            patch.object(t2c_egress_bridge, "_open_verified_child_netns",
+                         side_effect=lambda *_: os.open(os.devnull, os.O_RDONLY)),
+            self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "injected bridge creation failure"),
+        ):
+            t2c_egress_bridge.run_starter_session(
+                bwrap_argv=argv, control_sock=Path("/unused"), control_nonce="ab" * 32,
+                bridge_factory=unittest.mock.Mock(side_effect=failure), bind_fn=lambda _: [("api.anthropic.com", listener)],
+            )
+        listener.close.assert_called_once_with()
+        bwrap.kill.assert_called_once_with()
+        bwrap.wait.assert_called_once_with(timeout=5.0)
 
     def test_control_starter_checks_peer_uid_before_authentication(self):
         with tempfile.TemporaryDirectory(prefix="oc-ctl-") as directory:
