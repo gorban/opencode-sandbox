@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pwd
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,11 @@ import unittest
 from unittest.mock import mock_open, patch
 
 from oc_openai.connection import Connection, ConnectionError
-from oc_openai import connection_job
+from oc_openai import connection_job, live
 from oc_openai.connection_job import PhysicalHost, WorkerLease
 from oc_openai.managed.runtime import JobRuntimeError
 from oc_openai.managed.relay import Lease, deliver, grant_record, take_fence
+from oc_orchestrator.runtime import configure_host_mode, get_host_mode
 from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
 
@@ -175,7 +177,10 @@ class WorkerLeaseTests(unittest.TestCase):
             self.assertEqual(proof.boot, _OTHER_BOOT)
             self.assertNotEqual(proof.machine, machine.decode("ascii"))
             self.assertEqual(proof, PhysicalHost.observe())
-            host.assert_called_with("cat", "/etc/machine-id", "/proc/sys/kernel/random/boot_id")
+            host.assert_called_with(
+                "python3", "-IBS", "-c", connection_job._HOST_ID_READER,
+                "/etc/machine-id", "/proc/sys/kernel/random/boot_id",
+            )
 
     def test_missing_marker_is_not_proof_until_exact_owner_lifetime_is_gone(self):
         reference = WorkerLease.capture(self.job, _HOST)
@@ -206,10 +211,155 @@ class WorkerLeaseTests(unittest.TestCase):
             self.assertIsNone(PhysicalHost.observe())
         with patch.object(connection_job, "check_devbox", side_effect=JobRuntimeError("not the devbox")):
             self.assertIsNone(PhysicalHost.observe())
-        for value in ("", "not-a-boot-id", boot.upper()):
+        for value in (b"", b"not-a-boot-id", boot.upper().encode("ascii"), boot.encode("ascii")):
             with self.subTest(boot=value), patch.object(connection_job, "open", mock_open(read_data=value), create=True):
                 with self.assertRaisesRegex(ConnectionError, "managed_retirement_incomplete"):
                     connection_job._boot()
+
+    def test_native_host_rejects_unsafe_tmp_and_nonhost_process_identity(self):
+        self.addCleanup(configure_host_mode, get_host_mode())
+        configure_host_mode("local")
+        context = b"unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023\x00"
+        user_map = b"         0          0 4294967295\n"
+        tmp_mode = stat.S_IFDIR | stat.S_ISVTX | 0o777
+        boot = _HOST.boot
+        cases = (
+            {"uid": 0, "euid": 0},
+            {"euid": 0},
+            {"context": b"system_u:system_r:initrc_t:s0\n"},
+            {"context": b"unconfined_u:unconfined_r:unconfined_t:s0\x00"},
+            {"mapping": b"0 1000 1\n1 100000 65536\n"},
+            {"marker": True},
+            {"virtual": b"podman\n"},
+            {"owner": 65534},
+            {"mode": stat.S_IFDIR | 0o777},
+            {"mode": stat.S_IFLNK | stat.S_ISVTX},
+            {"mount": b"btrfs /\n"},
+            {"mount": b"tmpfs /systemd-private-example/tmp\n"},
+        )
+        for overrides in ({}, *cases):
+            with self.subTest(overrides=overrides):
+                def fake_lstat(path):
+                    if path == "/tmp":
+                        return SimpleNamespace(
+                            st_uid=overrides.get("owner", 0), st_mode=overrides.get("mode", tmp_mode),
+                        )
+                    if overrides.get("marker"):
+                        return SimpleNamespace()
+                    raise FileNotFoundError
+
+                with (
+                    patch.object(connection_job.os, "getuid", return_value=overrides.get("uid", 1000)),
+                    patch.object(connection_job.os, "geteuid", return_value=overrides.get("euid", 1000)),
+                    patch.object(connection_job.os, "lstat", side_effect=fake_lstat),
+                    patch.object(connection_job, "open", create=True, side_effect=[
+                        mock_open(read_data=overrides.get("context", context)).return_value,
+                        mock_open(read_data=overrides.get("mapping", user_map)).return_value,
+                    ]),
+                    patch.object(connection_job, "_boot", return_value=boot),
+                    patch.object(connection_job, "_read_native_machine_id", return_value=b"a" * 32 + b"\n"),
+                    patch.object(connection_job, "_direct_host_command", side_effect=[
+                        SimpleNamespace(
+                            returncode=0 if "virtual" in overrides else 1,
+                            stdout=overrides.get("virtual", b"none\n"), stderr=b"",
+                        ),
+                        SimpleNamespace(returncode=0, stdout=overrides.get("mount", b"tmpfs /\n"), stderr=b""),
+                    ]),
+                ):
+                    proof = PhysicalHost.observe()
+                self.assertEqual(proof is not None, not overrides)
+
+    def test_native_refuses_linked_or_malformed_machine_id_and_changed_boot(self):
+        self.addCleanup(configure_host_mode, get_host_mode())
+        configure_host_mode("local")
+        target = self.state / "synthetic-machine-id"
+        link = self.state / "linked-machine-id"
+        target.write_bytes(b"a" * 32 + b"\n")
+        link.symlink_to(target)
+        fake_file = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+        with (
+            patch.object(connection_job, "_MACHINE_PATH", str(link)),
+            patch.object(connection_job, "_check_direct_host"),
+            patch.object(connection_job, "_boot", return_value=_HOST.boot),
+        ):
+            self.assertIsNone(PhysicalHost.observe())
+        for raw in (b"", b"A" * 32 + b"\n", b"a" * 32, b"a" * 32 + b"\n\n",
+                    b"0" * 32 + b"\n", b"uninitialized\n"):
+            with self.subTest(raw=raw):
+                target.write_bytes(raw)
+                with (
+                    patch.object(connection_job, "_MACHINE_PATH", str(target)),
+                    patch.object(connection_job.os, "fstat", return_value=fake_file),
+                    patch.object(connection_job, "_check_direct_host"),
+                    patch.object(connection_job, "_boot", return_value=_HOST.boot),
+                ):
+                    self.assertIsNone(PhysicalHost.observe())
+        with (
+            patch.object(connection_job, "_check_direct_host"),
+            patch.object(connection_job, "_read_native_machine_id", return_value=b"a" * 32 + b"\n"),
+            patch.object(connection_job, "_boot", side_effect=[_HOST.boot, _OTHER_BOOT]),
+        ):
+            self.assertIsNone(PhysicalHost.observe())
+
+    def test_failed_devbox_proof_never_uses_direct_host_path(self):
+        self.addCleanup(configure_host_mode, get_host_mode())
+        configure_host_mode("distrobox")
+        with (
+            patch.object(connection_job, "check_devbox", side_effect=JobRuntimeError("bridge unavailable")),
+            patch.object(connection_job, "_check_direct_host") as direct,
+        ):
+            self.assertIsNone(PhysicalHost.observe())
+        direct.assert_not_called()
+
+    def test_direct_host_command_uses_a_fixed_executable_and_clean_environment(self):
+        reply = subprocess.CompletedProcess([], 1, b"none\n", b"")
+        with patch.object(connection_job.subprocess, "run", return_value=reply) as run:
+            self.assertIs(connection_job._direct_host_command("systemd-detect-virt", "--container"), reply)
+        run.assert_called_once_with(
+            ["/usr/bin/systemd-detect-virt", "--container"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=4,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=False,
+        )
+
+    def test_native_machine_id_requires_root_regular_file_without_shared_write(self):
+        machine = self.state / "machine-id"
+        raw = b"a" * 32 + b"\n"
+        machine.write_bytes(raw)
+        for uid, mode, accepted in (
+            (0, stat.S_IFREG | 0o644, True),
+            (1000, stat.S_IFREG | 0o644, False),
+            (0, stat.S_IFREG | 0o664, False),
+            (0, stat.S_IFIFO | 0o644, False),
+        ):
+            with (
+                self.subTest(uid=uid, mode=mode),
+                patch.object(connection_job, "_MACHINE_PATH", str(machine)),
+                patch.object(connection_job.os, "fstat", return_value=SimpleNamespace(st_uid=uid, st_mode=mode)),
+            ):
+                if accepted:
+                    self.assertEqual(connection_job._read_native_machine_id(), raw)
+                else:
+                    with self.assertRaisesRegex(ConnectionError, "managed_retirement_incomplete"):
+                        connection_job._read_native_machine_id()
+
+    def test_explicit_mode_reaches_backend_probe_without_a_host_bridge(self):
+        with (
+            patch.object(live, "_state_directory", return_value=self.state),
+            patch.object(PhysicalHost, "observe", return_value=_HOST) as observe,
+        ):
+            backend = live.make_backend(host_mode="local")
+            connection = backend._connection(self.state)
+            self.assertIs(connection._host_probe(), _HOST)
+        observe.assert_called_once_with("local")
+
+    def test_unknown_explicit_host_mode_never_probes(self):
+        with (
+            patch.object(connection_job, "check_devbox") as devbox,
+            patch.object(connection_job, "_check_direct_host") as direct,
+        ):
+            self.assertIsNone(PhysicalHost.observe("unknown"))
+        devbox.assert_not_called()
+        direct.assert_not_called()
 
     def test_a_lease_record_outside_its_exact_shape_is_refused(self):
         record = WorkerLease.capture(self.job, _HOST).record()

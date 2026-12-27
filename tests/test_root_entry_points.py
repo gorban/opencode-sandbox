@@ -564,9 +564,9 @@ class OpenAIEntryPointTest(unittest.TestCase):
             namespace['__file__'] = str(Path(scratch) / OPENAI.name)
             providers = Path(scratch) / 'oc_providers'
             for kind, expected in (
-                ('absent', [call('oc_openai')]),
-                ('directory', [call('oc_providers'), call('oc_openai')]),
-                ('dangling', [call('oc_providers'), call('oc_openai')]),
+                ('absent', [call('oc_orchestrator'), call('oc_openai')]),
+                ('directory', [call('oc_providers'), call('oc_orchestrator'), call('oc_openai')]),
+                ('dangling', [call('oc_providers'), call('oc_orchestrator'), call('oc_openai')]),
             ):
                 with self.subTest(kind=kind):
                     if kind == 'directory':
@@ -580,13 +580,26 @@ class OpenAIEntryPointTest(unittest.TestCase):
 
     def test_main_forwards_arguments_and_uses_the_original_streams(self):
         namespace = script_globals(OPENAI)
-        streams = SimpleNamespace(argv=[str(OPENAI), '--some-option'],
+        streams = SimpleNamespace(argv=[str(OPENAI), '--host-mode', 'local', '--some-option'],
                                   stdin=StringIO(), stdout=StringIO(), stderr=StringIO())
         cli = SimpleNamespace(StreamTerminal=Mock(), run=Mock(return_value=17))
         namespace.update(sys=streams, load_cli=Mock(return_value=cli))
         self.assertEqual(namespace['main'](), 17)
+        namespace['load_cli'].assert_called_once_with('local')
         cli.StreamTerminal.assert_called_once_with(streams.stdin, streams.stdout, streams.stderr)
-        cli.run.assert_called_once_with(['--some-option'], terminal=cli.StreamTerminal.return_value)
+        cli.run.assert_called_once_with(
+            ['--some-option'], terminal=cli.StreamTerminal.return_value, host_mode='local',
+        )
+
+    def test_main_refuses_an_unknown_host_mode_before_loading_anything(self):
+        for arguments in (['--host-mode'], ['--host-mode', 'remote'], ['--host-mode', '--some-option']):
+            with self.subTest(arguments=arguments):
+                namespace = script_globals(OPENAI)
+                stderr = StringIO()
+                namespace.update(sys=SimpleNamespace(argv=[str(OPENAI), *arguments], stderr=stderr), load_cli=Mock())
+                self.assertEqual(namespace['main'](), 2)
+                self.assertEqual(stderr.getvalue(), 'oc-sandbox openai: invalid workstation host mode.\n')
+                namespace['load_cli'].assert_not_called()
 
     def test_script_entry_reports_a_refused_bootstrap(self):
         # With -IB, let only the OpenAI package probes fail. Without -I the flag check refuses first.

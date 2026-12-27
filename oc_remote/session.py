@@ -36,13 +36,22 @@ from oc_claude.t2c_preflight import (
     scan_competing_credentials,
     verify_workstation_claude_preflight as _shared_verify_workstation_claude_preflight,
 )
+from oc_claude.t2c_profiles import ClaudeProfileError
 from oc_claude.t2c_session_adapter import (
     ClaudeProfileSnapshot,
     ClaudeT2cSessionAdapter,
     build_claude_routes_payload,
 )
+from oc_openai.cli import Reason, RouteUnavailable, _unavailable_message
+from oc_openai.connection_state import ConnectionError as OpenAIConnectionError
+from oc_openai.exposure import ExposureError
 from oc_openai.managed.relay import grant_record
+from oc_openai.managed.runtime import JobRuntimeError
+from oc_openai.profiles import ProfileError
+from oc_openai.session_adapter import OpenAISessionAdapter
+from oc_openai.session_broker import SlotGrantUnavailable
 from oc_openai.session_relay import RELAY_MEMORY_LIMIT, readiness_mac
+from oc_openai.shell_cleanup_owner import _open_owned_dir_pin, _remove_pinned_dir
 from oc_providers.catalog import (
     LaunchRefusedError,
     LaunchTerminal,
@@ -62,6 +71,7 @@ from oc_providers.contracts import (
     SlotHandle,
 )
 from oc_providers.launch_limits import LaunchBudgetCoordinator, resolve_effective_instance_limits
+from oc_providers.ordinary_holds import OrdinaryHoldError
 from oc_providers.registry import default_session_adapters
 
 from .bundle import (
@@ -135,6 +145,7 @@ _OPENCODE_XDG_LABEL_KEYS = frozenset({
     f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}",
 })
 _SHORT_TMP_ROOT = Path("/", "tmp")
+_WORKSTATION_SLOT_PREFIX = "oc-chat-"
 _RUN_HOST_ROOT = Path("/", "run", "host")
 _MOUNTINFO_PATH = Path("/", "proc", "self", "mountinfo")
 _HOST_USR_BIN = Path("/", "usr", "bin")
@@ -200,6 +211,7 @@ _REMOTE_CLAUDE_DISCLOSURE = (
     "and tools policy until exit or revocation."
 )
 _NEXT_CLEANUP = "inspect remote instances with --remote -l or clean up with --remote -i <INST> -d"
+_NEXT_STATE_DIR = "check that the folders on this path belong to you or root and that nobody else can write to them, then run the command again"
 _STATE_DISCONNECTED = "disconnected"
 _STATE_ACCOUNTS_REVOKED = "accounts_revoked"
 _SESSIONS_SUBDIR = "remote-sessions"
@@ -287,6 +299,19 @@ class RemoteSessionError(RuntimeError):
         self.cause = sanitize_ascii(cause, max_len=480)
         self.next_step = sanitize_ascii(next_step)
         super().__init__(f"{self.cause}; {self.next_step}")
+
+
+class _WorkstationSlotCleanupError(RemoteSessionError):
+    def __init__(self, provider: str, label: str) -> None:
+        next_step = (
+            f"run 'oc-sandbox openai disconnect {label}' to finish cleanup"
+            if provider == "openai" else f"check the {provider} registration '{label}' before retrying"
+        )
+        super().__init__(
+            "slot_cleanup_incomplete",
+            "Remote session ended but workstation slot cleanup did not finish",
+            next_step,
+        )
 
 
 def _is_attended_terminal(terminal: object) -> bool:
@@ -418,6 +443,22 @@ def _format_remote_infra_error(
     return None
 
 
+def _format_remote_system_error(exc: BaseException, prefix: str, remote_flag: str) -> str | None:
+    retry = f"run 'oc-sandbox {remote_flag} --preflight' before retrying"
+    if isinstance(exc, OSError):
+        operation = "a filesystem operation" if exc.filename is not None else "a system operation"
+        reason = os.strerror(exc.errno) if exc.errno is not None else "operation refused"
+        return (
+            f"{prefix}: {operation} failed on the workstation ({sanitize_ascii(reason)}); "
+            "check free space and permissions on the workstation before retrying."
+        )
+    if isinstance(exc, EOFError):
+        return f"{prefix}: a required input stream closed early; {retry}."
+    if isinstance(exc, subprocess.SubprocessError):
+        return f"{prefix}: a required helper process failed; {retry}."
+    return None
+
+
 def format_remote_error(
     exc: BaseException,
     *,
@@ -429,7 +470,19 @@ def format_remote_error(
     safe_remote, safe_instance = _safe_remote_context(remote_name, instance)
     remote_flag = _remote_cli_flag(safe_remote)
     inst_arg = f" -i {safe_instance}" if safe_instance is not None else ""
+    if isinstance(exc, _WorkstationSlotCleanupError):
+        return f"{exc}."
     prefix = "Remote launch failed" if action == "launch" else "Remote command failed"
+    if isinstance(exc, RouteUnavailable):
+        cause = sanitize_ascii(_unavailable_message(exc), max_len=480).rstrip(".")
+        if exc.reason is Reason.WORKSTATION_UNQUALIFIED:
+            return f"{prefix}: {cause}."
+        return f"{prefix}: {cause}; run 'oc-sandbox openai status' to check the registration."
+    if isinstance(exc, SlotGrantUnavailable):
+        return f"{prefix}: {exc}; check the selected registration before retrying."
+    if isinstance(exc, (OpenAIConnectionError, ExposureError, ProfileError, ClaudeProfileError,
+                        OrdinaryHoldError, JobRuntimeError)):
+        return f"{prefix}: the workstation provider could not be verified; check the selected provider and retry."
     if isinstance(exc, RemoteSessionError):
         next_step = _rewrite_remote_placeholders(exc.next_step, remote_flag=remote_flag, instance=safe_instance)
         return f"{prefix}: {exc.cause}; {next_step}."
@@ -447,6 +500,9 @@ def format_remote_error(
         return _format_worker_error(exc, remote_flag=remote_flag, inst_arg=inst_arg)
     if isinstance(exc, (LaunchRefusedError, ProviderIntegrityError)):
         return _format_provider_refusal(exc, remote_flag=remote_flag, inst_arg=inst_arg)
+    system_msg = _format_remote_system_error(exc, prefix, remote_flag)
+    if system_msg is not None:
+        return system_msg
     return (
         f"Remote session failed ({sanitize_ascii(str(exc))}); "
         f"run 'oc-sandbox {remote_flag} --preflight' to verify remote host prerequisites."
@@ -475,24 +531,53 @@ def _atomic_write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None
         raise
 
 
-def _mkdir_trusted_private(parent: Path, name: str, *, sandbox_root: Path) -> Path:
-    target = parent / name
+def _open_state_folder(name: str | Path, *, parent_fd: int | None = None) -> int:
+    """Open one folder of the state path without following a link; only the user or root may write to it."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
     try:
-        os.mkdir(target, 0o700)
-    except FileExistsError:
-        pass
-    trusted = walk_trusted_path(target, forbid_under=sandbox_root)
-    info = os.lstat(trusted)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise RemoteConfigError("Remote session state directory is not a user-owned directory")
-    os.chmod(trusted, 0o700)
-    return trusted
+        info = os.fstat(fd)
+        if parent_fd is not None and info.st_uid == os.geteuid():
+            os.fchmod(fd, 0o700)
+        elif parent_fd is not None or info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
+            raise RemoteConfigError(f"Folder {Path(name).name} has another owner or is writable by others")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
-def _ensure_session_dir(state_dir: Path, profile_key: str, *, sandbox_root: Path) -> Path:
-    trusted_state = walk_trusted_path(state_dir, forbid_under=sandbox_root)
-    base = _mkdir_trusted_private(trusted_state, _SESSIONS_SUBDIR, sandbox_root=sandbox_root)
-    return _mkdir_trusted_private(base, profile_key, sandbox_root=sandbox_root)
+def _create_private_folders(parent: Path, names: Sequence[str]) -> None:
+    """Create each folder with mode 0700 inside the one before it; all stay open and checked until the end."""
+    with ExitStack() as opened:
+        fd = _open_state_folder(parent)
+        opened.callback(os.close, fd)
+        for name in names:
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=fd)
+            fd = _open_state_folder(name, parent_fd=fd)
+            opened.callback(os.close, fd)
+
+
+def _ensure_state_dir(state_dir: Path, *subdirs: str, sandbox_root: Path) -> Path:
+    """Create what is missing of the workstation state folder and return its checked subfolder."""
+    try:
+        if ".." in state_dir.parts or state_dir.is_relative_to(sandbox_root):
+            raise RemoteConfigError("Trusted path must be a clean path outside the sandbox home")
+        missing: list[str] = []
+        existing = state_dir
+        while not os.path.lexists(existing):
+            missing.append(existing.name)
+            existing = existing.parent
+        trusted = walk_trusted_path(existing, forbid_under=sandbox_root)
+        names = (*reversed(missing), *subdirs)
+        _create_private_folders(trusted, names)
+        return walk_trusted_path(trusted.joinpath(*names), forbid_under=sandbox_root)
+    except (RemoteConfigError, OSError) as exc:
+        raise RemoteSessionError(
+            "state_dir_unusable",
+            f"Cannot use the state folder {state_dir} on this computer ({exc})",
+            _NEXT_STATE_DIR,
+        ) from exc
 
 
 @contextmanager
@@ -505,7 +590,7 @@ def acquire_local_instance_lock(
 ) -> Iterator[Path]:
     """Hold a non-blocking exclusive flock for (profile_key, instance) outside sandbox_root."""
     inst = validate_instance_name(instance)
-    prof_dir = _ensure_session_dir(state_dir, profile_key, sandbox_root=sandbox_root)
+    prof_dir = _ensure_state_dir(state_dir, _SESSIONS_SUBDIR, profile_key, sandbox_root=sandbox_root)
     lock_path = prof_dir / f"{inst}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -1743,6 +1828,67 @@ def _configure_remote_claude_context(
         )
 
 
+@dataclass
+class _WorkstationSlotRoot:
+    path: Path
+    release_check: Callable[[], bool] | None = None
+
+    def observe_release(self, checker: Callable[[], bool]) -> None:
+        self.release_check = checker
+
+    def removal_confirmed(self) -> bool:
+        return self.release_check is None or self.release_check() is True
+
+
+@contextmanager
+def _workstation_slot_root():
+    try:
+        root = _WorkstationSlotRoot(Path(tempfile.mkdtemp(prefix=_WORKSTATION_SLOT_PREFIX, dir=_SHORT_TMP_ROOT)))
+        pin = _open_owned_dir_pin(str(root.path))
+        if pin is None:
+            raise OSError("could not pin workstation slot directory")
+    except OSError:
+        raise RemoteSessionError(
+            "slot_directory_unavailable",
+            "Could not create a private workstation slot directory",
+            "check free space and permissions in /tmp before retrying",
+        ) from None
+    parent_fd, root_fd, dev, ino = pin
+    try:
+        yield root
+    finally:
+        try:
+            if root.removal_confirmed():
+                _remove_pinned_dir(root.path, dev, ino, pinned_fd=root_fd, pinned_parent_fd=parent_fd)
+        finally:
+            os.close(root_fd)
+            os.close(parent_fd)
+
+
+@contextmanager
+def _workstation_slot_handle(slot_cm, root: _WorkstationSlotRoot, spec):
+    body_error = None
+    opened = False
+    try:
+        with slot_cm as handle:
+            opened = True
+            if root.release_check is None:
+                root.observe_release(handle.lease_release_confirmed or (lambda: False))
+            try:
+                yield handle
+            except BaseException as exc:
+                body_error = exc
+                raise
+    except Exception:
+        if body_error is not None:
+            raise body_error from None
+        if not opened:
+            raise
+        raise _WorkstationSlotCleanupError(spec.kind, spec.label) from None
+    if not root.removal_confirmed():
+        raise _WorkstationSlotCleanupError(spec.kind, spec.label)
+
+
 def _open_workstation_slots(
     stack: ExitStack,
     *,
@@ -1750,7 +1896,6 @@ def _open_workstation_slots(
     adapters: Mapping[str, ProviderSessionAdapter],
     slot_ports: Mapping[str, int],
     slot_tokens: Mapping[str, str],
-    slots_root: Path,
     revocations: _RevocationTracker,
     budget_coord: LaunchBudgetCoordinator,
 ) -> list[tuple[SlotHandle, dict[str, object]]]:
@@ -1758,22 +1903,22 @@ def _open_workstation_slots(
     for idx, item in enumerate(plan.admitted):
         scoped_id = item.spec.scoped_id
         adapter = adapters[item.spec.kind]
-        slot_root = slots_root / f"s{idx}"
-        slot_root.mkdir(mode=0o700)
+        root = stack.enter_context(_workstation_slot_root())
         ack_digest = plan.acknowledged_digests.get(item.exposure_hold.scope_id) if item.exposure_hold is not None else None
         budget_kw = _slot_budget_kwargs(budget_coord, plan, item, adapter.open_slot)
-        handle = stack.enter_context(
-            adapter.open_slot(
-                item,
-                slot_index=idx,
-                slot_root=slot_root,
-                port=slot_ports[scoped_id],
-                worker_token=slot_tokens[scoped_id],
-                acknowledged_exposure_digest=ack_digest,
-                on_revoke=lambda _i, slot_idx=idx, label=scoped_id: revocations.on_slot_revoked(slot_idx, label),
-                **budget_kw,
-            )
+        if isinstance(adapter, OpenAISessionAdapter):
+            budget_kw["observe_release"] = root.observe_release
+        slot_cm = adapter.open_slot(
+            item,
+            slot_index=idx,
+            slot_root=root.path,
+            port=slot_ports[scoped_id],
+            worker_token=slot_tokens[scoped_id],
+            acknowledged_exposure_digest=ack_digest,
+            on_revoke=lambda _i, slot_idx=idx, label=scoped_id: revocations.on_slot_revoked(slot_idx, label),
+            **budget_kw,
         )
+        handle = stack.enter_context(_workstation_slot_handle(slot_cm, root, item.spec))
         relay_kind = _RELAY_KIND_CLAUDE_T2C if item.spec.kind == _CLAUDE_KIND else _RELAY_KIND_HTTP
         meta = _slot_runtime_metadata(handle, idx=idx, port=slot_ports[scoped_id], relay_kind=relay_kind)
         opened.append((handle, meta))
@@ -1954,12 +2099,7 @@ def _run_pull_patch_action(
         first_byte_timeout_s=_PULL_PATCH_FIRST_BYTE_TIMEOUT_S,
     )
     patch_bytes, untracked_bytes = decode_pull_patch_frame(raw)
-    if not state_dir.exists() and not state_dir.is_symlink():
-        trusted_parent = walk_trusted_path(state_dir.parent, forbid_under=sandbox_root)
-        trusted_state = _mkdir_trusted_private(trusted_parent, state_dir.name, sandbox_root=sandbox_root)
-    else:
-        trusted_state = walk_trusted_path(state_dir, forbid_under=sandbox_root)
-    imports_root = _mkdir_trusted_private(trusted_state, "remote-imports", sandbox_root=sandbox_root)
+    imports_root = _ensure_state_dir(state_dir, "remote-imports", sandbox_root=sandbox_root)
     pull_id = secrets.token_hex(16)
     rec = validate_and_store_patch(
         patch_bytes,
@@ -2592,6 +2732,16 @@ def run_remote_session(
             WorkerError,
             ProviderIntegrityError,
             LaunchRefusedError,
+            RouteUnavailable,
+            OpenAIConnectionError,
+            ExposureError,
+            ProfileError,
+            ClaudeProfileError,
+            OrdinaryHoldError,
+            JobRuntimeError,
+            OSError,
+            EOFError,
+            subprocess.SubprocessError,
             ValueError,
         ) as exc:
             err_write(
@@ -3157,15 +3307,12 @@ def _execute_remote_launch(
         revocations = _RevocationTracker(len(planned.plan.admitted), out_write)  # type: ignore[attr-defined]
 
         with ExitStack() as stack:
-            slots_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-rs-", dir=str(_SHORT_TMP_ROOT))))
-            os.chmod(slots_root, 0o700)
             opened = _open_workstation_slots(
                 stack,
                 plan=planned.plan,
                 adapters=planned.active_adapters,
                 slot_ports=planned.slot_ports,
                 slot_tokens=planned.slot_tokens,
-                slots_root=slots_root,
                 revocations=revocations,
                 budget_coord=budget_coord,
             )
@@ -3301,28 +3448,43 @@ def _execute_remote_launch(
 
 def run_remote_cli_intent(intent_dict: Mapping[str, object], *, terminal=None) -> int:
     """Entrypoint invoked by oc-openai-session.py --remote-session."""
+    try:
+        script_dir, config_dir, state_dir, sandbox_root = (
+            Path(str(intent_dict[key])) for key in ("script_dir", "config_dir", "state_dir", "sandbox_root")
+        )
+    except (KeyError, TypeError, ValueError):
+        print("Remote command failed: launch options are incomplete; retry from 'oc-sandbox --remote'.",
+              file=sys.stderr)
+        return 1
     raw_remote = intent_dict.get("remote_name")
     raw_push = intent_dict.get("push_workspace")
     raw_dest = intent_dict.get("pull_dest")
-    intent = RemoteLaunchIntent(
-        remote_name=raw_remote if isinstance(raw_remote, str) and raw_remote else None,
-        instance=str(intent_dict.get("instance", "default")),
-        action=str(intent_dict.get("action", "launch")),
-        provider_filter=str(intent_dict.get("provider_filter", "")),
-        cwd=str(intent_dict.get("cwd", _SANDBOX_DIR)),
-        purge_workspace=bool(intent_dict.get("purge_workspace", False)),
-        agent_mem=str(intent_dict.get("agent_mem", _DEFAULT_AGENT_MEM)),
-        push_workspace=raw_push if isinstance(raw_push, str) and raw_push else None,
-        pull_dest=raw_dest if isinstance(raw_dest, str) and raw_dest else None,
-        pull_compress=bool(intent_dict.get("pull_compress", False)),
-        rebuild=bool(intent_dict.get("rebuild", False)),
-        assume_yes=bool(intent_dict.get("assume_yes", False)),
-    )
+    remote_name = raw_remote if isinstance(raw_remote, str) and raw_remote else None
+    instance = str(intent_dict.get("instance", "default"))
+    action = str(intent_dict.get("action", "launch"))
+    try:
+        intent = RemoteLaunchIntent(
+            remote_name=remote_name,
+            instance=instance,
+            action=action,
+            provider_filter=str(intent_dict.get("provider_filter", "")),
+            cwd=str(intent_dict.get("cwd", _SANDBOX_DIR)),
+            purge_workspace=bool(intent_dict.get("purge_workspace", False)),
+            agent_mem=str(intent_dict.get("agent_mem", _DEFAULT_AGENT_MEM)),
+            push_workspace=raw_push if isinstance(raw_push, str) and raw_push else None,
+            pull_dest=raw_dest if isinstance(raw_dest, str) and raw_dest else None,
+            pull_compress=bool(intent_dict.get("pull_compress", False)),
+            rebuild=bool(intent_dict.get("rebuild", False)),
+            assume_yes=bool(intent_dict.get("assume_yes", False)),
+        )
+    except RemoteSessionError as exc:
+        print(format_remote_error(exc, remote_name=remote_name, instance=instance, action=action), file=sys.stderr)
+        return 1
     return run_remote_session(
         intent,
-        script_dir=Path(str(intent_dict["script_dir"])),
-        config_dir=Path(str(intent_dict["config_dir"])),
-        state_dir=Path(str(intent_dict["state_dir"])),
-        sandbox_root=Path(str(intent_dict["sandbox_root"])),
+        script_dir=script_dir,
+        config_dir=config_dir,
+        state_dir=state_dir,
+        sandbox_root=sandbox_root,
         terminal=terminal,
     )

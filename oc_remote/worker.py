@@ -1627,10 +1627,10 @@ class RemoteSessionSupervisor:
             )
         return {"agent_container_id": self.agent_container_id, "grants_active": True}
 
-    def revoke_relays_fail_closed(self, *, remove_pod: bool, purge_workspace: bool = False) -> None:
+    def revoke_relays_fail_closed(self, *, remove_pod: bool, purge_workspace: bool = False) -> bool:
         """Immediately revoke all relay grants, close bridges, release LOCK_EX, and stop relays."""
         if self.retired:
-            return
+            return not remove_pod or not self.pod_id
         self.retired = True
         for slot in self.slots:
             with contextlib.suppress(OSError):
@@ -1645,16 +1645,23 @@ class RemoteSessionSupervisor:
                 os.close(slot.lifetime_fd)
             with contextlib.suppress(WorkerError):
                 self._pm("rm", "-f", slot.container_id)
-        if remove_pod and self.pod_id:
-            with contextlib.suppress(WorkerError):
+        pod_removed = not remove_pod or not self.pod_id
+        if not pod_removed:
+            try:
                 self._pm("pod", "rm", "-f", self.pod_id)
+            except WorkerError:
+                pass
+            else:
+                self.pod_id = ""
+                pod_removed = True
         if self.session_dir is not None:
             with contextlib.suppress(OSError, WorkerError):
                 _safe_rmtree_child(self.session_dir.parent, self.session_dir.name)
-        if self.workspace_reused and not self.agent_container_id:
+        if self.workspace_reused and not self.agent_container_id and pod_removed:
             self._reconcile_reused_active_json()
-        elif purge_workspace:
+        elif purge_workspace and pod_removed:
             self._rollback_session_workspace()
+        return pod_removed
 
     def _live_label_matches_mcs(self, ws_dir: Path, mcs_level: str) -> bool:
         transfer_mod = _load_transfer_module()
@@ -1729,7 +1736,8 @@ class RemoteSessionSupervisor:
 
     def op_retire(self, params: Mapping[str, object]) -> dict[str, object]:
         purge = bool(params.get("purge_workspace", False))
-        self.revoke_relays_fail_closed(remove_pod=True, purge_workspace=purge)
+        pod_removed = self.revoke_relays_fail_closed(remove_pod=True, purge_workspace=purge)
+        _require(pod_removed, "pod_retire_failed", "Remote pod removal did not complete")
         return {"retired": True}
 
 

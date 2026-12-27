@@ -69,12 +69,15 @@ def _load_package(name: str):
     return module
 
 
-def load_cli():
+def load_cli(host_mode="distrobox"):
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
         raise ValueError("isolated Python is required")
     providers_dir = Path(__file__).parent / "oc_providers"
     if providers_dir.exists() or providers_dir.is_symlink():
         _load_package("oc_providers")
+    _load_package("oc_orchestrator")
+    from oc_orchestrator.runtime import configure_host_mode
+    configure_host_mode(host_mode)
     _load_package("oc_openai")
     from oc_openai import cli
 
@@ -82,8 +85,15 @@ def load_cli():
 
 
 def main() -> int:
+    argv = sys.argv[1:]
+    host_mode = "distrobox"
+    if argv[:1] == ["--host-mode"]:
+        if len(argv) < 2 or argv[1] not in ("local", "distrobox"):
+            print("oc-sandbox openai: invalid workstation host mode.", file=sys.stderr)
+            return 2
+        host_mode, argv = argv[1], argv[2:]
     try:
-        cli = load_cli()
+        cli = load_cli(host_mode)
     except UnverifiedCacheError as exc:
         detail = _cache_refusal_message(exc.cache_dir)
         print(detail or "oc-sandbox openai: trusted workstation command unavailable.", file=sys.stderr)
@@ -91,7 +101,7 @@ def main() -> int:
     except (ImportError, OSError, ValueError):
         print("oc-sandbox openai: trusted workstation command unavailable.", file=sys.stderr)
         return 1
-    return cli.run(sys.argv[1:], terminal=cli.StreamTerminal(sys.stdin, sys.stdout, sys.stderr))
+    return cli.run(argv, terminal=cli.StreamTerminal(sys.stdin, sys.stdout, sys.stderr), host_mode=host_mode)
 
 
 if __name__ == "__main__":

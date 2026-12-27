@@ -2023,6 +2023,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             pkg_dir = fake_root / "oc_openai"
             drv_dir.mkdir(parents=True, mode=0o700)
             pkg_dir.mkdir(parents=True, mode=0o700)
+            orchestrator_dir = fake_root / "oc_orchestrator"
+            orchestrator_dir.mkdir(mode=0o700)
+            (orchestrator_dir / "runtime.py").write_text("# fixture runtime\n", encoding="ascii")
             os.chmod(fake_root, 0o700)
             marker = Path(tmp) / "bootstrap_ran"
             (drv_dir / "openai_canary_driver.py").write_bytes(
@@ -2040,8 +2043,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             os.chmod(pkg_dir / "__init__.py", 0o600)
 
             pinned_digest, _raw = drv_mod.snapshot_digest(fake_root)
-            captured_digest, _files = e2e_mod._capture_sources(fake_root, drv_dir / "openai_canary_driver.py")
+            captured_digest, files = e2e_mod._capture_sources(fake_root, drv_dir / "openai_canary_driver.py")
             self.assertEqual(pinned_digest, captured_digest)
+            self.assertEqual(files[Path("oc_orchestrator/runtime.py")], b"# fixture runtime\n")
 
             # Owner edits a first-party module by 1 byte -> launcher AND driver MUST refuse before exec().
             (pkg_dir / "__init__.py").write_text("# owner-edited\n", encoding="ascii")
@@ -2083,6 +2087,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             pkg_dir = fake_root / "oc_openai"
             drv_dir.mkdir(parents=True, mode=0o700)
             pkg_dir.mkdir(parents=True, mode=0o700)
+            orchestrator_dir = fake_root / "oc_orchestrator"
+            orchestrator_dir.mkdir(mode=0o700)
+            (orchestrator_dir / "__init__.py").write_text("# fixture package\n", encoding="ascii")
             os.chmod(fake_root, 0o700)
             pwn_marker = Path(tmp) / "pyc_pwned"
             ok_marker = Path(tmp) / "matched_ok"

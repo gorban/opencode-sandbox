@@ -68,6 +68,7 @@ def _capture_sources(root: Path, driver: Path) -> tuple[str, dict[Path, bytes]]:
     """Capture candidate first-party sources without importing or executing them."""
     files: list[Path] = [driver.relative_to(root), Path("oc-openai.py")]
     _collect_package_files(root, Path("oc_openai"), files)
+    _collect_package_files(root, Path("oc_orchestrator"), files)
     providers = root / "oc_providers"
     if providers.exists() or providers.is_symlink():
         _collect_package_files(root, Path("oc_providers"), files)

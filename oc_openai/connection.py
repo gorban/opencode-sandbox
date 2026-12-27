@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from oc_orchestrator.runtime import get_host_mode
 from oc_providers.signin_ui import (
     ATTEMPT_CANCELLED_LINE,
     OPENER_FALLBACK_LINE,
@@ -59,6 +60,7 @@ SCOPES = f"openid profile email offline_access resource.invoke {DIRECT_SCOPE}"
 CONNECT_SECONDS = SIGNIN_TIMEOUT_SECONDS
 REQUEST_SECONDS = 30
 _MAX_ACTIVE_ATTEMPTS = 8
+_UNQUALIFIED_RETIREMENT_HOST = object()
 _MAX_TOTAL_OPENS = 32
 _MAX_PREFETCH_REJECTIONS = 64
 _OPENER_TIMEOUT_SECONDS = 5.0
@@ -814,7 +816,13 @@ class Connection:
         else:
             record.pop("worker_leases", None)
         commit_fence = self._release_commit_fence(release_gate)
-        committed = self._store.write(directory, record, before_commit=commit_fence)
+        try:
+            committed = self._store.write(directory, record, before_commit=commit_fence)
+        except OSError:
+            if getattr(release_gate, "retains_slot_root", False) is True:
+                with contextlib.suppress(OSError, ConnectionError):
+                    self._store.discard_unpublished_lease_hold(directory, hold_token, leases[lease.root])
+            raise
         if committed is False:
             return "retained_gate_closed", None
         return "removed", hold_token
@@ -892,11 +900,7 @@ class Connection:
                     return "retained_gate_closed"
             return outcome
 
-    @contextlib.contextmanager
-    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
-        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
-        lease = WorkerLease.capture(job, self._host_probe())
-        lease_record = lease.record()
+    def _register_session_lease(self, binding, lease, lease_record, release_gate) -> None:
         with self._store.locked() as directory:
             record = self._store.read(directory)
             has_holds, record = self._check_holds_and_refresh(directory, record)
@@ -910,7 +914,18 @@ class Connection:
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
             record["version"] = _STATE_VERSION_OWNED
-            self._store.write(directory, record)
+            publication = getattr(release_gate, "lease_publication", None)
+            self._store.write(directory, record, before_commit=publication)
+
+    @contextlib.contextmanager
+    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
+        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
+        physical_host = self._host_probe()
+        if physical_host is None and get_host_mode() == "local":
+            raise ConnectionError("workstation_unqualified")
+        lease = WorkerLease.capture(job, physical_host)
+        lease_record = lease.record()
+        self._register_session_lease(binding, lease, lease_record, release_gate)
         hold_box: list[LeaseHoldToken | None] = [None]
         bind_settler = getattr(release_gate, "bind_hold_settler", None)
         if callable(bind_settler):
@@ -1757,6 +1772,8 @@ class Connection:
         if single is None and not multi:
             return None
         host = self._host_probe()
+        if host is None and get_host_mode() == "local":
+            return _UNQUALIFIED_RETIREMENT_HOST
         if type(host) is not PhysicalHost:
             return None
         if single is not None and not multi:
@@ -1779,6 +1796,8 @@ class Connection:
             return
         record["worker_retiring"] = True
         self._store.write(directory, record)
+        if physical_host is _UNQUALIFIED_RETIREMENT_HOST:
+            raise ConnectionError("workstation_unqualified")
         if has_single:
             lease = WorkerLease.parse(record["worker_lease"])
             lease.terminal(self._host_for_lease(physical_host, lease))

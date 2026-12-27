@@ -15,6 +15,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -25,6 +26,24 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+
+import errno
+from functools import partial
+import inspect
+import pwd
+import uuid
+
+from oc_openai.cli import Reason
+from oc_openai import connection_job, connection_state, session_broker
+from oc_openai.connection import Connection
+from oc_openai.connection_job import PhysicalHost, WorkerLease
+from oc_openai.connection_state import Store
+from oc_openai.profile_backend import ProfileBackend
+from oc_openai.session_adapter import OpenAISessionAdapter
+from oc_openai.session_broker import SessionBroker
+from oc_orchestrator.runtime import configure_host_mode, get_host_mode, host
+from oc_providers.launch_limits import LaunchBudgetCoordinator
+from test_openai_connection import FixtureTransport, MODEL
 
 from oc_openai.managed.relay import grant_record
 from oc_openai.session_relay import RELAY_MEMORY_LIMIT, readiness_mac
@@ -340,6 +359,7 @@ class _FakeProviderAdapter:
             revoke_grant=broker.revoke,
             close_broker=broker.close,
             activate_route=broker.activate,
+            lease_release_confirmed=lambda: broker.closed,
         )
         try:
             yield handle
@@ -934,6 +954,51 @@ class RemoteSessionTests(unittest.TestCase):
             "sup": sup,
         }
 
+    def test_state_folder_is_created_or_refused_with_its_path(self) -> None:
+        data = self.state_dir.parent
+        data.parent.chmod(0o755)
+        fresh = data / "fresh" / "oc-sandbox"
+        made = sess_mod._ensure_state_dir(fresh, "remote-imports", sandbox_root=self.sb_dir)
+        self.assertEqual(made, (fresh / "remote-imports").resolve())
+        self.assertEqual(stat.S_IMODE(data.parent.lstat().st_mode), 0o755, "an existing folder above keeps its mode")
+
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (data / "linked").symlink_to(elsewhere)
+        shared = data / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        (data / "plain").write_text("", encoding="utf-8")
+        for path in (
+            data / "linked", data / "linked" / "oc-sandbox", shared / "a" / "oc-sandbox", data / "plain" / "oc-sandbox",
+            self.sb_dir / "xdg" / "oc-sandbox", data / "gone" / ".." / "oc-sandbox",
+        ):
+            with self.subTest(path.name, path=path), self.assertRaises(RemoteSessionError) as refused:
+                sess_mod._ensure_state_dir(path, "remote-imports", sandbox_root=self.sb_dir)
+            message = format_remote_error(refused.exception)
+            self.assertEqual(refused.exception.code, "state_dir_unusable")
+            self.assertIn(f"state folder {path} on this computer", message)
+            self.assertNotIn("remote-ssh.env", message)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertFalse((self.sb_dir / "xdg").exists())
+        self.assertFalse((data / "gone").exists())
+        self.assertEqual(list(shared.iterdir()), [], "nothing is created inside a folder that others can write to")
+
+        me, real_fstat = os.geteuid(), os.fstat
+        for owners, created in (([me + 1], False), ([me, me + 1], True)):
+            left = iter(owners)
+
+            def owned_by(fd: int, left: Iterator[int] = left) -> mock.Mock:
+                return mock.Mock(st_uid=next(left), st_mode=real_fstat(fd).st_mode)
+
+            with (
+                self.subTest(created=created),
+                mock.patch.object(sess_mod.os, "fstat", owned_by),
+                self.assertRaisesRegex(RemoteConfigError, "has another owner"),
+            ):
+                sess_mod._create_private_folders(elsewhere, ["first", "second"])
+            self.assertEqual([entry.name for entry in elsewhere.iterdir()], ["first"] * created)
+
     def test_multi_provider_e2e_picker_model_switching_tool_calls_and_tunnel_cut(self) -> None:
         res = self._run_multi_provider_e2e()
         self.assertEqual(res["agent_errors"], [])
@@ -963,7 +1028,12 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertTrue(b.closed)
         self.assertTrue(res["sup"].retired)  # type: ignore[union-attr]
 
+        # The first remote launch on a workstation that has never started a local sandbox.
+        shutil.rmtree(self.home / ".local")
         narrowed = self._run_multi_provider_e2e(provider_filter="google/research")
+        self.assertEqual(narrowed["err"], [])
+        for folder in (self.state_dir.parent.parent, self.state_dir.parent, self.state_dir, self.state_dir / "remote-sessions"):
+            self.assertEqual(stat.S_IMODE(folder.lstat().st_mode), 0o700, folder)
         self.assertEqual(narrowed["rc"], 0)
         self.assertEqual(list(narrowed["opencode_cfg"]["providers"]), ["google--research"])  # type: ignore[index]
         self.assertEqual(narrowed["tool_results"], ["google/research observed ok:gemini-2.5-pro"])
@@ -1207,8 +1277,8 @@ class RemoteSessionTests(unittest.TestCase):
             clear_session_record(rec_p)
         bad_dir_file = self.state_dir / "notadir"
         bad_dir_file.write_text("x", encoding="utf-8")
-        with self.assertRaises(RemoteConfigError):
-            sess_mod._mkdir_trusted_private(self.state_dir, "notadir", sandbox_root=self.sb_dir)
+        with self.assertRaises(RemoteSessionError):
+            sess_mod._ensure_state_dir(self.state_dir, "notadir", sandbox_root=self.sb_dir)
 
         self.assertEqual(read_local_session_records(self.state_dir, "absent"), {})
         pdir = self.state_dir / "remote-sessions" / "default"
@@ -5358,6 +5428,717 @@ class PrintedFormTests(unittest.TestCase):
             for name, value in values.items():
                 with self.subTest(cls=cls.__name__, field=name):
                     self.assertNotIn(value, shown)
+
+
+_NATIVE_SIGNOUT = """
+import json, runpy, sys
+from functools import partial
+from pathlib import Path
+
+checkout, state = sys.argv[1:3]
+sys.argv = [str(Path(checkout) / "oc-openai.py"), "--host-mode", "local", "disconnect", "work"]
+ns = runpy.run_path(sys.argv[0])
+main = ns["main"]
+real_load = main.__globals__["load_cli"]
+
+def load_fixture(mode):
+    cli = real_load(mode)
+    from oc_openai import live
+    from oc_openai.connection import Connection
+    from oc_openai.connection_job import PhysicalHost
+    sys.path.insert(0, str(Path(checkout) / "tests"))
+    from test_openai_connection import FixtureTransport
+    actual = PhysicalHost.observe()
+    if actual is None:
+        raise RuntimeError("native sign-out had no host proof")
+    print(json.dumps([actual.machine, actual.boot]))
+    make_backend = live.make_backend
+    live._state_directory = lambda *_: Path(state).resolve(strict=True)
+    live.Connection = partial(Connection, transport=FixtureTransport())
+    from oc_orchestrator.runtime import configure_host_mode
+    configure_host_mode("distrobox")
+
+    def make_fixture_backend(*, host_mode):
+        assert host_mode == "local"
+        return make_backend(host_mode=host_mode)
+
+    live.make_backend = make_fixture_backend
+    return cli
+
+main.__globals__["load_cli"] = load_fixture
+raise SystemExit(main())
+"""
+
+_NATIVE_CRASH = """
+from contextlib import ExitStack
+from functools import partial
+import json, os, sys
+from pathlib import Path
+
+checkout, config = map(Path, sys.argv[1:3])
+sys.path[:0] = [str(checkout), str(checkout / "tests")]
+from oc_openai.connection import Connection
+from oc_openai.connection_job import PhysicalHost
+from oc_openai.profile_backend import ProfileBackend
+from oc_openai.session_adapter import OpenAISessionAdapter
+from oc_orchestrator.runtime import configure_host_mode
+from oc_providers.launch_limits import LaunchBudgetCoordinator
+from oc_remote import session
+from test_openai_connection import FixtureTransport
+from test_remote_session import AttendedTerminal
+
+configure_host_mode("local")
+proof = PhysicalHost.observe()
+if proof is None:
+    raise RuntimeError("native remote launch had no host proof")
+config = config.resolve(strict=True)
+adapter = OpenAISessionAdapter(ProfileBackend(
+    config / "openai", connection=partial(Connection, transport=FixtureTransport()),
+))
+terminal = AttendedTerminal()
+plan, ports, tokens = session._plan_remote_slots_checked(
+    intent=session.RemoteLaunchIntent(None, "vmtest", "launch"),
+    instance="vmtest", config_dir=config, adapters={"openai": adapter}, provider_config=None,
+    terminal=terminal, sandbox_root=config.parent / "sandbox", remote_host="offline.example.test",
+)[:3]
+with ExitStack() as stack:
+    [(handle, _)] = session._open_workstation_slots(
+        stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports, slot_tokens=tokens,
+        revocations=session._RevocationTracker(1, terminal.write), budget_coord=LaunchBudgetCoordinator(),
+    )
+    session._activate_slot_routes([handle])
+    print(json.dumps([proof.machine, proof.boot, str(handle.job.root)]), flush=True)
+    os._exit(77)
+"""
+
+
+class AttendedTerminal:
+    def attended(self):
+        return True
+
+    def write(self, text):
+        pass
+
+    def error(self, text):
+        raise AssertionError(text)
+
+    def confirm(self, prompt):
+        return True
+
+    def choose(self, prompt, options):
+        return 0
+
+
+def private_file(path, contents):
+    path.write_text(contents, encoding="ascii")
+    path.chmod(0o600)
+
+
+def write_record(directory, record):
+    private_file(directory / "state.lock", "")
+    private_file(directory / "state.json", json.dumps(record) + "\n")
+
+
+_SIGNOUT_RETAINED_SLOT = """
+import sys
+from functools import partial
+from pathlib import Path
+
+checkout, state, machine, boot = sys.argv[1:]
+sys.path[:0] = [checkout, str(Path(checkout) / "tests")]
+from oc_openai.connection import Connection
+from oc_openai.connection_job import PhysicalHost
+from oc_openai.profile_backend import ProfileBackend
+from test_openai_connection import FixtureTransport
+
+backend = ProfileBackend(Path(state), connection=partial(
+    Connection, transport=FixtureTransport(), host_probe=lambda: PhysicalHost(machine, boot),
+))
+if not backend.disconnect("work"):
+    raise SystemExit("fixture did not disconnect the retained lease")
+"""
+
+
+class RemoteProviderLeaseTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(configure_host_mode, get_host_mode())
+        self.home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="oc-remote-lease-test-", dir=self.home,
+        )))
+        self.config = self.root / "config"
+        self.config.mkdir(mode=0o700)
+        self.sandbox = self.root / "sandbox"
+        self.sandbox.mkdir(mode=0o700)
+        self.terminal = AttendedTerminal()
+
+    def registration(self, labels=("work",), *, host_probe=None):
+        backend_dir = self.config / "openai"
+        profiles = backend_dir / "profiles"
+        for directory in (backend_dir, profiles, backend_dir / "registrations"):
+            directory.mkdir(mode=0o700)
+        host_id = uuid.uuid4().urn
+        accounts = {}
+        registrations = {}
+        providers = []
+        now = time.time()
+        for label in labels:
+            key = secrets.token_hex(16)
+            reg = backend_dir / "registrations" / key
+            reg.mkdir(mode=0o700)
+            client = "oaiapp_fixture-registration-" + label
+            registrations[label] = {
+                "key": key, "client_id": client, "pending": None, "retiring": False,
+            }
+            write_record(reg, {
+                "version": 2, "generation": secrets.token_urlsafe(24), "profile": label,
+                "host_id": host_id, "client": client, "subject": "opaque-fixture-subject-" + label,
+                "tokens": {
+                    "access": "test-access", "refresh": "test-refresh",
+                    "expiry": now + 86400, "earliest": now - 60,
+                },
+            })
+            accounts[label] = reg
+            providers.append(
+                f"[providers.openai.{label}]\nenabled = true\nauth_mode = \"subscription\"\n"
+                f'default_model = "{MODEL}"\n'
+            )
+        write_record(profiles, {
+            "version": 1, "host_id": host_id, "epoch": secrets.token_urlsafe(32),
+            "active": labels[0], "registrations": registrations,
+        })
+        private_file(
+            self.config / "providers.toml",
+            "\n".join(providers) + f'\n[launch]\ndefault_provider = "openai/{labels[0]}"\n'
+            f'default_model = "{MODEL}"\n',
+        )
+        transport = FixtureTransport()
+        return accounts, OpenAISessionAdapter(ProfileBackend(
+            backend_dir, connection=partial(Connection, transport=transport, host_probe=host_probe),
+        ))
+
+    def plan(self, adapter):
+        return sess_mod._plan_remote_slots_checked(
+            intent=sess_mod.RemoteLaunchIntent(None, "vmtest", "launch"),
+            instance="vmtest", config_dir=self.config, adapters={"openai": adapter},
+            provider_config=None, terminal=self.terminal, sandbox_root=self.sandbox,
+            remote_host="offline.example.test",
+        )[:3]
+
+    def test_real_workstation_slot_uses_private_short_root_and_reopens(self):
+        configure_host_mode("distrobox")
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        accounts, adapter = self.registration(host_probe=lambda: proof)
+        reg = accounts["work"]
+        for _ in range(2):
+            plan, ports, tokens = self.plan(adapter)
+            with ExitStack() as stack:
+                # Also run this regression against the previous opener's interface.
+                legacy = {}
+                if "slots_root" in inspect.signature(sess_mod._open_workstation_slots).parameters:
+                    legacy["slots_root"] = Path(stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="oc-rs-", dir="/tmp"),
+                    ))
+                [(handle, _)] = sess_mod._open_workstation_slots(
+                    stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                    slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                    budget_coord=LaunchBudgetCoordinator(), **legacy,
+                )
+                root = handle.job.root
+                self.assertEqual(root.parent, Path("/tmp"))
+                self.assertRegex(root.name, r"^oc-chat-[a-z0-9_]{8}$")
+                self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+                socket_path = handle.relay_paths.provider_socket
+                self.assertTrue(socket_path.is_socket())
+                self.assertLessEqual(len(os.fsencode(socket_path)), 107)
+                record = json.loads((reg / "state.json").read_text())
+                [stored] = record["worker_leases"].values()
+                self.assertEqual(WorkerLease.parse(stored).root, root.name)
+                sess_mod._activate_slot_routes([handle])
+                self.assertEqual(handle.route_state(), "active")
+                with self.assertRaisesRegex(sess_mod.SlotGrantUnavailable, "grant is no longer pending"):
+                    sess_mod._activate_slot_routes([handle])
+            self.assertFalse(root.exists())
+            self.assertNotIn("worker_leases", json.loads((reg / "state.json").read_text()))
+
+    def test_second_slot_refusal_releases_first_lease_and_both_directories(self):
+        configure_host_mode("distrobox")
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        accounts, adapter = self.registration(("work", "work2"), host_probe=lambda: proof)
+        plan, ports, tokens = self.plan(adapter)
+        self.assertEqual([item.spec.label for item in plan.admitted], ["work", "work2"])
+        roots = []
+        open_slot = adapter.open_slot
+
+        @contextmanager
+        def observe_slot(item, *, request_budget, **kwargs):
+            root = kwargs["slot_root"]
+            roots.append(root)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            if item.spec.label == "work2":
+                first_record = json.loads((accounts["work"] / "state.json").read_text())
+                self.assertIn("worker_leases", first_record)
+                connection = Connection(accounts["work2"], transport=FixtureTransport())
+                self.assertIsNotNone(connection.begin_disconnect())
+            with open_slot(item, request_budget=request_budget, **kwargs) as handle:
+                yield handle
+
+        adapter.open_slot = observe_slot
+        with self.assertRaises((sess_mod.RouteUnavailable, sess_mod.ProviderIntegrityError)):
+            with ExitStack() as stack:
+                sess_mod._open_workstation_slots(
+                    stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                    slot_tokens=tokens, revocations=sess_mod._RevocationTracker(2, self.terminal.write),
+                    budget_coord=LaunchBudgetCoordinator(),
+                )
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(len(set(roots)), 2)
+        self.assertTrue(all(root.parent == Path("/tmp") and not root.exists() for root in roots))
+        first_record = json.loads((accounts["work"] / "state.json").read_text())
+        self.assertNotIn("worker_leases", first_record)
+
+    def test_cleanup_fault_retains_slot_for_signout_in_a_new_process(self):
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        checkout = Path(__file__).resolve().parents[1]
+        write = Store.write
+        close = SessionBroker.close
+        write_fd = connection_state._write_all_fd
+        fsync = os.fsync
+
+        def fail_release(store, directory, record, **kwargs):
+            if "worker_leases" not in record:
+                raise OSError(errno.ENOSPC, "test release write")
+            return write(store, directory, record, **kwargs)
+
+        def fail_close(broker):
+            close(broker)
+            raise OSError(errno.EIO, "test broker close")
+
+        def is_hold_file(fd):
+            return Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".lease-hold-")
+
+        def fail_hold_write(fd, data):
+            if is_hold_file(fd):
+                write_fd(fd, data[:8])
+                raise OSError(errno.ENOSPC, "test hold write")
+            write_fd(fd, data)
+
+        def fail_hold_fsync(fd):
+            if is_hold_file(fd):
+                raise OSError(errno.EIO, "test hold file fsync")
+            fsync(fd)
+
+        def fail_hold_directory_fsync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == reg and any(reg.glob(".lease-hold-*")):
+                raise OSError(errno.EIO, "test hold directory fsync")
+            fsync(fd)
+
+        faults = (
+            ("state-write", Store, "write", fail_release),
+            ("broker-close", SessionBroker, "close", fail_close),
+            ("hold-write", connection_state, "_write_all_fd", fail_hold_write),
+            ("hold-fsync", connection_state.os, "fsync", fail_hold_fsync),
+            ("hold-directory-fsync", connection_state.os, "fsync", fail_hold_directory_fsync),
+        )
+        for case, owner, method, failure in faults:
+            with self.subTest(case=case):
+                self.config = self.root / case
+                self.config.mkdir(mode=0o700)
+                accounts, adapter = self.registration(host_probe=lambda: proof)
+                reg = accounts["work"]
+                plan, ports, tokens = self.plan(adapter)
+                with self.assertRaises(sess_mod.RemoteSessionError) as caught:
+                    with mock.patch.object(owner, method, failure), ExitStack() as stack:
+                        [(handle, _)] = sess_mod._open_workstation_slots(
+                            stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                            slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                            budget_coord=LaunchBudgetCoordinator(),
+                        )
+                        root = handle.job.root
+                        self.addCleanup(shutil.rmtree, root, True)
+                        sess_mod._activate_slot_routes([handle])
+                self.assertEqual(sess_mod.format_remote_error(caught.exception),
+                    "Remote session ended but workstation slot cleanup did not finish; "
+                    "run 'oc-sandbox openai disconnect work' to finish cleanup.")
+                self.assertTrue((root / "grant" / "lifetime").is_file())
+                self.assertIn(root.name, json.loads((reg / "state.json").read_text())["worker_leases"])
+                result = subprocess.run(
+                    [sys.executable, "-IB", "-c", _SIGNOUT_RETAINED_SLOT, str(checkout),
+                     str(self.config / "openai"), proof.machine, proof.boot],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("worker_leases", json.loads((reg / "state.json").read_text()))
+                if case.startswith("hold-"):
+                    self.assertEqual(list(reg.glob(".lease-hold-*")), [])
+
+    def test_slot_creation_failure_names_the_operation(self):
+        _, adapter = self.registration()
+        plan, ports, tokens = self.plan(adapter)
+        with (ExitStack() as stack,
+              mock.patch.object(sess_mod.tempfile, "mkdtemp", side_effect=OSError("unavailable"))):
+            with self.assertRaises(sess_mod.RemoteSessionError) as caught:
+                sess_mod._open_workstation_slots(
+                    stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                    slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                    budget_coord=LaunchBudgetCoordinator(),
+                )
+        self.assertIn("create a private workstation slot directory", str(caught.exception))
+        self.assertIn("check free space and permissions in /tmp", str(caught.exception))
+
+    def test_slot_pin_failure_refuses_before_opening_provider(self):
+        accounts, adapter = self.registration()
+        plan, ports, tokens = self.plan(adapter)
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            mock.patch.object(sess_mod, "_open_owned_dir_pin", return_value=None) as pin,
+            mock.patch.object(adapter, "open_slot") as open_slot,
+            ExitStack() as stack,
+            self.assertRaises(sess_mod.RemoteSessionError) as caught,
+        ):
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+
+        self.assertEqual(caught.exception.code, "slot_directory_unavailable")
+        open_slot.assert_not_called()
+        root = Path(pin.call_args.args[0])
+        self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertNotIn("worker_leases", json.loads((accounts["work"] / "state.json").read_text()))
+
+    def test_provider_refusal_before_enter_preserves_error_and_removes_slot(self):
+        accounts, adapter = self.registration()
+        plan, ports, tokens = self.plan(adapter)
+        refusal = sess_mod.RouteUnavailable(Reason.PROFILE_BUSY, label="work")
+        slot_cm = mock.MagicMock()
+        slot_cm.__enter__.side_effect = refusal
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            mock.patch.object(adapter, "open_slot", return_value=slot_cm) as open_slot,
+            self.assertRaises(sess_mod.RouteUnavailable) as caught,
+            ExitStack() as stack,
+        ):
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+
+        self.assertIs(caught.exception, refusal)
+        slot_cm.__exit__.assert_not_called()
+        self.assertFalse(open_slot.call_args.kwargs["slot_root"].exists())
+        self.assertNotIn("worker_leases", json.loads((accounts["work"] / "state.json").read_text()))
+
+    def test_clean_slot_close_requires_positive_release_confirmation(self):
+        handle = mock.Mock(lease_release_confirmed=mock.Mock(return_value=False))
+        spec = mock.Mock(kind="openai", label="work")
+        with (
+            mock.patch.object(sess_mod, "_SHORT_TMP_ROOT", self.root),
+            self.assertRaises(sess_mod.RemoteSessionError) as caught,
+            sess_mod._workstation_slot_root() as root,
+            sess_mod._workstation_slot_handle(contextlib.nullcontext(handle), root, spec) as opened,
+        ):
+            self.assertIs(opened, handle)
+            (root.path / "lease-evidence").write_bytes(b"fixture")
+
+        self.assertEqual(caught.exception.code, "slot_cleanup_incomplete")
+        self.assertIn("oc-sandbox openai disconnect work", sess_mod.format_remote_error(caught.exception))
+        self.assertEqual((root.path / "lease-evidence").read_bytes(), b"fixture")
+
+    def native_process(self, code, *args):
+        repo = str(Path(__file__).resolve().parents[1])
+        if get_host_mode() == "distrobox":
+            return host(
+                "bash", "-c", 'exec /usr/bin/python3 -IB -c "$@" 2>&1', "sh",
+                code, repo, *map(str, args), timeout=15, check=False,
+            )
+        return subprocess.run(
+            ["/usr/bin/python3", "-IB", "-c", code, repo, *map(str, args)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, check=False,
+        )
+
+    def crash_native_slot(self, reg):
+        result = self.native_process(_NATIVE_CRASH, self.config)
+        self.assertEqual(result.returncode, 77, result.stdout.decode(errors="replace"))
+        machine, boot, root = json.loads(result.stdout)
+        [stored] = json.loads((reg / "state.json").read_text())["worker_leases"].values()
+        lease = WorkerLease.parse(stored)
+        root = Path(root)
+        self.assertEqual(root, Path("/tmp") / lease.root)
+        self.addCleanup(shutil.rmtree, root, True)
+        marker = root / "grant" / "state"
+        self.assertEqual(marker.read_bytes(), grant_record(lease.incarnation, lease.generation, True))
+        return PhysicalHost(machine, boot), lease, marker
+
+    def signout_native(self, reg):
+        result = self.native_process(_NATIVE_SIGNOUT, self.config / "openai")
+        self.assertEqual(result.returncode, 0, result.stdout.decode(errors="replace"))
+        identity, confirmation = result.stdout.decode().splitlines()
+        self.assertIn("is disconnected on this workstation.", confirmation)
+        self.assertNotIn("worker_leases", json.loads((reg / "state.json").read_text()))
+        return PhysicalHost(*json.loads(identity))
+
+    def test_each_mode_can_retire_a_lease_created_in_the_other(self):
+        configure_host_mode("distrobox")
+        devbox = PhysicalHost.observe()
+        if devbox is None:
+            self.skipTest("requires a qualified devbox with host-spawn")
+        accounts, adapter = self.registration()
+        reg = accounts["work"]
+        plan, ports, tokens = self.plan(adapter)
+        with ExitStack() as stack:
+            [(handle, _)] = sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+            sess_mod._activate_slot_routes([handle])
+            [stored] = json.loads((reg / "state.json").read_text())["worker_leases"].values()
+            lease = WorkerLease.parse(stored)
+            self.assertTrue(self.signout_native(reg) == devbox)
+            self.assertEqual(
+                (handle.job.grant / "state").read_bytes(),
+                grant_record(lease.incarnation, lease.generation, False),
+            )
+
+        self.config.rename(self.root / "first-config")
+        self.config.mkdir(mode=0o700)
+        accounts, adapter = self.registration()
+        reg = accounts["work"]
+        native, lease, marker = self.crash_native_slot(reg)
+        self.assertTrue(native == devbox)
+        self.assertTrue(adapter._get_backend().disconnect("work"))
+        self.assertEqual(marker.read_bytes(), grant_record(lease.incarnation, lease.generation, False))
+        self.assertNotIn("worker_leases", json.loads((reg / "state.json").read_text()))
+
+    def test_fresh_native_signout_retires_a_crashed_native_remote_slot(self):
+        configure_host_mode("distrobox")
+        if PhysicalHost.observe() is None:
+            configure_host_mode("local")
+            if PhysicalHost.observe() is None:
+                self.skipTest("requires a qualified devbox or native Linux workstation")
+        accounts, _ = self.registration()
+        reg = accounts["work"]
+        native, lease, marker = self.crash_native_slot(reg)
+        self.assertTrue(self.signout_native(reg) == native)
+        self.assertEqual(marker.read_bytes(), grant_record(lease.incarnation, lease.generation, False))
+
+    def test_managed_local_session_refuses_before_creating_any_state(self):
+        configure_host_mode("local")
+        errors = []
+        self.terminal.error = errors.append
+        lock_dir = self.root / "new-locks"
+        digest = "f" * 64
+        spec = {
+            "instance": "vmtest", "pod": "oc-vmtest", "agent": "oc-vmtest-agent",
+            "relay": "oc-vmtest-openai-relay", "chromium": "oc-vmtest-chromium",
+            "home_vol": "oc-vmtest-openai-home", "sandbox": str(self.sandbox),
+            "cwd": "fixture", "level": "s0:c1,c2", "agent_mem": "4g",
+            "agent_image": "a" * 64, "relay_image": "b" * 64,
+            "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            "seccomp": str(self.root / f"seccomp-{digest[:32]}.json"),
+            "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0",
+        }
+        before = set(Path("/tmp").glob("oc-chat-*"))
+        self.assertEqual(session_broker.run_interactive_session(
+            spec, self.terminal, config_dir=self.config, lock_dir=lock_dir,
+        ), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("require the qualified devbox", errors[0])
+        self.assertFalse(lock_dir.exists())
+        self.assertEqual(list(self.config.iterdir()), [])
+        self.assertEqual(set(Path("/tmp").glob("oc-chat-*")), before)
+
+    def test_devbox_refuses_direct_mode_without_environment_or_marker_files(self):
+        configure_host_mode("distrobox")
+        if PhysicalHost.observe() is None:
+            self.skipTest("requires a qualified devbox")
+        configure_host_mode("local")
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertIsNone(PhysicalHost.observe())
+            with mock.patch.object(connection_job, "_CONTAINER_MARKERS", ()):
+                self.assertIsNone(PhysicalHost.observe())
+
+    def test_native_root_and_service_refusals_leave_no_slot_directory(self):
+        configure_host_mode("local")
+        host_probe = mock.Mock()
+        accounts, adapter = self.registration(host_probe=host_probe)
+        plan, ports, tokens = self.plan(adapter)
+        slot_opener = adapter.open_slot
+        roots = []
+
+        def open_slot(item, *, request_budget, **kwargs):
+            root = kwargs["slot_root"]
+            self.assertTrue(root.is_dir())
+            roots.append(root)
+            return slot_opener(item, request_budget=request_budget, **kwargs)
+
+        def root_probe():
+            with mock.patch.object(connection_job.os, "getuid", return_value=0):
+                return PhysicalHost.observe("local")
+
+        def service_probe():
+            with (
+                mock.patch.object(connection_job.os, "getuid", return_value=1000),
+                mock.patch.object(connection_job.os, "geteuid", return_value=1000),
+                mock.patch.object(connection_job, "open", create=True, side_effect=[
+                    io.BytesIO(b"system_u:system_r:initrc_t:s0\x00"),
+                    io.BytesIO(b"0 0 4294967295\n"),
+                ]),
+            ):
+                return PhysicalHost.observe("local")
+
+        adapter.open_slot = open_slot
+        for probe in (root_probe, service_probe):
+            with self.subTest(probe=probe.__name__):
+                host_probe.side_effect = probe
+                with mock.patch.object(connection_job, "_direct_host_command") as command:
+                    with self.assertRaises(sess_mod.RouteUnavailable) as caught:
+                        with ExitStack() as stack:
+                            sess_mod._open_workstation_slots(
+                                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                                budget_coord=LaunchBudgetCoordinator(),
+                            )
+                    command.assert_not_called()
+                self.assertIs(caught.exception.reason, Reason.WORKSTATION_UNQUALIFIED)
+                message = sess_mod.format_remote_error(caught.exception)
+                self.assertIn("could not be confirmed as a supported workstation", message)
+                self.assertIn("non-root Fedora login with SELinux enforcing", message)
+                self.assertNotIn("openai status", message)
+                self.assertFalse(roots[-1].exists())
+                record = json.loads((accounts["work"] / "state.json").read_text())
+                self.assertNotIn("worker_leases", record)
+        self.assertEqual(len(roots), 2)
+
+    def test_native_disconnect_marks_retiring_on_unqualified_workstation(self):
+        configure_host_mode("local")
+        # The real grant files can be on a devbox tmpfs with a mapped root owner.
+        self.enterContext(mock.patch.object(connection_job, "get_host_mode", return_value="distrobox"))
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        host_probe = mock.Mock(return_value=proof)
+        accounts, adapter = self.registration(host_probe=host_probe)
+        backend = adapter._get_backend()
+        _, connection, binding = backend.profile_connection("work")
+        plan, ports, tokens = self.plan(adapter)
+        with ExitStack() as stack:
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+            state = accounts["work"] / "state.json"
+            before = json.loads(state.read_text())
+            host_probe.return_value = None
+            with self.assertRaises(sess_mod.RouteUnavailable) as caught:
+                backend.disconnect("work")
+            self.assertIs(caught.exception.reason, Reason.WORKSTATION_UNQUALIFIED)
+            self.assertEqual(json.loads(state.read_text()), {**before, "worker_retiring": True})
+            send = mock.Mock()
+            with self.assertRaises(connection_state.ConnectionError) as denied:
+                connection.fenced_write(binding, contextlib.nullcontext, send)
+            self.assertEqual(denied.exception.code, "connection_retired")
+            send.assert_not_called()
+            host_probe.return_value = proof
+            self.assertTrue(backend.disconnect("work"))
+            retired = json.loads(state.read_text())
+            self.assertNotIn("worker_leases", retired)
+            self.assertNotIn("tokens", retired)
+
+    def test_native_disconnect_retries_workstation_qualification_once(self):
+        configure_host_mode("local")
+        self.enterContext(mock.patch.object(connection_job, "get_host_mode", return_value="distrobox"))
+        proof = PhysicalHost("a" * 64, "bbbbbbbb-0000-0000-0000-bbbbbbbbbbbb")
+        host_probe = mock.Mock(return_value=proof)
+        _, adapter = self.registration(host_probe=host_probe)
+        plan, ports, tokens = self.plan(adapter)
+        with ExitStack() as stack:
+            sess_mod._open_workstation_slots(
+                stack, plan=plan, adapters={"openai": adapter}, slot_ports=ports,
+                slot_tokens=tokens, revocations=sess_mod._RevocationTracker(1, self.terminal.write),
+                budget_coord=LaunchBudgetCoordinator(),
+            )
+            host_probe.reset_mock()
+            host_probe.side_effect = [None, proof]
+            self.assertTrue(adapter._get_backend().disconnect("work"))
+            self.assertEqual(host_probe.call_count, 2)
+
+    def cli_intent(self):
+        key = self.root / "host-key"
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+            check=True, timeout=5, capture_output=True,
+        )
+        known_hosts = self.config / "known_hosts"
+        public_key = key.with_suffix(".pub").read_text().split()
+        private_file(known_hosts, "offline.example.test " + " ".join(public_key[:2]) + "\n")
+        private_file(
+            self.config / "remote-ssh.env",
+            f"OC_SSH_TARGET=dev@offline.example.test\nOC_SSH_KNOWN_HOSTS={known_hosts}\n",
+        )
+        return {
+            "script_dir": str(self.root), "config_dir": str(self.config),
+            "state_dir": str(self.root / "state"), "sandbox_root": str(self.sandbox),
+            "instance": "vmtest",
+        }
+
+    def test_real_cli_provider_refusal_returns_one_line(self):
+        intent = self.cli_intent()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), contextlib.redirect_stderr(err):
+            rc = sess_mod.run_remote_cli_intent(intent, terminal=self.terminal)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue().splitlines(), [
+            "Remote launch failed: The proof did not complete; run 'oc-sandbox openai status' to check the registration.",
+        ])
+
+    def test_cli_handles_each_operational_refusal_without_disclosing_storage(self):
+        intent = self.cli_intent()
+        secret = "/private/registration/state.json"
+        cases = (
+            (sess_mod.RouteUnavailable(Reason.MANAGED_RETIREMENT), "pending disconnection"),
+            (sess_mod.OpenAIConnectionError(secret), "provider could not be verified"),
+            (sess_mod.ExposureError(secret), "provider could not be verified"),
+            (sess_mod.ProfileError(secret), "provider could not be verified"),
+            (sess_mod.ClaudeProfileError("refused", secret), "provider could not be verified"),
+            (sess_mod.OrdinaryHoldError("refused", secret), "provider could not be verified"),
+            (sess_mod.JobRuntimeError(secret), "provider could not be verified"),
+            (sess_mod.SlotGrantUnavailable("The workstation session grant is no longer pending"),
+             "grant is no longer pending"),
+            (OSError(errno.EACCES, "denied", secret), "filesystem operation failed on the workstation (Permission denied)"),
+            (OSError(secret), "system operation failed on the workstation"),
+            (EOFError(secret), "input stream closed early"),
+            (subprocess.SubprocessError(secret), "helper process failed"),
+        )
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__):
+                err = io.StringIO()
+                with (mock.patch.object(sess_mod, "_resolve_remote_adapters", side_effect=error),
+                      contextlib.redirect_stderr(err)):
+                    self.assertEqual(sess_mod.run_remote_cli_intent(intent, terminal=self.terminal), 1)
+                [line] = err.getvalue().splitlines()
+                self.assertIn(message, line)
+                self.assertNotIn(secret, line)
+                self.assertRegex(line, r"run |retry")
+
+    def test_cli_reports_missing_paths_and_refuses_incompatible_intent_flags(self):
+        intent = self.cli_intent()
+        for args, message in (
+            ({}, "launch options are incomplete"),
+            ({**intent, "assume_yes": True}, "remove -y and retry"),
+            ({**intent, "rebuild": True}, "pass --build-images"),
+        ):
+            with self.subTest(args=args):
+                err = io.StringIO()
+                with (mock.patch.object(sess_mod, "run_remote_session") as run,
+                      contextlib.redirect_stderr(err)):
+                    self.assertEqual(sess_mod.run_remote_cli_intent(args, terminal=self.terminal), 1)
+                run.assert_not_called()
+                [line] = err.getvalue().splitlines()
+                self.assertIn(message, line)
 
 
 if __name__ == "__main__":

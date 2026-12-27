@@ -251,9 +251,11 @@ if [[ ${1:-} == openai ]]; then
   esac
   helper=$SCRIPT_DIR/oc-openai.py
   verify_openai_helper "$helper"
+  openai_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then openai_host=distrobox; fi
   cd -- "$SCRIPT_DIR"
   shift
-  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$@"
+  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" --host-mode "$openai_host" "$@"
 fi
 
 if [[ ${1:-} == google ]]; then

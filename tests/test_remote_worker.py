@@ -646,6 +646,79 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         self.assertTrue(Path(meta["seccomp_path"]).is_file())
         sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
 
+    def test_retire_reports_pod_removal_failure_and_preserves_workspace(self) -> None:
+        fake_pm = FakePodman()
+
+        def failing_podman(binary, args):
+            if args[:2] == ("pod", "rm"):
+                raise WorkerError("podman_error", "synthetic removal failure")
+            return fake_pm(binary, args)
+
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            podman_run=failing_podman,
+            seccomp_builder=lambda p: derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp),
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session({
+            "session_id": _SESS_32, "sid12": _SESS_32[:12], "instance": "work1",
+            "slot_count": 1, "ttl_seconds": 60, "agent_image_id": _IMG_AGENT, "relay_image_id": _IMG_RELAY,
+        })
+        workspace = Path(prep["workspace_dir"])
+        with self.assertRaisesRegex(WorkerError, "Remote pod removal did not complete") as caught:
+            sup.op_retire({"purge_workspace": True})
+        self.assertEqual(caught.exception.code, "pod_retire_failed")
+        self.assertTrue(sup.retired)
+        self.assertTrue(workspace.is_dir())
+        self.assertFalse((self.rt_base / "oc-rs" / _SESS_32[:12]).exists())
+
+    def test_failed_retire_keeps_reused_workspace_claimed_until_explicit_delete(self):
+        podman = FakePodman()
+        fail_removal = False
+
+        def run(binary, args):
+            if fail_removal and args[:2] == ("pod", "rm"):
+                raise WorkerError("podman_error", "synthetic removal failure")
+            return podman(binary, args)
+
+        def supervisor():
+            return RemoteSessionSupervisor(
+                work_root=self.work_root, podman_run=run, runtime_root_resolver=lambda: self.rt_base,
+                seccomp_builder=lambda p: derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp),
+            )
+
+        def prepare(sup, sid, image):
+            return sup.op_prepare_session({
+                "session_id": sid, "sid12": sid[:12], "instance": "work1", "slot_count": 1,
+                "ttl_seconds": 60, "agent_image_id": image, "relay_image_id": _IMG_RELAY,
+            })
+
+        first = supervisor()
+        workspace = Path(prepare(first, _SESS_32, _IMG_AGENT)["workspace_dir"])
+        (workspace / "fixture").write_text("keep me")
+        first.op_retire({})
+        second = supervisor()
+        second_id = "b" * 32
+        second_image = "e" * 64
+        self.assertTrue(prepare(second, second_id, second_image)["workspace_reused"])
+        fail_removal = True
+        with self.assertRaisesRegex(WorkerError, "Remote pod removal did not complete"):
+            second.op_retire({"purge_workspace": True})
+        self.assertFalse(second.revoke_relays_fail_closed(remove_pod=True))
+        self.assertEqual(lookup_active_workspace(self.work_root, "work1")["agent_image_id"], second_image)
+        with self.assertRaisesRegex(WorkerError, "already has an active pod") as caught:
+            prepare(supervisor(), "c" * 32, _IMG_AGENT)
+        self.assertEqual(caught.exception.code, "instance_already_active")
+        fail_removal = False
+        self.assertEqual(cmd_delete_instance(
+            {"instance": "work1"}, work_root=self.work_root, podman_run=run,
+            runtime_root_resolver=lambda: self.rt_base,
+        ), {"removed": True, "workspace_purged": False})
+        self.assertEqual((workspace / "fixture").read_text(), "keep me")
+        third = supervisor()
+        self.assertTrue(prepare(third, "c" * 32, _IMG_AGENT)["workspace_reused"])
+        third.op_retire({})
+
     def test_rpc_loop_eof_ttl_expiry_and_seccomp_preserved_on_disconnect(self) -> None:
         fake_pm = FakePodman()
         sup = RemoteSessionSupervisor(
@@ -1226,7 +1299,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         with mock.patch.object(Path, "read_bytes", return_value=b"system_u:system_r:container_t:s0\n\x00"):
             self.assertEqual(worker_mod._default_read_proc_label(1), "system_u:system_r:container_t:s0")
 
-        # revoke_relays_fail_closed handles purge_workspace=True & missing pod/container errors gracefully
+        # A failed pod removal keeps the workspace available for explicit recovery.
         sup_err = RemoteSessionSupervisor(
             work_root=self.work_root,
             podman_run=mock.Mock(side_effect=WorkerError("pm", "fail")),
@@ -1238,8 +1311,8 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         ws_gone = gone_inst / "ws-111122223333"
         ws_gone.mkdir(mode=0o700)
         sup_err.workspace_dir = ws_gone
-        sup_err.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
-        self.assertFalse(ws_gone.exists())
+        self.assertFalse(sup_err.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True))
+        self.assertTrue(ws_gone.exists())
         self.assertTrue(gone_inst.is_dir())
 
     def test_claude_t2c_relay_slot_selection_bridge_cap_and_source_isolation(self) -> None:
