@@ -4,12 +4,11 @@ Parent [I4 gateway](../../../prd_i4.md#host-only-claude-subscription-routing) ·
 related [I4b Claude sign-in](../../../prd_i4b.md) · [I4fc multi-profile acceptance](../../../prd_i4fc.md) ·
 [M1 provider-side tool policy](../../../prd_m1.md) · [I4d billing and instances](../../../prd_i4d.md)
 
-**Route.** The single planned Claude route runs the unmodified `claude` binary on the user's host,
-signed in with the user's subscription. OpenCode's tools are offered over MCP (`mcp__opencode__*`)
+**Route.** Claude runs as the unmodified `claude` binary on the user's host, signed in with the
+user's subscription. OpenCode's tools are offered over MCP (`mcp__opencode__*`)
 and execute only inside the sandbox. No Claude credentials enter the sandbox or a remote computer.
-Live tests with the subscription run once the technical conditions in
-[I4](../../../prd_i4.md#host-only-claude-subscription-routing) and this document are met, with the
-user performing sign-in.
+The user performs sign-in. The first runs with a real account are open items in
+[I4](../../../prd_i4.md#host-only-claude-subscription-routing).
 
 ## T2c: process structure and security analysis
 
@@ -53,8 +52,12 @@ violation retires the conversation (see [Refusal action](#refusal-action)).
   two kinds is refused. It clears the redirecting and re-keying variables above and any others that
   reconfigure requests. It uses a private host config directory, an empty working directory (see
   I10), the environment constants below and nothing else. It forces built-in tools off,
-  `settingSources: []`, strict MCP configuration, no skills, `disableAllHooks`, and permission mode
-  `dontAsk`, the values the stock provider itself sets (P16). A fixed managed-settings file,
+  `settingSources: []`, strict MCP configuration, no skills and `disableAllHooks`, the values the stock
+  provider itself sets (P16). The permission mode differs on the two sides. The stock provider passes
+  `dontAsk` to the shim, and the holder accepts only that value there. The holder starts `claude` with
+  `--permission-mode=default` and requires `default` in its `initialize` answer and its `system/init`
+  frame, because `claude` 2.1.355 forces that mode while it scrubs the environment of its
+  subprocesses (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`). A fixed managed-settings file,
   provided by a read-only, host-controlled directory mounted over `/etc/claude-code` inside the
   process's namespace and containing only `managed-settings.json`, so host drop-ins under
   `managed-settings.d/` and a host `managed-mcp.json` (both P19) are not visible, holds
@@ -280,7 +283,7 @@ each is closed.
 satisfied only when every row above has its structural evidence, on the exact pinned binary, SDK and
 OpenCode versions. Only the structural rows count toward the gate. The runtime detector below is a
 tripwire and does not. It is rechecked on every change of pin (I2) and on any change to the table or
-the launch inputs. While the gate is open the route stays inactive.
+the launch inputs. A change for which the gate is not satisfied is not merged.
 
 **Shared configuration directory.** All conversations and jobs of one instance share one writable
 configuration directory, for two reasons from the documentation. A different `CLAUDE_CONFIG_DIR` is
@@ -471,26 +474,29 @@ follow [I3](../../../prd_i3.md#credential-access) and [I3a](../../../prd_i3a.md)
 
 ### Text-only profile and the tools switch
 
-I4f milestone 3 keeps a provider text-only until a separately reviewed tools step clears (the Google
+I4f milestone 3 runs a provider text-only first and reviews its tools step separately (the Google
 writer decision in
 [WRITER_GATE1](../../i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
 keeps it for that route). T2c follows the same order.
 
-**One switch.** The holder reads a single host-trusted setting, `tools`, with values `off` and `on`.
-The default is `off`. The sandbox, the SDK and OpenCode's configuration cannot set it. Changing it
-needs a holder restart, a new qualification record naming the profile, and the separate review for
-the tools step. It selects which of two fully specified profiles the holder enforces. The closed
-table below and the content rules describe the `on` profile. The `off` profile differs as follows.
+**One setting.** The user chooses `tools`, with values `off` and `on`, for each account in the
+workstation's `providers.toml`. The default is `off`. The sandbox, the SDK and OpenCode's
+configuration cannot set it, and a change applies from the next launch. It selects which of two fully
+specified profiles the holder enforces. With `on`, every tool call runs only inside the sandbox, may
+name only a tool that OpenCode listed when the conversation started, and passes the holder's checks of
+the closed table below, its size limits and its outbound filter; `claude` itself still has no built-in
+tools. The closed table and the content rules describe the `on` profile. The `off` profile differs as
+follows.
 
-| Item | Profile `off` (first qualification) | Profile `on` (later step) |
+| Item | Profile `off` (default) | Profile `on` |
 |---|---|---|
 | OpenCode's tools | None offered. The hardened launch gives the agent no tools, so the provider's `tools` list is empty and it registers no `opencode` server (`query-options.ts`: the server is added only when tools exist, P16) | The `opencode` tools are offered as `mcp__opencode__*` |
 | `initialize` | No SDK MCP server. The two hook registrations the provider always sends are accepted but inert | The `opencode` SDK server and the two hook registrations |
 | Init `tools` predicate | The list is empty, and `mcp_servers` is empty | Entries only of the form `mcp__opencode__<name>` from the last `tools/list` |
 | `hook_callback`, `mcp_message` from `claude` | Refused. No tool exists to call | Per the closed table |
 | `control_response` for `mcp_message` and `hook_callback` from the sandbox | Refused | Per the closed table |
-| `user` frame blocks | `text` only. Image and PDF blocks are refused, so attachments are unsupported until the tools step | Text, image and converter-checked media |
-| Media converter | Not in the path | Required |
+| `user` frame blocks | `text` only. Image and PDF blocks are refused | The same. Images in tool results are replaced by a fixed text |
+| Media converter | Not built | Not built. Media stays refused until it exists |
 | Tool-result and `tools/list` caps | Not applicable | Per the caps table |
 | Everything else | Identical: fixed launch, I1a environment, I2 pin and verbatim mode, I3 no persistence, I6 redaction, I7 usage bounds, I8 egress, I9 custody, I10 channel binding, I11 stderr and exit enum, I12 credential gate, launch preconditions L1 to L3 | Identical |
 
@@ -509,17 +515,17 @@ table below and the content rules describe the `on` profile. The `off` profile d
 6. A `user` frame with an image or PDF block is refused.
 7. The `tools` switch cannot be changed from the sandbox side: a configuration field, an SDK option,
    an environment variable or a control request that tries to turn it on has no effect, and the
-   attempt is refused. Turning it on needs a holder restart and a new qualification record.
+   attempt is refused.
 8. The credential canary test, the usage bounds, the post-run state scan and the launch
    preconditions all run in this profile and pass before the profile is qualified. The tools profile
    reruns them.
-9. Reading the effective profile back from the holder's receipt shows `off`, and a receipt claiming
-   `on` without the later tools qualification makes admission refuse.
+9. The policy line that a launch prints for the account shows `tools=off`.
 
-**What stays specified for the tools step.** The tool-carrying design in this document (the closed
-protocol table, content rules and caps, the media converter, and the `mcp__opencode__*` allowlist)
-is the `on` profile, unchanged. It is qualified after the text-only profile has been live-qualified
-and the tools step clears its own review.
+**The tools step.** The tool-carrying design in this document (the closed protocol table, content rules
+and caps, and the `mcp__opencode__*` allowlist) is the `on` profile. Its first run with a real account
+follows the text-only run, as an open item in
+[I4](../../../prd_i4.md#host-only-claude-subscription-routing). The media converter is an
+[open item](#media-a-separate-re-encoder) of its own.
 
 ### Launch inputs the holder honours
 
@@ -537,7 +543,7 @@ toward retirement, because the shim is untrusted. Each row has one test.
 
 | Input | How the provider sends it | Validation by the holder | Test |
 |---|---|---|---|
-| Model | `model` option at spawn; `set_model` later | A value from the holder's instance model list, the same list as `set_model`. An unlisted model refuses the spawn; it is never substituted. | Unlisted model refused; listed model reaches the child's `--model` equivalent and the upstream body |
+| Model | `model` option at spawn; it stays the same until the holder ends | A value from the holder's instance model list, the same list as `set_model`. An unlisted model refuses the spawn; it is never substituted. | Unlisted model refused; listed model reaches the child's `--model` equivalent and the upstream body |
 | Effort | `effort` option at spawn; `apply_flag_settings` later | One of `low`, `medium`, `high`, `xhigh`, `max`, limited to levels the model supports | Out-of-set value refused; valid value reaches the child |
 | Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set from `maxOutputTokens` | An explicit integer from 1,024 up to the holder's per-model cap. The holder sets the variable itself. An omitted value leaves the variable unset. | Values below the minimum, non-integers and over-cap values refused |
 | System prompt, primary chat and compaction | `{type: "preset", preset: "claude_code", snapshot: false, append: <text>}` (P16 `system-prompt.ts` `make`) | Exactly those keys, `preset` equal to `claude_code`, `snapshot` equal to `false`, `append` text up to 512 KiB | Extra key, another preset name and oversize text refused |
@@ -550,14 +556,14 @@ toward retirement, because the shim is untrusted. Each row has one test.
 
 Field names follow the pinned SDK's wire format. Record them from a replay of the pinned binary and
 fail the build if the replay shows a type or field not in this table. Cells list the only things
-accepted. The table is the profile `on` table. Under the first qualification the holder runs profile
+accepted. The table is the profile `on` table. By default the holder runs profile
 `off`, which is this table with the differences listed under
 [Text-only profile and the tools switch](#text-only-profile-and-the-tools-switch).
 
 | Direction | Message and subtype | Accepted fields and values | Refusal |
 |---|---|---|---|
 | sandbox to holder | `control_request` / `initialize` | `hooks`: exactly `PreToolUse` and `PostToolUse`, one callback each, with no `matcher` and no `timeout` (the provider sends none). SDK MCP servers: exactly `opencode` for a conversation whose system prompt is the primary preset shape, only under profile `on` and only when it has tools; none otherwise, which covers every side call (plain-string prompt) and every conversation under profile `off`. System prompt: the primary preset shape with `append` up to 512 KiB, or, for a side call, a plain string up to 64 KiB, as in the launch-inputs table. Nothing else. | Refuse on any other hook event, a server where none is accepted, `agents`, `jsonSchema`, a prompt shape that does not match, or an override outside the bounded text. |
-| sandbox to holder | `control_request` / `set_model` | `model`: a value from the holder's instance model list. The stock probe calls it for every listed model and skips `default`. | Refuse any other value, `default` included, because `default` is whatever the binary picks and the launch table never substitutes a model. |
+| sandbox to holder | `control_request` / `set_model` | `model`: a value from the holder's instance model list. The stock probe calls it for every listed model and skips `default`. The holder answers it and forwards nothing: success for the model it was started with; for another listed model an error, and the holder ends. | Refuse any other value, `default` included, because `default` is whatever the binary picks and the launch table never substitutes a model. |
 | sandbox to holder | `control_request` / `apply_flag_settings` | Exactly `{effortLevel: "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null}`, limited to levels the model supports. | Refuse any other key, including `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`, `statusLine`, `hooks`, `env`, `permissions` and `disableAllHooks`. |
 | sandbox to holder | `control_request` / `get_context_usage` | `detail: "summary"` only. | Refuse any other detail. |
 | sandbox to holder | `control_request` / `interrupt` | No fields. | Refuse extra fields. |
@@ -566,14 +572,14 @@ accepted. The table is the profile `on` table. Under the first qualification the
 | sandbox to holder | `control_response` answering `mcp_message` / `initialize` | `protocolVersion` a short string; `capabilities` exactly `{tools: {}}`, with `listChanged` absent or `false` (the provider restarts the process when the tool list changes, so the list is fixed after the init predicate); `serverInfo` with `name` equal to `opencode` and `version` up to 64 characters; `instructions` absent or a string up to 16 KiB. | Refuse any other capability (resources, prompts, sampling, elicitation, logging), `listChanged: true`, an extra field, or an oversize string. After `system/init` has passed, refuse any `tools/list` refresh and any `notifications/tools/list_changed`. |
 | sandbox to holder | `control_response` answering `mcp_message` | JSON-RPC response for server `opencode` only, to the methods listed in the next row. `tools/list` result: up to 128 tools, each `name` matching `^[A-Za-z0-9_-]{1,64}$`, `description` up to 16 KiB, `inputSchema` an object up to 64 KiB, nesting depth at most 16, with only local `$ref` values (`#/...`) and no external reference or schema-identity keyword (`$id`, `$dynamicRef`, `$recursiveRef`, `$vocabulary`), unique tool names, `annotations.readOnlyHint` boolean, `_meta` only `anthropic/alwaysLoad` (boolean) and `anthropic/maxResultSizeChars` (integer, up to 500,000). `tools/call` result: exactly `content` and `isError`; `content` blocks per the content rules (text and base64 image only). **Wire shape:** `{type: "control_response", response: {subtype: "success", request_id, response: {mcp_response: M}}}` with `M` exactly `{jsonrpc: "2.0", id, result}` or `{jsonrpc: "2.0", id, error: {code, message}}`, never both: `code` an integer, `message` a string up to 4 KiB, `data` absent. A JSON-RPC error answers any of the four request methods. | Refuse any other server, extra fields, `resource`, `resource_link`, audio, `structuredContent`, a duplicate tool name, or a schema keyword listed above. (A `tools/call` request that names a tool outside the last `tools/list` is refused in the holder-to-sandbox row below.) |
 | sandbox to holder | `control_response` answering `hook_callback` | PreToolUse: exactly `{}`. PostToolUse: `{}` or `{hookSpecificOutput: {hookEventName: "PostToolUse", updatedMCPToolOutput: [blocks]}}` with blocks per the content rules. | Refuse `permissionDecision`, `updatedInput`, `additionalContext`, `continue`, `systemMessage`, `decision`, `reason`, `stopReason`, `suppressOutput`, `updatedPermissions` and any other key. |
-| sandbox to holder | `control_response` answering `can_use_tool` | None. The holder never forwards `can_use_tool`; it answers deny itself, and permission mode `dontAsk` makes it rare. | Refuse any such response from the sandbox. This closes `updatedPermissions` (`setMode`, `addRules`, `addDirectories`, user and local settings destinations). |
+| sandbox to holder | `control_response` answering `can_use_tool` | None. The holder never forwards `can_use_tool`; it answers deny itself and stops with a refusal. | Refuse any such response from the sandbox. This closes `updatedPermissions` (`setMode`, `addRules`, `addDirectories`, user and local settings destinations). |
 | sandbox to holder | `control_response` error variant | Exactly `{type: "control_response", response: {subtype: "error", request_id, error}}`: `request_id` a string naming one outstanding `mcp_message` request (not a notification) or `hook_callback` entry, `error` a string up to 4 KiB, and no other key at either level. It matches and consumes that entry as in [Reply correlation](#reply-correlation). | Refuse any other key, a `request_id` with no outstanding entry, an entry for a notification, a holder-forwarded request of any other subtype, and a second reply to a consumed entry. |
 | sandbox to holder | `control_cancel_request`, `keep_alive` | `request_id` of an outstanding request; `keep_alive` with no payload, up to 1 per second. | Refuse otherwise. |
 | sandbox to holder | any other type, including `update_environment_variables` | None. | Always refuse. |
 | holder to sandbox | `control_response` to `initialize` | `models` entries with only the fields the stock provider reads; `claude_code_version` (holder-verified); `account` reduced per I6; commands, agents and output-style lists empty. Up to 256 KiB. | Refuse a response that does not reduce cleanly. |
-| holder to sandbox | `system` / `init` | `session_id` (alias), `model`, `tools`, `mcp_servers` equal to `[opencode]`, `apiKeySource`, `claude_code_version`, `permissionMode` `dontAsk`; `cwd` and paths replaced; plugins and slash commands empty. **`tools` predicate:** every entry matches `mcp__opencode__<name>` for a `<name>` in the holder's last recorded `tools/list`, and there is no other entry. With no SDK server registered (side calls) the list is empty. Before the verified `initialize` response, the holder refuses all other sandbox frames (`user` included). After `initialize`, the holder forwards no model output, hook callback, or tool call to the sandbox until the `system/init` predicate has passed for this process (except a redacted, session-ending `result` with `is_error=true` if startup fails), and rechecks every subsequent turn's `system/init` against the frozen tool list. | Refuse if any `tools` entry is outside the predicate (a built-in name such as `Bash` included), any plugin loaded, or a server other than `opencode`. Test with a fixture init that carries one built-in name, and one with only `mcp__opencode__*` names. |
+| holder to sandbox | `system` / `init` | `session_id` (alias), `model`, `tools`, `mcp_servers` equal to `[opencode]`, `apiKeySource`, `claude_code_version`, `permissionMode` `default`; `cwd` and paths replaced; plugins and slash commands empty. **`tools` predicate:** every entry matches `mcp__opencode__<name>` for a `<name>` in the holder's last recorded `tools/list`, and there is no other entry. With no SDK server registered (side calls) the list is empty. Before the verified `initialize` response, the holder refuses all other sandbox frames (`user` included). After `initialize`, the holder forwards no model output, hook callback, or tool call to the sandbox until the `system/init` predicate has passed for this process (except a redacted, session-ending `result` with `is_error=true` if startup fails), and rechecks every subsequent turn's `system/init` against the frozen tool list. | Refuse if any `tools` entry is outside the predicate (a built-in name such as `Bash` included), any plugin loaded, or a server other than `opencode`. Test with a fixture init that carries one built-in name, and one with only `mcp__opencode__*` names. |
 | holder to sandbox | `system` / other subtypes the pinned binary emits and the provider ignores | Drop-listed by name from the replay (for example status and retry notices). | Drop. A subtype not on the replay list: refuse. |
-| holder to sandbox | `stream_event`, `assistant`, `user` (tool-error echoes), `result` | The fields the provider consumes: `message_start`, `content_block_start`, `content_block_delta` (text, thinking, and input JSON deltas up to 64 KiB each; thinking **signature** delta up to 1 MiB), `content_block_stop`, `message_delta`, `message_stop`, and the API `error` event (type mapped as in I11, text dropped), and `ping`; `result` with `subtype`, `is_error`, `result` text, `stop_reason`, `usage`, `num_turns`, `modelUsage`, `permission_denials`, `errors`. Path-scrubbed per I6; upstream error text typed per I11. Caps below. | Refuse an unlisted event type or an oversize frame. |
+| holder to sandbox | `stream_event`, `assistant`, `user` (tool-error echoes), `result` | The fields the provider consumes: `message_start`, `content_block_start`, `content_block_delta` (text, thinking, and input JSON deltas up to 64 KiB each; thinking **signature** delta up to 1 MiB), `content_block_stop`, `message_delta`, `message_stop`, and the API `error` event (type mapped as in I11, text dropped), and `ping`; `result` with `subtype`, `is_error`, `result` text, `stop_reason`, `usage`, `num_turns`, `modelUsage`, `errors`; `permission_denials` is left out. Path-scrubbed per I6; upstream error text typed per I11. Caps below. | Refuse an unlisted event type or an oversize frame. |
 | holder to sandbox | `control_request` / `hook_callback` | Callback ID the holder registered; `hook_event_name` `PreToolUse` or `PostToolUse`; `tool_name` matching `mcp__opencode__*`; `tool_use_id`; `tool_input` up to 1 MiB. | Refuse any other callback, event or tool name. |
 | holder to sandbox | `control_request` / `mcp_message` | `server_name` equal to `opencode`; JSON-RPC methods `initialize`, `tools/list`, `tools/call`, `ping`, and notifications `notifications/initialized` and `notifications/cancelled`. `tools/call` names must be in the last `tools/list`. Each request is recorded as outstanding (see [Reply correlation](#reply-correlation)). A notification records no entry and expects no reply. `notifications/initialized` is sent once, after the `initialize` reply is consumed. `notifications/cancelled` is forwarded only when its `requestId` names an outstanding `tools/call` entry of the same conversation, and it marks that entry cancelled. | Refuse any other server or method, and any `tools/call` that names a tool outside the last `tools/list`. |
 | holder to sandbox | `control_request` / any other subtype, including `can_use_tool` and elicitation | Not forwarded. The holder answers `can_use_tool` with deny. | Answer with an error, then refuse. |
@@ -591,7 +597,7 @@ cannot add to it.
 | `control_request` / `mcp_message` with a JSON-RPC `id` | conversation, outer control `request_id`, `server_name` (`opencode`), JSON-RPC `id`, JSON-RPC method | the outer `request_id` equals the entry's, the conversation equals the entry's, the server is `opencode`, and either the inner JSON-RPC `id` equals the entry's and the body is the result shape the entry's method accepts or a JSON-RPC error object, or the reply is the control error variant naming the entry's outer `request_id` |
 | `control_request` / `mcp_message` notification (no JSON-RPC `id`) | nothing | never: any reply that names it is unsolicited |
 | `control_request` / `hook_callback` | conversation, outer `request_id`, callback ID, hook event, `tool_use_id` | the outer `request_id`, conversation and callback ID equal the entry's, and the response matches the entry's hook event (a `PreToolUse` callback accepts only `{}`; only a `PostToolUse` callback accepts `updatedMCPToolOutput`), or it is the control error variant naming the entry's outer `request_id` |
-| any other request the holder forwards (`set_model`, `interrupt`, `apply_flag_settings`, `get_context_usage`) | conversation, outer `request_id`, subtype | the outer `request_id`, conversation and subtype equal the entry's |
+| any other request the holder forwards (`interrupt`, `apply_flag_settings`, `get_context_usage`) | conversation, outer `request_id`, subtype | the outer `request_id`, conversation and subtype equal the entry's |
 
 Refusals. A reply is refused, and the refusal is a sandbox-originated violation, when it is:
 **unsolicited** (no entry for its `request_id` or JSON-RPC `id`), including a sandbox-initiated
@@ -828,10 +834,11 @@ credits are consumed on the user's account.
   A successful closing result reports `max_tokens` and the known usage of the last real call.
   OpenCode can start up to two continuations with distinct reservations and the full conversation
   as input. One question can therefore require three full inputs. Compaction uses a primary
-  session with a measured 8,192-token output limit. Raising that limit remains a follow-up since
-  the generated provider configuration currently has no setting for it. Pinned-client
-  qualification must show that a capped summary is rejected and the prior conversation remains
-  available.
+  session. With the project's model limits (200,000 context, 32,768 output) the pinned OpenCode
+  2.3.0 keeps back 15% of the context, so a summary's output limit is normally 30,000 tokens. A
+  shorter input after a context overflow can raise it to 32,768. The holder accepts 1,024 to 32,768.
+  Pinned-client qualification must show that a capped summary is rejected
+  and the prior conversation remains available.
 - **Billing recheck.** Before each dispatch the holder's supervisor rechecks the billing state
   against the protected approval, as I4fa requires. T2c has no broker in the model path, so this
   recheck is the holder's, not the broker's. The account's usage-credit setting is part of that

@@ -8,9 +8,9 @@ instances in one ordinary managed OpenCode launch. The first slice admits exactl
 route selected on the workstation; other rows remain host-only discovery. The final product adds
 same-session switching among the qualified routes through a trusted workstation selection
 transaction. A worker-side picker event alone never authorizes a switch. Neither slice activates
-a real provider by this document. The current production registry qualifies only OpenAI; Claude
-and Google are explicit refusals. Their independent kernels and synthetic picker tests are inputs
-to this integration, not evidence that their live holders are qualified.
+a real provider by this document. The production registry holds one adapter each for OpenAI, Claude
+and Google. Their independent kernels and synthetic picker tests are inputs to this integration, not
+evidence of real runs.
 
 ## Source and ownership
 
@@ -65,9 +65,8 @@ to this integration, not evidence that their live holders are qualified.
   permitted discovery set, placement, source digest, credential generations, selection epoch,
   exposure authority, and foreground owner. Approval of an eligible set does not authorize
   spending on every member. The current session-wide prompt is not a substitute for per-route
-  standing authority. Keep live Google and Claude dispatch disabled until their respective
-  approval and holder gates are reviewed. Synthetic routes can exercise the topology without
-  credentials.
+  standing authority. Each route dispatches only after its own holder and budget checks pass.
+  Synthetic routes can exercise the topology without credentials.
 - Prepare only the already validated routes. The shared broker must not treat a proof-only
   discovery slot as a normal send-capable slot, and must not pass `proof_options=None` when a
   provider requires a prepared grant. A prepared grant is one-use, belongs to one route and

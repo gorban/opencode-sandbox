@@ -6,7 +6,7 @@ Proposed for security and general review. The [holder design in #132](https://gi
 precedes its implementation in #135. This slice depends on both being merged, on the exact route
 design in #138 clearing review and merging, and on security and general reviewers clearing this
 walkthrough. Refresh `origin/main` after those merges before implementation. This first slice
-measures the one-use admission contract with synthetic values. Public Claude routing stays closed.
+measures the one-use admission contract with synthetic values.
 Test code runs without Claude, OpenCode, operator configuration, real credentials or network access.
 
 ## Scope and authority
@@ -125,5 +125,5 @@ Run the focused fixture, CI runner tests, existing #135 holder tests and real-Po
 `tests/security.sh` on the frozen candidate. Report the captured baseline and pass/fail counts.
 Native non-dumpability, crash collectors, actual provider-side operation controls, real billing
 and attribution, native egress, stock OpenCode and Full/Mini placements require separate
-qualification under the route plan. Live enrollment and inference require separate authorization.
+qualification under the route plan.
 Human review remains open.

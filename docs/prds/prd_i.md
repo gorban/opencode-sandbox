@@ -78,7 +78,6 @@ Implement the host-only Claude subscription route independently per [I4](prd_i4.
 
 Project code stays BSD-2-Clause. Integrate companion programs through CLI or HTTP where practical
 and carry their notices when redistributing them. Check the exact edition and its bundled code.
-The child PRDs identify candidates and unresolved choices. Provider authorization is evaluated
-separately from software licensing.
+The child PRDs identify candidates and unresolved choices.
 
 - [ ] **Human review**: checked only when the user says so

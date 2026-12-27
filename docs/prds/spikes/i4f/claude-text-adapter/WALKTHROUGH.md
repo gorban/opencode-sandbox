@@ -74,8 +74,7 @@ startup without a prompt. Choosing a different route must resolve through a revi
 workstation-owned selector or an authenticated selection handoff within existing standing
 scope, without a confirmation dialog for valid standing authority. Phase 1 retires the
 old launch and its lease before activating a different route. A worker-visible picker row
-or PTY output alone is insufficient. Public multi-provider selection stays closed until
-that handoff is reviewed; defaulting the bound model is only an interim fixture.
+or PTY output alone is insufficient. Defaulting the bound model is only an interim fixture.
 
 Enforce discovery-only at a shared host gate before slot activation, including other
 providers whose existing adapters can dispatch on ordinary `open_slot`. Prove that a
@@ -186,7 +185,7 @@ provider or qualified transport evidence. One physical local write, a configured
 or a terminal result cannot account for native retries or model substitutions. Qualify
 the exact pinned deployment against success, refusal, overload, retry/fallback and
 lost-terminal faults using measured egress and independent attempt counts. The first
-live grant allows one provider attempt. Live dispatch stays closed if the native
+live grant allows one provider attempt. The route is not released if the native
 client can make a second or different attempt outside the host fence, or if the
 deployment cannot expose authoritative per-attempt evidence without accessing raw
 credentials. For a previously authorized send with incomplete settlement evidence,

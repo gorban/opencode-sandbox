@@ -49,7 +49,7 @@ target. Apply the same contract separately to Mini after its stock Commands atta
    `openai` and one `google` instance and one eligible model each. Preserve placement and
    original kind and instance narrowing. A named set also needs the
    [I4fa named-set pre-admission gate](../../../prd_i4fa.md#named-provider-sets).
-4. Keep a route unavailable until the exact pinned adapter, holder and placement qualify.
+4. Do not release a route until the exact pinned adapter, holder and placement qualify.
    Require current authoritative account, credential generation, auth mode and applicable
    policy evidence at dispatch. Cached sign-in and catalog readiness supply discovery evidence.
    Google also requires independent verification at authenticated upstream egress as specified
@@ -111,7 +111,7 @@ Bracketed paste inserts one validated single-line value into the draft. Its deli
 cannot trigger Enter, Esc or other owner actions. Reject multiline, malformed, oversized or
 incomplete paste as a unit. A separate operator Enter submits once. Require a clean ownership
 and input transition both when opening the composer and when returning control to stock. If
-these boundaries or the stock submit interface cannot be demonstrated, keep the route closed.
+these boundaries or the stock submit interface cannot be demonstrated, do not release the route.
 
 Measure how the owner conveys the attested bytes to the exact pinned stock build, submits once
 and displays the reply in the new conversation in honest-stock operation. #133 authenticates

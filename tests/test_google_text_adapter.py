@@ -1641,7 +1641,7 @@ class GoogleLiveSessionAdapterTest(unittest.TestCase):
         self.assertTrue(adapter.is_qualified("subscription", "sandbox"))
         self.assertFalse(adapter.is_qualified("api_key", "sandbox"))
 
-        # Plain multi-provider launch: discovers both Google instances; Claude stays unqualified/excluded.
+        # Plain multi-provider launch: discovers both Google instances; an unqualified adapter adds none.
         discovered = adapter.discover_instances()
         self.assertEqual([s.scoped_id for s in discovered], ["google--personal", "google--work"])
         pref_p = adapter.preflight_instance(discovered[0])

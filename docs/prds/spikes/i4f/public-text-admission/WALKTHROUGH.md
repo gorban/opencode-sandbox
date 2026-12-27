@@ -390,9 +390,9 @@ implementation reviews before merge. Human review stays open.
 The synthetic one-turn proof above can qualify the launch and transport for a later
 stock tool gate. Widen synthetic catalog acceptance to GPT, Claude and Gemini in
 fresh Full and Mini launches from one trusted TOML, including overlapping model
-names, stable scoped IDs, model-first labels and visible billing. Every live provider
-and placement stays inactive until the exact holder and text route qualify and an
-operator standing approval is current. Production policy publication, broker
+names, stable scoped IDs, model-first labels and visible billing. No live provider
+or placement is released until the exact holder and text route qualify, and its use
+needs a current operator standing approval. Production policy publication, broker
 accounting, and Phase 1 replacement need their own security and general design
 review before implementation. Same-session switching has a separate gate.
 
