@@ -142,7 +142,8 @@ class _OpenAISlotTarget:
 class _SlotReleaseGate:
     """Thread-safe durable lease release predicate bound to coordinator authority and sticky revocation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, retains_slot_root: bool = False) -> None:
+        self.retains_slot_root = retains_slot_root
         self._lock = threading.Lock()
         self._relay_created = False
         self._relay_removed = False
@@ -154,6 +155,19 @@ class _SlotReleaseGate:
         self._hold_settler: Callable[..., bool] | None = None
         self._authority: Callable[[], bool] | None = None
         self._outcome: str | None = None
+        self._lease_publication_started = False
+
+    @contextmanager
+    def lease_publication(self):
+        with self._lock:
+            self._lease_publication_started = True
+        yield True
+
+    def slot_root_removal_confirmed(self) -> bool:
+        with self._lock:
+            if not self._lease_publication_started:
+                return True
+        return self.is_release_confirmed()
 
     def bind_hold_settler(self, settler: Callable[..., bool]) -> None:
         with self._lock:
@@ -734,11 +748,18 @@ class OpenAISessionAdapter:
         slot_proof_gate = self._select_slot_proof_gate(
             preflight.spec.scoped_id, job, discovery_only=discovery_only,
         )
-        release_gate = _SlotReleaseGate()
+        observe_release = cfg.get("observe_release")
+        release_gate = _SlotReleaseGate(retains_slot_root=observe_release is not None)
+        if observe_release is not None:
+            observe_release(release_gate.slot_root_removal_confirmed)
         lease_cm, has_release_result = self._open_slot_lease(
             backend, profile, target.binding, job, release_gate,
         )
-        lease = lease_cm.__enter__()
+        try:
+            lease = lease_cm.__enter__()
+        except BaseException:
+            self._run_cleanup_step(job.revoke, None)
+            raise
         broker: SessionBroker | None = None
         defer_turn_bind = (
             self._proof_gate is not None
@@ -848,6 +869,7 @@ class OpenAISessionAdapter:
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
         request_budget: RequestBudgetProtocol | None = None,
+        observe_release: Callable[[Callable[[], bool]], None] | None = None,
     ):
         cfg = {
             "slot_index": slot_index,
@@ -857,6 +879,7 @@ class OpenAISessionAdapter:
             "acknowledged_exposure_digest": acknowledged_exposure_digest,
             "on_revoke": on_revoke,
             "request_budget": request_budget,
+            "observe_release": observe_release,
         }
         with self._open_slot_phase(preflight, cfg, discovery_only=False) as handle:
             yield handle

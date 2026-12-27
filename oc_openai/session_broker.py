@@ -1577,6 +1577,10 @@ def generate_opencode_config(
     }
 
 
+class SlotGrantUnavailable(JobRuntimeError):
+    """The provider grant changed before activation."""
+
+
 class _SessionJob:
     """Private /tmp/oc-chat-XXXXXXXX grant, socket, and proof directory for one session."""
 
@@ -1640,7 +1644,7 @@ class _SessionJob:
     def activate(self, verify=None) -> None:
         with self.lease.fence():
             if self.lease.status() != "pending":
-                raise RuntimeError("session grant is no longer pending")
+                raise SlotGrantUnavailable("The workstation session grant is no longer pending")
             if verify is not None:
                 verify()
             atomic_write(self.grant / "state", self.lease.active_record)

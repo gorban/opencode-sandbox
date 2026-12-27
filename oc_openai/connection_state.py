@@ -597,6 +597,29 @@ class Store:
         self._restore_idle_v1_state(directory)
         return True
 
+    def discard_unpublished_lease_hold(
+        self, directory: int, token: LeaseHoldToken, original_lease: dict,
+    ) -> None:
+        """Discard this failed write's hold only while its exact durable lease still fences the slot."""
+        record = self.read(directory)
+        if (
+            record.get("version") != _STATE_VERSION_OWNED
+            or original_lease.get("incarnation") != token.incarnation
+            or (record.get("worker_leases") or {}).get(token.root) != original_lease
+        ):
+            return
+        hold_name = f"{_HOLD_PREFIX}{token.hold_id}"
+        opened = _open_validated_marker(directory, hold_name, "hold", token.hold_id)
+        if opened is None:
+            return
+        hold_fd, disk_token = opened
+        os.close(hold_fd)
+        if disk_token != token:
+            return
+        _assert_marker_absent(directory, f"{_SETTLED_PREFIX}{token.hold_id}")
+        os.unlink(hold_name, dir_fd=directory)
+        os.fsync(directory)
+
     def lease_hold_names(self, directory) -> frozenset[str] | None:
         if directory is None:
             return frozenset()

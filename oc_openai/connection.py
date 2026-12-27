@@ -814,7 +814,13 @@ class Connection:
         else:
             record.pop("worker_leases", None)
         commit_fence = self._release_commit_fence(release_gate)
-        committed = self._store.write(directory, record, before_commit=commit_fence)
+        try:
+            committed = self._store.write(directory, record, before_commit=commit_fence)
+        except OSError:
+            if getattr(release_gate, "retains_slot_root", False) is True:
+                with contextlib.suppress(OSError, ConnectionError):
+                    self._store.discard_unpublished_lease_hold(directory, hold_token, leases[lease.root])
+            raise
         if committed is False:
             return "retained_gate_closed", None
         return "removed", hold_token
@@ -892,11 +898,7 @@ class Connection:
                     return "retained_gate_closed"
             return outcome
 
-    @contextlib.contextmanager
-    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
-        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
-        lease = WorkerLease.capture(job, self._host_probe())
-        lease_record = lease.record()
+    def _register_session_lease(self, binding, lease, lease_record, release_gate) -> None:
         with self._store.locked() as directory:
             record = self._store.read(directory)
             has_holds, record = self._check_holds_and_refresh(directory, record)
@@ -910,7 +912,15 @@ class Connection:
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
             record["version"] = _STATE_VERSION_OWNED
-            self._store.write(directory, record)
+            publication = getattr(release_gate, "lease_publication", None)
+            self._store.write(directory, record, before_commit=publication)
+
+    @contextlib.contextmanager
+    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
+        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
+        lease = WorkerLease.capture(job, self._host_probe())
+        lease_record = lease.record()
+        self._register_session_lease(binding, lease, lease_record, release_gate)
         hold_box: list[LeaseHoldToken | None] = [None]
         bind_settler = getattr(release_gate, "bind_hold_settler", None)
         if callable(bind_settler):
