@@ -23,6 +23,13 @@ from claude_offline_upstream import (
     DIAGNOSTIC_MARKER, MAX_INPUT, MAX_OUTPUT, OfflineUpstream, Operation, PENDING, REFUSED, RESULT_MARKER, Route,
     _Holder,
 )
+from oc_claude import t2c_accounting, t2c_holder, t2c_launch, t2c_pin, t2c_profiles, t2c_protocol
+from oc_claude import t2c_session_adapter as session
+from oc_providers import catalog
+from oc_providers.config import load_provider_config
+from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+from oc_providers.launch_limits import LaunchBudgetCoordinator
+from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
 from oc_claude.native_dispatch import OfflineAuthorization
 from oc_claude.native_text import HolderRefused
 from oc_providers.worker_handoff import WorkerHandoffBinding, receive_original_worker, send_original_worker
@@ -1046,6 +1053,625 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(0, 0)), patch.object(ctypes, "CDLL", return_value=fake_libc):
             self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
 
+_LONG_MODEL = "claude-fable-5-2"
+_SHORT_MODEL = "claude-sonnet-4-6"
+_PEER_MODEL = "claude-opus-4-6"
+_MODEL_REQUIRED = (
+    "No Claude model is selected. Set default_model for this Claude account in "
+    "~/.config/oc-sandbox/providers.toml, then start again."
+)
+
+
+class _ModelFixture(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sandbox = self.base / "sandbox"
+        self.sandbox.mkdir(mode=0o700)
+        holds = self.base / "holds"
+        holds.mkdir(mode=0o700)
+        self.store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=self.sandbox)
+        self.key = derive_keyed_account_key("claude", self.store.load_or_create_scope_key(), b"offline")
+        pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", "a" * 64, "claude")
+        self.models = t2c_profiles.APPROVED_CLAUDE_MODELS
+        self.snapshot = session.ClaudeProfileSnapshot(
+            "work", self.key, self.base / "install", pin, pin.claude_version, self.models, self.base / "cfg",
+        )
+        self.spec = ProviderInstanceSpec("claude", "work", True, "subscription")
+        self.ready = InstancePreflight(self.spec, ReadinessState.READY, self.models, handle=self.snapshot)
+        self.adapter = session.ClaudeT2cSessionAdapter(
+            home_dir=self.base, sandbox_root=self.sandbox, allow_closed_live_route_for_testing=True,
+            profile_loader=lambda: {"work": self.snapshot}, version_probe_fn=lambda *_: self.fail("unexpected probe"),
+        )
+
+    def opaque(self, model):
+        return catalog.claude_opaque_model_id(self.spec.scoped_id, model, "token")
+
+    def broker(self, names, *, budget=None, ledger=None):
+        return session.ClaudeT2cBroker(
+            snapshot=self.snapshot, socket_path=self.base / "broker.sock", relay_proof=b"p" * 32,
+            worker_token="token", allowed_opaque_models={self.opaque(name): name for name in names},
+            projected_models=(), hold_store=self.store, request_budget=budget, tools_enabled=True,
+            rolling_ledger=ledger or t2c_accounting.DurableRollingLedger(self.base / "ledger"),
+            options=session.ClaudeBrokerOptions(
+                host_home=self.base, sandbox_root=self.sandbox, locks_dir=self.base / "locks",
+                exit_after_normal_result=False,
+                runner_factory=lambda **kw: self.fail("unexpected spawn"),
+            ),
+        )
+
+
+class TestClaudeModelAdmission(_ModelFixture):
+    def test_picker_and_reservation_pairs_are_independent(self):
+        picker = self.adapter.provider_config_entry(self.ready, port=0, worker_token="token")["models"]
+        self.assertEqual(tuple(picker), tuple(map(self.opaque, self.models)))
+        self.assertEqual(len(picker), 14)
+        for name in self.models:
+            with self.subTest(name=name):
+                row = t2c_profiles._CLAUDE_MODELS[name]
+                self.assertEqual((row.api_context, row.api_output), (1_000_000, 128_000))
+                self.assertEqual(picker[self.opaque(name)]["limit"], {"context": 200_000, "output": 32_768})
+                self.assertEqual(session.claude_display_limits(name), (200_000, 32_768))
+                inputs = 200_000 if name in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
+                self.assertEqual(session.claude_reservation_limits(name), (inputs, 32_768))
+        with self.assertRaises(TypeError):
+            t2c_profiles._CLAUDE_MODELS["unknown"] = row
+
+    def test_invalid_or_missing_rows_never_gain_default_limits(self):
+        valid = t2c_profiles._CLAUDE_MODELS[_LONG_MODEL]
+        invalid = [None, replace(valid, display_context=1_000_001), replace(valid, api_output=1_000_001),
+                   replace(valid, effective_output=128_001), replace(valid, reserve_input=1_000_001)]
+        for field in valid.__dataclass_fields__:
+            invalid.extend(replace(valid, **{field: value}) for value in (True, 0, -1, 42.5))
+        for row in invalid:
+            rows = dict(t2c_profiles._CLAUDE_MODELS)
+            rows[_LONG_MODEL] = row
+            with self.subTest(row=row), patch.object(t2c_profiles, "_CLAUDE_MODELS", rows):
+                for get in (session.claude_display_limits, session.claude_reservation_limits):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        get(_LONG_MODEL)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.adapter.provider_config_entry(self.ready, port=0, worker_token="token")
+        for name in (None, [], "claude-unknown"):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                session.claude_reservation_limits(name)
+
+    def assert_slot_refused(self, preflight):
+        root = self.base / "slot"
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            with self.adapter._open_slot_impl(
+                preflight, slot_index=1, slot_root=root, port=0, worker_token="token",
+                acknowledged_exposure_digest=None, on_revoke=lambda _: None,
+            ):
+                self.fail("invalid slot opened")
+        self.assertEqual(caught.exception.code, "claude_slot_invalid")
+        self.assertFalse(root.exists())
+
+    def test_independent_profile_picker_slot_and_broker_checks(self):
+        valid = self.snapshot
+        for names in ((), ("unknown",), (_SHORT_MODEL, "unknown")):
+            with self.subTest(names=names):
+                self.snapshot = replace(valid, models=names)
+                self.assertEqual(self.adapter.preflight_instance(self.spec).readiness, ReadinessState.NEEDS_VERIFY)
+                self.assert_slot_refused(replace(self.ready, handle=self.snapshot))
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    self.broker((_SHORT_MODEL,))
+                self.snapshot = valid
+                bad = replace(self.ready, models=names)
+                self.assert_slot_refused(bad)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.adapter.provider_config_entry(bad, port=0, worker_token="token")
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    self.broker(names)
+        self.snapshot = replace(valid, models=(_SHORT_MODEL,))
+        self.assert_slot_refused(replace(self.ready, handle=self.snapshot))
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            self.broker((_LONG_MODEL,))
+
+    def test_namespace_requires_positive_bounded_ascii_output(self):
+        key = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+        for raw in (None, True, 7, "0", "-1", "+1", "1 ", "1\n", "", "٣", "32769", "3" * 5000):
+            with self.subTest(raw=raw), self.assertRaises(t2c_launch.T2cRefusal):
+                session._build_namespace_holder_env(self.snapshot, {} if raw is None else {key: raw})
+        for value in ("1", "128", "32768"):
+            self.assertEqual(session._build_namespace_holder_env(self.snapshot, {key: value})[key], value)
+
+    def test_no_model_refused_before_spawn_slot(self):
+        broker = self.broker(self.models)
+        request = {
+            "argv": ["shim"], "cwd": "/sandbox",
+            "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                    "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+        }
+        with (
+            patch.object(broker, "_check_billing_attestation"),
+            patch.object(broker, "_reply_pre_init_refusal") as reply,
+            patch.object(broker._spawn_limiter, "acquire") as acquire,
+        ):
+            broker._handle_authenticated_stream(None, request)
+            reply.assert_called_once_with(None, _MODEL_REQUIRED)
+            acquire.assert_not_called()
+
+    def plan(self, names, config=None):
+        terminal = unittest.mock.Mock()
+        terminal.confirm.return_value = True
+        return catalog.plan_interactive_launch(
+            instance_name="test", cwd="/sandbox", provider_filter="claude/work", cli_ui_mode="full",
+            config=config, adapters={"claude": self.adapter}, terminal=terminal,
+            preflight=lambda _, spec: replace(self.ready, models=names, spec=spec),
+        )
+
+    def test_initial_model_and_opaque_projection_follow_subscription_preferences(self):
+        for names, want in (
+            (self.models, "claude-sonnet-5-6"), ((_PEER_MODEL, _SHORT_MODEL), _SHORT_MODEL),
+            (("claude-sonnet-5", _SHORT_MODEL), _SHORT_MODEL),
+            ((_LONG_MODEL, "claude-sonnet-5-5", "claude-sonnet-5"), "claude-sonnet-5-5"),
+            ((_PEER_MODEL, "claude-haiku-5-5"), "claude-haiku-5-5"),
+        ):
+            plan = self.plan(names)
+            self.assertEqual(plan.initial_model, want)
+            projected = catalog._expected_config_model(
+                plan, {self.spec.scoped_id: "token"}, None, claude_agent_provider=True,
+            )
+            self.assertEqual(projected, f"claude-agent/{self.opaque(want)}")
+        with self.assertRaises(catalog.LaunchRefusedError) as caught:
+            self.plan((_LONG_MODEL, _PEER_MODEL))
+        self.assertEqual(str(caught.exception), _MODEL_REQUIRED)
+        for provider, mode in (("openai", "subscription"), ("google", "subscription"), ("claude", "api_key")):
+            spec = replace(self.spec, kind=provider, auth_mode=mode)
+            self.assertEqual(catalog._select_model_for_instance(replace(self.ready, spec=spec), None), _LONG_MODEL)
+
+    def test_readme_config_instance_launch_precedence_and_unavailable_defaults(self):
+        path = self.base / "config" / "providers.toml"
+        path.parent.mkdir(mode=0o700)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        example = readme.split("### Choosing a Claude subscription model")[1].split("```toml\n")[1].split("```")[0]
+        path.write_text(example)
+        path.chmod(0o600)
+        config = load_provider_config(config_dir=path.parent, sandbox_dir=self.sandbox)
+        self.assertEqual(self.plan(self.models, config).initial_model, _PEER_MODEL)
+        with self.assertRaises(catalog.LaunchRefusedError):
+            self.plan((_SHORT_MODEL,), config)
+        path.write_text(example + '\n[launch]\ndefault_provider = "claude/work"\ndefault_model = "claude-fable-5-2"\n')
+        config = load_provider_config(config_dir=path.parent, sandbox_dir=self.sandbox)
+        self.assertEqual(self.plan(self.models, config).initial_model, _LONG_MODEL)
+        with self.assertRaises(catalog.LaunchRefusedError):
+            self.plan((_SHORT_MODEL, _PEER_MODEL), config)
+
+class TestClaudeTurnReservations(_ModelFixture):
+    def start(self, model, *, requested=None, cap="", discovery=False, spent=0):
+        self.key = os.urandom(32).hex()
+        self.snapshot = replace(self.snapshot, account_hold_key=self.key)
+        limits = dict.fromkeys(("launch", "instance", "5h", "7d"), 10_000_000)
+        if cap:
+            limits[cap] = 1_050_000
+        self.coord = LaunchBudgetCoordinator(max_total_usage_tokens=limits["launch"])
+        self.budget = self.coord.budget_for("claude--work", "claude/work", max_usage_tokens=limits["instance"])
+        self.budget.bind_account_key(self.key)
+        self.ledger = t2c_accounting.DurableRollingLedger(
+            self.base / self.key, cap_5h=limits["5h"], cap_7d=limits["7d"],
+        )
+        if spent:
+            self.ledger.record_tokens(spent)
+        self.brk = self.broker(
+            (_SHORT_MODEL, _LONG_MODEL, _PEER_MODEL), budget=None if discovery else self.budget, ledger=self.ledger,
+        )
+        self.brk._live_lock = self.store.acquire_live_slot(self.key)
+        self.brk._slot_live_id = self.brk._live_lock.slot_live_id
+        self.addCleanup(self.brk._release_live_lock, clean=False)
+        self.enterContext(patch.object(self.brk, "_check_billing_attestation", return_value=(None, float("inf"))))
+        self.capture_holder(model, requested)
+        self.holder._clock = lambda: 1.0
+        self.holder._init_done = True
+        self.holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        self.io = t2c_holder._LoopIO(-1, -1, -1, -1, -1, 1.0, 1.0)
+        self.writes = []
+        self.steps = 0
+
+    def capture_holder(self, model, requested):
+        """Capture the real broker's holder and callbacks at the subprocess boundary."""
+        self.brk._locks_dir.mkdir(mode=0o700, exist_ok=True)
+        sender, receiver = socket.socketpair()
+        oid = self.opaque(model)
+        launch = t2c_launch.LaunchInputs(oid, model, None, requested, None, "/sandbox", False, False, ())
+        fake = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+        with (
+            sender, receiver,
+            patch.object(self.brk, "_runner_factory", return_value=fake) as spawn,
+            patch.object(self.brk, "_build_turn_callbacks", wraps=self.brk._build_turn_callbacks) as build,
+            patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", autospec=True,
+                         return_value=t2c_holder.HolderOutcome("normal")) as run,
+        ):
+            receiver.shutdown(socket.SHUT_WR)
+            self.brk._run_holder_session(sender, self.base / "claude", launch, oid, model)
+        self.holder = run.call_args.args[0]
+        self.accountant = build.call_args.kwargs["accountant"]
+        self.refs = build.call_args.kwargs["holder_ref"]
+        self.leak_unpersisted = build.call_args.kwargs["leak_unpersisted"]
+        actual_output = spawn.call_args.kwargs["holder_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"]
+        self.assertEqual(int(actual_output), min(requested or 32_768, 32_768))
+
+    @staticmethod
+    def user(**fields):
+        return t2c_protocol.encode_t2c_line({
+            "type": "user", "uuid": "33333333-3333-4333-8333-333333333333", "client_composed": True,
+            "parent_tool_use_id": None, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            **fields,
+        })
+
+    def switch(self, model, rid="change"):
+        return t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": rid, "request": {"subtype": "set_model", "model": self.opaque(model)},
+        })
+
+    @staticmethod
+    def response(rid, *, success=True):
+        body = {"subtype": "success", "response": {}} if success else {"subtype": "error", "error": "busy"}
+        return t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"request_id": rid, **body}})
+
+    def tool_reply(self, used=0):
+        self.steps += 1
+        rid = f"tool-{self.steps}"
+        self.holder._last_step_usage = (used, 0)
+        self.holder._tool_step_window = True
+        self.holder._correlator.register_holder_hook_callback(
+            request_id=rid, callback_id="post", hook_event="PostToolUse", tool_use_id=rid, now=1.0,
+        )
+        return self.response(rid)
+
+    def pending(self):
+        with self.store.write_fence(self.key) as account:
+            result = self.store._read_pending_locked(account.dir_fd, self.key)
+        return tuple(result[0].values()) if result else ()
+
+    def capture_write(self, io, data, now):
+        self.writes.append((json.loads(data), self.pending(), self.budget._usage_used,
+                            self.coord._total_usage_used, self.ledger.check_headroom(0)))
+        io.to_child.extend(data)
+
+    def send(self, *chunks):
+        with patch.object(t2c_holder, "_read_nonblocking", side_effect=[(c, False) for c in chunks]):
+            with patch.object(t2c_holder._LoopIO, "enqueue_child", autospec=True, side_effect=self.capture_write):
+                for _ in chunks:
+                    self.assertTrue(self.holder._read_sandbox_stdin(self.io))
+
+    def child(self, line):
+        self.assertTrue(self.holder._dispatch_child_line(self.io, line))
+
+    def finish(self, used=0):
+        self.child(t2c_protocol.encode_t2c_line({
+            "type": "result", "session_id": self.holder._cfg.holder_session_id, "subtype": "success",
+            "is_error": False, "stop_reason": "end_turn", "result": "ok",
+            "usage": {"input_tokens": used, "output_tokens": 0},
+        }))
+        self.assertEqual(self.pending(), ())
+        self.assertIsNone(self.accountant._active)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+        self.io.to_sandbox.clear()
+
+    def check_write(self, model, *, index=-1, spent=0, out=32_768):
+        frame, pending, instance, total, windows = self.writes[index]
+        self.assertIn(frame["type"], ("user", "control_response"))
+        entry, = pending
+        inputs = 200_000 if model in (_SHORT_MODEL, _PEER_MODEL) else 1_000_000
+        units = inputs + out
+        self.assertEqual((entry.model, entry.worst_case_input, entry.worst_case_output, entry.worst_case_units),
+                         (model, inputs, out, units))
+        self.assertEqual((instance, total, *windows), (spent + units,) * 4)
+        self.assertEqual(self.accountant._active.claim.claim_id, entry.operation_id)
+        self.assertEqual(self.pending(), pending)
+        self.assertIsNone(self.budget._held_reason)
+
+    def assert_switch_refusal(self, rid="change"):
+        self.assertTrue(self.io.to_sandbox, "missing local switch refusal")
+        self.assertEqual(json.loads(self.io.to_sandbox), {
+            "type": "control_response", "response": {
+                "request_id": rid, "subtype": "error",
+                "error": "Wait until Claude has finished this answer, then change the model.",
+            },
+        })
+        self.assertNotIn(rid, self.holder._correlator._sandbox_requests)
+        self.assertNotIn(rid, self.holder._pending_set_model)
+        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+        self.assertEqual(self.holder._strikes.strikes, 0)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+
+    def test_switch_before_data_in_same_read(self):
+        for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL)):
+            for tool in (False, True):
+                with self.subTest(source=source, tool=tool):
+                    self.start(source)
+                    if tool:
+                        self.send(self.user())
+                    data = self.tool_reply() if tool else self.user()
+                    self.send(self.switch(target) + data)
+                    if tool and source == _SHORT_MODEL:
+                        self.assert_switch_refusal()
+                        self.assertEqual(len(self.writes), 2)
+                        self.check_write(_SHORT_MODEL)
+                    else:
+                        self.assertEqual(self.writes[-2][0]["request"]["model"], target)
+                        self.assertEqual(self.holder.active_real_model, source)
+                        self.check_write(_LONG_MODEL)
+                        self.assertIn(target, self.holder.reservation_models)
+                        self.child(self.response("change"))
+                        self.assertEqual(self.holder.active_real_model, target)
+                        self.check_write(_LONG_MODEL)
+                    self.finish()
+
+    def send_after_claim(self, data, target, form):
+        switch = self.switch(target)
+        chunks = {"together": (data + switch,), "separate": (data, switch), "split": (data + switch[:19], switch[19:])}
+        self.send(*chunks[form])
+
+    def test_switch_after_claim_in_either_order_of_limits(self):
+        for source, target in ((_SHORT_MODEL, _LONG_MODEL), (_LONG_MODEL, _SHORT_MODEL), (_SHORT_MODEL, _PEER_MODEL)):
+            for tool in (False, True):
+                for form in ("together", "separate", "split"):
+                    with self.subTest(source=source, target=target, tool=tool, form=form):
+                        self.check_switch_after_claim(source, target, tool, form)
+
+    def check_switch_after_claim(self, source, target, tool, form):
+        self.start(source)
+        if tool:
+            self.send(self.user())
+        self.send_after_claim(self.tool_reply() if tool else self.user(), target, form)
+        self.assertEqual(self.budget._used, 1 + int(tool))
+        self.assertEqual(self.holder.active_real_model, source)
+        if target == _LONG_MODEL:
+            self.assert_switch_refusal()
+            self.assertEqual(len(self.writes), 1 + int(tool))
+            self.check_write(source)
+            self.finish()
+            self.send(self.user())
+            self.check_write(source)
+            self.finish()
+            self.assertFalse(any(f["type"] == "control_request" for f, *_ in self.writes))
+            self.send(self.switch(target, "retry"))
+            self.child(self.response("retry"))
+        else:
+            self.assertEqual(self.writes[-1][0]["request"]["model"], target)
+            self.child(self.response("change"))
+            self.check_write(source, index=-2)
+            self.finish()
+        self.send(self.user())
+        self.assertEqual(self.holder.active_real_model, target)
+        self.check_write(target)
+        self.finish()
+
+    def test_peak_survives_tool_rechecks_priority_next_and_failed_switch(self):
+        for success in (True, False):
+            with self.subTest(success=success):
+                self.start(_LONG_MODEL)
+                self.send(self.user())
+                self.check_write(_LONG_MODEL)
+                tool = self.tool_reply()
+                self.send(self.switch(_SHORT_MODEL))
+                self.child(self.response("change", success=success))
+                self.send(self.user(priority="next"))
+                self.assertEqual(self.budget._used, 1)
+                self.send(tool)
+                self.check_write(_LONG_MODEL)
+                self.send(self.tool_reply())
+                self.check_write(_LONG_MODEL)
+                self.finish()
+                if not success:
+                    self.send(self.switch(_SHORT_MODEL, "again"))
+                    self.child(self.response("again"))
+                self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+                self.send(self.user())
+                self.check_write(_SHORT_MODEL if success else _LONG_MODEL)
+                self.finish()
+
+    def test_switch_back_during_a_large_claim_uses_the_turn_maximum(self):
+        self.start(_LONG_MODEL)
+        self.send(self.user(), self.switch(_SHORT_MODEL))
+        self.child(self.response("change"))
+        self.send(self.switch(_LONG_MODEL, "back"))
+        self.assertEqual(self.writes[-1][0]["request"]["model"], _LONG_MODEL)
+        self.child(self.response("back"))
+        self.send(self.tool_reply())
+        self.check_write(_LONG_MODEL)
+        self.finish()
+
+    def test_malformed_response_does_not_commit_or_drop_a_pending_target(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.switch(_LONG_MODEL))
+        invalid = t2c_protocol.encode_t2c_line({
+            "type": "control_response",
+            "response": {"request_id": "change", "subtype": "success", "response": "bad"},
+        })
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            self.child(invalid)
+        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+        self.assertEqual(self.holder._pending_set_model["change"][1], _LONG_MODEL)
+
+    def test_pending_failed_and_overlapping_switches_keep_the_larger_amount(self):
+        for action in ("unanswered", "failure", "overlap"):
+            with self.subTest(action=action):
+                self.start(_SHORT_MODEL)
+                self.send(self.switch(_LONG_MODEL))
+                if action == "failure":
+                    self.child(self.response("change", success=False))
+                elif action == "overlap":
+                    self.send(self.switch(_SHORT_MODEL, "other"))
+                    self.child(self.response("change"))
+                    self.child(self.response("other"))
+                self.send(self.user())
+                self.check_write(_LONG_MODEL)
+                self.finish()
+                self.send(self.user())
+                self.check_write(_LONG_MODEL)
+                self.finish()
+
+    def test_unrelated_and_duplicate_ids_keep_their_original_requests(self):
+        self.start(_SHORT_MODEL)
+        self.send(self.user(), self.switch(_PEER_MODEL, "other"))
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "duplicate_sandbox_request_id"):
+            self.send(self.switch(_LONG_MODEL, "other"))
+        self.send(self.switch(_LONG_MODEL))
+        self.assert_switch_refusal()
+        self.child(self.response("other"))
+        self.assertEqual(self.holder.active_real_model, _PEER_MODEL)
+        self.finish()
+
+    def test_discovery_and_missing_budgeted_claim_are_distinct(self):
+        self.start(_SHORT_MODEL, discovery=True)
+        self.send(self.user(), self.switch(_LONG_MODEL))
+        self.send(self.tool_reply())
+        self.assertEqual(self.writes[1][0]["request"]["model"], _LONG_MODEL)
+        self.assertEqual(self.pending(), ())
+        self.start(_SHORT_MODEL)
+        self.holder._turn_claim_open = True
+        with self.assertRaisesRegex(t2c_launch.T2cRefusal, "missing_turn_reservation"):
+            self.send(self.switch(_LONG_MODEL))
+        self.assertEqual(self.writes, [])
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            session._largest_reservation(())
+
+    def test_requested_output_clamp_and_pending_tie(self):
+        for requested, effective in ((64_000, 32_768), (1_024, 1_024)):
+            self.start(_SHORT_MODEL, requested=requested)
+            self.send(self.switch(_PEER_MODEL) + self.user())
+            self.check_write(_PEER_MODEL, out=effective)
+            self.finish()
+
+
+    def assert_cap_refusal(self, data, code, spent):
+        before = len(self.writes)
+        with self.assertRaises(t2c_launch.T2cRefusal) as caught:
+            self.send(data)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(
+            t2c_holder._format_refusal_user_message(caught.exception, route_retired=False),
+            f"Claude conversation stopped ({code}); start a new turn or relaunch if the problem persists.",
+        )
+        self.assertEqual(len(self.writes), before)
+        self.assertEqual(self.pending(), ())
+        self.assertEqual(self.ledger.check_headroom(0), (spent, spent))
+        self.assertFalse(self.budget._unsettled_claims)
+        self.assertEqual(self.budget._inflight, 0)
+        self.assertIsNone(self.accountant._active)
+
+    def test_minimum_cap_boundary_on_user_and_tool(self):
+        for cap in ("instance", "launch", "5h", "7d"):
+            for tool in (False, True):
+                for used in (17_232, 17_233):
+                    with self.subTest(cap=cap, tool=tool, used=used):
+                        self.check_capacity(cap, tool, used)
+
+    def check_capacity(self, cap, tool, used):
+        self.start(_LONG_MODEL, cap=cap)
+        self.send(self.user())
+        self.check_write(_LONG_MODEL)
+        if tool:
+            data = self.tool_reply(used)
+        else:
+            self.finish(used)
+            data = self.user()
+        if used == 17_232:
+            self.send(data)
+            self.check_write(_LONG_MODEL, spent=used)
+            self.finish(used if tool else 0)
+        else:
+            code = "mid_dispatch_limit_reached" if tool else "launch_budget_refused"
+            if cap in ("5h", "7d"):
+                code = f"rolling_{cap}_cap_reached"
+            self.assert_cap_refusal(data, code, used)
+        self.assertEqual((self.budget._usage_used, self.coord._total_usage_used), (used, used))
+
+    def test_pending_increase_cannot_dispatch_with_only_standard_headroom(self):
+        self.start(_SHORT_MODEL, cap="5h", spent=817_232)
+        self.send(self.switch(_LONG_MODEL))
+        self.assert_cap_refusal(self.user(), "rolling_5h_cap_reached", 817_232)
+        self.assertEqual(self.budget._usage_used, 0)
+        self.assertEqual(self.coord._total_usage_used, 0)
+        self.assertEqual(self.holder.active_real_model, _SHORT_MODEL)
+
+    def test_failed_lookup_blocks_user_and_tool_before_forwarding(self):
+        for tool in (False, True):
+            self.start(_SHORT_MODEL)
+            if tool:
+                self.send(self.user())
+            before = self.pending()
+            with patch.object(t2c_profiles, "_CLAUDE_MODELS", {}), self.assertRaises(t2c_launch.T2cRefusal):
+                self.send(self.tool_reply() if tool else self.user())
+            self.assertEqual(self.pending(), before)
+            self.assertEqual(len(self.writes), int(tool))
+
+    def test_hold_lookup_fails_after_admission_with_and_without_claim(self):
+        for claimed in (False, True):
+            with self.subTest(claimed=claimed):
+                self.start(_SHORT_MODEL, requested=1024)
+                if claimed:
+                    self.send(self.switch(_LONG_MODEL) + self.user())
+                    self.child(self.response("change", success=False))
+                else:
+                    self.refs.clear()
+                events = []
+
+                def failed_lookup(_):
+                    events.append(("lookup", self.brk._revoked.is_set(), self.budget._held_reason))
+                    raise t2c_launch.T2cRefusal("invalid_claude_model")
+
+                with patch.object(session, "claude_reservation_limits", side_effect=failed_lookup):
+                    self.holder.handle_refusal(
+                        t2c_launch.T2cRefusal("credential_shape_leaked"), kill_child=lambda: None,
+                        write_sandbox=lambda _: None,
+                    )
+                    record = self.store.inspect_account(self.key).record
+                    self.assertEqual(events, [] if claimed else [("lookup", True, "ambiguous_send_hold")])
+                    self.assertTrue(self.brk._revoked.is_set())
+                    self.assertFalse(self.leak_unpersisted[0])
+                    self.assertEqual(record.model, _LONG_MODEL)
+                    out = 1024 if claimed else 32_768
+                    self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
+                                     (1_000_000, out, 1_000_000 + out))
+                    spawned = session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+                    self.assertTrue(self.brk._finalize_holder_post_run(spawned, out_w=-1, model=_SHORT_MODEL))
+
+    def test_failed_leak_write_retains_marker_even_if_another_hold_succeeds(self):
+        for failure in ("false", "exception"):
+            with self.subTest(failure=failure):
+                self.start(_SHORT_MODEL)
+                self.check_leak_cleanup(failure)
+
+    def check_leak_cleanup(self, failure):
+        self.brk._locks_dir.mkdir(mode=0o700, exist_ok=True)
+        self.brk._runner_factory = lambda **_: session.SpawnedClaudeProcess(unittest.mock.Mock(), lambda: None)
+        oid = self.opaque(_SHORT_MODEL)
+        launch = t2c_launch.LaunchInputs(oid, _SHORT_MODEL, None, None, None, "/sandbox", False, False, ())
+        original = self.store.settle_pending_send
+
+        def fail_once(key, **kw):
+            if kw["settlement_outcome"] == "uncertain_charged":
+                if failure == "exception":
+                    raise RuntimeError("offline hold write")
+                return False
+            return original(key, **kw)
+
+        def leak(holder, _proc, **kw):
+            return holder.handle_refusal(
+                t2c_launch.T2cRefusal("credential_shape_leaked"), kill_child=kw["kill_fn"], write_sandbox=lambda _: None,
+            )
+
+        sender, receiver = socket.socketpair()
+        with (
+            sender, receiver,
+            patch.object(self.store, "settle_pending_send", side_effect=fail_once),
+            patch.object(self.brk, "_ensure_holder_reaped", return_value=False),
+            patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", leak),
+        ):
+            self.brk._run_holder_session(sender, self.base / "claude", launch, oid, _SHORT_MODEL)
+            sender.shutdown(socket.SHUT_WR)
+            receiver.settimeout(2)
+            data = receiver.makefile("rb")
+            with data:
+                self.assertIn(b"unfinished-run marker remains in place", data.read())
+        self.assertTrue(session.check_profile_run_open_marker(self.brk._locks_dir, "work"))
+        self.assertEqual(self.store.inspect_account(self.key).reason, "post_run_state_anomaly")
+        session.remove_profile_run_open_marker(self.brk._locks_dir, "work")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1495,8 +2121,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
         from oc_providers.launch_limits import LaunchBudgetCoordinator
         from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore, derive_keyed_account_key
 
-        self.assertEqual(t2c_session_adapter.claude_model_limits("claude-sonnet-4-6"), (200_000, 32_768))
-        self.assertEqual(t2c_session_adapter.claude_model_limits("claude-future-9"), (200_000, 32_768))
+        self.assertEqual(t2c_session_adapter.claude_display_limits("claude-sonnet-4-6"), (200_000, 32_768))
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            t2c_session_adapter.claude_reservation_limits("claude-future-9")
         self.assertEqual(t2c_session_adapter._default_claude_profile_loader(), {})
         self.assertTrue(t2c_session_adapter._account_home().is_absolute())
 
@@ -1715,7 +2342,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         "    sp = t2c_session_adapter._default_namespace_runner(",
                         "        snapshot=snap, entrypoint=inst / 'claude',",
                         "        holder_argv=(str(inst / 'claude'), '--output-format', 'stream-json'),",
-                        "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8'},",
+                        "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '16384'},",
                         "        derived_cwd='/sandbox', private_root=priv,",
                         "        allow_closed_live_route_for_testing=True,",
                         "    )",
@@ -1939,7 +2566,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 h_d.broker._snapshot = mismatch_snap
                 b_good_env = json.dumps({
                     "worker_token": "tok-d",
-                    "argv": ["shim"],
+                    "argv": ["shim", "--model=" + next(iter(h_d.broker._allowed_opaque))],
                     "cwd": "/sandbox",
                     "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
                 }).encode("ascii")
@@ -3802,7 +4429,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 socket_path=base / "b.sock",
                 relay_proof=b"0" * 32,
                 worker_token="tok",
-                allowed_opaque_models={},
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(),
                 hold_store=None,  # type: ignore[arg-type]
                 rolling_ledger=None,  # type: ignore[arg-type]
@@ -3921,7 +4548,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
             good_open = json.dumps({
                 "worker_token": tok,
-                "argv": ["shim"],
+                "argv": ["shim", f"--model={oid}"],
                 "cwd": "/sandbox",
                 "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
             }).encode("ascii")

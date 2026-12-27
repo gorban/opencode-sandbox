@@ -22,7 +22,7 @@ import uuid
 
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
 from oc_openai.session_broker import _SessionJob, _build_relay_args
-from oc_providers.catalog import claude_opaque_model_id
+from oc_providers.catalog import CLAUDE_MODEL_REQUIRED, claude_opaque_model_id
 from oc_providers.contracts import (
     InstancePreflight,
     OrdinaryHoldSummary,
@@ -44,7 +44,6 @@ from .t2c_accounting import (
     ClaudeCallAccountant,
     DEFAULT_5H_TOKEN_CAP,
     DEFAULT_7D_TOKEN_CAP,
-    DEFAULT_CONTEXT_WINDOW_TOKENS,
     DurableRollingLedger,
     SharedJobCallCounter,
     SpawnRateLimiter,
@@ -66,6 +65,10 @@ from .t2c_egress_bridge import EgressActivitySnapshot, start_bridged_unit_proces
 from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
 from .t2c_profiles import (
+    APPROVED_CLAUDE_MODELS,
+    UNLISTED_MODEL_WARNING,
+    claude_display_limits,
+    claude_reservation_limits,
     BillingAttestation,
     ClaudeProfileError,
     ClaudeProfileManager,
@@ -83,6 +86,7 @@ from .t2c_launch import (
     build_holder_argv,
     build_holder_env,
     derive_host_workspace_path,
+    resolve_effective_output_tokens,
     validate_launch_inputs,
 )
 from .t2c_namespace import (
@@ -130,13 +134,6 @@ PRE_INIT_READ_TIMEOUT_S = 0.5
 PRE_INIT_ABORT_DRAIN_S = 0.02
 _FRAME_HDR = struct.Struct("!I")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_CLAUDE_MODEL_LIMITS: dict[str, tuple[int, int]] = {
-    "claude-sonnet-4-6": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-opus-4-6": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-haiku-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-sonnet-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-    "claude-opus-4-5": (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS),
-}
 _SHIM_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_shim.py")
 _RELAY_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_relay.py")
 _ERR_INVALID_SLOT = "claude_slot_invalid"
@@ -148,9 +145,76 @@ _PROBE_HOLD_FINDING_KIND: dict[str, str] = {
 }
 
 
-def claude_model_limits(slug: str) -> tuple[int, int]:
-    """Single source of truth for (context_window, max_output_tokens) across picker config and accounting."""
-    return _CLAUDE_MODEL_LIMITS.get(slug, (DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RESERVED_OUTPUT_TOKENS))
+def _valid_models(models: Sequence[str]) -> bool:
+    if not models:
+        return False
+    try:
+        for name in models:
+            claude_reservation_limits(name)
+    except T2cRefusal:
+        return False
+    return True
+
+
+def _admitted_models(models: Sequence[str], profile: Sequence[str]) -> bool:
+    return _valid_models(profile) and _valid_models(models) and set(models).issubset(profile)
+
+
+@dataclass(frozen=True, slots=True)
+class _Reservation:
+    model: str
+    inputs: int
+    outputs: int
+
+
+def _reservation(model: str, requested: int | None = None) -> _Reservation:
+    inputs, ceiling = claude_reservation_limits(model)
+    return _Reservation(model, inputs, resolve_effective_output_tokens(requested, model_max_output=ceiling))
+
+
+def _largest_reservation(models: Sequence[str], requested: int | None = None) -> _Reservation:
+    if not models:
+        raise T2cRefusal("missing_reservation_model", direction="host", refusal_class="upstream")
+    return max((_reservation(name, requested) for name in models), key=lambda row: row.inputs)
+
+
+class _TurnReservations:
+    """Retain a successful user claim's maximum across all tool steps."""
+
+    def __init__(self, requested: int | None):
+        self.requested = requested
+        self.peak: _Reservation | None = None
+        self.outstanding: _Reservation | None = None
+
+    def _open_peak(self) -> _Reservation:
+        if self.peak is None or self.outstanding is None:
+            raise T2cRefusal("missing_turn_reservation", direction="host", refusal_class="upstream")
+        return self.peak
+
+    def fits(self, name: str) -> bool:
+        current = self._open_peak()
+        target = _reservation(name, self.requested)
+        return target.inputs <= current.inputs and target.outputs <= current.outputs
+
+    def claim(
+        self, accountant: ClaudeCallAccountant, models: Sequence[str], *, mid: bool, usage: tuple[int, int] | None,
+    ) -> None:
+        row = _largest_reservation(models, self.requested)
+        if mid:
+            peak = self._open_peak()
+            if peak.inputs > row.inputs:
+                row = peak
+            accountant.settle_mid_step(usage_pair=usage)
+            self.outstanding = None
+        else:
+            accountant.reset_dispatch_count()
+        active = accountant.claim_next_call(
+            model=row.model, context_window=row.inputs, requested_max_output=self.requested,
+            model_max_output=row.outputs, is_mid_dispatch=mid,
+        )
+        self.peak = self.outstanding = _Reservation(
+            active.model, active.claim.worst_case_input, active.claim.worst_case_output,
+        )
 
 
 def _is_valid_account_key(value: object) -> bool:
@@ -212,6 +276,7 @@ class ClaudeProfileSnapshot:
     config_dir: Path
     generation: str = "gen1"
     billing_attestation: BillingAttestation | None = None
+    ignored_unlisted_models: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,7 +647,12 @@ def _build_namespace_holder_env(snapshot: ClaudeProfileSnapshot, host_env: Mappi
     """Map host holder env into exact in-namespace bwrap mount paths for _default_namespace_runner."""
     ns_entrypoint = Path(f"{_BIN_MOUNT}/{snapshot.binary_pin.entrypoint_relpath}")
     max_out_raw = host_env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
-    max_out = int(max_out_raw) if max_out_raw is not None and max_out_raw.isdecimal() else None
+    if (
+        type(max_out_raw) is not str or re.fullmatch(r"\d{1,5}", max_out_raw, re.ASCII) is None
+        or not 0 < int(max_out_raw) <= DEFAULT_RESERVED_OUTPUT_TOKENS
+    ):
+        raise T2cRefusal("invalid_output_cap", field="CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+    max_out = int(max_out_raw)
     ns_env = build_holder_env(
         pinned_bin_dir=str(ns_entrypoint.parent),
         claude_config_dir=_CFG_MOUNT,
@@ -590,7 +660,7 @@ def _build_namespace_holder_env(snapshot: ClaudeProfileSnapshot, host_env: Mappi
         tmp_dir=os.path.join("/", "tmp"),
         runtime_dir=f"{_SCRATCH_MOUNT}/runtime",
         max_output_tokens=max_out,
-        model_max_output=max_out if max_out is not None else DEFAULT_RESERVED_OUTPUT_TOKENS,
+        model_max_output=max_out,
     )
     assert_holder_env_no_proxy_or_override(ns_env)
     return ns_env
@@ -749,6 +819,10 @@ class ClaudeT2cBroker:
         self._proof = relay_proof
         self._worker_token = worker_token
         self._allowed_opaque = dict(allowed_opaque_models)
+        if not _admitted_models(tuple(self._allowed_opaque.values()), snapshot.models):
+            raise T2cRefusal("invalid_claude_model", direction="host", refusal_class="upstream")
+        # Persistence only. Never use an emergency row to admit a call.
+        self._emergency_hold = _largest_reservation(APPROVED_CLAUDE_MODELS)
         self._projected_models = tuple(projected_models)
         self._hold_store = hold_store
         self._rolling_ledger = rolling_ledger
@@ -1073,7 +1147,10 @@ class ClaudeT2cBroker:
             return (ref.code, format_billing_refusal_message(self._snapshot.label, ref.code))
         return None
 
-    def _latch_durable_slot_hold(self, model: str, *, reason: str, finding_kind: str | None = None) -> bool:
+    def _latch_durable_slot_hold(
+        self, model: str, *, reason: str, finding_kind: str | None = None,
+        outstanding: _Reservation | None = None,
+    ) -> bool:
         """Revoke and latch in-memory FIRST, then persist durable ordinary hold; return True iff persisted."""
         self.revoke()
         if self._request_budget is not None:
@@ -1083,7 +1160,10 @@ class ClaudeT2cBroker:
         )
         if not slot_id:
             return False
-        c_win, m_out = claude_model_limits(model)
+        try:
+            row = outstanding or _reservation(model)
+        except (KeyError, ValueError):
+            row = self._emergency_hold
         op_id = secrets.token_hex(16)
         record_reason = (
             reason
@@ -1103,29 +1183,29 @@ class ClaudeT2cBroker:
             launch_id=self._launch_id,
             slot_live_id=slot_id,
             operation_id=op_id,
-            model=model,
-            worst_case_input=c_win,
-            worst_case_output=m_out,
-            worst_case_units=c_win + m_out,
+            model=row.model,
+            worst_case_input=row.inputs,
+            worst_case_output=row.outputs,
+            worst_case_units=row.inputs + row.outputs,
             observed_input=None,
             observed_output=None,
             consecutive_missing_usage=0,
             finding_kind=finding_kind,
         )
         try:
-            self._hold_store.settle_pending_send(
+            persisted = self._hold_store.settle_pending_send(
                 self._snapshot.account_hold_key,
                 operation_id=op_id,
                 settlement_outcome=settlement_outcome,
                 hold_on_ambiguity=True,
                 hold_record=record,
             )
-            return True
+            return bool(persisted)
         except (OSError, OrdinaryHoldError):
             return False
 
-    def _latch_credential_leak_hold(self, model: str) -> bool:
-        return self._latch_durable_slot_hold(model, reason="ambiguous_send_hold")
+    def _latch_credential_leak_hold(self, model: str, outstanding: _Reservation | None = None) -> bool:
+        return self._latch_durable_slot_hold(model, reason="ambiguous_send_hold", outstanding=outstanding)
 
     @staticmethod
     def _ensure_holder_reaped(spawned: SpawnedClaudeProcess) -> bool:
@@ -1151,17 +1231,18 @@ class ClaudeT2cBroker:
         *,
         out_w: int,
         message: str,
-        finding_kind: str,
+        finding_kind: str | None = None,
     ) -> bool:
-        persisted = self._latch_durable_slot_hold(model, reason="post_run_state_anomaly", finding_kind=finding_kind)
-        emitted_msg = (
-            message
-            if persisted
-            else (
+        # A leak has already attempted persistence. Report it without replacing its reason.
+        persisted = finding_kind is not None and self._latch_durable_slot_hold(
+            model, reason="post_run_state_anomaly", finding_kind=finding_kind,
+        )
+        emitted_msg = message
+        if finding_kind is not None and not persisted:
+            emitted_msg = (
                 f"Claude safety hold could not be written for '{self._snapshot.label}' "
                 f"({finding_kind}; host hold folder may not be writable); unfinished-run marker remains in place."
             )
-        )
         with suppress(OSError):
             os.write(out_w, _synthetic_error_line(emitted_msg))
         return persisted
@@ -1175,6 +1256,11 @@ class ClaudeT2cBroker:
         leak_unpersisted: bool = False,
     ) -> bool:
         """Finalize holder reap + sentinel scan + durable hold; return True iff safe to remove .run-open marker."""
+        if leak_unpersisted:
+            self._latch_post_run_hold(
+                model, out_w=out_w,
+                message="Claude safety hold could not be written. The unfinished-run marker remains in place.",
+            )
         if not self._ensure_holder_reaped(spawned):
             return self._latch_post_run_hold(
                 model,
@@ -1184,7 +1270,7 @@ class ClaudeT2cBroker:
                     f"Claude holder termination could not be confirmed (holder_termination_unconfirmed); "
                     f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
                 ),
-            )
+            ) and not leak_unpersisted
         plan = spawned.namespace_plan
         if plan is None:
             if self._runner_factory is not _default_namespace_runner:
@@ -1211,7 +1297,7 @@ class ClaudeT2cBroker:
                     f"Claude post-run sentinel scan detected an unexpected workspace or scratch artifact "
                     f"({', '.join(kinds)}); run `oc-sandbox claude recover-hold {self._snapshot.label}`."
                 ),
-            )
+            ) and not leak_unpersisted
         return not leak_unpersisted
 
     def _retry_pending_scratch_cleanup(self) -> None:
@@ -1328,8 +1414,11 @@ class ClaudeT2cBroker:
             allowed_opaque_models=self._allowed_opaque,
         )
         launch_sdk_version = str(open_req["env"]["CLAUDE_AGENT_SDK_VERSION"])  # type: ignore[index]
-        initial_opaque = launch.opaque_model_id or next(iter(self._allowed_opaque))
-        initial_real = launch.real_model_slug or self._allowed_opaque[initial_opaque]
+        if launch.opaque_model_id is None or launch.real_model_slug is None:
+            self._reply_pre_init_refusal(conn, CLAUDE_MODEL_REQUIRED)
+            return
+        initial_opaque = launch.opaque_model_id
+        initial_real = launch.real_model_slug
         wait_deadline = self._monotonic_clock() + max(0.0, self._refresh_lock_timeout_s)
         try:
             self._spawn_limiter.acquire(deadline_monotonic=wait_deadline, is_aborted=self._is_wait_aborted)
@@ -1403,42 +1492,27 @@ class ClaudeT2cBroker:
         Callable[[Mapping[str, object], bool], None] | None,
         Callable[[T2cRefusal], None],
         Callable[[], str],
+        Callable[[str], bool] | None,
     ]:
+        reservations = _TurnReservations(max_output_tokens)
+
         def _active_model() -> str:
             return holder_ref[0].active_real_model if holder_ref else initial_real
 
-        def _claim_turn(_kind: str) -> None:
+        def _claim(*, mid: bool) -> None:
             self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
             if accountant is None:
                 return
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
+            models = holder_ref[0].reservation_models if holder_ref else (initial_real,)
+            usage = holder_ref[0].consume_step_usage() if mid and holder_ref else None
             with self._acct_lock:
-                accountant.reset_dispatch_count()
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=False,
-                )
+                reservations.claim(accountant, models, mid=mid, usage=usage)
+
+        def _claim_turn(_kind: str) -> None:
+            _claim(mid=False)
 
         def _recheck_mid(_kind: str) -> None:
-            self._check_billing_attestation(deadline_monotonic=billing_deadline_mono)
-            if accountant is None:
-                return
-            model = _active_model()
-            c_win, m_out = claude_model_limits(model)
-            step_usage = holder_ref[0].consume_step_usage() if holder_ref else None
-            with self._acct_lock:
-                accountant.settle_mid_step(usage_pair=step_usage)
-                accountant.claim_next_call(
-                    model=model,
-                    context_window=c_win,
-                    requested_max_output=max_output_tokens,
-                    model_max_output=m_out,
-                    is_mid_dispatch=True,
-                )
+            _claim(mid=True)
 
         def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
             assert accountant is not None
@@ -1451,13 +1525,18 @@ class ClaudeT2cBroker:
                     upstream_completed=completed,
                     policy_stop=policy_stop,
                 )
+                reservations.outstanding = None
 
         def _on_cred_leak(_ref: T2cRefusal) -> None:
+            leak_unpersisted[0] = True
             with self._acct_lock:
-                if not self._latch_credential_leak_hold(_active_model()):
-                    leak_unpersisted[0] = True
+                if self._latch_credential_leak_hold(_active_model(), reservations.outstanding):
+                    leak_unpersisted[0] = False
 
-        return _claim_turn, _recheck_mid, (_settle_turn if accountant is not None else None), _on_cred_leak, _active_model
+        return (
+            _claim_turn, _recheck_mid, _settle_turn if accountant is not None else None,
+            _on_cred_leak, _active_model, reservations.fits if accountant is not None else None,
+        )
 
     @staticmethod
     def _open_holder_io_channels(conn: socket.socket) -> tuple[int, int, int, int, socket.socket, socket.socket]:
@@ -1519,8 +1598,7 @@ class ClaudeT2cBroker:
     ) -> None:
         holder_sid = str(uuid.uuid4())
         session_alias = launch.session_alias or str(uuid.uuid4())
-        ctx_window, model_max_out = claude_model_limits(initial_real)
-        del ctx_window
+        _, model_max_out = claude_reservation_limits(initial_real)
         private_root = self._work_root / f"spawn-{secrets.token_hex(8)}"
         for sub in ("home", "tmp", "run", "managed-settings", "empty-cwd"):
             (private_root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1541,7 +1619,7 @@ class ClaudeT2cBroker:
             _, billing_deadline_mono = self._check_billing_attestation()
             holder_ref: list[ClaudeT2cHolder] = []
             leak_unpersisted = [False]
-            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb = self._build_turn_callbacks(
+            claim_cb, recheck_cb, settle_cb, cred_leak_cb, active_model_cb, fits_cb = self._build_turn_callbacks(
                 accountant=accountant,
                 billing_deadline_mono=billing_deadline_mono,
                 holder_ref=holder_ref,
@@ -1565,6 +1643,7 @@ class ClaudeT2cBroker:
                 email_exemption=self._email_exemption,
                 on_email_filter_inactive=self._emit_email_filter_inactive_once,
                 profile_label=self._snapshot.label,
+                switch_fits_claim=fits_cb,
             )
             entered_pending = [False]
 
@@ -1710,6 +1789,7 @@ class ClaudeT2cSessionAdapter:
         self._multi_instance = False
         self._foreign_labels: dict[str, str] = {}
         self._damaged_labels: dict[str, str] = {}
+        self._warned_model_labels: set[str] = set()
         self._store_load_error: str = ""
         self._auth_status_probe_fn = probe_confined_auth_status_signed_out
 
@@ -1761,10 +1841,11 @@ class ClaudeT2cSessionAdapter:
         state = self._state_root if self._state_root is not None else (home / ".local" / "state" / "oc-sandbox" / "claude")
         return home, cfg, sbox, state
 
-    def _make_hold_store(self) -> OrdinaryHoldStore:
+    def _make_hold_store(self, *, create: bool = True) -> OrdinaryHoldStore:
         _home, _cfg, sbox, state = self._resolved_roots()
         holds_root = state / "holds"
-        holds_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            holds_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
@@ -1798,6 +1879,7 @@ class ClaudeT2cSessionAdapter:
                 binary_pin=rec.binary_pin,
                 observed_claude_version=rec.observed_claude_version,
                 models=rec.models,
+                ignored_unlisted_models=rec.ignored_unlisted_models,
                 config_dir=rec.config_dir,
             )
         return out
@@ -1944,7 +2026,13 @@ class ClaudeT2cSessionAdapter:
         snap = profiles.get(instance.label)
         if snap is None:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
-        if not snap.models or not _is_valid_account_key(snap.account_hold_key):
+        return self._preflight_snapshot(instance, snap)
+
+    def _preflight_snapshot(self, instance: ProviderInstanceSpec, snap: ClaudeProfileSnapshot) -> InstancePreflight:
+        if snap.ignored_unlisted_models and snap.label not in self._warned_model_labels:
+            self._warned_model_labels.add(snap.label)
+            print(f"{snap.label}: {UNLISTED_MODEL_WARNING}", file=sys.stderr)
+        if not _valid_models(snap.models) or not _is_valid_account_key(snap.account_hold_key):
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy="invalid claude snapshot")
         _home, _cfg, _sbox, _state = self._resolved_roots()
         if read_profile_signed_out_reason(
@@ -2006,11 +2094,13 @@ class ClaudeT2cSessionAdapter:
         del port
         if preflight.readiness != ReadinessState.READY:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not ready.")
+        if not _valid_models(preflight.models):
+            raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Invalid Claude picker models.")
         label = display_label or preflight.spec.label
         models_block: dict[str, dict[str, object]] = {}
         for slug in preflight.models:
             opaque_id = claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token)
-            ctx_window, max_out = claude_model_limits(slug)
+            ctx_window, max_out = claude_display_limits(slug)
             models_block[opaque_id] = {
                 "name": f"{format_model_name('claude', slug)} - {label}",
                 "capabilities": {
@@ -2044,13 +2134,17 @@ class ClaudeT2cSessionAdapter:
         snap = preflight.handle
         if not isinstance(snap, ClaudeProfileSnapshot) or preflight.readiness is not ReadinessState.READY:
             raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Missing verified Claude preflight snapshot.")
-        if not discovery_only and request_budget is None:
-            raise ProviderIntegrityError("missing_request_budget", "Interactive Claude slot requires a launch request budget.")
-        hold_store = self._make_hold_store()
+        # An existing safety hold takes diagnostic precedence, even for an empty projection.
+        valid_models = _admitted_models(preflight.models, snap.models)
+        hold_store = self._make_hold_store(create=valid_models)
         insp = hold_store.inspect_account(snap.account_hold_key)
         if insp.held:
             kind = getattr(getattr(insp, "record", None), "finding_kind", None)
             raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason, finding_kind=kind))
+        if not valid_models:
+            raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Invalid Claude slot models.")
+        if not discovery_only and request_budget is None:
+            raise ProviderIntegrityError("missing_request_budget", "Interactive Claude slot requires a launch request budget.")
         bind = getattr(request_budget, "bind_account_key", None)
         if callable(bind):
             bind(snap.account_hold_key)

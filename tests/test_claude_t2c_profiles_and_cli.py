@@ -28,7 +28,7 @@ from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_lau
 from oc_claude.t2c_launch import T2cRefusal
 from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
 from oc_providers.launch_limits import LaunchBudgetCoordinator
-from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, derive_keyed_account_key
+from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_keyed_account_key
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +63,152 @@ def _latch_hold(store: OrdinaryHoldStore, account_key: str, reason: str = "overa
         account_key, operation_id=op_id, settlement_outcome=outcome,
         hold_on_ambiguity=True, hold_record=rec,
     )
+
+
+class TestClaudeProfileModels(unittest.TestCase):
+    expected = (
+        "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+        "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+        "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5-6", "claude-sonnet-5-5",
+        "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
+    )
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.home / "opencode-sandbox").mkdir(mode=0o700)
+        self.manager = t2c_profiles.ClaudeProfileManager(home_dir=self.home, allow_closed_live_route_for_testing=True)
+        self.install = _make_fake_install(self.home)
+        self.directory = self.manager.profiles_root / "work"
+
+    def connect(self, models, label="work"):
+        return self.manager.connect(
+            label, install_root=self.install, stream=io.StringIO(), billing_prompt_fn=lambda _: "y",
+            auth_runner=lambda *_: t2c_profiles.AuthStatusResult("2.1.257", "claude", models=models),
+        )
+
+    def test_connect_orders_and_deduplicates_only_reported_models(self):
+        self.assertEqual(t2c_profiles.APPROVED_CLAUDE_MODELS, self.expected)
+        self.assertEqual(self.connect([*reversed(self.expected), self.expected[2], "old"]).models, self.expected)
+        self.assertEqual(self.connect((self.expected[5], self.expected[1])).models, (self.expected[1], self.expected[5]))
+        digest = t2c_pin.compute_tree_digest(self.install)
+        for names in ("claude-sonnet-4-6", ([],), (None,), (self.expected[1], 7), (), ("old",)):
+            auth = t2c_profiles.AuthStatusResult("2.1.257", "claude", models=names)
+            with self.subTest(names=names), self.assertRaises(t2c_profiles.ClaudeProfileError):
+                self.manager._verify_auth_and_models(self.install, digest, auth)
+
+    def test_only_ready_profiles_can_drop_unlisted_names(self):
+        self.connect(self.expected)
+        data = json.loads((self.directory / "profile.json").read_bytes())
+        model = self.expected[0]
+        limit = [model, *(f"old-{i}" for i in range(63))]
+        cases = ([], None, model, ["old"], [model, []], [model, "bad name"], [model, model],
+                 [model, "old", "old"], [*limit, "one-more"])
+        for state in ("ready", "enrolling", "disconnecting"):
+            for models in (*cases, [model], limit):
+                with self.subTest(state=state, models=models):
+                    t2c_profiles._atomic_write_json(self.directory, "profile.json", dict(data, state=state, models=models))
+                    rec, = self.manager.load_records()
+                    valid = models == [model] or (state == "ready" and models == limit)
+                    self.assertEqual(rec.state, state if valid else "damaged")
+                    self.assertEqual(rec.models, (model,) if valid else ())
+                    self.assertEqual(rec.ignored_unlisted_models, valid and models == limit)
+
+    def test_status_and_preflight_warn_once_without_rewriting_or_disclosing(self):
+        from oc_providers.catalog import _select_model_for_instance
+
+        original = ["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-6", "private-old-name"]
+        expected = ("claude-opus-4-6", "claude-sonnet-4-6")
+        for label in ("work", "personal"):
+            self.connect(self.expected, label)
+            directory = self.manager.profiles_root / label
+            data = json.loads((directory / "profile.json").read_bytes())
+            t2c_profiles._atomic_write_json(directory, "profile.json", dict(data, models=original))
+        adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+            home_dir=self.home, allow_closed_live_route_for_testing=True, scan_credentials=False,
+            version_probe_fn=lambda _, pin: (pin.claude_version, pin.tree_sha256),
+            feature_flags_fn=lambda _: {},
+        )
+        out, err, status = io.StringIO(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(self.manager.status(stream=status), 0)
+            for _ in range(2):
+                self.assertIsNone(adapter.active_label())
+                self.assertEqual(adapter._safe_load_profiles()["work"].models, expected)
+            self.assertEqual(err.getvalue(), "")
+            for label in ("work", "personal") * 2:
+                spec = ProviderInstanceSpec("claude", label, True, "subscription")
+                pf = adapter.preflight_instance(spec)
+                self.assertEqual(pf.models, expected)
+                self.assertEqual(_select_model_for_instance(pf, None), "claude-sonnet-4-6")
+        self.assertEqual(out.getvalue(), "")
+        warning = "Some saved Claude models are no longer available. Reconnect to refresh the list."
+        for stream in (status, err):
+            for label in ("work", "personal"):
+                self.assertEqual(stream.getvalue().count(f"{label}: {warning}"), 1)
+            self.assertNotIn("private-old-name", stream.getvalue())
+        self.assertEqual(json.loads((self.directory / "profile.json").read_bytes())["models"], original)
+        with patch.object(t2c_profiles, "_atomic_write_json", wraps=t2c_profiles._atomic_write_json) as write:
+            self.assertEqual(self.manager.disconnect("work", stream=io.StringIO()), 0)
+        journal, = [call.args[2] for call in write.call_args_list if call.args[1] == "profile.json"]
+        self.assertEqual(journal["models"], list(expected))
+        self.assertNotIn("ignored_unlisted_models", journal)
+        self.assertEqual(self.connect(self.expected).models, self.expected)
+
+    def carry(self, store, source):
+        dest = "d" * 64
+        t2c_profiles._carry_over_hold_and_rolling(
+            hold_store=store, rolling_root=self.manager.rolling_root, source_key=source, dest_key=dest,
+        )
+        record = store.inspect_account(dest).record
+        self.assertEqual(record.account_key, dest)
+        return record
+
+    def test_real_hold_preserves_usage_and_finding(self):
+        key = self.connect(self.expected).account_hold_key
+        store = self.manager._make_hold_store()
+        record = OrdinaryHoldRecord(
+            "claude", key, "post_run_state_anomaly", int(time.time()), "a" * 32, "b" * 32, "c" * 32,
+            "claude-fable-5-2", 1_000_000, 8192, 1_008_192, 123, 45, 2, "post_run_scan_error",
+        )
+        store.settle_pending_send(
+            key, operation_id=record.operation_id, settlement_outcome=record.reason,
+            hold_on_ambiguity=True, hold_record=record,
+        )
+        carried = self.carry(store, key)
+        for field in ("reason", "model", "worst_case_input", "worst_case_output", "worst_case_units",
+                      "observed_input", "observed_output", "consecutive_missing_usage", "finding_kind"):
+            self.assertEqual(getattr(carried, field), getattr(record, field))
+
+    def test_crash_carries_oldest_pending_with_operation_tiebreak(self):
+        key = self.connect(self.expected).account_hold_key
+        store = self.manager._make_hold_store()
+        with store.write_fence(key, wait=0.5) as account:
+            for op, model, tokens, timestamp in (
+                ("a", "claude-sonnet-4-6", 200_000, 20), ("c", "claude-opus-4-6", 200_000, 10),
+                ("b", "claude-fable-5-2", 1_000_000, 10),
+            ):
+                store.record_pending_send_locked(account, PendingSendEntry(
+                    op * 32, "f" * 32, op * 32, model, tokens, 32_768, tokens + 32_768, timestamp,
+                ))
+        record = self.carry(store, key)
+        self.assertEqual(record.model, "claude-fable-5-2")
+        self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
+                         (1_000_000, 32_768, 1_032_768))
+
+    def test_synthetic_holds_use_the_explicit_standard_row(self):
+        key = self.connect(self.expected).account_hold_key
+        store = self.manager._make_hold_store()
+        # Reordering the catalogue must never change the evidence for an unfinished run.
+        self.enterContext(patch.object(t2c_profiles, "APPROVED_CLAUDE_MODELS", self.expected))
+        self.assertTrue(t2c_profiles._latch_previous_run_hold(store, key))
+        marker = store.inspect_account(key).record
+        with store.write_fence("e" * 64, wait=0.5) as account:
+            fd = os.open("ordinary-hold.json", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=account.dir_fd)
+            os.close(fd)
+        for record in (marker, self.carry(store, "e" * 64)):
+            self.assertEqual(record.model, "claude-sonnet-4-6")
+            self.assertEqual((record.worst_case_input, record.worst_case_output, record.worst_case_units),
+                             (200_000, 32_768, 232_768))
 
 
 class TestClaudeT2cProfilesAndCli(unittest.TestCase):

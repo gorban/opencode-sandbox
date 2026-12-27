@@ -480,6 +480,23 @@ def _resolve_exposure_holds(
     return admitted, acknowledged
 
 
+CLAUDE_MODEL_REQUIRED = (
+    "No Claude model is selected. Set default_model for this Claude account in "
+    "~/.config/oc-sandbox/providers.toml, then start again."
+)
+
+
+def _claude_subscription_default(models: tuple[str, ...]) -> str:
+    for preferred in ("claude-sonnet-5-6", "claude-sonnet-4-6"):
+        if preferred in models:
+            return preferred
+    for family in ("claude-sonnet", "claude-haiku"):
+        for model in models:
+            if model == family or model.startswith(family + "-"):
+                return model
+    raise LaunchRefusedError("default_model_unavailable", CLAUDE_MODEL_REQUIRED)
+
+
 def _select_model_for_instance(
     chosen: InstancePreflight, config: ProviderConfig | None
 ) -> str:
@@ -501,6 +518,8 @@ def _select_model_for_instance(
             "default_model_unavailable",
             f"Configured default model '{chosen.spec.default_model}' is unavailable on {chosen.spec.qualified_name}.",
         )
+    if chosen.spec.kind == "claude" and chosen.spec.auth_mode == "subscription":
+        return _claude_subscription_default(chosen.models)
     return chosen.models[0]
 
 

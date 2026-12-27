@@ -158,6 +158,7 @@ class HolderConfig:
     email_exemption: LaunchEmailExemptionState | None = None
     on_email_filter_inactive: Callable[[], None] | None = None
     profile_label: str = ""
+    switch_fits_claim: Callable[[str], bool] | None = None
 
 
 @dataclass(slots=True)
@@ -411,6 +412,7 @@ class ClaudeT2cHolder:
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
         self._pending_set_model: dict[str, tuple[str, str]] = {}
+        self._uncertain_models: set[str] = set()
         self._init_req_id: str | None = None
         self._init_done = False
         self._init_mode: str = ""
@@ -447,6 +449,12 @@ class ClaudeT2cHolder:
     @property
     def active_real_model(self) -> str:
         return self._active_real_model
+
+    @property
+    def reservation_models(self) -> tuple[str, ...]:
+        """Pending targets win ties. Keep uncertain choices for this session."""
+        pending = (real for _, real in self._pending_set_model.values())
+        return (*pending, self._active_real_model, *sorted(self._uncertain_models))
 
     @property
     def stderr_snapshot(self) -> bytes:
@@ -558,18 +566,38 @@ class ClaudeT2cHolder:
             write_sandbox(encode_control_error_response(req_id, _foreign_switch_message(foreign_opaque, self._cfg.foreign_model_labels)))
             self._outcome.exit_reason = "foreign_set_model_exit"
             return False
-        if sub == _SUB_SET_MODEL:
-            new_opaque = frame[_KEY_REQUEST]["model"]
-            self._pending_set_model[req_id] = (new_opaque, self._cfg.allowed_opaque_models[new_opaque])
         if sub == _SUB_INTERRUPT:
-            if self._turn_claim_open:
-                self._interrupt_in_flight = True
-            self._tool_step_window = False
-            self._tool_step_next_count = 0
-            self._reset_tool_wait_state(handed_tool_result=True)
-            self._correlator.cancel_all_in_flight(now=now)
+            self._interrupt_turn(now)
         self._correlator.register_sandbox_request(req_id, sub)
+        if sub == _SUB_SET_MODEL:
+            opaque = frame[_KEY_REQUEST]["model"]
+            if not self._admit_switch(req_id, opaque):
+                write_sandbox(encode_control_error_response(
+                    req_id, "Wait until Claude has finished this answer, then change the model.",
+                ))
+                return True
         write_child(encode_t2c_line(canonical))
+        return True
+
+    def _interrupt_turn(self, now: float) -> None:
+        if self._turn_claim_open:
+            self._interrupt_in_flight = True
+        self._tool_step_window = False
+        self._tool_step_next_count = 0
+        self._reset_tool_wait_state(handed_tool_result=True)
+        self._correlator.cancel_all_in_flight(now=now)
+
+    def _admit_switch(self, req_id: str, opaque: str) -> bool:
+        real = self._cfg.allowed_opaque_models[opaque]
+        fits = self._cfg.switch_fits_claim
+        if self._turn_claim_open and fits is not None and not fits(real):
+            self._correlator.consume_sandbox_request(req_id)
+            return False
+        if self._pending_set_model:
+            # With overlapping requests, reply order does not prove application order.
+            self._uncertain_models.update(self.reservation_models)
+            self._uncertain_models.add(real)
+        self._pending_set_model[req_id] = (opaque, real)
         return True
 
     def _handle_active_turn_user(
@@ -1032,16 +1060,23 @@ class ClaudeT2cHolder:
         if type(req_id) is not str:
             raise T2cRefusal("invalid_holder_response_id", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class="upstream")
         expected_sub = self._correlator.consume_sandbox_request(req_id)
-        pending_model = self._pending_set_model.pop(req_id, None)
         clean = validate_holder_control_response(
             frame, expected_subtype=expected_sub, private_paths=self._cfg.private_paths,
             opaque_model_id=self._active_opaque_model,
         )
-        if pending_model is not None and clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success":
-            self._active_opaque_model, self._active_real_model = pending_model
         self._check_outbound_email_frame(clean, message_type=_TYPE_CTRL_RESP)
+        self._resolve_switch(req_id, success=clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success")
         write_sandbox(encode_t2c_line(clean))
         return True
+
+    def _resolve_switch(self, req_id: str, *, success: bool) -> None:
+        pending = self._pending_set_model.pop(req_id, None)
+        if pending is None:
+            return
+        if success:
+            self._active_opaque_model, self._active_real_model = pending
+        else:
+            self._uncertain_models.update((self._active_real_model, pending[1]))
 
     def _expected_init_tools(self) -> frozenset[str]:
         if not self._expect_opencode_mcp:
