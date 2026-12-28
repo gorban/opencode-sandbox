@@ -1,21 +1,28 @@
 """Carry a bounded native loopback connection to its private Unix connector."""
 
+from contextlib import suppress
 import os
 from pathlib import Path
 import select
 import socket
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Semaphore, Thread
 import time
 
 
 _BLOCK = 16 * 1024
 _WIRE_LIMIT = 512 * 1024
 _INFERENCE_WIRE_LIMIT = 4 * 1024 * 1024 + 524_288
+_MCP_WIRE_LIMIT = 512 * 1024
+_MCP_PUMP_DEADLINE_S = 650.0
 _MAX_INFERENCE_CONNECTIONS = 4096
+_MAX_MCP_CONNECTIONS = 4096
+_MAX_MCP_CONCURRENT = 8
 _CONNECTOR = "/run/oc-transport/metadata.sock"
 _LIFELINE = "/run/oc-transport/lifeline.sock"
+_MCP_CONNECTOR = "/run/oc-transport/mcp.sock"
+_NO_PROXY_HOSTS = "127.0.0.1,localhost"
 _ENTRYPOINT = "/run/oc-native/agy_acp_server.par"
 _UID_FLAG = "--uid="
 _METADATA_SHIM = "/run/oc-native/metadata-proxy.py"
@@ -77,12 +84,19 @@ def _time_left(deadline):
     return remaining
 
 
-def _pump(local, broker, deadline, *, wire_limit=None):
+def _pump_slice_timeout(deadline: float, stop_event: Event | None) -> float:
+    left = _time_left(deadline)
+    return min(0.2, left) if stop_event is not None else left
+
+
+def _pump(local, broker, deadline, *, wire_limit=None, stop_event=None):
     limit = _WIRE_LIMIT if wire_limit is None else wire_limit
     peers = {local: broker, broker: local}
     remaining = dict.fromkeys(peers, limit)
     while peers:
-        readable, _, _ = select.select(tuple(peers), (), (), _time_left(deadline))
+        if stop_event is not None and stop_event.is_set():
+            return
+        readable, _, _ = select.select(tuple(peers), (), (), _pump_slice_timeout(deadline, stop_event))
         for source in readable:
             target = peers[source]
             source.settimeout(min(2, _time_left(deadline)))
@@ -170,39 +184,100 @@ def _serve_inference_loopback(listener, stop_event, failed):
             return
 
 
+def _relay_mcp_one(local, stop_event: Event, slots: Semaphore) -> None:
+    try:
+        deadline = time.monotonic() + _MCP_PUMP_DEADLINE_S
+        with local, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as broker:
+            broker.settimeout(2.0)
+            broker.connect(_MCP_CONNECTOR)
+            _pump(local, broker, deadline, wire_limit=_MCP_WIRE_LIMIT, stop_event=stop_event)
+    except (NativeProxyError, OSError):
+        # Per-connection close (including session/cancel socket abort) retires only this connection.
+        return
+    finally:
+        slots.release()
+
+
+def _serve_mcp_loopback(listener, stop_event: Event) -> None:
+    slots = Semaphore(_MAX_MCP_CONCURRENT)
+    count = 0
+    while not stop_event.is_set() and count < _MAX_MCP_CONNECTIONS:
+        listener.settimeout(0.2)
+        try:
+            local, _ = listener.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        if not slots.acquire(blocking=False):
+            with suppress(OSError):
+                local.close()
+            continue
+        count += 1
+        Thread(target=_relay_mcp_one, args=(local, stop_event, slots), daemon=True).start()
+
+
+def _start_optional_mcp_relay(lifeline, stop_event: Event):
+    if not os.path.exists(_MCP_CONNECTOR):
+        return None
+    mcp_listener = open_loopback_proxy(backlog=8)
+    try:
+        port = mcp_listener.getsockname()[1]
+        lifeline.sendall(f"{port}\n".encode("ascii"))
+    except OSError:
+        mcp_listener.close()
+        raise NativeProxyError("Google native MCP port handoff failed") from None
+    Thread(target=_serve_mcp_loopback, args=(mcp_listener, stop_event), daemon=True).start()
+    return mcp_listener
+
+
 def _run_inference():
     """Run inside bubblewrap with a Unix-socket lifeline and multi-connection bounded relay."""
     verify_namespace_isolation()
     stop_event = Event()
     failed = Event()
+    mcp_listener = None
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as lifeline:
         lifeline.settimeout(5.0)
         lifeline.connect(_LIFELINE)
-        with open_loopback_proxy(backlog=8) as listener:
-            proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
-            environment = os.environ | dict.fromkeys(("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"), proxy)
-            process = subprocess.Popen([_ENTRYPOINT, _UID_FLAG], env=environment, close_fds=True, stderr=subprocess.DEVNULL)
+        mcp_listener = _start_optional_mcp_relay(lifeline, stop_event)
+        try:
+            with open_loopback_proxy(backlog=8) as listener:
+                proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
+                extra_env = dict.fromkeys(("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"), proxy)
+                if mcp_listener is not None:
+                    extra_env["NO_PROXY"] = _NO_PROXY_HOSTS
+                    extra_env["no_proxy"] = _NO_PROXY_HOSTS
+                environment = os.environ | extra_env
+                process = subprocess.Popen(
+                    [_ENTRYPOINT, _UID_FLAG], env=environment, close_fds=True, stderr=subprocess.DEVNULL,
+                )
 
-            def on_lifeline_drop():
-                failed.set()
-                stop_event.set()
-                if process.poll() is None:
-                    process.kill()
+                def on_lifeline_drop():
+                    failed.set()
+                    stop_event.set()
+                    if process.poll() is None:
+                        process.kill()
 
-            life_thread = Thread(target=monitor_lifeline, args=(lifeline, on_lifeline_drop, stop_event), daemon=True)
-            relay_thread = Thread(target=_serve_inference_loopback, args=(listener, stop_event, failed), daemon=True)
-            life_thread.start()
-            relay_thread.start()
-            try:
-                while process.poll() is None:
-                    if failed.wait(0.1):
-                        raise NativeProxyError("Google native inference relay retired")
-                return 1 if failed.is_set() else process.returncode
-            finally:
-                stop_event.set()
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=2)
+                life_thread = Thread(target=monitor_lifeline, args=(lifeline, on_lifeline_drop, stop_event), daemon=True)
+                relay_thread = Thread(target=_serve_inference_loopback, args=(listener, stop_event, failed), daemon=True)
+                life_thread.start()
+                relay_thread.start()
+                try:
+                    while process.poll() is None:
+                        if failed.wait(0.1):
+                            raise NativeProxyError("Google native inference relay retired")
+                    return 1 if failed.is_set() else process.returncode
+                finally:
+                    stop_event.set()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=2)
+        finally:
+            stop_event.set()
+            if mcp_listener is not None:
+                with suppress(OSError):
+                    mcp_listener.close()
 
 
 def _valid_invocation(entrypoint: str, mode: str) -> bool:

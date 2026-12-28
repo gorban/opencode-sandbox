@@ -5,7 +5,8 @@
 # third-party code, so the container gets as little as possible and SELinux
 # confinement stays on:
 #   - each run copies only the paths the specs and the generator read
-#     (apps/dashboard, this harness, the walkthrough whose 2.2 allowlist a spec compares, and the two spike fixture sources),
+#     (apps/dashboard, this harness, the walkthrough whose 2.2 allowlist a spec compares, oc_address.py
+#     whose reserved names a spec compares, and the two spike fixture sources),
 #     tracked and untracked but not ignored, without .git, into a private 0700 staging directory, and
 #     mounts that copy read-only with a private SELinux label; the checkout itself is never mounted;
 #     a symlink as a file or as any parent directory on a path makes the run fail, never skip or follow;
@@ -75,7 +76,7 @@ flock -n 9
 mv -- "$stage/.lock.new" "$stage/.lock"
 trap 'remove_dir "$stage"' EXIT
 staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/ui-contract/WALKTHROUGH.md
-  docs/prds/spikes/m/dashboard-design/brief/fixtures docs/prds/spikes/m/web-ui/fixtures)
+  docs/prds/spikes/m/oc_address.py docs/prds/spikes/m/dashboard-design/brief/fixtures docs/prds/spikes/m/web-ui/fixtures)
 
 # Refuse, rather than skip or follow, anything the copy below would drop or redirect:
 #   - a symlink leaf (committed, untracked or a typechange of a tracked file), a mode-120000 index

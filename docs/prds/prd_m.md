@@ -436,6 +436,9 @@ Host and backend:
       ([first PoC split](#first-poc-split)). [Reserved: PRD M coordination.]
 - [ ] The host side of the Tier A Approval Inbox in `oc_controller`, at least for the run lease
       the pipeline needs.
+- [ ] **(open; not decided for a release)** Attended CLI `approval list` / `approval decide`
+      commands for Tier A operator approvals (coordinated with [prd_l.md](prd_l.md)): no attended CLI
+      approval commands exist yet; design and release scoping remain open pending Gate 1 review.
 
 UI and shell:
 

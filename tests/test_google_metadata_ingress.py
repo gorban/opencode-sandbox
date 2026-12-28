@@ -865,11 +865,45 @@ class ToolsInferenceIngressTests(unittest.TestCase):
             expected_model="gemini-2.5-pro",
             allowed_declared_tools=frozenset({"mcp_oc_read", "list_resources", "read_resource"}),
             allowed_callable_tools=frozenset({"mcp_oc_read"}),
+            max_output_tokens=8192,
         )
         self.assertTrue(p_tools.allow_tools)
+        self.assertEqual(p_tools.max_output_tokens, 8192)
         self.assertEqual(p_tools.max_request_bytes, ingress._MAX_TOOLS_INFERENCE_BODY)
         self.assertTrue(p_tools.claim_call())
         self.assertFalse(p_tools.claim_call())
+
+        # Per-model max_output_tokens clamping and bound validation (P3-2).
+        for bad_max in (0, -1, 65536, True, "8192"):
+            with self.assertRaises(ValueError):
+                ingress.TurnPermit(expected_model="gemini-2.5-pro", max_output_tokens=bad_max)
+            with self.assertRaisesRegex(MetadataIngressError, "max_output_tokens"):
+                ingress.validate_inference_request_body(
+                    b'{"model":"gemini-2.5-pro","project":"proj-1","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}',
+                    expected_model="gemini-2.5-pro",
+                    max_output_tokens=bad_max,
+                )
+        base_body_no_gen = b'{"model":"gemini-2.5-pro","project":"proj-1","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}'
+        reenc_default, _ = ingress.validate_inference_request_body(
+            base_body_no_gen, expected_model="gemini-2.5-pro", max_output_tokens=8192,
+        )
+        self.assertEqual(json.loads(reenc_default)["request"]["generationConfig"]["maxOutputTokens"], 8192)
+        high_gen = (
+            b'{"model":"gemini-2.5-pro","project":"proj-1","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],'
+            b'"generationConfig":{"maxOutputTokens":32768}}}'
+        )
+        reenc_clamped, _ = ingress.validate_inference_request_body(
+            high_gen, expected_model="gemini-2.5-pro", max_output_tokens=8192,
+        )
+        self.assertEqual(json.loads(reenc_clamped)["request"]["generationConfig"]["maxOutputTokens"], 8192)
+        low_gen = (
+            b'{"model":"gemini-2.5-pro","project":"proj-1","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],'
+            b'"generationConfig":{"maxOutputTokens":2048}}}'
+        )
+        reenc_kept, _ = ingress.validate_inference_request_body(
+            low_gen, expected_model="gemini-2.5-pro", max_output_tokens=8192,
+        )
+        self.assertEqual(json.loads(reenc_kept)["request"]["generationConfig"]["maxOutputTokens"], 2048)
 
 
 if __name__ == "__main__":

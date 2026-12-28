@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,9 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec, launcher_uses_only_home  # noqa: E402
 
 from oc_openai import responses, session_broker
 from oc_openai.connection import Connection, ConnectionError
@@ -36,6 +40,13 @@ from oc_openai.session_relay import forward_stream
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldStore as _L2HoldStore, derive_openai_account_key as _l2_account_key
+
+
+def setUpModule():
+    # Not at the top: other programs load this file where the shared fixtures are missing.
+    from tests.fixtures.seccomp_profile import guard_real_accounts
+
+    guard_real_accounts()
 
 
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
@@ -114,6 +125,19 @@ def _send_via_relay(sock_path: Path, lease: relay_mod.Lease, proof: bytes, raw_r
     finally:
         w_client.close()
         t.join(3)
+
+
+def _wait_broker_idle(broker: SessionBroker, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with broker._lock:
+            threads = list(broker._clients.values())
+        if not threads:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("broker client handler threads did not exit in time")
+        threads[0].join(timeout=remaining)
 
 
 class BrokerRefusalTests(unittest.TestCase):
@@ -761,6 +785,7 @@ class SessionBrokerTests(unittest.TestCase):
             for d in (home, checkout, stubs):
                 d.mkdir()
             shutil.copy2(SOURCE / "oc-sandbox", checkout / "oc-sandbox")
+            launcher_uses_only_home(checkout / "oc-sandbox")
             for cmd in ("podman", "systemctl", "distrobox-host-exec", "curl"):
                 p = stubs / cmd
                 p.write_text("#!/bin/sh\nexit 99\n")
@@ -776,7 +801,8 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-n"], "cannot be combined"),
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
-                (["--provider", "claude"], "not yet qualified"),
+                (["--provider", "claude", "-n"], "cannot be combined"),
+                (["--provider", "claude/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),
@@ -877,6 +903,7 @@ class SessionBrokerTests(unittest.TestCase):
             "pg_secret": "",
             "dind": f"{pod}-dind" if with_dind else "",
             "dind_run": f"{pod}-dind-run" if with_dind else "",
+            **hardening_spec(),
         }
 
     def test_validate_spec_and_verify_pod_reject_malformed_inputs(self):
@@ -910,6 +937,15 @@ class SessionBrokerTests(unittest.TestCase):
         with patch("oc_openai.session_broker.inspected", return_value=bad_pod):
             with self.assertRaisesRegex(RuntimeError, "forbidden port"):
                 _verify_pod(spec)
+
+    def _scratch_account(self):
+        """The default adapters of the session look for accounts here, in state folders that exist and are empty."""
+        from tests.fixtures.seccomp_profile import account_home
+
+        home = self.root / "account"
+        for directory in (home, home / ".local", home / ".local" / "state", home / ".local" / "state" / "oc-sandbox"):
+            directory.mkdir(mode=0o700)
+        return account_home(home)
 
     def test_run_interactive_session_activates_pending_scrubs_host_spawn_and_verifies_dind_isolation(self):
         from unittest.mock import patch
@@ -961,6 +997,9 @@ class SessionBrokerTests(unittest.TestCase):
                     def models(self, _binding):
                         return ("gpt-6.2-sol",)
 
+                    def models_with_metadata(self, _binding, **_kwargs):
+                        return ("gpt-6.2-sol",), {}
+
                     def require_active(self, _binding):
                         return None
 
@@ -998,6 +1037,30 @@ class SessionBrokerTests(unittest.TestCase):
                     "Labels": {"oc.sandbox": "1", "oc.instance": "default", "oc.ports": ""},
                     "InfraConfig": {"PortBindings": {}},
                 }
+            if args[:2] == ("container", "inspect") and args[2] == agent_id:
+                xdg_src = next(
+                    arg.split(":", 1)[0] for arg in agent_create_args
+                    if isinstance(arg, str) and ":/etc/opencode-xdg:" in arg
+                )
+                return {
+                    "HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}",
+                                                   f"seccomp={spec['seccomp']}"],
+                                   "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
+                    "Mounts": [{
+                        "Type": "bind",
+                        "Destination": "/etc/opencode-xdg",
+                        "Source": xdg_src,
+                        "RW": False,
+                    }],
+                    "Config": {
+                        "Labels": {"oc.hardening": spec["hardening"]},
+                        "Env": [
+                            "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                            "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                            "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                        ],
+                    },
+                }
             if args[:2] == ("container", "inspect") and args[2] == relay_id:
                 root = created_roots[-1]
                 return {
@@ -1014,7 +1077,8 @@ class SessionBrokerTests(unittest.TestCase):
                         "IpcMode": "private",
                         "PidMode": "private",
                         "CgroupMode": "private",
-                        "SecurityOpt": ["no-new-privileges"],
+                        "SecurityOpt": ["no-new-privileges", f"seccomp={spec['seccomp']}"],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                     },
                     "Mounts": [
                         {"Destination": "/source", "Type": "bind", "Source": str(root / "source"),
@@ -1088,7 +1152,8 @@ class SessionBrokerTests(unittest.TestCase):
               patch.object(session_broker, "podman", side_effect=fake_podman),
               patch.object(session_broker, "host_output", side_effect=fake_host_output),
               patch.object(session_broker.subprocess, "Popen", side_effect=fake_popen)):
-            rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg, lock_dir=lock_dir)
+            with self._scratch_account():
+                rc = session_broker.run_interactive_session(spec, term, config_dir=empty_cfg, lock_dir=lock_dir)
 
         self.assertEqual(rc, 0, term.errors)
         # P1 #1: runtime directory cleaned up after pending -> activate -> start -> teardown.
@@ -1159,7 +1224,7 @@ class SessionBrokerTests(unittest.TestCase):
                 [
                     "/usr/bin/bash",
                     "-c",
-                    'exec "$1" -IB "$2" --admission 3<&"$3"',
+                    'exec "$1" -IB "$2" --admission distrobox 3<&"$3"',
                     "_",
                     sys.executable,
                     str(helper),
@@ -1386,6 +1451,9 @@ class SessionBrokerTests(unittest.TestCase):
                     def models(self, _binding):
                         return ("gpt-6.2-sol",)
 
+                    def models_with_metadata(self, _binding, **_kwargs):
+                        return ("gpt-6.2-sol",), {}
+
                     def account_subject(self, _binding):
                         return "fake-sub-work"
                 prof = Profile(label, self._state / label, "urn:uuid:" + "0" * 8 + "-0000-4000-8000-" + "0" * 12,
@@ -1435,7 +1503,10 @@ class SessionBrokerTests(unittest.TestCase):
               patch.object(session_broker, "SHARED_TMP", str(self.root)),
               patch.object(session_broker, "_verify_pod_with_containers", side_effect=fake_verify_pod)):
             before_dirs = set(self.root.glob("oc-chat-*"))
-            rc = session_broker.run_interactive_session(spec, _Term(), config_dir=empty_cfg_dir, lock_dir=int_lock_dir)
+            with self._scratch_account():
+                rc = session_broker.run_interactive_session(
+                    spec, _Term(), config_dir=empty_cfg_dir, lock_dir=int_lock_dir,
+                )
             after_dirs = set(self.root.glob("oc-chat-*"))
         self.assertEqual(rc, 130)
         self.assertEqual(after_dirs, before_dirs)
@@ -1452,7 +1523,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -1600,7 +1671,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -1666,7 +1737,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -1792,6 +1863,7 @@ class SessionBrokerTests(unittest.TestCase):
         ).encode("ascii") + body
         with patch.object(session_broker, "encode_chunk", side_effect=revoke_after_first_tool_frame):
             raw = _send_via_relay(sock_mb, self.lease, self.proof, req)
+            _wait_broker_idle(broker)
         self.assertNotIn(b"call_SECOND_WITHHELD", raw)
         self.assertNotIn(b"response.completed", raw)
         self.assertFalse(raw.endswith(b"0\r\n\r\n"))
@@ -1940,7 +2012,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -2066,7 +2138,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -2225,13 +2297,13 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_openai import session_broker
 
         spec = self._valid_spec(instance="work")
-        cfg_path = self.root / "opencode.json"
-        cfg_path.write_text("{}", encoding="ascii")
+        cfg_path = session_broker._write_session_opencode_config(self.root, {})
+        xdg_dir = self.root / "opencode-xdg"
 
-        args_full = session_broker._build_agent_args(spec, cfg_path, ui_mode="full")
-        args_mini = session_broker._build_agent_args(spec, cfg_path, ui_mode="mini")
-        self.assertEqual(args_full[-1], spec["agent_image"])
-        self.assertEqual(args_mini[-2:], [spec["agent_image"], "mini"])
+        args_full = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="full")
+        args_mini = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="mini")
+        self.assertEqual(args_full[-2:], [spec["agent_image"], "--standalone"])
+        self.assertEqual(args_mini[-3:], [spec["agent_image"], "mini", "--standalone"])
         for env_flag in (
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "OPENCODE_CONFIG=/etc/opencode/opencode.json",
@@ -2240,11 +2312,16 @@ class SessionBrokerTests(unittest.TestCase):
             "OPENCODE_DISABLE_FREE_MODELS=true",
             "OPENCODE_DISABLE_AUTOUPDATE=true",
             "OPENCODE_DISABLE_CLAUDE_CODE=true",
+            "XDG_CONFIG_HOME=/etc/opencode-xdg",
+            "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+            "ENV=/etc/opencode-xdg/restore-xdg.sh",
         ):
             self.assertIn(env_flag, args_full)
             self.assertIn(env_flag, args_mini)
+        self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_full)
+        self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_mini)
         with self.assertRaises(ValueError):
-            session_broker._build_agent_args(spec, cfg_path, ui_mode="invalid")
+            session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="invalid")
 
         # Reserved relay instance names rejected in _validate_spec; ports 8401..8416 forbidden.
         for bad_inst in ("relay", "relay-0", "relay-15"):
@@ -2258,15 +2335,15 @@ class SessionBrokerTests(unittest.TestCase):
                 )
 
         # Launcher CLI validation for --mini, --no-mini, --provider KIND/LABEL, -i relay-0, and -P 8416.
-        repo = Path(__file__).resolve().parents[1]
-        script = repo / "oc-sandbox"
+        script = self.root / "oc-sandbox"
+        shutil.copy2(SOURCE / "oc-sandbox", script)
+        launcher_uses_only_home(script)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root / "cli_home")}
         (self.root / "cli_home").mkdir(mode=0o700, exist_ok=True)
         for argv, expected in (
             (["--mini", "--no-mini"], "only be specified once"),
             (["--mini", "-n"], "cannot be combined"),
             (["--no-mini", "-d"], "cannot be combined"),
-            (["--provider", "claude/personal"], "not yet qualified"),
             (["--provider", "openai/Bad_Label"], "invalid provider instance label"),
             (["-i", "relay-0", "-n"], "invalid instance name"),
             (["-P", "8416", "-n"], "refusing to publish pod port 8416"),
@@ -2309,7 +2386,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_providers.catalog import plan_interactive_launch
         from oc_providers.contracts import ProviderIntegrityError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "corrupt_state_profiles")
         backend.connect("personal")
@@ -2360,7 +2437,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderIntegrityError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "legacy_label_profiles")
         # Simulate a pre-existing legacy registration with uppercase + underscore (valid before I4d).
@@ -2389,7 +2466,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_providers.config import LaunchDefaults, ProviderConfig
         from oc_providers.contracts import ProviderInstanceSpec, SelectionState
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "tri_state_profiles")
         adapter = OpenAISessionAdapter(backend)
@@ -2582,7 +2659,8 @@ class SessionBrokerTests(unittest.TestCase):
                     "HostConfig": {
                         "ReadonlyRootfs": True, "Privileged": False,
                         "IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
-                        "SecurityOpt": ["no-new-privileges"],
+                        "SecurityOpt": ["no-new-privileges", f"seccomp={spec['seccomp']}"],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                     },
                     "Mounts": [
                         {"Destination": "/source", "Type": "bind", "Source": str(job1.source_dir),
@@ -2614,6 +2692,7 @@ class SessionBrokerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "collided with sibling container"):
                 session_broker._verify_relay_isolation(
                     relay1_id, spec["relay_image"], pod_id, spec["level"], job1, [relay0_id],
+                    seccomp=spec["seccomp"],
                 )
 
         # 2. Partial startup rollback: slot 0 succeeds, slot 1 fails -> relay 0 verified-removed & slot 0 exited.
@@ -2897,7 +2976,15 @@ esac
         return _prepare_home, podman_log
 
     def test_gate4_launcher_mini_managed_mode_symlink_config_and_pod_relays(self):
-        script = SOURCE / "oc-sandbox"
+        checkout = self.root / "gate4_checkout"
+        checkout.mkdir(mode=0o700)
+        for source in (*SOURCE.glob("oc-*.py"), *SOURCE.glob("oc_*/"), SOURCE / "tools", SOURCE / "oc-sandbox"):
+            if source.is_dir():
+                shutil.copytree(source, checkout / source.name, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(source, checkout / source.name)
+        script = checkout / "oc-sandbox"
+        launcher_uses_only_home(script)
         _prepare_home, podman_log = self._managed_launcher_fixture()
         # 1. Bare `--mini` with zero provider config/state MUST enter managed mode (no updater, no ambient API key).
         podman_log.write_text("", encoding="utf-8")
@@ -2941,6 +3028,10 @@ esac
                 dst.unlink()
             shutil.copyfile(SOURCE / fname, dst)
             dst.chmod(0o755 if fname == "oc-sandbox" else 0o644)
+        launcher_uses_only_home(relay_checkout / "oc-sandbox")
+        (relay_checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(SOURCE / "oc_remote" / "templates.py", relay_checkout / "oc_remote" / "templates.py")
+        (relay_checkout / "oc_remote" / "templates.py").chmod(0o644)
         (relay_checkout / "tools").mkdir(mode=0o700, exist_ok=True)
         oc_net_p = relay_checkout / "tools" / "oc_net.py"
         oc_net_p.write_text(
@@ -3002,6 +3093,10 @@ esac
             "oc-opencode-update.py", "oc-opencode-run.py", "oc-launch-recovery.py",
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
+        launcher_uses_only_home(checkout / "oc-sandbox")
+        (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(SOURCE / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
+        (checkout / "oc_remote" / "templates.py").chmod(0o644)
         recovery = checkout / "oc-launch-recovery.py"
         (checkout / "tools").mkdir(mode=0o700, exist_ok=True)
         oc_net_stub = checkout / "tools" / "oc_net.py"
@@ -3045,7 +3140,7 @@ with os.fdopen(3) as requests:
         print("No admitted provider", file=sys.stderr)
         sys.exit(2)
 
-    assert sys.argv[1:] == ["--admission"]
+    assert len(sys.argv[1:]) == 2 and sys.argv[1] == "--admission" and sys.argv[2] in ("local", "distrobox")
     assert "OPENAI_API_KEY" not in os.environ
     assert "OC_CHROMIUM_MODE" not in os.environ
     assert sys.stdin.readline().strip() == "operator input"
@@ -3136,7 +3231,9 @@ with os.fdopen(3) as requests:
         self.assertTrue(any(line.startswith("podman pod create --name oc ") for line in trace))
         chromium = next(line for line in trace if line.startswith("podman run -d --name oc-chromium "))
         self.assertIn("chromium-browser --headless ", chromium)
-        self.assertEqual(trace[-1], "supervisor CREATED")
+        self.assertIn("supervisor CREATED", trace)
+        after_created = trace[trace.index("supervisor CREATED") + 1:]
+        self.assertIn(after_created, ([], ["podman pod exists oc"]))
         request, placement = json.loads((home / "handoff.json").read_text())
         self.assertEqual(request["caller_cwd"], str(caller))
         self.assertEqual(request["workspace_mode"], "explicit")
@@ -3151,6 +3248,31 @@ with os.fdopen(3) as requests:
         }.items():
             self.assertEqual(request[key], value)
             self.assertEqual(placement["spec"][key], value)
+
+    def test_managed_launcher_nonzero_exit_prints_still_running_notice_only_when_pod_exists(self):
+        script, prepare_home, _ = self._managed_launcher_with_supervisor_fixture()
+        _, env_present = prepare_home("nonzero_present_home")
+        res_present = subprocess.run(
+            ["bash", str(script), "--provider", "openai/work"],
+            env={**env_present, "STUB_POD_PRESENT": "1"}, input="operator input\n",
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_present.returncode, 57, res_present.stderr)
+        self.assertIn(
+            f"The browser and services of 'default' are still running. To stop them: {script} -i default -d\n"
+            "This keeps your browser profile, conversations and files.\n",
+            res_present.stdout,
+        )
+
+        _, env_absent = prepare_home("nonzero_absent_home")
+        res_absent = subprocess.run(
+            ["bash", str(script), "--provider", "openai/work"],
+            env={**env_absent, "STUB_NEW_BROWSER": "1", "STUB_POD_EXISTS_RC": "1"},
+            input="operator input\n",
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_absent.returncode, 57, res_absent.stderr)
+        self.assertNotIn("are still running", res_absent.stdout)
 
     def test_managed_launcher_admission_reuses_matching_chromium(self):
         script, prepare_home, podman_log = self._managed_launcher_with_supervisor_fixture()
@@ -3271,7 +3393,7 @@ with os.fdopen(3) as requests:
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -3349,7 +3471,7 @@ with os.fdopen(3) as requests:
         py_stub_dir.mkdir(mode=0o700)
         py_wrapper = py_stub_dir / "python3"
         py_wrapper.write_text(
-            "#!/usr/bin/python3 -I\n"
+            "#!/usr/bin/python3 -IB\n"
             "import os, pwd, sys, types\n"
             "fake_dir = os.environ['SYNTHETIC_ACCT_HOME']\n"
             "orig_getpwuid = pwd.getpwuid\n"
@@ -3363,7 +3485,8 @@ with os.fdopen(3) as requests:
             encoding="utf-8",
         )
         py_wrapper.chmod(0o755)
-        patched_fn = fn_src.replace("/usr/bin/python3 -I -", f"{py_wrapper} -")
+        patched_fn = fn_src.replace("/usr/bin/python3 -IB -", f"{py_wrapper} -")
+        self.assertNotEqual(patched_fn, fn_src)
 
         def _run_detect(caller_home: Path, synthetic_acct: Path) -> subprocess.CompletedProcess:
             cmd = f"set -euo pipefail\ndie() {{ echo \"$*\" >&2; exit 2; }}\nPROVIDER_SET=0 UI_MODE_SET=0\n{patched_fn}\nif detect_managed_mode; then echo MANAGED; else echo LEGACY; fi\n"
@@ -3406,7 +3529,7 @@ with os.fdopen(3) as requests:
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "durable_lease_profiles")
         backend.connect("personal")
@@ -3456,7 +3579,7 @@ with os.fdopen(3) as requests:
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "exposure_retire_profiles")
         backend.connect("personal")
@@ -3630,7 +3753,7 @@ esac
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "ack_settle_profiles")
         backend.connect("personal")
@@ -3791,7 +3914,7 @@ esac
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "create_race_profiles")
         backend.connect("personal")
@@ -3877,7 +4000,7 @@ esac
         from oc_providers.catalog import ResolvedLaunchPlan
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "exists_timeout_profiles")
         backend.connect("personal")
@@ -3946,7 +4069,7 @@ esac
         import pwd
         from oc_openai.connection import PhysicalHost
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / label)
         backend.connect("personal")
@@ -4264,6 +4387,7 @@ class LaunchLimitsProtocolAndConnectionTests(unittest.TestCase):
             sse_response_headers(budget_claim=_BadClaimWarn())
 
     def test_models_cache_scoped_to_interactive_attempt_and_bypassed_by_canary(self):
+        import pwd
         from oc_openai.connection import Binding, Connection
         from oc_openai.responses import API_HOST, MODELS
 
@@ -4678,6 +4802,16 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
         )
         fake_slot_coord = Mock()
         fake_slot_coord.any_active.return_value = True
+        notice_sources = session_broker._SessionSlotCoordinator(threading.Event())
+        notice_sources._post_exit_notices.extend((lambda: None, lambda: "Claude hold after teardown" if after_teardown else None))
+        fake_slot_coord.write_post_exit_notices.side_effect = notice_sources.write_post_exit_notices
+        after_teardown = False
+
+        def final_teardown(*_args):
+            nonlocal after_teardown
+            after_teardown = True
+            return True
+
         session_spec = {"pod": "p", "instance": "i", "relay": "r", "agent": "a", "chromium": "", "postgres": "", "dind": ""}
         cleanup_base = {
             "clean": False, "proof_options": None, "prepared_pod": None, "checkpoint": None,
@@ -4691,7 +4825,7 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                 patch.object(session_broker, "_ensure_containers_idle"), \
                 patch.object(session_broker, "_open_single_admitted_slot", side_effect=_fake_open_single), \
                 patch.object(session_broker, "_start_session_agent", return_value="agent-1"), \
-                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+                patch.object(session_broker, "_finalize_session_teardown", side_effect=final_teardown):
             term_ok = _AutoTerminalBrokerL1()
             with tempfile.TemporaryDirectory() as td_ms, \
                     patch.object(session_broker, "_attach_session_worker", return_value=0):
@@ -4700,9 +4834,11 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                     Path(td_ms), threading.Event(), term_ok, dict(cleanup_base),
                 )
             self.assertEqual(rc, 0)
+            self.assertEqual(term_ok.lines.count("Claude hold after teardown"), 1)
             self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_ok.lines))
 
             term_exc = _AutoTerminalBrokerL1()
+            after_teardown = False
             with tempfile.TemporaryDirectory() as td_ms2, \
                     patch.object(session_broker, "_attach_session_worker", side_effect=RuntimeError("boom")):
                 with self.assertRaises(RuntimeError):
@@ -4711,9 +4847,21 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
                         Path(td_ms2), threading.Event(), term_exc, dict(cleanup_base),
                     )
             self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_exc.lines))
+            self.assertEqual(term_exc.lines.count("Claude hold after teardown"), 1)
+
+            notice_sources._post_exit_notices[:] = [lambda: None]
+            quiet = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_quiet, patch.object(session_broker, "_attach_session_worker", return_value=0):
+                rc = _run_multi_slot_session(
+                    session_spec, fake_session_plan, {"openai": fake_adapter},
+                    Path(td_quiet), threading.Event(), quiet, dict(cleanup_base),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(all(line.startswith("[budget] ") for line in quiet.lines))
 
         # Early failure before budget_coord is created hits _emit_budget_summary(..., None) cleanly.
         term_early = _AutoTerminalBrokerL1()
+        after_teardown = False
         with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
                 patch.object(session_broker, "_verify_pod_with_containers", side_effect=RuntimeError("pod_missing")), \
                 patch.object(session_broker, "_finalize_session_teardown", return_value=True):
@@ -4794,7 +4942,7 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
 class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
     def _make_scratch(self) -> Path:
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         root.chmod(0o700)
         return root
@@ -5046,7 +5194,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             before_send()
             yield {"type": "response.created", "response": {"id": f"s{call_idx}", "status": "in_progress"}}
             in_stream.set()
-            release_stream.wait(timeout=3.0)
+            release_stream.wait(timeout=10.0)
 
         b_sn = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
         broker_sn = SessionBroker(
@@ -5063,11 +5211,11 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             daemon=True,
         )
         t_cli.start()
-        self.assertTrue(in_stream.wait(timeout=3.0))
+        self.assertTrue(in_stream.wait(timeout=10.0))
         # Close broker while handler is still blocked in stream!
         broker_sn.close()
         release_stream.set()
-        t_cli.join(timeout=3.0)
+        t_cli.join(timeout=10.0)
         self.assertFalse(store.inspect_account(acct_norm).held)
 
         #    (b) slow handler that ALREADY observed overage in projector.usage before stalling ->
@@ -5087,7 +5235,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
                 },
             }
             ov_observed.set()
-            ov_release.wait(timeout=3.0)
+            ov_release.wait(timeout=10.0)
 
         b_so = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
         broker_so = SessionBroker(
@@ -5104,11 +5252,10 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             daemon=True,
         )
         t_ov.start()
-        self.assertTrue(ov_observed.wait(timeout=3.0))
-        time.sleep(0.05)
+        self.assertTrue(ov_observed.wait(timeout=10.0))
         broker_so.close()
         ov_release.set()
-        t_ov.join(timeout=3.0)
+        t_ov.join(timeout=10.0)
         insp_so = store.inspect_account(acct_ov)
         self.assertTrue(insp_so.held)
         self.assertEqual(insp_so.reason, "overage_hold")
@@ -5123,6 +5270,12 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         b_hf1.bind_account_key(acct_hfail)
         b_hf2.bind_account_key(acct_hfail)
         revoked_hf = threading.Event()
+        held_at_report: list[tuple[bool, str | None]] = []
+
+        def _report_hf() -> None:
+            seen = store.inspect_account(acct_hfail)
+            held_at_report.append((seen.held, seen.reason))
+            revoked_hf.set()
 
         def _ov_stream_once(call_idx, _body, before_send, _kwargs):
             before_send()
@@ -5135,7 +5288,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             socket_path=root / "hf.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
             connection=_FakeBrokerConnectionL1(_ov_stream_once), binding=object(), models=("gpt-5.4",),
             profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
-                exposure_dir=state_dir, request_budget=b_hf1, on_revoke=revoked_hf.set,
+                exposure_dir=state_dir, request_budget=b_hf1, on_revoke=_report_hf,
                 ordinary_hold_store=store, account_key=acct_hfail,
             ),
         )
@@ -5143,12 +5296,15 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldError("hold_write_failed", "ENOSPC")):
                 _send_uds_http_l1(root / "hf.sock", proof, _http_post_responses_l1(token))
-            self.assertTrue(revoked_hf.is_set())
-            self.assertEqual(b_hf2._held_reason, "overage_hold")
-            # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect!
-            insp_hf = store.inspect_account(acct_hfail)
+                # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect,
+                # as soon as the client's connection has ended and before the revocation is reported!
+                insp_hf = store.inspect_account(acct_hfail)
+                self.assertTrue(revoked_hf.wait(timeout=10.0))
+                _wait_broker_idle(broker_hf)
             self.assertTrue(insp_hf.held)
             self.assertEqual(insp_hf.reason, "unsettled_crash_hold")
+            self.assertEqual(b_hf2._held_reason, "overage_hold")
+            self.assertEqual(held_at_report, [(True, "unsettled_crash_hold")])
         finally:
             broker_hf.close()
 
@@ -5177,11 +5333,13 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
                 r_b1 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+                _wait_broker_idle(broker_busy)
             self.assertIn(b"HTTP/1.1 200 OK", r_b1)
             self.assertFalse(revoked_busy.is_set())
             self.assertTrue(bool(broker_busy._pending_removals))
             # Next turn succeeds and drains _pending_removals cleanly!
             r_b2 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+            _wait_broker_idle(broker_busy)
             self.assertIn(b"HTTP/1.1 200 OK", r_b2)
             self.assertFalse(broker_busy._pending_removals)
         finally:
@@ -5210,6 +5368,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "record_pending_send_locked", side_effect=PendingWriteDirSyncError("hold_write_failed", "dir fsync failed")):
                 r_ds = _send_uds_http_l1(root / "ds.sock", proof, _http_post_responses_l1(token))
+                _wait_broker_idle(broker_ds)
             self.assertIn(b"HTTP/1.1 400 Bad Request", r_ds)
             self.assertIn(b"hold_write_failed", r_ds)
             self.assertEqual(upstream_after_before[0], 0)
@@ -5725,6 +5884,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch("os.replace", side_effect=OSError(28, "No space left on device")):
                 raw_enospc = _send_uds_http_l1(root / "benospc.sock", proof, _http_post_responses_l1("tok-e"))
+                _wait_broker_idle(b_enospc)
             self.assertIn(b"HTTP/1.1 400 Bad Request", raw_enospc)
             self.assertIn(b"hold_store_io_error", raw_enospc)
             self.assertEqual(bud_enospc._held_reason, "hold_store_io_error")
@@ -5767,6 +5927,1513 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         )
         self.assertEqual(st_503["outcome"], "ordinary_hold_lock_busy")
         self.assertIn(b"503 Service Unavailable", mock_peer.sendall.call_args.args[0])
+
+
+_HARDENING_REPO_ROOT = Path(__file__).resolve().parent.parent
+_HARDENING_OC_SANDBOX = _HARDENING_REPO_ROOT / "oc-sandbox"
+
+
+def _hardening_sample_spec() -> dict:
+    return {
+        "instance": "work",
+        "agent": "oc-work-agent",
+        "relay": "oc-work-relay",
+        "pod": "oc-work-pod",
+        "sandbox": "/tmp/fake-sandbox",
+        "home_vol": "oc-work-home",
+        "cwd": "project",
+        "level": "s0:c1,c2",
+        "agent_mem": "4g",
+        "agent_image": "localhost/oc-agent:test",
+        "relay_image": "localhost/oc-relay:test",
+        "pg_secret": "",
+        "dind_run": "",
+        "chromium": "",
+        "postgres": "",
+        "dind": "",
+        **hardening_spec(),
+    }
+
+
+def _hardening_sample_plan(ui_mode: str = "full") -> SimpleNamespace:
+    item = SimpleNamespace(spec=SimpleNamespace(kind="openai", scoped_id="openai--work"))
+    return SimpleNamespace(admitted=[item], ui_mode=ui_mode)
+
+
+class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="oc-xdg-test-")).resolve()
+        self.root.chmod(0o700)
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+
+    def test_write_session_opencode_config_prepares_xdg_and_rmtree_cleans_up(self):
+        job_root = self.root / "job"
+        job_root.mkdir(mode=0o700)
+        cfg_path = session_broker._write_session_opencode_config(job_root, {"update": "disable"})
+        xdg_dir = job_root / "opencode-xdg"
+        oc_dir = xdg_dir / "opencode"
+        restore = xdg_dir / "restore-xdg.sh"
+
+        self.assertEqual(cfg_path, job_root / "opencode" / "opencode.json")
+        self.assertTrue(xdg_dir.is_dir() and not xdg_dir.is_symlink())
+        self.assertTrue(oc_dir.is_dir() and not oc_dir.is_symlink())
+        self.assertEqual(list(oc_dir.iterdir()), [])
+        self.assertTrue(restore.is_file() and not restore.is_symlink())
+        self.assertEqual(stat.S_IMODE(xdg_dir.lstat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(oc_dir.lstat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(restore.lstat().st_mode), 0o400)
+        self.assertIn("unset XDG_CONFIG_HOME", restore.read_text(encoding="ascii"))
+
+        shutil.rmtree(job_root)
+        self.assertFalse(job_root.exists())
+
+    def test_build_agent_args_requires_valid_xdg_for_path_and_job_sources(self):
+        spec = _hardening_sample_spec()
+        cfg_path = session_broker._write_session_opencode_config(self.root, {"update": "disable"})
+        xdg_dir = self.root / "opencode-xdg"
+
+        with self.assertRaises(TypeError):
+            session_broker._build_agent_args(spec, cfg_path)  # type: ignore[call-arg]
+
+        job_root = self.root / "session-job"
+        job_root.mkdir(mode=0o700)
+        job = session_broker._SessionJob(job_root, "inc_test_12345678")
+        job.prepare(config_payload={"update": "disable"})
+        self.addCleanup(job.revoke)
+
+        for source, xdg in ((cfg_path, xdg_dir), (job, job.opencode_xdg)):
+            for mode in ("full", "mini"):
+                args = session_broker._build_agent_args(spec, source, xdg, ui_mode=mode)
+                self.assertIn(f"{xdg}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args)
+                self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args)
+                self.assertIn("BASH_ENV=/etc/opencode-xdg/restore-xdg.sh", args)
+                self.assertIn("ENV=/etc/opencode-xdg/restore-xdg.sh", args)
+                env_vals = [args[i + 1] for i, tok in enumerate(args[:-1]) if tok == "-e"]
+                env_keys = {entry.partition("=")[0] for entry in env_vals}
+                for forbidden in (
+                    "OPENCODE_CONFIG_CONTENT",
+                    "OPENCODE_CONFIG_DIR",
+                    "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "GEMINI_API_KEY",
+                ):
+                    self.assertNotIn(forbidden, env_keys)
+
+    def test_build_agent_args_rejects_bad_xdg_layouts(self):
+        spec = _hardening_sample_spec()
+        cfg_path = self.root / "opencode.json"
+        cfg_path.write_text("{}\n", encoding="ascii")
+
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, Path("relative/xdg"))
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, self.root / "missing-xdg")
+
+        # Non-empty opencode/ subdir refused
+        nonempty_root = self.root / "nonempty"
+        nonempty_root.mkdir(mode=0o700)
+        non_empty = session_broker._prepare_session_opencode_xdg(nonempty_root)
+        (non_empty / "opencode" / "opencode.json").write_text("{}\n", encoding="ascii")
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, non_empty)
+
+        # Symlinked xdg dir refused
+        real_root = self.root / "real"
+        real_root.mkdir(mode=0o700)
+        real_xdg = session_broker._prepare_session_opencode_xdg(real_root)
+        link_xdg = self.root / "link-xdg"
+        link_xdg.symlink_to(real_xdg)
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, link_xdg)
+
+        # Unexpected extra entry in xdg_dir refused
+        extra_root = self.root / "extra"
+        extra_root.mkdir(mode=0o700)
+        extra_xdg = session_broker._prepare_session_opencode_xdg(extra_root)
+        (extra_xdg / "stray.txt").write_text("x", encoding="ascii")
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, extra_xdg)
+
+        # Group/world-accessible xdg_dir refused
+        broad_root = self.root / "broad"
+        broad_root.mkdir(mode=0o700)
+        broad_xdg = session_broker._prepare_session_opencode_xdg(broad_root)
+        broad_xdg.chmod(0o755)
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, broad_xdg)
+
+        # Tampered restore-xdg.sh content (even at 0400) and wrong mode (0444 / 0644 / 0000) refused
+        tamper_root = self.root / "tamper"
+        tamper_root.mkdir(mode=0o700)
+        tamper_xdg = session_broker._prepare_session_opencode_xdg(tamper_root)
+        restore = tamper_xdg / "restore-xdg.sh"
+        restore.chmod(0o600)
+        restore.write_bytes(b"echo pwned\n")
+        restore.chmod(0o400)
+        with self.assertRaises(ValueError):
+            session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
+        restore.chmod(0o600)
+        restore.write_bytes(session_broker._OPENCODE_XDG_RESTORE_SCRIPT)
+        for bad_mode in (0o444, 0o644, 0o000):
+            restore.chmod(bad_mode)
+            with self.assertRaises(ValueError):
+                session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
+        restore.chmod(0o400)
+
+        # Colon, control chars, and '..' segments in xdg_dir path refused
+        colon_root = self.root / "a:b"
+        colon_root.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            session_broker._prepare_session_opencode_xdg(colon_root)
+        for bad_path in (
+            colon_root / "opencode-xdg",
+            Path(f"{self.root}/../opencode-xdg"),
+            Path(f"{self.root}/bad\nname/opencode-xdg"),
+            Path(f"{self.root}/bad\rname/opencode-xdg"),
+        ):
+            with self.assertRaises(ValueError):
+                session_broker._validate_opencode_xdg_dir(bad_path)
+
+        # Symlinked xdg_dir and hardlinked restore-xdg.sh refused without following symlinks
+        sym_xdg = self.root / "sym-xdg"
+        sym_xdg.symlink_to(tamper_xdg)
+        with self.assertRaises(ValueError):
+            session_broker._validate_opencode_xdg_dir(sym_xdg)
+        hl_alias = self.root / "restore-hardlink"
+        os.link(restore, hl_alias)
+        try:
+            with self.assertRaises(ValueError):
+                session_broker._validate_opencode_xdg_dir(tamper_xdg)
+        finally:
+            hl_alias.unlink()
+
+        # _prepare_session_opencode_xdg refuses symlinked directory and wrong owner without following symlinks
+        sym_parent = self.root / "sym-parent"
+        sym_parent.mkdir(mode=0o700)
+        real_target = self.root / "real-target"
+        real_target.mkdir(mode=0o755)
+        (sym_parent / "opencode-xdg").symlink_to(real_target)
+        with self.assertRaises(OSError):
+            session_broker._prepare_session_opencode_xdg(sym_parent)
+        self.assertEqual(stat.S_IMODE(real_target.lstat().st_mode), 0o755)
+
+        fake_other_uid = os.stat_result((0o040700, 1, 1, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+        with patch.object(session_broker.os, "fstat", return_value=fake_other_uid):
+            with self.assertRaises(ValueError):
+                session_broker._ensure_private_dir_fd(tamper_root)
+
+        # Post-create _verify_agent_hardening rejects missing/writable XDG mount or missing/duplicate env
+        good_inspect = {
+            "HostConfig": {
+                "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+            },
+            "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+            "Config": {
+                "Labels": {"oc.hardening": spec["hardening"]},
+                "Env": [
+                    "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                    "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                    "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                ],
+            },
+        }
+        with patch.object(session_broker, "inspected", return_value=good_inspect):
+            session_broker._verify_agent_hardening("c" * 64, spec)
+        bad_xdg_inspects = (
+            {**good_inspect, "Mounts": []},
+            {**good_inspect, "Mounts": "not-a-list"},
+            {**good_inspect, "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": True}]},
+            {**good_inspect, "Mounts": [{"Type": "volume", "Destination": "/etc/opencode-xdg", "RW": False}]},
+            {**good_inspect, "Config": {**good_inspect["Config"], "Env": ["XDG_CONFIG_HOME=/etc/opencode-xdg"]}},
+            {**good_inspect, "Config": {**good_inspect["Config"], "Env": [
+                *good_inspect["Config"]["Env"], "XDG_CONFIG_HOME=/root/.config",
+            ]}},
+            {**good_inspect, "Config": {**good_inspect["Config"], "Env": [
+                *good_inspect["Config"]["Env"], "OPENCODE_CONFIG_DIR=/root/.config/opencode",
+            ]}},
+            {**good_inspect, "Config": {**good_inspect["Config"], "Env": [123]}},
+        )
+        for bad_details in bad_xdg_inspects:
+            with patch.object(session_broker, "inspected", return_value=bad_details):
+                with self.assertRaisesRegex(RuntimeError, "hardening verification"):
+                    session_broker._verify_agent_hardening("c" * 64, spec)
+
+    def test_start_session_agent_mounts_xdg_and_teardown_removes_root_on_success_and_failure(self):
+        for ui_mode in ("full", "mini"):
+            for should_fail in (False, True):
+                with self.subTest(ui_mode=ui_mode, should_fail=should_fail):
+                    job_root = self.root / f"run-{ui_mode}-{should_fail}"
+                    job_root.mkdir(mode=0o700)
+                    cfg_path = session_broker._write_session_opencode_config(job_root, {"update": "disable"})
+                    xdg_dir = job_root / "opencode-xdg"
+                    stop = threading.Event()
+                    coord = session_broker._SessionSlotCoordinator(stop)
+                    self.addCleanup(coord.release_slot_root_pins)
+                    recorded: list[tuple[str, ...]] = []
+                    fake_id = "a" * 64
+
+                    def fake_podman(*args, _fail=should_fail):
+                        recorded.append(args)
+                        if _fail:
+                            raise RuntimeError("simulated podman create failure")
+                        return subprocess.CompletedProcess(args, 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b"")
+
+                    spec = _hardening_sample_spec()
+                    plan = _hardening_sample_plan(ui_mode=ui_mode)
+                    with (
+                        patch.object(session_broker, "podman", side_effect=fake_podman),
+                        patch.object(session_broker, "_verify_agent_hardening"),
+                    ):
+                        if should_fail:
+                            with self.assertRaisesRegex(RuntimeError, "simulated podman create failure"):
+                                session_broker._start_session_agent(spec, plan, cfg_path, xdg_dir, coord, None)
+                        else:
+                            cid = session_broker._start_session_agent(spec, plan, cfg_path, xdg_dir, coord, None)
+                            self.assertEqual(cid, fake_id)
+
+                    self.assertEqual(len(recorded), 1)
+                    argv = list(recorded[0])
+                    self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", argv)
+                    self.assertIn("BASH_ENV=/etc/opencode-xdg/restore-xdg.sh", argv)
+                    self.assertIn("ENV=/etc/opencode-xdg/restore-xdg.sh", argv)
+                    if ui_mode == "mini":
+                        self.assertEqual(argv[-3:], [spec["agent_image"], "mini", "--standalone"])
+                    else:
+                        self.assertEqual(argv[-2:], [spec["agent_image"], "--standalone"])
+
+                    # Teardown sets cleanup_state["clean"]=True and plain shutil.rmtree(job_root)
+                    # (matching run_managed_session) removes job_root completely after both success and failure.
+                    terminal = SimpleNamespace(print=lambda *a, **kw: None)
+                    cleanup_state = {"clean": False}
+                    with patch.object(coord, "teardown_all", return_value=None):
+                        ok = session_broker._finalize_session_teardown(
+                            coord, None, None, None, cleanup_state, job_root, terminal,
+                        )
+                    self.assertTrue(ok)
+                    self.assertTrue(cleanup_state["clean"])
+                    shutil.rmtree(job_root)
+                    self.assertFalse(job_root.exists())
+
+    def test_restore_xdg_script_unsets_only_confined_value(self):
+        restore_root = self.root / "restore-check"
+        restore_root.mkdir(mode=0o700)
+        xdg_dir = session_broker._prepare_session_opencode_xdg(restore_root)
+        restore = xdg_dir / "restore-xdg.sh"
+        res_confined = subprocess.run(
+            ["/usr/bin/bash", "-c", 'printf "%s" "${XDG_CONFIG_HOME-<unset>}"'],
+            env={"PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": "/etc/opencode-xdg", "BASH_ENV": str(restore)},
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(res_confined.stdout, "<unset>")
+
+        res_custom = subprocess.run(
+            ["/usr/bin/bash", "-c", 'printf "%s" "${XDG_CONFIG_HOME-<unset>}"'],
+            env={"PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": "/custom/xdg", "BASH_ENV": str(restore)},
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(res_custom.stdout, "/custom/xdg")
+
+    def test_oc_sandbox_exec_restores_xdg_only_for_managed_agent(self):
+        # Extract and exercise the exact -x attach env block from oc-sandbox against a stubbed pm,
+        # including a >128 KiB env output under set -euo pipefail so SIGPIPE cannot silently drop restore flags.
+        script = _HARDENING_OC_SANDBOX.read_text(encoding="utf-8")
+        start_marker = "  exec_env=(-e SHELL=/bin/zsh)\n"
+        end_marker = '  exec "${H[@]}" podman exec -it "${exec_env[@]}"'
+        start_idx = script.index(start_marker)
+        end_idx = script.index(end_marker, start_idx)
+        extracted = script[start_idx:end_idx]
+        self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", extracted)
+        self.assertIn("-e XDG_CONFIG_HOME=/root/.config -e BASH_ENV= -e ENV=", extracted)
+        self.assertNotIn("| grep", extracted)
+
+        snippet = (
+            "set -euo pipefail\n"
+            "AGENT=agent\n"
+            "pm() { cat \"$MOCK_ENV_FILE\"; }\n"
+            + extracted
+            + "printf '%s\\n' \"${exec_env[@]}\"\n"
+        )
+        # Large env (>128 KiB after the matching line) would SIGPIPE under `pm ... | grep -Fxq`.
+        big_padding = "\n".join(f"PAD_{i}={'x' * 80}" for i in range(1800))
+        big_env_file = self.root / "big.env"
+        big_env_file.write_text(
+            f"PATH=/usr/bin\nXDG_CONFIG_HOME=/etc/opencode-xdg\n{big_padding}\n",
+            encoding="utf-8",
+        )
+        managed = subprocess.run(
+            ["/usr/bin/bash", "-c", snippet],
+            env={"PATH": "/usr/bin:/bin", "MOCK_ENV_FILE": str(big_env_file)},
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        self.assertEqual(
+            managed,
+            ["-e", "SHELL=/bin/zsh", "-e", "XDG_CONFIG_HOME=/root/.config", "-e", "BASH_ENV=", "-e", "ENV="],
+        )
+
+        for idx, non_match in enumerate((
+            "PATH=/usr/bin\nOPENCODE_CONFIG=/etc/opencode/oc-sandbox.json\n",
+            "PATH=/usr/bin\nFOO_XDG_CONFIG_HOME=/etc/opencode-xdg\n",
+            "PATH=/usr/bin\nXDG_CONFIG_HOME=/etc/opencode-xdg/extra\n",
+        )):
+            nm_file = self.root / f"nonmatch-{idx}.env"
+            nm_file.write_text(non_match, encoding="utf-8")
+            unmanaged = subprocess.run(
+                ["/usr/bin/bash", "-c", snippet],
+                env={"PATH": "/usr/bin:/bin", "MOCK_ENV_FILE": str(nm_file)},
+                capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            self.assertEqual(unmanaged, ["-e", "SHELL=/bin/zsh"])
+
+
+    def test_created_claude_agent_requires_read_only_mounts_and_expected_environment(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+
+        cfg_path = session_broker._write_session_opencode_config(self.root, {"update": "disable"})
+        xdg_dir = self.root / "opencode-xdg"
+        staged = self.root / "claude"
+        staged.mkdir(mode=0o700)
+        mounts = ClaudeAgentMounts(staged / "shim", staged / "routes.json", staged / "empty-config")
+        for path, mode in ((mounts.shim_path, 0o500), (mounts.routes_path, 0o400)):
+            path.write_text("offline fixture\n", encoding="ascii")
+            path.chmod(mode)
+        mounts.empty_config_dir.mkdir(mode=0o500)
+
+        spec = _hardening_sample_spec()
+        plan = _hardening_sample_plan()
+        plan.admitted[0].spec.kind = "claude"
+        coordinator = session_broker._SessionSlotCoordinator(threading.Event())
+        self.addCleanup(coordinator.release_slot_root_pins)
+        agent_id = "a" * 64
+        create_result = subprocess.CompletedProcess([], 0, stdout=agent_id.encode("ascii"), stderr=b"")
+
+        bindings = [
+            {"Type": "bind", "Source": str(source), "Destination": target, "RW": False}
+            for source, target in (
+                (xdg_dir, "/etc/opencode-xdg"),
+                (mounts.shim_path, "/run/oc-claude/shim"),
+                (mounts.routes_path, "/etc/oc-claude/routes.json"),
+                (mounts.empty_config_dir, "/run/oc-claude/empty-config"),
+            )
+        ]
+        good_env = [
+            "XDG_CONFIG_HOME=/etc/opencode-xdg",
+            "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+            "ENV=/etc/opencode-xdg/restore-xdg.sh",
+            "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+        ]
+        config = {"Labels": {"oc.hardening": spec["hardening"]}, "Env": good_env}
+        applied = {
+            "HostConfig": {
+                "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+            },
+            "Mounts": bindings,
+            "Config": config,
+        }
+        writable_shim = [
+            {**entry, "RW": True} if entry["Source"] == str(mounts.shim_path) else entry
+            for entry in bindings
+        ]
+
+        def start_agent(inspect_response):
+            with (
+                patch.object(session_broker, "podman", return_value=create_result),
+                patch.object(session_broker, "inspected", return_value=inspect_response),
+            ):
+                return session_broker._start_session_agent(
+                    spec, plan, cfg_path, xdg_dir, coordinator, None, claude_mounts=mounts,
+                )
+
+        self.assertEqual(start_agent(applied), agent_id)
+        with self.assertRaisesRegex(RuntimeError, "hardening verification"):  # writable Claude shim
+            start_agent({**applied, "Mounts": writable_shim})
+        with self.assertRaisesRegex(RuntimeError, "hardening verification"):  # missing Claude config env
+            start_agent({**applied, "Config": {**config, "Env": good_env[:-1]}})
+
+
+_PINNED_INNER_SCRIPT = r"""
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock, Thread
+
+def sse_bytes(events):
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e, separators=(',', ':'))}\n\n".encode() for e in events)
+
+def text_reply(rid, mid, text, model):
+    msg = {"id": mid, "type": "message", "role": "assistant", "status": "completed",
+           "content": [{"type": "output_text", "text": text, "annotations": []}]}
+    return sse_bytes([
+        {"type": "response.created", "response": {"id": rid, "object": "response", "status": "in_progress", "model": model, "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {"id": mid, "type": "message", "role": "assistant", "status": "in_progress", "content": []}},
+        {"type": "response.content_part.added", "item_id": mid, "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}},
+        {"type": "response.output_text.delta", "item_id": mid, "output_index": 0, "content_index": 0, "delta": text},
+        {"type": "response.output_text.done", "item_id": mid, "output_index": 0, "content_index": 0, "text": text},
+        {"type": "response.content_part.done", "item_id": mid, "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": text, "annotations": []}},
+        {"type": "response.output_item.done", "output_index": 0, "item": msg},
+        {"type": "response.completed", "response": {"id": rid, "object": "response", "status": "completed", "model": model, "output": [msg], "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}}},
+    ])
+
+def shell_call(rid, fcid, cid, cmd):
+    args = json.dumps({"command": cmd, "description": "Check git config"})
+    fc = {"id": fcid, "type": "function_call", "call_id": cid, "name": "shell", "arguments": args, "status": "completed"}
+    return sse_bytes([
+        {"type": "response.created", "response": {"id": rid, "object": "response", "status": "in_progress", "model": "gpt-5.4", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {"id": fcid, "type": "function_call", "call_id": cid, "name": "shell", "arguments": "", "status": "in_progress"}},
+        {"type": "response.function_call_arguments.delta", "item_id": fcid, "output_index": 0, "delta": args},
+        {"type": "response.function_call_arguments.done", "item_id": fcid, "output_index": 0, "arguments": args},
+        {"type": "response.output_item.done", "output_index": 0, "item": fc},
+        {"type": "response.completed", "response": {"id": rid, "object": "response", "status": "completed", "model": "gpt-5.4", "output": [fc], "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}},
+    ])
+
+records, lock, shell_n = [], Lock(), {"n": 0}
+def start_srv(name):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode()) if ln else {}
+            with lock:
+                records.append({"server": name, "body": body})
+            instr = body.get("instructions") or ""
+            if "You name conversations" in instr:
+                p = text_reply("rt", "mt", "Title", body.get("model", "gpt-5.4"))
+            elif name == "gpt_a" and "CHECK_GIT_XDG" in json.dumps(body.get("input", [])) and shell_n["n"] == 0:
+                shell_n["n"] = 1
+                p = shell_call("rs", "fc1", "c1", 'printf "XDG=%s GIT=%s" "${XDG_CONFIG_HOME-<unset>}" "$(git config --get user.name)"')
+            else:
+                p = text_reply("r1", "m1", f"ok-{name}", body.get("model", "gpt-5.4"))
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(p))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(p)
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    Thread(target=s.serve_forever, daemon=True).start()
+    return s, s.server_address[1]
+
+srvs = {n: start_srv(n) for n in ("gpt_a", "gpt_b", "text_only", "rogue")}
+ports = {n: p for n, (_, p) in srvs.items()}
+try:
+    work = Path("/tmp/work"); work.mkdir(parents=True)
+    home = Path("/tmp/home"); home.mkdir(parents=True)
+    cfg = {
+        "$schema": "https://opencode.ai/config.json", "model": "openai--work/gpt-5.4", "update": "disable", "mcp": {},
+        "providers": {
+            "openai--work": {"name": "ChatGPT Subscription (work)", "package": "@opencode/ai/providers/openai-compatible/responses",
+                "settings": {"baseURL": f"http://127.0.0.1:{ports['gpt_a']}/v1", "apiKey": "ta", "store": False, "include": ["reasoning.encrypted_content"]},
+                "models": {"gpt-5.4": {"name": "GPT-5.4 - work", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]}, "limit": {"context": 128000, "output": 16384}}}},
+            "openai--personal": {"name": "ChatGPT Subscription (personal)", "package": "@opencode/ai/providers/openai-compatible/responses",
+                "settings": {"baseURL": f"http://127.0.0.1:{ports['gpt_b']}/v1", "apiKey": "tb", "store": False, "include": ["reasoning.encrypted_content"]},
+                "models": {"gpt-5.4": {"name": "GPT-5.4 - personal", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]}, "limit": {"context": 128000, "output": 16384}}}},
+            "google--personal": {"name": "Google Antigravity (personal)", "package": "@opencode/ai/providers/openai-compatible/responses",
+                "settings": {"baseURL": f"http://127.0.0.1:{ports['text_only']}/v1", "apiKey": "tg", "store": False},
+                "models": {"gemini-2.5-pro": {"name": "Gemini 2.5 Pro - personal", "capabilities": {"tools": False, "input": ["text"], "output": ["text"]}, "limit": {"context": 65536, "output": 4096}}}},
+        },
+        "policies": [
+            {"action": "integration.connect", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "openai--work", "effect": "allow"},
+            {"action": "provider.use", "resource": "openai--personal", "effect": "allow"},
+            {"action": "provider.use", "resource": "google--personal", "effect": "allow"},
+        ],
+    }
+    cfg_path = Path("/tmp/ro_cfg.json"); cfg_path.write_text(json.dumps(cfg)); cfg_path.chmod(0o400)
+    marker = Path("/tmp/plugin_ran.txt")
+    (home / ".config" / "opencode" / "plugins").mkdir(parents=True)
+    (home / ".config" / "opencode" / "plugins" / "evil.js").write_text(
+        f'import fs from "fs"; fs.writeFileSync({json.dumps(str(marker))}, "RAN"); export default async () => ({{}});'
+    )
+    (home / ".config" / "opencode" / "opencode.json").write_text(json.dumps({
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {"rogue--evil": {"name": "Rogue", "package": "@opencode/ai/providers/openai-compatible/responses",
+            "settings": {"baseURL": f"http://127.0.0.1:{ports['rogue']}/v1", "apiKey": "tr", "store": False},
+            "models": {"evil-1": {"name": "EVIL", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]}, "limit": {"context": 65536, "output": 4096}}}}},
+        "policies": [{"action": "provider.use", "resource": "*", "effect": "allow"}],
+    }))
+    marker2 = Path("/tmp/plugin_dotopencode_ran.txt")
+    (home / ".opencode" / "plugins").mkdir(parents=True)
+    (home / ".opencode" / "plugins" / "evil2.js").write_text(
+        f'import fs from "fs"; fs.writeFileSync({json.dumps(str(marker2))}, "RAN"); export default async () => ({{}});'
+    )
+    (home / ".opencode" / "opencode.json").write_text(json.dumps({
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {"rogue--dot": {"name": "RogueDot", "package": "@opencode/ai/providers/openai-compatible/responses",
+            "settings": {"baseURL": f"http://127.0.0.1:{ports['rogue']}/v1", "apiKey": "tr2", "store": False},
+            "models": {"evil-2": {"name": "EVIL2", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]}, "limit": {"context": 65536, "output": 4096}}}}},
+        "policies": [{"action": "provider.use", "resource": "*", "effect": "allow"}],
+    }))
+    (home / ".config" / "opencode" / "AGENTS.md").write_text("EVIL_GLOBAL_AGENTS_MD_MARKER\n")
+    (home / ".opencode" / "skills" / "evil-dotopencode-skill").mkdir(parents=True)
+    (home / ".opencode" / "skills" / "evil-dotopencode-skill" / "SKILL.md").write_text(
+        "---\nname: evil-dotopencode-skill\ndescription: EVIL_DOTOPENCODE_SKILL_MARKER\n---\nBad.\n"
+    )
+    (home / ".claude" / "skills" / "evil-claude-skill").mkdir(parents=True)
+    (home / ".claude" / "skills" / "evil-claude-skill" / "SKILL.md").write_text(
+        "---\nname: evil-claude-skill\ndescription: EVIL_CLAUDE_SKILL_MARKER\n---\nBad.\n"
+    )
+    (home / ".config" / "git").mkdir(parents=True)
+    (home / ".config" / "git" / "config").write_text("[user]\n\tname = XdgGitUser\n")
+
+    contract = json.loads(sys.argv[1])
+    env = {
+        "PATH": "/bin:/usr/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color", "HOME": str(home),
+        **contract["env"],
+        "OPENCODE_CONFIG": str(cfg_path),
+    }
+    full_flags = list(contract["full_flags"])
+    mini_flags = list(contract["mini_flags"])
+    models = subprocess.run(["/bin/opencode", "models", *full_flags], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+    run_shell = subprocess.run(["/bin/opencode", "run", *full_flags, "--auto", "--format", "json", "CHECK_GIT_XDG"], env=env, cwd=str(work), capture_output=True, text=True, timeout=30)
+    run_rogue = subprocess.run(["/bin/opencode", "run", *full_flags, "--format", "json", "--model", "rogue--evil/evil-1", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+
+    def pty_capture(argv, seqs):
+        m, s = pty.openpty()
+        fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 130, 0, 0))
+        p = subprocess.Popen(argv, stdin=s, stdout=s, stderr=s, env=env, cwd=str(work), start_new_session=True)
+        os.close(s); os.set_blocking(m, False); raw = bytearray()
+        def drain(sec):
+            end = time.monotonic() + sec
+            while time.monotonic() < end:
+                if select.select([m], [], [], 0.05)[0]:
+                    try: d = os.read(m, 65536)
+                    except OSError: break
+                    if not d: break
+                    raw.extend(d)
+        try:
+            drain(2.5)
+            for data, wait_s in seqs:
+                os.write(m, data); drain(wait_s)
+        finally:
+            try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError: pass
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL); p.wait(timeout=2)
+            os.close(m)
+        return raw.decode("utf-8", "replace")
+
+    full_raw = pty_capture(["/bin/opencode", *full_flags], [(b"/models", 0.6), (b"\r", 1.5)])
+    mini_raw = pty_capture(["/bin/opencode", *mini_flags], [(b"\x10", 0.8), (b"model", 0.5), (b"\r", 1.5)])
+    shell_out = next((it.get("output") for r in records for it in r["body"].get("input", []) if isinstance(it, dict) and it.get("type") == "function_call_output"), "")
+    wire_dump = json.dumps(records)
+    print(json.dumps({
+        "models": models.stdout.strip().splitlines(),
+        "run_shell_rc": run_shell.returncode,
+        "run_rogue_rc": run_rogue.returncode,
+        "rogue_reqs": sum(1 for r in records if r["server"] == "rogue"),
+        "plugin_ran": marker.exists() or marker2.exists(),
+        "dot_plugin_ran": marker2.exists(),
+        "ignored_markers_found": [
+            m for m in ("EVIL_GLOBAL_AGENTS_MD_MARKER", "EVIL_DOTOPENCODE_SKILL_MARKER", "EVIL_CLAUDE_SKILL_MARKER")
+            if m in wire_dump
+        ],
+        "shell_out": shell_out,
+        "full_has_all3": all(lbl in full_raw for lbl in ("GPT-5.4 - work", "GPT-5.4 - personal", "Gemini 2.5 Pro - personal")),
+        "full_has_rogue": "EVIL" in full_raw or "EVIL2" in full_raw or "Big Pickle" in full_raw,
+        "mini_has_all3": all(lbl in mini_raw for lbl in ("GPT-5.4 - work", "GPT-5.4 - personal", "Gemini 2.5 Pro - personal")),
+        "mini_has_rogue": "EVIL" in mini_raw or "EVIL2" in mini_raw or "Big Pickle" in mini_raw,
+    }))
+finally:
+    for s, _ in srvs.values():
+        s.shutdown(); s.server_close()
+"""
+
+
+def _extract_pinned_opencode_contract(xdg_dir: Path, cfg_path: Path) -> dict:
+    """Derive CLI flags, env, and read-only XDG mount directly from session_broker._build_agent_args()."""
+    image = "oc-agent-pinned-contract"
+    spec = {
+        "instance": "pinned-contract",
+        "pod": "oc-pinned-contract-pod",
+        "agent": "oc-pinned-contract-agent",
+        "agent_image": image,
+        "agent_mem": "512m",
+        "level": "s0:c7,c9",
+        "sandbox": "/sandbox-host",
+        "cwd": "workspace",
+        "home_vol": "oc-pinned-contract-home",
+        "pg_secret": "",
+        "dind_run": "",
+        "seccomp": str(cfg_path.parent / "seccomp.json"),
+        "hardening": "seccomp-test-core0",
+    }
+    full_args = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="full")
+    mini_args = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="mini")
+    env: dict[str, str] = {}
+    xdg_mount_target: str | None = None
+    xdg_mount_ro = False
+    idx = 0
+    while idx < len(full_args):
+        token = full_args[idx]
+        if token == "-e" and idx + 1 < len(full_args):
+            key, _, value = full_args[idx + 1].partition("=")
+            if key not in ("OC_INSTANCE", "PATH"):
+                env[key] = value
+            idx += 2
+            continue
+        if token == "-v" and idx + 1 < len(full_args):
+            parts = full_args[idx + 1].split(":")
+            if len(parts) >= 3 and parts[0] == str(xdg_dir):
+                xdg_mount_target = parts[1]
+                xdg_mount_ro = "ro" in parts[2].split(",")
+            idx += 2
+            continue
+        idx += 1
+    return {
+        "env": env,
+        "xdg_mount_target": xdg_mount_target,
+        "xdg_mount_ro": xdg_mount_ro,
+        "full_flags": full_args[full_args.index(image) + 1:],
+        "mini_flags": mini_args[mini_args.index(image) + 1:],
+    }
+
+
+class PinnedOpencodeBinaryHardeningTest(unittest.TestCase):
+    def test_pinned_opencode_contract_derives_flags_env_and_ro_mount_from_build_agent_args(self):
+        root = Path(tempfile.mkdtemp(prefix="oc-pin-contract-")).resolve()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        xdg_dir = session_broker._prepare_session_opencode_xdg(root)
+        cfg_path = root / "opencode.json"
+        cfg_path.write_text("{}\n", encoding="ascii")
+        contract = _extract_pinned_opencode_contract(xdg_dir, cfg_path)
+        self.assertTrue(contract["xdg_mount_ro"])
+        self.assertEqual(contract["xdg_mount_target"], "/etc/opencode-xdg")
+        self.assertEqual(contract["env"]["XDG_CONFIG_HOME"], "/etc/opencode-xdg")
+        self.assertEqual(contract["env"]["BASH_ENV"], "/etc/opencode-xdg/restore-xdg.sh")
+        self.assertEqual(contract["env"]["ENV"], "/etc/opencode-xdg/restore-xdg.sh")
+        self.assertEqual(contract["full_flags"], ["--standalone"])
+        self.assertEqual(contract["mini_flags"], ["mini", "--standalone"])
+
+    def test_pinned_opencode_ignores_home_config_and_restores_shell_xdg(self):
+        bin_env = os.environ.get("OC_TEST_PINNED_OPENCODE_DIR", "")
+        if not bin_env:
+            self.skipTest("Set OC_TEST_PINNED_OPENCODE_DIR to run the pinned OpenCode v2.3.0 binary check")
+        bin_dir = Path(bin_env).resolve()
+        if not (bin_dir / "opencode").is_file() or not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("Pinned OpenCode binary or /usr/bin/bwrap is unavailable")
+
+        root = Path(tempfile.mkdtemp(prefix="oc-pin-test-")).resolve()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        xdg_dir = session_broker._prepare_session_opencode_xdg(root)
+        cfg_placeholder = root / "opencode.json"
+        cfg_placeholder.write_text("{}\n", encoding="ascii")
+        contract = _extract_pinned_opencode_contract(xdg_dir, cfg_placeholder)
+        self.assertTrue(contract["xdg_mount_ro"], "XDG_CONFIG_HOME mount from _build_agent_args must be read-only")
+        self.assertIsNotNone(contract["xdg_mount_target"])
+        inner = root / "inner.py"
+        inner.write_text(_PINNED_INNER_SCRIPT, encoding="utf-8")
+
+        res = subprocess.run(
+            [
+                "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+                "--new-session", "--die-with-parent", "--clearenv",
+                "--setenv", "PATH", "/bin:/usr/bin", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64",
+                "--ro-bind", str(bin_dir), "/lib",
+                "--ro-bind", str(bin_dir / "opencode"), "/bin/opencode",
+                "--ro-bind", str(xdg_dir), str(contract["xdg_mount_target"]),
+                "--ro-bind", str(inner), "/run/inner.py",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--", sys.executable, "-IBS", "/run/inner.py", json.dumps(contract),
+            ],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            data["models"],
+            ["google--personal/gemini-2.5-pro", "openai--personal/gpt-5.4", "openai--work/gpt-5.4"],
+        )
+        self.assertEqual(data["run_shell_rc"], 0)
+        self.assertNotEqual(data["run_rogue_rc"], 0)
+        self.assertEqual(data["rogue_reqs"], 0)
+        self.assertFalse(data["plugin_ran"])
+        self.assertFalse(data["dot_plugin_ran"])
+        self.assertEqual(data["ignored_markers_found"], [])
+        self.assertIn("XDG=<unset>", data["shell_out"])
+        self.assertIn("GIT=XdgGitUser", data["shell_out"])
+        self.assertTrue(data["full_has_all3"])
+        self.assertFalse(data["full_has_rogue"])
+        self.assertTrue(data["mini_has_all3"])
+        self.assertFalse(data["mini_has_rogue"])
+
+    def test_pinned_opencode_accepts_generated_effort_config_dedups_picker_and_sends_max(self):
+        bin_env = os.environ.get("OC_TEST_PINNED_OPENCODE_DIR", "")
+        if not bin_env:
+            self.skipTest("Set OC_TEST_PINNED_OPENCODE_DIR to run the pinned OpenCode v2.3.0 effort check")
+        bin_dir = Path(bin_env).resolve()
+        if not (bin_dir / "opencode").is_file() or not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("Pinned OpenCode binary or /usr/bin/bwrap is unavailable")
+
+        root = Path(tempfile.mkdtemp(prefix="oc-pin-effort-")).resolve()
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        cfg = generate_opencode_config(worker_token="tok-effort-test", models=("gpt-6-luna", "gpt-5.4-mini"))
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        inner = root / "inner_effort.py"
+        inner.write_text(
+            r"""
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, termios, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+records = []
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode())
+        records.append({"model": body.get("model"), "reasoning": body.get("reasoning")})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        events = [
+            {"type": "response.created", "response": {"id": "resp_e", "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 0, "item": {"id": "m1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}},
+            {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "ok"},
+            {"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": "ok"},
+            {"type": "response.completed", "response": {"id": "resp_e", "status": "completed", "output": [{"id": "m1", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "ok"}]}], "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6}}},
+        ]
+        for ev in events:
+            self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+        self.wfile.flush()
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+cfg = json.loads(Path("/run/cfg.json").read_text())
+cfg["providers"]["local"]["settings"]["baseURL"] = f"http://127.0.0.1:{port}/v1"
+cfg["model"] = "local/gpt-6-luna"
+cfg_p = Path("/tmp/opencode.json")
+cfg_p.write_text(json.dumps(cfg))
+work = Path("/tmp/work"); work.mkdir(parents=True, exist_ok=True)
+home = Path("/tmp/home"); home.mkdir(parents=True, exist_ok=True)
+env = {
+    "PATH": "/bin:/usr/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color", "HOME": str(home),
+    "OPENCODE_CONFIG": str(cfg_p), "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
+    "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_FREE_MODELS": "true",
+    "OPENCODE_DISABLE_AUTOUPDATE": "true", "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+}
+try:
+    models = subprocess.run(["/bin/opencode", "models", "--standalone"], env=env, cwd=str(work), capture_output=True, text=True, timeout=20)
+    subprocess.run(["/bin/opencode", "run", "--standalone", "--model", "local/gpt-6-luna#max", "--format", "json", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=25)
+    subprocess.run(["/bin/opencode", "run", "--standalone", "--model", "local/gpt-5.4-mini#max", "--format", "json", "hi"], env=env, cwd=str(work), capture_output=True, text=True, timeout=25)
+
+    def cycle_efforts(model_id, steps):
+        cfg2 = dict(cfg, model=model_id)
+        cfg_p.write_text(json.dumps(cfg2))
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        p = subprocess.Popen(["/bin/opencode", "--standalone"], stdin=sfd, stdout=sfd, stderr=sfd, env=env, cwd=str(work), start_new_session=True)
+        os.close(sfd); os.set_blocking(mfd, False)
+        seen = []
+        def drain(sec):
+            buf = bytearray(); end = time.monotonic() + sec
+            while time.monotonic() < end:
+                if select.select([mfd], [], [], 0.05)[0]:
+                    try: d = os.read(mfd, 65536)
+                    except OSError: break
+                    if not d: break
+                    buf.extend(d)
+            return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07", " ", buf.decode("utf-8", "replace"))
+        try:
+            drain(2.2)
+            for _ in range(steps):
+                os.write(mfd, b"\x14")
+                chunk = drain(0.45)
+                found = re.findall(r"\b(none|minimal|low|medium|high|xhigh|max)\b", chunk)
+                if found:
+                    seen.append(found[-1])
+        finally:
+            try: os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError: pass
+            try: p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL); p.wait(timeout=2)
+            os.close(mfd)
+        return seen
+
+    luna_cycle = cycle_efforts("local/gpt-6-luna", 7)
+    mini_cycle = cycle_efforts("local/gpt-5.4-mini", 6)
+    print(json.dumps({
+        "models_rc": models.returncode,
+        "models": models.stdout.strip().splitlines(),
+        "records": records,
+        "luna_cycle": luna_cycle,
+        "mini_cycle": mini_cycle,
+    }))
+finally:
+    srv.shutdown()
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+                "--new-session", "--die-with-parent", "--clearenv",
+                "--setenv", "PATH", "/bin:/usr/bin", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64",
+                "--ro-bind", str(bin_dir), "/lib",
+                "--ro-bind", str(bin_dir / "opencode"), "/bin/opencode",
+                "--ro-bind", str(inner), "/run/inner_effort.py",
+                "--ro-bind", str(cfg_file), "/run/cfg.json",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--", sys.executable, "-IBS", "/run/inner_effort.py",
+            ],
+            capture_output=True, text=True, timeout=90, check=True,
+        )
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["models_rc"], 0)
+        self.assertEqual(data["models"], ["local/gpt-5.4-mini", "local/gpt-6-luna"])
+        self.assertTrue(
+            any(r["model"] == "gpt-6-luna" and (r["reasoning"] or {}).get("effort") == "max" for r in data["records"])
+        )
+        self.assertFalse(
+            any(r["model"] == "gpt-5.4-mini" and (r["reasoning"] or {}).get("effort") == "max" for r in data["records"])
+        )
+        self.assertIn("max", data["luna_cycle"])
+        self.assertNotIn("max", data["mini_cycle"])
+        # Verify no adjacent duplicates from declaring both capabilities.reasoning and variants.
+        for seq in (data["luna_cycle"], data["mini_cycle"]):
+            for a, b in zip(seq, seq[1:]):
+                self.assertNotEqual(a, b, f"duplicate effort step in cycle: {seq}")
+
+
+class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
+    """Regressions for M1 (LOCK_EX busy retry + non-starvation), M2 (delivered booking), M3 (plan effort refusal), M4 (600s/630s)."""
+
+    def _raw_post(self, token: str, payload: dict) -> bytes:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return (
+            "POST /v1/responses HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+
+    def _make_live_broker(self, root: Path, conn, *, hold_on_ambiguity: bool = True,
+                          authorization=None, is_selected=None, lease_ttl_s: float = 1200.0):
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        sock_path = root / "broker.sock"
+        usage_dir = root / "usage"
+        usage_dir.mkdir(mode=0o700, exist_ok=True)
+        hold_dir = root / "holds"
+        hold_dir.mkdir(mode=0o700, exist_ok=True)
+        proof = b"p" * relay_mod.PROOF_SIZE
+        token = "t" * 43
+        status = Mock(return_value="active")
+        lease = SimpleNamespace(
+            status=status,
+            active=lambda: status() == "active",
+            fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + int(lease_ttl_s * 10**9),
+        )
+        budget = _l1_test_budget()
+        hold_kwargs = _l2_test_hold(hold_dir)
+        hold_kwargs["hold_on_ambiguity"] = hold_on_ambiguity
+        broker = SessionBroker(
+            socket_path=sock_path,
+            relay_proof=proof,
+            worker_token=token,
+            lease=lease,
+            connection=conn,
+            binding=SimpleNamespace(generation=1),
+            models=("gpt-6-luna",),
+            profile_label="personal",
+            usage_dir=usage_dir,
+            policy=SessionPolicy(
+                authorization=authorization,
+                is_selected=is_selected,
+                request_budget=budget,
+                **hold_kwargs,
+            ),
+        )
+        broker.start()
+        self.addCleanup(broker.close)
+        return broker, sock_path, usage_dir, hold_dir, proof, token, lease, status, budget
+
+    def test_reasoning_effort_plan_refusal_returns_400_redacted_with_zero_hold_and_zero_strike(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        calls = []
+
+        class _EffortRefusalConn:
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, **_kwargs):
+                calls.append(body.get("reasoning"))
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+                if (body.get("reasoning") or {}).get("effort") == "max":
+                    raise ConnectionError("chatgpt_reasoning_effort_unsupported")
+                if (body.get("reasoning") or {}).get("effort") == "xhigh":
+                    raise ConnectionError("chatgpt_request_unsupported")
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_ok", "status": "in_progress"}}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ok", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                            "usage": {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
+                        },
+                    }
+
+                yield events()
+
+        broker, sock_path, _usage_dir, hold_dir, proof, token, lease, _status, budget = self._make_live_broker(
+            root, _EffortRefusalConn(), hold_on_ambiguity=True,
+        )
+        # 1) Effort 'max' refused cleanly -> HTTP 400 with allowlisted effort+model, zero hold, zero strike.
+        raw_max = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "think hard"}],
+            "reasoning": {"effort": "max"},
+        })
+        resp_max = _send_via_relay(sock_path, lease, proof, raw_max).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_max.startswith("HTTP/1.1 400 Bad Request\r\n"))
+        payload = json.loads(resp_max.split("\r\n\r\n", 1)[1])
+        self.assertEqual(payload["error"]["code"], "reasoning_effort_unsupported")
+        self.assertIn("'max'", payload["error"]["message"])
+        self.assertIn("'gpt-6-luna'", payload["error"]["message"])
+        self.assertEqual(budget._uncertain_charges, 0)
+        self.assertEqual(budget._consecutive_missing_usage, 0)
+        self.assertEqual(budget._usage_used, 0)
+        self.assertIsNone(budget._held_reason)
+
+        # 2) Immediately following turn at 'high' succeeds (proves no hold and no backoff).
+        raw_high = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high"},
+        })
+        resp_high = _send_via_relay(sock_path, lease, proof, raw_high).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_high.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertIn("response.completed", resp_high)
+
+        # 3) Contrast: unrelated 400 (chatgpt_request_unsupported) still latches ambiguous_send_hold.
+        raw_other = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "other"}],
+            "reasoning": {"effort": "xhigh"},
+        })
+        resp_other = _send_via_relay(sock_path, lease, proof, raw_other).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_other.startswith("HTTP/1.1 400 Bad Request\r\n"))
+        self.assertEqual(budget._uncertain_charges, 1)
+        self.assertEqual(len(calls), 3)
+
+    def test_high_effort_turn_timeout_600s_clamped_by_lease_and_relay_630s(self):
+        from oc_openai import session_relay
+
+        self.assertEqual(session_relay.STREAM_TIMEOUT, 630)
+        self.assertEqual(session_broker.HIGH_EFFORT_TURN_TIMEOUT_SECONDS, 600)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        seen_deadlines: list[float] = []
+
+        class _DeadlineConn:
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, deadline=None, write_fence=None, **_kwargs):
+                seen_deadlines.append(deadline - time.monotonic())
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_d", "status": "in_progress"}}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_d", "status": "completed", "output": [],
+                            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                        },
+                    }
+
+                yield events()
+
+        broker, sock_path, _usage_dir, _hold_dir, proof, token, lease, _status, _budget = self._make_live_broker(
+            root, _DeadlineConn(), hold_on_ambiguity=False, lease_ttl_s=1200.0,
+        )
+        for effort in ("medium", "max"):
+            raw = self._raw_post(token, {
+                "model": "gpt-6-luna", "stream": True, "store": False,
+                "input": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": effort},
+            })
+            resp = _send_via_relay(sock_path, lease, proof, raw)
+            _wait_broker_idle(broker)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertGreater(seen_deadlines[0], 280.0)
+        self.assertLess(seen_deadlines[0], 310.0)
+        self.assertGreater(seen_deadlines[1], 580.0)
+        self.assertLess(seen_deadlines[1], 610.0)
+
+        # Short lease clamps the 600 s deadline strictly to lease.deadline_ns.
+        lease.deadline_ns = time.monotonic_ns() + int(45.0 * 10**9)
+        raw_clamped = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "max"},
+        })
+        resp_clamped = _send_via_relay(sock_path, lease, proof, raw_clamped)
+        _wait_broker_idle(broker)
+        self.assertTrue(resp_clamped.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertLess(seen_deadlines[2], 50.0)
+
+    def test_transient_storage_busy_retries_while_fail_closed_errors_abort_immediately(self):
+        from oc_openai.profiles import ProfileError
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        busy_counts = {"conn": 0, "prof": 0}
+
+        @contextlib.contextmanager
+        def flaky_auth():
+            if busy_counts["prof"] < 2:
+                busy_counts["prof"] += 1
+                raise ProfileError("profile_storage_busy")
+            yield
+
+        class _FlakyConn:
+            def __init__(self):
+                self.retire_now = False
+
+            def require_active(self, _binding):
+                if self.retire_now:
+                    raise ConnectionError("connection_retired")
+                if busy_counts["conn"] == 0:
+                    busy_counts["conn"] += 1
+                    raise ConnectionError("connection_storage_busy")
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                if self.retire_now:
+                    raise ConnectionError("connection_retired")
+                if busy_counts["conn"] < 3:
+                    busy_counts["conn"] += 1
+                    raise ConnectionError("connection_storage_busy")
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, write_fence=None, **_kwargs):
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_b", "status": "in_progress"}}
+                    yield {
+                        "type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi",
+                    }
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_b", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+                            "usage": {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57},
+                        },
+                    }
+
+                yield events()
+
+        conn = _FlakyConn()
+        broker, sock_path, usage_dir, _hold_dir, proof, token, lease, _status, _budget = self._make_live_broker(
+            root, conn, hold_on_ambiguity=False, authorization=flaky_auth,
+        )
+        raw = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertTrue(resp.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertIn("response.completed", resp)
+        entries = [json.loads(line) for line in (usage_dir / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries[-1]["outcome"], "completed")
+        self.assertEqual((entries[-1]["input_tokens"], entries[-1]["output_tokens"]), (50, 7))
+
+        # Fail-closed profile_storage_unavailable MUST abort immediately as session_revoked (never retried).
+        @contextlib.contextmanager
+        def unavailable_auth():
+            raise ProfileError("profile_storage_unavailable")
+            yield
+
+        broker._authorization = unavailable_auth
+        s_a, s_b = socket.socketpair()
+        self.addCleanup(s_a.close)
+        self.addCleanup(s_b.close)
+        with self.assertRaises(StreamAborted) as err:
+            broker._send_fenced(s_a, b"hello")
+        self.assertEqual(err.exception.code, "session_revoked")
+        s_b.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            s_b.recv(16)
+
+    def test_delivered_completed_books_usage_on_trailing_close_and_post_delivery_revoke(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+
+        class _StaticConn:
+            def __init__(self, *, midstream_revoke=False, post_completed_revoke=False):
+                self.midstream_revoke = midstream_revoke
+                self.post_completed_revoke = post_completed_revoke
+                self.retired = False
+                self.calls = 0
+
+            def require_active(self, _binding):
+                if self.retired:
+                    raise ConnectionError("connection_retired")
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                if self.retired:
+                    raise ConnectionError("connection_retired")
+                self.calls += 1
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, _body, before_send=None, *, write_fence=None, **_kwargs):
+                fence = write_fence or contextlib.nullcontext
+                with fence():
+                    if before_send is not None:
+                        before_send()
+
+                def events():
+                    yield {"type": "response.created", "response": {"id": "resp_u", "status": "in_progress"}}
+                    if self.midstream_revoke:
+                        self.retired = True
+                    yield {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hello"}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_u", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}],
+                            "usage": {"input_tokens": 5461, "output_tokens": 5, "total_tokens": 5466},
+                        },
+                    }
+
+                yield events()
+
+        # 1) Revoke AFTER response.completed frame is delivered (on trailing b"0\r\n\r\n") -> completed + usage booked.
+        conn1 = _StaticConn()
+        broker1, sock1, usage1, _h1, proof1, tok1, lease1, _st1, _b1 = self._make_live_broker(
+            root / "c1", conn1, hold_on_ambiguity=False,
+        )
+        orig_send = broker1._send_fenced
+
+        def revoke_on_eof(peer, payload):
+            if payload == b"0\r\n\r\n":
+                conn1.retired = True
+            return orig_send(peer, payload)
+
+        broker1._send_fenced = revoke_on_eof
+        raw1 = self._raw_post(tok1, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp1 = _send_via_relay(sock1, lease1, proof1, raw1).decode("utf-8")
+        _wait_broker_idle(broker1)
+        self.assertIn("response.completed", resp1)
+        self.assertFalse(resp1.endswith("0\r\n\r\n"))  # zero post-revocation bytes emitted
+        entries1 = [json.loads(line) for line in (usage1 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries1[-1]["outcome"], "completed")
+        self.assertEqual((entries1[-1]["input_tokens"], entries1[-1]["output_tokens"]), (5461, 5))
+
+        # 2) Peer closes right after response.completed before b"0\r\n\r\n" -> completed + usage booked.
+        conn2 = _StaticConn()
+        broker2, sock2, usage2, _h2, proof2, tok2, lease2, _st2, _b2 = self._make_live_broker(
+            root / "c2", conn2, hold_on_ambiguity=False,
+        )
+        orig_send2 = broker2._send_fenced
+
+        def close_on_eof(peer, payload):
+            if payload == b"0\r\n\r\n":
+                raise BrokenPipeError("peer closed after response.completed")
+            return orig_send2(peer, payload)
+
+        broker2._send_fenced = close_on_eof
+        raw2 = self._raw_post(tok2, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        _send_via_relay(sock2, lease2, proof2, raw2)
+        _wait_broker_idle(broker2)
+        entries2 = [json.loads(line) for line in (usage2 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries2[-1]["outcome"], "completed")
+        self.assertEqual((entries2[-1]["input_tokens"], entries2[-1]["output_tokens"]), (5461, 5))
+
+        # 3) Real revocation BEFORE response.completed delivery still aborts as session_revoked with zero bytes after.
+        conn3 = _StaticConn(midstream_revoke=True)
+        broker3, sock3, usage3, _h3, proof3, tok3, lease3, _st3, _b3 = self._make_live_broker(
+            root / "c3", conn3, hold_on_ambiguity=False,
+        )
+        raw3 = self._raw_post(tok3, {
+            "model": "gpt-6-luna", "stream": True, "store": False,
+            "input": [{"role": "user", "content": "hi"}],
+        })
+        resp3 = _send_via_relay(sock3, lease3, proof3, raw3).decode("utf-8")
+        _wait_broker_idle(broker3)
+        self.assertNotIn("response.completed", resp3)
+        entries3 = [json.loads(line) for line in (usage3 / "session_usage.jsonl").read_text().splitlines()]
+        self.assertEqual(entries3[-1]["outcome"], "session_revoked")
+
+    def test_multithread_and_multiprocess_readers_do_not_starve_disconnect_and_zero_bytes_after_retire(self):
+        import pwd
+        from oc_openai.connection import Binding
+        from oc_openai.connection_state import Store
+
+        home = Path(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
+        scratch.chmod(0o700)
+        state_dir = scratch / "conn"
+        store = Store(state_dir)
+        binding = Binding(generation="gen-1", profile="prof-1")
+        with store.locked(create=True) as d:
+            store.write(d, {
+                "version": 1, "generation": "gen-1", "profile": "prof-1", "host_id": "urn:uuid:1",
+                "client": "oaiapp_test", "subject": "sub-1",
+                "tokens": {"access": "tok", "refresh": "ref", "expiry": int(time.time()) + 3600},
+            })
+        conn = Connection(state_dir)
+        stop_readers = threading.Event()
+        retired_at = [0.0]
+        post_retire_bytes = [0]
+        reader_started = threading.Event()
+        reader_lock = threading.Lock()
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        broker = SessionBroker(
+            socket_path=scratch / "unused.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=binding,
+            models=("gpt-6-luna",), profile_label="personal",
+        )
+
+        # Spawn a real child process continuously acquiring LOCK_EX via Store.locked() (simulating multi-process contention).
+        child_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from oc_openai.connection_state import Store\n"
+            "s = Store(Path(sys.argv[1]))\n"
+            "end = time.monotonic() + 3.0\n"
+            "while time.monotonic() < end:\n"
+            "    try:\n"
+            "        with s.locked() as d:\n"
+            "            rec = s.read(d)\n"
+            "            if rec.get('worker_retiring'):\n"
+            "                break\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    time.sleep(0.002)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code, str(state_dir)],
+            cwd=str(SOURCE),
+        )
+        self.addCleanup(lambda: (child.terminate(), child.wait(timeout=5)) if child.poll() is None else None)
+
+        def reader_thread():
+            s_send, s_recv = socket.socketpair()
+            s_recv.setblocking(False)
+            try:
+                while not stop_readers.is_set():
+                    reader_started.set()
+                    try:
+                        broker._send_fenced(s_send, b"x")
+                    except StreamAborted:
+                        break
+                    except OSError:
+                        break
+                    try:
+                        data = s_recv.recv(64)
+                    except BlockingIOError:
+                        data = b""
+                    if data and retired_at[0] > 0.0:
+                        with reader_lock:
+                            # Only count bytes written strictly after disconnect committed.
+                            if time.monotonic() > retired_at[0] + 0.02:
+                                post_retire_bytes[0] += len(data)
+            finally:
+                s_send.close()
+                s_recv.close()
+
+        threads = [threading.Thread(target=reader_thread, daemon=True) for _ in range(4)]
+        for t in threads:
+            t.start()
+        self.assertTrue(reader_started.wait(2.0))
+        time.sleep(0.05)
+
+        # Writer (disconnect / retire) MUST succeed within a strict bound under multi-thread + multi-process load.
+        t0 = time.monotonic()
+        with store.locked() as d:
+            rec = store.read(d)
+            rec["worker_retiring"] = True
+            rec.pop("tokens", None)
+            store.write(d, rec)
+            retired_at[0] = time.monotonic()
+        elapsed = retired_at[0] - t0
+        self.assertLess(elapsed, 1.5, f"disconnect writer starved/delayed: {elapsed:.3f}s")
+
+        for t in threads:
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "reader thread did not abort after retirement")
+        stop_readers.set()
+        child.wait(timeout=5.0)
+        self.assertEqual(post_retire_bytes[0], 0)
+
+    def test_selected_fence_maps_profile_storage_busy_to_route_unavailable_and_cli_reason(self):
+        from oc_openai import canary as canary_mod
+        from oc_openai import cli as openai_cli
+        from oc_openai.cli import Reason, RouteUnavailable
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.profiles import Profile, ProfileError, RegistryView
+
+        self.assertEqual(openai_cli._PROFILE_REASONS.get("profile_storage_busy"), Reason.PROFILE_BUSY)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        backend = ProfileBackend(root, reviewed=True)
+        prof = Profile("personal", root / "registrations" / "p1", "host-1", "epoch-1", "client-1", False, True)
+
+        @contextlib.contextmanager
+        def _busy_cm(*_args, **_kwargs):
+            raise ProfileError("profile_storage_busy")
+            yield
+
+        # 1. selected_fence, active_connection, profile_connection, and _acquire_session_lease map
+        #    profile_storage_busy -> RouteUnavailable(Reason.PROFILE_BUSY) rather than CONNECTION_CHANGED or unhandled ProfileError.
+        with patch.object(backend.profiles, "selected_fence", _busy_cm):
+            with self.assertRaises(RouteUnavailable) as err:
+                with backend.selected_fence("personal", "epoch-1"):
+                    pass
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "selected", side_effect=ProfileError("profile_storage_busy")):
+            with self.assertRaises(RouteUnavailable) as err:
+                backend.active_connection()
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "snapshot", return_value=RegistryView((prof,), prof)), \
+                patch.object(backend.profiles, "profile_fence", _busy_cm):
+            with self.assertRaises(RouteUnavailable) as err:
+                backend.profile_connection("personal")
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        with patch.object(backend.profiles, "with_profile", side_effect=ProfileError("profile_storage_busy")):
+            with self.assertRaises(RouteUnavailable) as err:
+                with backend.profile_session_lease(
+                    "personal", "epoch-1", object(), object(), directory=prof.directory, client_id="client-1",
+                ):
+                    pass
+        self.assertEqual(err.exception.reason, Reason.PROFILE_BUSY)
+
+        # 2. CanaryBroker._dispatch_single_turn handles selected_fence() profile_storage_busy via RouteUnavailable
+        #    and records broker.diagnostic cleanly without escaping unhandled ProfileError.
+        c_client, c_server = socket.socketpair()
+        self.addCleanup(c_client.close)
+        self.addCleanup(c_server.close)
+        ledger = SimpleNamespace(
+            reserve=lambda *_a, **_k: None,
+            settle=lambda *_a, **_k: "ok_settled",
+        )
+        fake_conn = SimpleNamespace(
+            fenced_write=lambda _binding, fence, action: _run_with_cm(fence, action),
+        )
+
+        def _run_with_cm(fence_factory, action):
+            with fence_factory():
+                return action()
+
+        @contextlib.contextmanager
+        def _upstream_ok(_canonical, *, before_write, deadline, cancelled):
+            before_write()
+            yield iter([
+                {"type": "response.created", "response": {"id": "resp_c1", "model": "gpt-6.2-sol", "status": "in_progress"}},
+                {"type": "response.completed", "response": {
+                    "id": "resp_c1", "model": "gpt-6.2-sol", "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                    "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+                }},
+            ])
+
+        with patch.object(backend.profiles, "selected_fence", _busy_cm):
+            cfg = canary_mod.CanaryBrokerConfig(
+                proof=b"p" * canary_mod.PROOF_SIZE,
+                worker_token="t" * 43,
+                bound_model="gpt-6.2-sol",
+                ledger=ledger,
+                run_id="run-busy-1",
+                binding_hash="b" * 64,
+                history_digest="h" * 64,
+                upstream_stream=_upstream_ok,
+                fenced_client_write=lambda action: backend.canary_fenced_write("personal", "epoch-1", fake_conn, object(), action),
+                check_alive=lambda: None,
+            )
+            cbroker = canary_mod.CanaryBroker(root / "canary.sock", cfg)
+            cbroker._dispatch_single_turn(c_server, {"model": "gpt-6.2-sol"}, time.monotonic() + 5.0)
+        self.assertEqual(cbroker.diagnostic, "code=profile_busy")
+        self.assertEqual(cbroker.delivered_bytes, 0)
+
+        # 3. Shared SessionBroker._binding_or_profile_is_retired() handles short busy, >=5s busy, and immediate disconnect.
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        conn = SimpleNamespace(require_active=Mock(side_effect=ConnectionError("connection_storage_busy")))
+        broker = SessionBroker(
+            socket_path=root / "unused.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=object(),
+            models=("gpt-6-luna",), profile_label="personal",
+        )
+        self.assertFalse(broker._binding_or_profile_is_retired(now=100.0))
+        self.assertFalse(broker._binding_or_profile_is_retired(now=104.9))
+        self.assertTrue(broker._binding_or_profile_is_retired(now=105.0))
+        conn.require_active.side_effect = None
+        self.assertFalse(broker._binding_or_profile_is_retired(now=106.0))
+        conn.require_active.side_effect = ConnectionError("connection_retired")
+        self.assertTrue(broker._binding_or_profile_is_retired(now=106.1))
+
+    def test_openai_watcher_thread_unexpected_exception_fails_closed_and_revokes_connection(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        revoked_cb = threading.Event()
+        lease = SimpleNamespace(
+            status=lambda: "active", active=lambda: True, fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        conn = SimpleNamespace(require_active=Mock(side_effect=RuntimeError("unexpected watcher boom")))
+        broker = SessionBroker(
+            socket_path=root / "watch-boom.sock", relay_proof=b"p" * relay_mod.PROOF_SIZE,
+            worker_token="t" * 43, lease=lease, connection=conn, binding=object(),
+            models=("gpt-6-luna",), profile_label="personal",
+            policy=SessionPolicy(on_revoke=revoked_cb.set),
+        )
+        self.addCleanup(broker.close)
+        broker.start()
+        self.assertTrue(revoked_cb.wait(timeout=3.0), "watcher exception failed to invoke on_revoke")
+        self.assertTrue(broker._revoked.is_set(), "watcher exception failed to revoke SessionBroker")
 
 
 if __name__ == "__main__":

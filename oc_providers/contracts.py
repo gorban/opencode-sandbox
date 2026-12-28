@@ -5,7 +5,7 @@ readiness DTOs, and the narrow workstation auth/session protocols. It carries
 no I/O, no credentials, and no provider-specific stream, lease, or safety logic.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
@@ -16,12 +16,16 @@ import unicodedata
 
 ProviderId = Literal["openai", "claude", "google"]
 AuthMode = Literal["subscription", "api_key"]
+ToolsMode = Literal["off", "on"]
 UiMode = Literal["full", "mini"]
 CliUiMode = Literal["default", "full", "mini"]
 SlotRouteState = Literal["pending", "active", "retired"]
 
 PROVIDERS: frozenset[str] = frozenset({"openai", "claude", "google"})
 AUTH_MODES: frozenset[str] = frozenset({"subscription", "api_key"})
+VALID_REASONING_EFFORTS: tuple[str, ...] = (
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+)
 MAX_PROVIDER_SLOTS = 16
 RELAY_PORT_MIN = 8401
 RELAY_PORT_MAX = RELAY_PORT_MIN + MAX_PROVIDER_SLOTS - 1
@@ -213,6 +217,9 @@ class ProviderInstanceSpec:
     max_requests_per_instance: int | None = None
     max_concurrent_requests: int | None = None
     max_usage_tokens_per_instance: int | None = None
+    tools: ToolsMode = "off"
+    rolling_5h_tokens: int | None = None
+    rolling_7d_tokens: int | None = None
 
     @property
     def qualified_name(self) -> str:
@@ -271,6 +278,7 @@ class InstancePreflight:
     ordinary_hold: OrdinaryHoldSummary | None = None
     route_policy: str = ""
     handle: object = None
+    model_metadata: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -333,6 +341,7 @@ class SlotHandle:
     route_state: Callable[[], SlotRouteState] | None = None
     is_revoked: Callable[[], bool] | None = None
     has_active_clients: Callable[[], bool] | None = None
+    post_exit_notice: Callable[[], str | None] | None = None
 
 
 class ProofApprovalProtocol(Protocol):

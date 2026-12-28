@@ -48,7 +48,7 @@
       "snapshot_seq": 165,
       "data": {
         "approval_inbox_pending": 0,
-        "human_inbox_open": 0,
+        "human_inbox_open": 1,
         "health_ribbon": [],
         "quota": [],
         "paid_fallback": {

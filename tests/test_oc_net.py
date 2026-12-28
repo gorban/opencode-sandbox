@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1321,6 +1324,190 @@ class TestGate2R3Regressions(unittest.TestCase):
                     oc_net.verify_trusted_pasta_exe(
                         exe_link, (tmp / "sb",), frozenset({str(fake_pasta)}), expected_owner_uid=uid
                     )
+
+
+class ToolsPycacheGuardTests(unittest.TestCase):
+    def _run_check(self, tools_dir: Path) -> tuple[int | None, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        code: int | None = None
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                oc_net._check_tools_pycache(tools_dir)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, out.getvalue(), err.getvalue()
+
+    def test_missing_pycache_returns_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            code, out, err = self._run_check(Path(td))
+            self.assertIsNone(code)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
+    def test_real_pycache_directory_refuses_with_quoted_rm_command(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tools_dir = Path(td) / "dir with spaces"
+            cache_dir = tools_dir / "__pycache__"
+            cache_dir.mkdir(parents=True)
+            code, out, err = self._run_check(tools_dir)
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            lines = err.splitlines()
+            self.assertEqual(len(lines), 3, err)
+            self.assertEqual(
+                lines[0],
+                f"oc-sandbox: refusing to start because an unverified Python bytecode cache exists: {cache_dir}",
+            )
+            self.assertIn("not verified against source", lines[1])
+            self.assertEqual(
+                lines[2],
+                f"oc-sandbox: remove only that cache directory and retry: rm -r -- {shlex.quote(str(cache_dir))}",
+            )
+            self.assertTrue(cache_dir.is_dir())
+
+    def test_symlink_and_regular_file_pycache_refuse_without_rm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "real_target"
+            target.mkdir()
+
+            sym_tools = root / "sym_tools"
+            sym_tools.mkdir()
+            sym_cache = sym_tools / "__pycache__"
+            os.symlink(str(target), sym_cache)
+            code, out, err = self._run_check(sym_tools)
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("unsafe cache path in tools", err)
+            self.assertNotIn("rm -r", err)
+            self.assertTrue(sym_cache.is_symlink())
+            self.assertTrue(target.is_dir())
+
+            file_tools = root / "file_tools"
+            file_tools.mkdir()
+            file_cache = file_tools / "__pycache__"
+            file_cache.write_text("not a dir", encoding="utf-8")
+            code, out, err = self._run_check(file_tools)
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("unsafe cache path in tools", err)
+            self.assertNotIn("rm -r", err)
+            self.assertTrue(file_cache.is_file())
+
+    def test_unsafe_pycache_paths_refuse_with_generic_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_cache = root / "__pycache__"
+            real_cache.mkdir()
+            (root / "sub").mkdir()
+
+            rel_tools = Path(os.path.relpath(str(root), os.getcwd()))
+            dotdot_tools = root / "sub" / ".."
+            candidates = [rel_tools, dotdot_tools]
+            for label, bad_ch in (("c0", "\x07"), ("del", "\x7f"), ("c1", "\x9b")):
+                bad_tools = root / f"bad_{label}_{bad_ch}_tools"
+                (bad_tools / "__pycache__").mkdir(parents=True)
+                candidates.append(bad_tools)
+
+            for tools_dir in candidates:
+                code, out, err = self._run_check(tools_dir)
+                self.assertEqual(code, 1, repr(tools_dir))
+                self.assertEqual(out, "", repr(tools_dir))
+                self.assertIn("unverified Python bytecode cache", err, repr(tools_dir))
+                self.assertNotIn("rm -r", err, repr(tools_dir))
+
+    def test_ensure_netfilter_real_child_leaves_no_tools_pycache(self) -> None:
+        """Executing the real child command built by ensure_netfilter() must not create tools/__pycache__."""
+        repo_tools = Path(oc_net.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            scratch_root = tmp / "checkout"
+            scratch_tools = scratch_root / "tools"
+            scratch_tools.mkdir(parents=True, mode=0o700)
+            for name in ("__init__.py", "oc_net.py", "host_tools.py"):
+                src = repo_tools / name
+                if src.exists():
+                    shutil.copy2(src, scratch_tools / name)
+
+            uid = os.getuid()
+            run_user = tmp / "run"
+            netns_dir = run_user / str(uid) / "netns"
+            netns_dir.mkdir(parents=True)
+            os.chmod(run_user / str(uid), 0o700)
+            os.chmod(netns_dir, 0o700)
+            key = netns_dir / "netns-real-child"
+            key.write_text("", encoding="ascii")
+            proc_root = tmp / "proc"
+            _write_proc_entry(proc_root, 500, euid=uid, starttime=5000, ns_net_target=key)
+            fake_pasta = tmp / "pasta"
+            fake_pasta.write_bytes(b"elf")
+            os.chmod(fake_pasta, 0o755)
+            excl = tuple(sorted(oc_net.MANDATORY_EXCLUDED_PORTS))
+            good_argv = [
+                str(fake_pasta), "--host-lo-to-ns-lo", "--no-map-gw",
+                "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                "-T", "none", "-u", "none", "-U", "none", "--netns", str(key),
+            ]
+            _write_proc_entry(proc_root, 501, euid=uid, starttime=5010, argv=good_argv, exe_target=fake_pasta)
+            nf_spec = oc_net.NetfilterSpec(
+                infra_pid=500,
+                sandbox_key=str(key),
+                addr="127.0.1.2",
+                excluded_ports=excl,
+                sb_roots=(tmp / "sb",),
+                proc_root=proc_root,
+                run_user_root=run_user,
+                euid=uid,
+                trusted_exes=frozenset({str(fake_pasta)}),
+                exe_owner_uid=uid,
+            )
+
+            seen_argvs: list[list[str]] = []
+
+            def run_real_child(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                del kwargs
+                seen_argvs.append(list(argv))
+                self.assertEqual(argv[:3], ["/usr/bin/podman", "unshare", oc_net.PYTHON_BIN])
+                # Execute the real child invocation produced by ensure_netfilter() on the scratch copy.
+                # Importing tools.host_tools runs before the euid==0 guard inside unshare-apply.
+                child_res = subprocess.run(
+                    [sys.executable, *argv[3:]],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(child_res.returncode, 1)
+                self.assertIn(b"inner euid 0", child_res.stderr)
+                return _cp()
+
+            oc_net.ensure_netfilter(
+                nf_spec,
+                {"HOME": str(tmp)},
+                podman_bin="/usr/bin/podman",
+                script_path=scratch_tools / "oc_net.py",
+                runner=run_real_child,
+            )
+            self.assertEqual(len(seen_argvs), 1)
+            self.assertFalse(
+                (scratch_tools / "__pycache__").exists(),
+                f"real ensure_netfilter child created tools/__pycache__ (argv={seen_argvs[0]!r})",
+            )
+
+            # A subsequent launch against the same scratch checkout must succeed cleanly.
+            second = subprocess.run(
+                [sys.executable, "-IB", str(scratch_tools / "oc_net.py"), "hostname", "dev"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(second.stdout.strip(), "dev.oc-sandbox.internal")
+            self.assertFalse((scratch_tools / "__pycache__").exists())
+            self.assertEqual(seen_argvs[0][3], "-IB")
 
 
 if __name__ == "__main__":

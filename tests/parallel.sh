@@ -34,7 +34,7 @@ inbox() {  # run a fixed command in a throwaway container that sees only $SB (ne
   host_podman run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges --security-opt=label=disable \
     -v "$SB":/sandbox -w /sandbox --entrypoint sh "${OC_PTEST_INBOX_IMAGE:-oc-agent}" -c "$@"; }
 # the test's Postgres settings (environment wins over postgres.env; no init scripts)
-export OC_PG_IMAGE=${OC_PTEST_PG_IMAGE:-docker.io/library/postgres:17} OC_PG_USER=ptest OC_PG_PASSWORD=ptest-pw \
+export OC_PG_IMAGE=${OC_PTEST_PG_IMAGE:-docker.io/library/postgres:19} OC_PG_USER=ptest OC_PG_PASSWORD=ptest-pw \
        OC_PG_DB=ptest OC_PG_INIT_DIR=/nonexistent
 cleanup() {
   if [[ ${OC_PTEST_ISOLATED:-} == 1 ]]; then

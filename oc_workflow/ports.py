@@ -15,6 +15,7 @@ from oc_workflow.canonical import (
     RESUME_CARD_DIGEST_DOMAIN,
     canonical_json_str,
     domain_sha256,
+    require_host_time_us,
     require_strict_int,
     validate_daemon_incarnation,
     validate_hex_sha256,
@@ -509,14 +510,14 @@ class SystemClock:
         self._boot_id_path = boot_id_path
 
     def wall_us(self) -> int:
-        return time.time_ns() // 1_000
+        return require_host_time_us(time.time_ns() // 1_000, label="wall_us", min_value=0)
 
     def boottime_us(self) -> int:
         return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
 
     def read_bracket_us(self) -> tuple[int, int, int]:
         boot_before_us = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
-        wall_us = time.time_ns() // 1_000
+        wall_us = require_host_time_us(time.time_ns() // 1_000, label="wall_us", min_value=0)
         boot_after_us = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
         return boot_before_us, wall_us, boot_after_us
 
@@ -617,11 +618,16 @@ class FakeClock:
         return self._now_us
 
 
+def read_host_wall_us(clock: ClockPort, *, label: str = "now_us") -> int:
+    """Read host UTC wall time in microseconds, enforcing the year-9999 cap."""
+    return require_host_time_us(clock.wall_us(), label=label, min_value=0)
+
+
 def read_clock_bracket(clock: ClockPort) -> tuple[int, int, int, str]:
     """Sample (boot_before_us, wall_us, boot_after_us, boot_id) from ClockPort."""
     boot_before_us, wall_us, boot_after_us = clock.read_bracket_us()
     require_strict_int(boot_before_us, label="boot_before_us", min_value=0)
-    require_strict_int(wall_us, label="wall_us", min_value=0)
+    require_host_time_us(wall_us, label="wall_us", min_value=0)
     require_strict_int(boot_after_us, label="boot_after_us", min_value=0)
     if boot_after_us < boot_before_us:
         raise LeaseCheckUnavailableError(
@@ -812,6 +818,8 @@ class InMemoryWorkflowLeasePort:
 
     def record_resumed_grant(self, spec: ResumedGrantSpec) -> WorkflowRunLeaseGrant:
         """Record a freshly re-confirmed or auto-resumed grant for the active incarnation."""
+        require_host_time_us(spec.issued_at_us, label="issued_at_us", min_value=0)
+        require_host_time_us(spec.expires_at_us, label="expires_at_us", min_value=1)
         grant = WorkflowRunLeaseGrant(
             lease_request_id=f"wfres_{secrets.token_hex(12)}",
             run_id=spec.run_id,
@@ -862,6 +870,7 @@ class InMemoryWorkflowLeasePort:
     ) -> WorkflowLeaseProposalReceipt:
         validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         validate_hex_sha256(expected_workflow_plan_digest, label="expected_workflow_plan_digest")
+        require_host_time_us(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
         if not _digest_matches(req.workflow_plan_digest, expected_workflow_plan_digest):
             raise WorkflowLeaseError("PLAN_DIGEST_MISMATCH", "proposal digest mismatch")
         existing_req_id = self._pending_instance_proposals.get(req.instance_name)
@@ -978,7 +987,7 @@ class InMemoryWorkflowLeasePort:
             )
         validate_hex_sha256(conf.limits_digest, label="limits_digest")
         validate_opaque_id(conf.confirmed_by, label="confirmed_by")
-        require_strict_int(conf.confirmed_at_us, label="confirmed_at_us", min_value=0)
+        require_host_time_us(conf.confirmed_at_us, label="confirmed_at_us", min_value=0)
         if req.limits_digest is not None and not _digest_matches(conf.limits_digest, req.limits_digest):
             raise WorkflowAuthError(
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
@@ -1028,6 +1037,11 @@ class InMemoryWorkflowLeasePort:
     ) -> WorkflowRunLeaseGrant:
         if req.requested_ttl_us <= 0:
             raise WorkflowSchemaError("INVALID_TTL", "requested_ttl_us must be > 0")
+        require_host_time_us(now_us, label="now_us", min_value=0)
+        require_host_time_us(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
+        expires_at_us = require_host_time_us(
+            now_us + req.requested_ttl_us, label="expires_at_us", min_value=1
+        )
         boottime_expires: int | None = None
         if boottime_us is not None:
             require_strict_int(boottime_us, label="boottime_us", min_value=0)
@@ -1067,7 +1081,7 @@ class InMemoryWorkflowLeasePort:
                 {"max_spend_microusd": req.max_blind_check_spend_microusd}
             ),
             issued_at_us=now_us,
-            expires_at_us=now_us + req.requested_ttl_us,
+            expires_at_us=expires_at_us,
             revoked=False,
             boottime_expires_at_us=boottime_expires,
             boot_id=boot_id,
@@ -1157,7 +1171,9 @@ class InMemoryWorkflowLeasePort:
             grant_generation=grant.grant_generation,
             revoked_by=actor.identifier,
             reason=reason,
-            revoked_at_us=time.time_ns() // 1_000,
+            revoked_at_us=require_host_time_us(
+                time.time_ns() // 1_000, label="revoked_at_us", min_value=0
+            ),
         )
         self._revocations.append(rec)
         return rec

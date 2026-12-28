@@ -9,6 +9,7 @@ import math
 import os
 import re
 import secrets
+import select
 import stat
 import subprocess
 import threading
@@ -19,6 +20,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from oc_orchestrator.runtime import get_host_mode
+from oc_providers.signin_ui import (
+    ATTEMPT_CANCELLED_LINE,
+    OPENER_FALLBACK_LINE,
+    PAGE_CANCELLED,
+    PAGE_EXPIRED,
+    PAGE_RECEIVED,
+    SIGNIN_TIMEOUT_SECONDS,
+    clean_redirect_response,
+    format_link_opened,
+    is_prefetch_request,
+    plain_page_response,
+)
 from .connection_job import LeaseHostProof, LeaseSetHostProof, PhysicalHost, WorkerLease
 from .connection_state import (
     ConnectionError,
@@ -27,11 +41,13 @@ from .connection_state import (
     Store,
     _STATE_VERSION,
     _STATE_VERSION_OWNED,
+    _timestamp,
 )
 from .historical_catalog import _UNAVAILABLE, _identity, _lineage, read_receipt
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
+from .session_protocol import OpenAIModelMetadata, parse_openai_model_metadata
 
 RESOURCE = "https://api.openai.com/v1"
 ISSUER = "https://auth.openai.com"
@@ -41,11 +57,25 @@ CALLBACK = "/auth/callback"
 BROWSER_START = "/start/"
 DIRECT_SCOPE = "chatgpt.tokens.use.direct"
 SCOPES = f"openid profile email offline_access resource.invoke {DIRECT_SCOPE}"
-CONNECT_SECONDS = 180
+CONNECT_SECONDS = SIGNIN_TIMEOUT_SECONDS
 REQUEST_SECONDS = 30
+_MAX_ACTIVE_ATTEMPTS = 8
+_UNQUALIFIED_RETIREMENT_HOST = object()
+_MAX_TOTAL_OPENS = 32
+_MAX_PREFETCH_REJECTIONS = 64
+_OPENER_TIMEOUT_SECONDS = 5.0
+_GRACE_SECONDS = 2.0
+_GRACE_MAX_REQUESTS = 4
+_RECEIVED_PATH = "/auth/received"
+_CANCELLED_PATH = "/auth/cancelled"
+_EXPIRED_PATH = "/auth/expired"
+_STATUS_GONE = "410 Gone"
+_STATUS_BAD_REQUEST = "400 Bad Request"
+_INVALID_CALLBACK = "Invalid callback."
 REFRESH_SECONDS = 35
 RETIRE_SECONDS = 35
 POLL_SECONDS = 0.15
+TRANSIENT_LOCK_RETRY_SECONDS = 5.0
 CLIENT = re.compile(r"oaiapp_[A-Za-z0-9_-]{1,140}\Z")
 TERMINAL_REFRESH = {
     "invalid_grant", "invalid_refresh_token", "token_expired",
@@ -173,36 +203,97 @@ class _Callback(http.server.BaseHTTPRequestHandler):
         # Parser errors can otherwise echo a request target containing a capability.
         super().send_error(code)
 
+    def _write_raw(self, payload: bytes) -> None:
+        self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.wfile.write(payload)
+
+    def _valid_local_headers(self, expected_host: str, *, require_same_origin: bool) -> bool:
+        if (
+            self.headers.get_all("Host") != [expected_host]
+            or self.headers.get_all("Content-Length") not in (None, ["0"])
+            or self.headers.get_all("Transfer-Encoding") is not None
+        ):
+            return False
+        if not require_same_origin:
+            return True
+        return (
+            self.headers.get_all("Origin") in (None, [f"http://{expected_host}"])  # NOSONAR(S5332)
+            and self.headers.get_all("Sec-Fetch-Site") in (None, ["none"], ["same-origin"])
+        )
+
     def _start_browser(self, expected_host):
         start = getattr(self.server, "browser_start", None)
-        if (start is None or self.path != start.path
-                or self.requestline != f"GET {start.path} {self.request_version}"
-                or self.headers.get_all("Host") != [expected_host]
-                or self.headers.get_all("Origin") not in (None, [f"http://{expected_host}"])  # NOSONAR(S5332)
-                or self.headers.get_all("Sec-Fetch-Site") not in (None, ["none"], ["same-origin"])
-                or self.headers.get_all("Content-Length") not in (None, ["0"])
-                or self.headers.get_all("Transfer-Encoding") is not None):
+        if (
+            start is None
+            or not hmac.compare_digest(self.path, start.path)
+            or self.requestline != f"GET {start.path} {self.request_version}"
+            or not self._valid_local_headers(expected_host, require_same_origin=True)
+        ):
             self.send_error(404)
+            return
+        if is_prefetch_request(self.headers):
+            if not start.attempts.record_prefetch():
+                self.server.failure = ConnectionError("connection_retired")
+                self._write_raw(plain_page_response(_STATUS_GONE, PAGE_EXPIRED))
+                return
+            self._write_raw(plain_page_response("404 Not Found", "Not found.\n"))
+            return
+        if start.attempts.is_revoked():
+            self._write_raw(plain_page_response(_STATUS_GONE, PAGE_EXPIRED))
             return
 
         self.close_connection = True
         timeout = self.connection.gettimeout()
         self.connection.setblocking(False)
+        served = False
+        cap_exceeded = False
         try:
             with start.authorize():
-                self.server.browser_start = None
-                # A partial or failed write spends the capability. Never retry.
-                with contextlib.suppress(OSError):
-                    self.connection.send(start.response)
+                minted = start.attempts.mint(start.build_destination)
+                if minted is None:
+                    cap_exceeded = True
+                else:
+                    attempt, destination = minted
+                    response = _browser_redirect_response(destination)
+                    try:
+                        self.connection.send(response)
+                        served = True
+                    except OSError:
+                        # A partial or failed write spends the open and drops the unused attempt.
+                        start.attempts.discard(attempt)
         except (ConnectionError, ProfileError) as error:
-            self.server.browser_start = None
+            start.attempts.revoke_all()
             self.server.failure = error
         finally:
             self.connection.settimeout(timeout)
-        if self.server.failure is not None:
-            self.send_error(410)
+        if self.server.failure is not None or cap_exceeded:
+            self._write_raw(plain_page_response(_STATUS_GONE, PAGE_EXPIRED))
+        elif served:
+            start.notify(format_link_opened())
 
-    def _parse_callback_result(self, server, expected_host):
+    def _serve_status_page(self, expected_host: str) -> None:
+        if (
+            self.requestline != f"GET {self.path} {self.request_version}"
+            or not self._valid_local_headers(expected_host, require_same_origin=False)
+        ):
+            self.send_error(404)
+            return
+        attempts = self.server.attempts
+        if self.path == _RECEIVED_PATH and self.server.result is not None and self.server.result[0] == "ok":
+            self.server.received_served = True
+            self._write_raw(plain_page_response("200 OK", PAGE_RECEIVED))
+            return
+        if self.path == _CANCELLED_PATH and attempts.denied_seen:
+            self.server.cancelled_served = True
+            self._write_raw(plain_page_response("200 OK", PAGE_CANCELLED))
+            return
+        if self.path == _EXPIRED_PATH and attempts.expired_seen:
+            self._write_raw(plain_page_response(_STATUS_GONE, PAGE_EXPIRED))
+            return
+        self.send_error(404)
+
+    def _parse_callback_fields(self, expected_host):
         path = urlsplit(self.path)
         fields = parse_qs(path.query, strict_parsing=True, keep_blank_values=True,
                           errors="strict", max_num_fields=12)
@@ -211,61 +302,191 @@ class _Callback(http.server.BaseHTTPRequestHandler):
                 or len(path.query) > 8192 or any(len(values) != 1 for values in fields.values())):
             raise ValueError
         state = fields.get("state", [""])[0]
-        if (not state.isascii() or not hmac.compare_digest(state, server.state)
+        if (not state or not state.isascii()
                 or ("iss" in fields and fields["iss"][0] != ISSUER)
                 or ("code" in fields) == ("error" in fields)):
             raise ValueError
         if "error" in fields:
             if not _value(fields["error"][0], max_length=128):
                 raise ValueError
-            return ("denied", None, None)
+            return ("denied", state, None, None)
         code = fields["code"][0]
         client = fields.get("client_id", [None])[0]
         if not _value(code, max_length=4096):
             raise ValueError
-        return ("ok", code, client)
+        return ("ok", state, code, client)
+
+    def _handle_denied_callback(self, state: str) -> None:
+        server = self.server
+        matched = server.attempts.match_and_remove(state, clear_all=False)
+        if matched is None:
+            self._write_raw(plain_page_response(_STATUS_BAD_REQUEST, _INVALID_CALLBACK))
+            return
+        server.notify(ATTEMPT_CANCELLED_LINE)
+        if not server.attempts.can_retry(reusable=getattr(server, "browser_start", None) is not None):
+            server.attempts.revoke_all()
+            server.result = ("denied", None, None, None)
+        self._write_raw(clean_redirect_response(_CANCELLED_PATH))
+
+    def _handle_ok_callback(self, state: str, code: str, client: str | None) -> None:
+        server = self.server
+        if server.observe_registration is not None and (
+            not isinstance(client, str) or CLIENT.fullmatch(client) is None
+        ):
+            self._write_raw(plain_page_response(_STATUS_BAD_REQUEST, _INVALID_CALLBACK))
+            return
+        if server.attempts.peek_match(state) is None:
+            if server.attempts.is_revoked():
+                server.attempts.mark_expired()
+                self._write_raw(clean_redirect_response(_EXPIRED_PATH))
+                return
+            self._write_raw(plain_page_response(_STATUS_BAD_REQUEST, _INVALID_CALLBACK))
+            return
+        if server.observe_registration is not None:
+            try:
+                server.observe_registration()
+            except ConnectionError as error:
+                server.attempts.revoke_all()
+                server.failure = error
+                self._write_raw(plain_page_response("503 Service Unavailable",
+                                                    "Callback unavailable. Return to the oc-sandbox terminal."))
+                return
+        consumed = server.attempts.match_and_remove(state, clear_all=True)
+        if consumed is None:
+            server.attempts.mark_expired()
+            self._write_raw(clean_redirect_response(_EXPIRED_PATH))
+            return
+        server.result = ("ok", code, client, consumed)
+        self._write_raw(clean_redirect_response(_RECEIVED_PATH))
+
+    def _handle_callback_get(self, expected_host: str) -> None:
+        server = self.server
+        if self.headers.get_all("Host") != [expected_host]:
+            self._write_raw(plain_page_response(_STATUS_BAD_REQUEST, _INVALID_CALLBACK))
+            return
+        path = urlsplit(self.path)
+        if server.result is not None and path.path == CALLBACK and not path.scheme and not path.netloc:
+            server.attempts.mark_expired()
+            self._write_raw(clean_redirect_response(_EXPIRED_PATH))
+            return
+        try:
+            kind, state, code, client = self._parse_callback_fields(expected_host)
+        except ValueError:
+            self._write_raw(plain_page_response(_STATUS_BAD_REQUEST, _INVALID_CALLBACK))
+            return
+        if kind == "denied":
+            self._handle_denied_callback(state)
+            return
+        self._handle_ok_callback(state, code, client)
 
     def do_GET(self):
-        server = self.server
-        expected_host = f"127.0.0.1:{server.server_port}"
+        expected_host = f"127.0.0.1:{self.server.server_port}"
         if self.path.startswith(BROWSER_START):
             self._start_browser(expected_host)
             return
-        result = None
-        try:
-            result = self._parse_callback_result(server, expected_host)
-            if server.result is not None:
-                raise ValueError
-            if result[0] == "ok" and server.observe_registration is not None:
-                if not isinstance(result[2], str) or CLIENT.fullmatch(result[2]) is None:
-                    raise ValueError
-                server.observe_registration()
-            server.result = result
-        except ValueError:
-            result = None
-        except ConnectionError as error:
-            server.failure = error
-            result = None
-        if server.failure is not None:
-            status, content = 503, b"Callback unavailable. Return to the oc-sandbox terminal."
-        elif result is not None:
-            status, content = 200, b"Return to the oc-sandbox terminal."
-        else:
-            status, content = 400, b"Invalid callback."
-        self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.end_headers()
-        self.wfile.write(content)
+        if self.path in (_RECEIVED_PATH, _CANCELLED_PATH, _EXPIRED_PATH):
+            self._serve_status_page(expected_host)
+            return
+        self._handle_callback_get(expected_host)
+
+
+@dataclass(frozen=True)
+class _OAuthAttempt:
+    state: str = field(repr=False)
+    nonce: str = field(repr=False)
+    pkce: str = field(repr=False)
+
+
+class _AttemptTable:
+    """Bounded per-connect OAuth attempt table with constant-time state matching."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active: list[_OAuthAttempt] = []
+        self._total_opens = 0
+        self._prefetch_rejections = 0
+        self._revoked = False
+        self.denied_seen = False
+        self.expired_seen = False
+
+    def is_revoked(self) -> bool:
+        with self._lock:
+            return self._revoked
+
+    def record_prefetch(self) -> bool:
+        with self._lock:
+            self._prefetch_rejections += 1
+            if self._prefetch_rejections > _MAX_PREFETCH_REJECTIONS:
+                self._active.clear()
+                self._revoked = True
+                return False
+            return True
+
+    def mark_expired(self) -> None:
+        with self._lock:
+            self.expired_seen = True
+
+    def mint(self, build_destination: Callable[[_OAuthAttempt], str]) -> tuple[_OAuthAttempt, str] | None:
+        with self._lock:
+            if self._revoked or self._total_opens >= _MAX_TOTAL_OPENS:
+                self._revoked = True
+                return None
+            attempt = _OAuthAttempt(_random(), _random(), _random())
+            self._active.append(attempt)
+            if len(self._active) > _MAX_ACTIVE_ATTEMPTS:
+                self._active.pop(0)
+            self._total_opens += 1
+            return attempt, build_destination(attempt)
+
+    def discard(self, attempt: _OAuthAttempt) -> None:
+        with self._lock:
+            self._active = [item for item in self._active if item is not attempt]
+
+    def _find_index(self, candidate_state: str) -> int:
+        matched_index = -1
+        for idx, item in enumerate(self._active):
+            if hmac.compare_digest(candidate_state, item.state):
+                matched_index = idx
+        return matched_index
+
+    def peek_match(self, candidate_state: str) -> _OAuthAttempt | None:
+        with self._lock:
+            idx = self._find_index(candidate_state)
+            return self._active[idx] if idx >= 0 else None
+
+    def match_and_remove(self, candidate_state: str, *, clear_all: bool) -> _OAuthAttempt | None:
+        with self._lock:
+            idx = self._find_index(candidate_state)
+            if idx < 0:
+                return None
+            matched = self._active[idx]
+            if clear_all:
+                self._active.clear()
+                self._revoked = True
+            else:
+                self._active.pop(idx)
+                self.denied_seen = True
+            return matched
+
+    def can_retry(self, *, reusable: bool) -> bool:
+        with self._lock:
+            if self._active:
+                return True
+            return reusable and not self._revoked and self._total_opens < _MAX_TOTAL_OPENS
+
+    def revoke_all(self) -> None:
+        with self._lock:
+            self._active.clear()
+            self._revoked = True
 
 
 @dataclass(frozen=True)
 class _BrowserStart:
     path: str = field(repr=False)
-    response: bytes = field(repr=False)
     authorize: Callable[[], contextlib.AbstractContextManager] = field(repr=False)
+    build_destination: Callable[[_OAuthAttempt], str] = field(repr=False)
+    attempts: _AttemptTable = field(repr=False)
+    notify: Callable[[str], None] = field(repr=False)
 
 
 def _browser_redirect_response(destination):
@@ -299,7 +520,7 @@ def _check_browser_placement():
 def _open_host_browser(url):
     host_runtime, guest_runtime, guest_bus = _check_browser_placement()
     try:
-        subprocess.Popen(
+        return subprocess.Popen(
             ["/usr/bin/host-spawn", "-cwd", "/", "-no-pty", "/usr/bin/env",
              f"DBUS_SESSION_BUS_ADDRESS=unix:path={host_runtime}/bus",
              f"XDG_RUNTIME_DIR={host_runtime}", "/usr/bin/xdg-open", url],
@@ -310,6 +531,20 @@ def _open_host_browser(url):
         )
     except OSError:
         raise ConnectionError("host_browser_unavailable") from None
+
+
+def _watch_opener_process(proc, done_event: threading.Event, notify: Callable[[str], None]) -> None:
+    """Poll an opener process non-blockingly without killing a launched browser window."""
+    deadline = time.monotonic() + _OPENER_TIMEOUT_SECONDS
+    while not done_event.is_set() and time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            if rc != 0 and not done_event.is_set():
+                notify(OPENER_FALLBACK_LINE)
+            return
+        done_event.wait(0.05)
+    if not done_event.is_set() and proc.poll() is None:
+        notify(OPENER_FALLBACK_LINE)
 
 
 def _active(record, binding):
@@ -334,7 +569,7 @@ def _parse_tokens(value, now):
     if type(earliest) not in (int, float) or not now <= earliest <= now + expires_in:
         earliest = None
     return {"access": access, "refresh": replacement, "expiry": now + expires_in,
-            "earliest": earliest}
+            "earliest": earliest, "renewed_at": int(now)}
 
 
 class Connection:
@@ -372,6 +607,24 @@ class Connection:
         if record.get("scope_missing"):
             return "chatgpt_plan_scope_missing"
         return "disconnected"
+
+    def saved_renewed_date(self) -> str | None:
+        """Return the local YYYY-MM-DD renewal date of locally saved tokens without contacting OpenAI."""
+        with self._store.locked() as directory:
+            record = self._store.read(directory)
+        tokens = record.get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        timestamp = tokens.get("renewed_at")
+        if not _timestamp(timestamp):
+            return None
+        try:
+            tm = time.localtime(timestamp)
+            if not 1 <= tm.tm_year <= 9999:
+                return None
+            return time.strftime("%Y-%m-%d", tm)
+        except (OverflowError, OSError, ValueError):
+            return None
 
     @staticmethod
     def _uncertain(record):
@@ -430,6 +683,21 @@ class Connection:
             record = self._store.read(directory)
             if not _active(record, binding):
                 raise ConnectionError("connection_retired")
+
+    def _require_active_retry(self, binding, cancellation):
+        """Re-check active binding, retrying ONLY transient connection_storage_busy within a short bound."""
+        retry_deadline = time.monotonic() + TRANSIENT_LOCK_RETRY_SECONDS
+        while True:
+            try:
+                self.require_active(binding)
+                return
+            except ConnectionError as error:
+                if error.code != "connection_storage_busy":
+                    raise
+                cancellation.check()
+                if time.monotonic() >= retry_deadline:
+                    raise
+                time.sleep(0.025)
 
     def _require_dispatchable(self, record, binding, access):
         if not _active(record, binding):
@@ -548,7 +816,13 @@ class Connection:
         else:
             record.pop("worker_leases", None)
         commit_fence = self._release_commit_fence(release_gate)
-        committed = self._store.write(directory, record, before_commit=commit_fence)
+        try:
+            committed = self._store.write(directory, record, before_commit=commit_fence)
+        except OSError:
+            if getattr(release_gate, "retains_slot_root", False) is True:
+                with contextlib.suppress(OSError, ConnectionError):
+                    self._store.discard_unpublished_lease_hold(directory, hold_token, leases[lease.root])
+            raise
         if committed is False:
             return "retained_gate_closed", None
         return "removed", hold_token
@@ -626,11 +900,7 @@ class Connection:
                     return "retained_gate_closed"
             return outcome
 
-    @contextlib.contextmanager
-    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
-        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
-        lease = WorkerLease.capture(job, self._host_probe())
-        lease_record = lease.record()
+    def _register_session_lease(self, binding, lease, lease_record, release_gate) -> None:
         with self._store.locked() as directory:
             record = self._store.read(directory)
             has_holds, record = self._check_holds_and_refresh(directory, record)
@@ -644,7 +914,18 @@ class Connection:
             leases[lease.root] = lease_record
             record["worker_leases"] = leases
             record["version"] = _STATE_VERSION_OWNED
-            self._store.write(directory, record)
+            publication = getattr(release_gate, "lease_publication", None)
+            self._store.write(directory, record, before_commit=publication)
+
+    @contextlib.contextmanager
+    def session_lease(self, binding, job, *, release_gate=None, on_release_result=None):
+        """Register one concurrent interactive session lease (bounded to MAX_WORKER_LEASES)."""
+        physical_host = self._host_probe()
+        if physical_host is None and get_host_mode() == "local":
+            raise ConnectionError("workstation_unqualified")
+        lease = WorkerLease.capture(job, physical_host)
+        lease_record = lease.record()
+        self._register_session_lease(binding, lease, lease_record, release_gate)
         hold_box: list[LeaseHoldToken | None] = [None]
         bind_settler = getattr(release_gate, "bind_hold_settler", None)
         if callable(bind_settler):
@@ -669,6 +950,22 @@ class Connection:
             if on_release_result is not None:
                 on_release_result(outcome)
 
+    def _monitor_poll_once(self, check, cancellation, busy_since: float | None) -> tuple[bool, float | None]:
+        """Run one monitor poll; return (keep_running, next_busy_since)."""
+        try:
+            cancellation.check()
+            with self._store.locked() as directory:
+                check(self._store.read(directory))
+            return True, None
+        except ConnectionError as error:
+            if error.code == "connection_storage_busy":
+                now = time.monotonic()
+                started = now if busy_since is None else busy_since
+                if now - started < TRANSIENT_LOCK_RETRY_SECONDS:
+                    return True, started
+            cancellation.cancel(expired=error.code == "openai_operation_timed_out")
+            return False, busy_since
+
     @contextlib.contextmanager
     def _operation(self, generation, check, *, timeout=REQUEST_SECONDS,
                    deadline=None, cancelled=None):
@@ -682,13 +979,10 @@ class Connection:
             self._running.setdefault(generation, set()).add(cancellation)
 
         def monitor():
+            busy_since: float | None = None
             while not finished.wait(POLL_SECONDS):
-                try:
-                    cancellation.check()
-                    with self._store.locked() as directory:
-                        check(self._store.read(directory))
-                except ConnectionError as error:
-                    cancellation.cancel(expired=error.code == "openai_operation_timed_out")
+                keep_running, busy_since = self._monitor_poll_once(check, cancellation, busy_since)
+                if not keep_running:
                     break
 
         watcher = threading.Thread(target=monitor, daemon=True)
@@ -752,14 +1046,20 @@ class Connection:
             catalog_capture.wrote(result)
         return result
 
-    def _try_browser(self, target, cancellation):
+    def _try_browser(self, target, cancellation, *, notify=None, done_event=None):
         cancellation.check()
         try:
-            self._browser(target)
-        except ConnectionError as error:
-            if error.code != "host_browser_unavailable":
+            proc = self._browser(target)
+        except (ConnectionError, OSError) as error:
+            if isinstance(error, ConnectionError) and error.code not in (
+                "host_browser_unavailable", "host_browser_placement_unavailable",
+            ):
                 raise
             return False
+        if proc is not None and callable(getattr(proc, "poll", None)) and notify is not None and done_event is not None:
+            threading.Thread(
+                target=_watch_opener_process, args=(proc, done_event, notify), daemon=True,
+            ).start()
         return True
 
     def _begin_connect_state(self, authorize, generation, expires, installation_host):
@@ -786,39 +1086,91 @@ class Connection:
         self._cancel(previous)
         return host_id, profile, client, subject, ask_again
 
-    def _run_callback_exchange(self, *, cancellation, state, nonce, pkce, host_id, client,
-                               ask_again, handoff, authorize, is_pending, observe_registration):
+    def _grace_serve_status(self, server, cancellation, *, flag: str) -> None:
+        now = time.monotonic()
+        grace_until = min(now + _GRACE_SECONDS, getattr(cancellation, "_deadline", now + _GRACE_SECONDS))
+        served = 0
+        while not getattr(server, flag, False) and served < _GRACE_MAX_REQUESTS:
+            remaining = grace_until - time.monotonic()
+            if remaining <= 0:
+                break
+            cancellation.check()
+            readable, _, _ = select.select([server.fileno()], [], [], min(POLL_SECONDS, remaining))
+            if readable:
+                server.handle_request()
+                served += 1
+
+    @staticmethod
+    def _build_authorize_destination(
+        client: str | None, host_id: str, redirect: str, ask_again: bool, attempt: _OAuthAttempt,
+    ) -> str:
+        fields = {"client_id": client or INITIAL_CLIENT, "ext_agent_host_id": host_id,
+                  "response_type": "code", "redirect_uri": redirect, "scope": SCOPES,
+                  "resource": RESOURCE, "state": attempt.state, "nonce": attempt.nonce,
+                  "code_challenge_method": "S256", "code_challenge": _pkce(attempt.pkce)}
+        if client is None:
+            fields["agent_name_hint"] = "oc-sandbox"
+        elif ask_again:
+            fields["prompt"] = "consent"
+        return AUTHORIZE + "?" + urlencode(fields)
+
+    def _wait_for_callback(self, server, cancellation) -> tuple:
+        try:
+            while server.result is None and server.failure is None:
+                cancellation.check()
+                server.handle_request()
+        except ConnectionError as error:
+            server.attempts.revoke_all()
+            if error.code == "openai_operation_timed_out":
+                raise ConnectionError("openai_sign_in_timed_out") from None
+            raise
+        if server.failure is not None:
+            raise server.failure
+        if server.result[0] == "denied":
+            self._grace_serve_status(server, cancellation, flag="cancelled_served")
+            raise ConnectionError("openai_consent_declined")
+        self._grace_serve_status(server, cancellation, flag="received_served")
+        return server.result
+
+    def _run_callback_exchange(self, *, cancellation, host_id, client,
+                               ask_again, handoff, authorize, is_pending, observe_registration, done_event):
         with _CallbackServer(("127.0.0.1", 0), _Callback) as server:
+            raw_notify = getattr(handoff, "notify", None) if handoff is not None else None
+
+            def safe_notify(line: str) -> None:
+                if callable(raw_notify) and not done_event.is_set():
+                    with contextlib.suppress(OSError):
+                        raw_notify(line)
+
             server.cancellation = cancellation
             server.timeout = POLL_SECONDS
-            server.state = state
+            server.attempts = _AttemptTable()
+            server.notify = safe_notify
             server.result = None
             server.failure = None
+            server.received_served = False
+            server.cancelled_served = False
             server.observe_registration = observe_registration if client is None else None
             redirect = f"http://127.0.0.1:{server.server_port}{CALLBACK}"
-            fields = {"client_id": client or INITIAL_CLIENT, "ext_agent_host_id": host_id,
-                      "response_type": "code", "redirect_uri": redirect, "scope": SCOPES,
-                      "resource": RESOURCE, "state": state, "nonce": nonce,
-                      "code_challenge_method": "S256", "code_challenge": _pkce(pkce)}
-            if client is None:
-                fields["agent_name_hint"] = "oc-sandbox"
-            elif ask_again:
-                fields["prompt"] = "consent"
+
+            def build_destination(attempt: _OAuthAttempt) -> str:
+                return self._build_authorize_destination(client, host_id, redirect, ask_again, attempt)
+
             cancellation.check()
-            destination = AUTHORIZE + "?" + urlencode(fields)
             with contextlib.ExitStack() as resources:
                 self._handoff_browser(
-                    server, resources, destination, handoff, authorize, is_pending, cancellation,
+                    server, resources, build_destination, handoff, authorize, is_pending,
+                    cancellation, safe_notify, done_event,
                 )
-                while server.result is None and server.failure is None:
-                    cancellation.check()
-                    server.handle_request()
-                if server.failure is not None:
-                    raise server.failure
-                return redirect, server.result
+                return redirect, self._wait_for_callback(server, cancellation)
 
-    def _handoff_browser(self, server, resources, destination, handoff, authorize, is_pending, cancellation):
+    def _handoff_browser(self, server, resources, build_destination, handoff, authorize, is_pending,
+                         cancellation, notify, done_event):
         if handoff is None:
+            minted = server.attempts.mint(build_destination)
+            if minted is None:
+                raise ConnectionError("connection_retired")
+            _, destination = minted
             target = resources.enter_context(self._store.browser_redirect(destination))
             self._browser(target)
             return
@@ -832,11 +1184,29 @@ class Connection:
 
         def launch():
             cancellation.check()
-            target = resources.enter_context(self._store.browser_redirect(destination))
-            return self._try_browser(target, cancellation)
+            try:
+                _check_browser_placement()
+            except ConnectionError:
+                return False
+            minted = server.attempts.mint(build_destination)
+            if minted is None:
+                return False
+            attempt, destination = minted
+            with contextlib.ExitStack() as temp_scope:
+                try:
+                    target = temp_scope.enter_context(self._store.browser_redirect(destination))
+                except (ConnectionError, OSError):
+                    server.attempts.discard(attempt)
+                    return False
+                opened = self._try_browser(target, cancellation, notify=notify, done_event=done_event)
+                if not opened:
+                    server.attempts.discard(attempt)
+                    return False
+                resources.push(temp_scope.pop_all())
+                return True
 
         path = BROWSER_START + _random()
-        server.browser_start = _BrowserStart(path, _browser_redirect_response(destination), authorize_start)
+        server.browser_start = _BrowserStart(path, authorize_start, build_destination, server.attempts, notify)
         handoff(f"http://127.0.0.1:{server.server_port}{path}", launch)
 
     def _consume_callback(self, authorize, is_pending, kind, returned_client, client):
@@ -914,13 +1284,11 @@ class Connection:
     def connect(self, *, installation_host=None, publication=None, authorization=None, handoff=None):
         """Sign in within a short registry authorization guard at each local effect."""
         self.require_prerequisites()
-        if handoff is not None:
-            _check_browser_placement()
         authorize = authorization or contextlib.nullcontext
         generation = _random()
-        state, nonce, pkce = _random(), _random(), _random()
         expires = self._clock() + CONNECT_SECONDS
         exchange_rejected = False
+        done_event = threading.Event()
 
         def is_pending(record):
             if (record.get("generation") != generation
@@ -933,15 +1301,15 @@ class Connection:
         try:
             with self._operation(generation, is_pending, timeout=CONNECT_SECONDS) as cancellation:
                 dispatch = self._dispatch(is_pending, cancellation)
-                redirect, (kind, code, returned_client) = self._run_callback_exchange(
-                    cancellation=cancellation, state=state, nonce=nonce, pkce=pkce,
-                    host_id=host_id, client=client, ask_again=ask_again, handoff=handoff,
-                    authorize=authorize, is_pending=is_pending,
+                redirect, (kind, code, returned_client, matched_attempt) = self._run_callback_exchange(
+                    cancellation=cancellation, host_id=host_id, client=client, ask_again=ask_again,
+                    handoff=handoff, authorize=authorize, is_pending=is_pending,
                     observe_registration=lambda: self._observe_registration(profile, host_id),
+                    done_event=done_event,
                 )
                 client = self._consume_callback(authorize, is_pending, kind, returned_client, client)
                 params = _form({"grant_type": "authorization_code", "client_id": client,
-                                "code": code, "code_verifier": pkce, "redirect_uri": redirect,
+                                "code": code, "code_verifier": matched_attempt.pkce, "redirect_uri": redirect,
                                 "resource": RESOURCE})
                 status, value = self._transport.json(
                     AUTH_HOST, TOKEN, body=params, cancellation=cancellation,
@@ -951,7 +1319,7 @@ class Connection:
                     exchange_rejected = status == 400 and value.get("error") == "invalid_grant"
                     raise ConnectionError("openai_exchange_failed")
                 verified, scope_missing, tokens = self._verify_connect_tokens(
-                    value, client=client, nonce=nonce, subject=subject,
+                    value, client=client, nonce=matched_attempt.nonce, subject=subject,
                     cancellation=cancellation, dispatch=dispatch,
                 )
                 self._commit_connect(
@@ -963,6 +1331,7 @@ class Connection:
                     raise ConnectionError("chatgpt_plan_scope_missing")
                 return Binding(generation, profile)
         finally:
+            done_event.set()
             self._finalize_connect_pending(generation, exchange_rejected)
 
     def _claim_refresh_slot(self, binding, waiting, ticket, wait_until, cancelled):
@@ -1097,24 +1466,37 @@ class Connection:
                 return cached[2]
         return None
 
-    def _models(self, binding, access, cancellation, *, catalog_capture=None):
+    def _models_with_metadata(
+        self, binding, access, cancellation, *, catalog_capture=None
+    ) -> tuple[tuple[str, ...], dict[str, OpenAIModelMetadata]]:
         status, value = self._transport.json(
             API_HOST, MODELS, bearer=access, cancellation=cancellation,
             dispatch=self._dispatch(
                 lambda record: self._require_dispatchable(record, binding, access), cancellation,
                 catalog_capture=catalog_capture))
-        self.require_active(binding)
+        self._require_active_retry(binding, cancellation)
         if status != 200:
             raise ConnectionError(response_error(status, value))
         models = value.get("models")
         if not isinstance(models, list):
             raise ConnectionError("invalid_openai_models")
-        return tuple(
-            model["slug"] for model in models
-            if isinstance(model, dict)
-            and model.get("visibility") == "list"
-            and _value(model.get("slug"), max_length=128)
-        )
+        slugs: list[str] = []
+        metadata: dict[str, OpenAIModelMetadata] = {}
+        for model in models:
+            if (
+                isinstance(model, dict)
+                and model.get("visibility") == "list"
+                and _value(model.get("slug"), max_length=128)
+            ):
+                slug = model["slug"]
+                slugs.append(slug)
+                if slug not in metadata:
+                    metadata[slug] = parse_openai_model_metadata(slug, model)
+        return tuple(slugs), metadata
+
+    def _models(self, binding, access, cancellation, *, catalog_capture=None):
+        slugs, _ = self._models_with_metadata(binding, access, cancellation, catalog_capture=catalog_capture)
+        return slugs
 
     def _interactive_models(self, binding, access, cancellation, *, expected_model: str | None = None):
         """Short-TTL (60s) positive model cache scoped strictly to _interactive_attempt()."""
@@ -1123,7 +1505,7 @@ class Connection:
             return self._models(binding, access, cancellation)
         cached = self._read_cached_models(cache_key)
         if cached is not None and (expected_model is None or expected_model in cached):
-            self.require_active(binding)
+            self._require_active_retry(binding, cancellation)
             return cached
         result = self._models(binding, access, cancellation)
         if expected_model is None or expected_model in result:
@@ -1165,15 +1547,25 @@ class Connection:
             subject = record.get("subject")
             return subject if _value(subject, max_length=256) else None
 
-    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
+    def models_with_metadata(
+        self, binding, *, deadline=None, cancelled=None, catalog_capture=None
+    ) -> tuple[tuple[str, ...], dict[str, OpenAIModelMetadata]]:
         access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
         with self._operation(
             binding.generation, self._current(binding), deadline=deadline, cancelled=cancelled
         ) as cancellation:
-            models = self._models(binding, access, cancellation, catalog_capture=catalog_capture)
+            models, metadata = self._models_with_metadata(
+                binding, access, cancellation, catalog_capture=catalog_capture
+            )
             if catalog_capture is not None:
                 catalog_capture.complete(models, self._clock, cancellation)
-            return models
+            return models, metadata
+
+    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
+        models, _ = self.models_with_metadata(
+            binding, deadline=deadline, cancelled=cancelled, catalog_capture=catalog_capture
+        )
+        return models
 
     def _historical_lineage(self, directory, record, profile):
         if (
@@ -1233,7 +1625,7 @@ class Connection:
                 def guarded():
                     for event in events:
                         cancellation.check()
-                        self.require_active(binding)
+                        self._require_active_retry(binding, cancellation)
                         yield event
                 yield guarded()
 
@@ -1278,7 +1670,7 @@ class Connection:
                 def guarded():
                     for event in events:
                         cancellation.check()
-                        self.require_active(binding)
+                        self._require_active_retry(binding, cancellation)
                         yield event
                 yield guarded()
 
@@ -1380,6 +1772,8 @@ class Connection:
         if single is None and not multi:
             return None
         host = self._host_probe()
+        if host is None and get_host_mode() == "local":
+            return _UNQUALIFIED_RETIREMENT_HOST
         if type(host) is not PhysicalHost:
             return None
         if single is not None and not multi:
@@ -1402,6 +1796,8 @@ class Connection:
             return
         record["worker_retiring"] = True
         self._store.write(directory, record)
+        if physical_host is _UNQUALIFIED_RETIREMENT_HOST:
+            raise ConnectionError("workstation_unqualified")
         if has_single:
             lease = WorkerLease.parse(record["worker_lease"])
             lease.terminal(self._host_for_lease(physical_host, lease))

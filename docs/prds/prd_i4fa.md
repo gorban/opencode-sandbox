@@ -343,7 +343,7 @@ contention, interruption, stale and partial publications, and exact settlement.
 | Owner | First slice | Boundaries |
 |---|---|---|
 | AGY | OpenAI live full and Mini sandbox acceptance | OpenAI driver and test, shared pytest option registration, OpenAI I4f entry. Use the normal public launch and read-only workstation configuration. |
-| Codex | Claude live orchestrator qualification | Start from PR #72's synthetic boundary and reuse its owner-lifeline fence. Check that a known-present login sentinel is available to the isolated native process and denied to OpenCode and the shim. Native-boundary evidence must show zero tool calls. Integrate the live entry after review of the exact launcher and shim topology. |
+| Codex | Claude live orchestrator qualification | Start from PR #72's synthetic boundary and reuse its owner-lifeline fence. Check that a known-present login sentinel is available to the isolated native process and denied to OpenCode and the shim. Native-boundary evidence must show zero tool calls. |
 | Codex | Antigravity ACP qualification | Audit the existing I4c private-profile and enrollment candidates against current main. Qualify isolated, pinned `agy` with fake credentials. Qualify attended enrollment, fresh-process readiness, and reviewed text as separate steps. Require native evidence of zero tool calls and preserve the ordinary workstation profile. |
 | Codex | Full and Mini model picker feasibility | Synthetic catalog with repeated models across kinds and accounts. Measure labels, list/search order, exact IDs through selection, and a stale saved selection in both pinned frontends. Review the smallest supported model-first change separately before adopting a frontend change. |
 

@@ -10,11 +10,37 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+def _check_tools_pycache(tools_dir: Path) -> None:
+    cache_dir = tools_dir / "__pycache__"
+    try:
+        info = cache_dir.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        print("oc-sandbox: refusing to start due to an unsafe cache path in tools.", file=sys.stderr)
+        raise SystemExit(1)
+    text = str(cache_dir)
+    if (cache_dir.name != "__pycache__" or not cache_dir.is_absolute() or ".." in cache_dir.parts
+            or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)):
+        print("oc-sandbox: refusing to start due to an unverified Python bytecode cache.", file=sys.stderr)
+        raise SystemExit(1)
+    print(
+        f"oc-sandbox: refusing to start because an unverified Python bytecode cache exists: {text}\n"
+        f"oc-sandbox: cached .pyc files are not verified against source and could run stale or modified code.\n"
+        f"oc-sandbox: remove only that cache directory and retry: rm -r -- {shlex.quote(text)}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+_check_tools_pycache(Path(__file__).resolve().parent)
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -1515,7 +1541,7 @@ def ensure_netfilter(
         podman_bin,
         "unshare",
         PYTHON_BIN,
-        "-I",
+        "-IB",
         self_script,
         "unshare-apply",
         str(spec.infra_pid),

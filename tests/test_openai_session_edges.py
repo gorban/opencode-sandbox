@@ -11,6 +11,7 @@ import threading
 import time
 from tempfile import TemporaryDirectory
 import types
+import sys
 import unittest
 import unittest.mock
 from unittest.mock import patch
@@ -24,8 +25,16 @@ from oc_openai.proof_gate import ProofGateError
 from oc_openai.session_protocol import RequestRefused, StreamAborted
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
+
+
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
     return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 
 
 TOKEN = 't' * 43
@@ -147,6 +156,7 @@ class RequestSanitizerTests(unittest.TestCase):
         self.assertEqual(self.sanitized(include=[], reasoning={}, text={}, tool_choice='none',
                                         tools=[{'type': 'function', 'name': 'a', 'parameters': {}}]).get('include'), None)
         self.assertEqual(self.sanitized(text={'format': {'type': 'text'}})['text'], {'format': {'type': 'text'}})
+        self.assertEqual(self.sanitized(reasoning={'effort': 'max'})['reasoning'], {'effort': 'max'})
         self.assertEqual(self.sanitized(text={'format': {'type': 'json_schema', 'name': 's', 'schema': {}}})['text'],
                          {'format': {'type': 'json_schema', 'name': 's', 'schema': {}}})
         parsed = _parse(_raw(_body(tools=[{'type': 'function', 'name': 'a', 'parameters': {}}], tool_choice='required')))
@@ -163,7 +173,7 @@ class RequestSanitizerTests(unittest.TestCase):
             {'tools': [{**tool, 'parameters': []}]}, {'tools': [{**tool, 'description': 1}]},
             {'tools': [{**tool, 'strict': 'yes'}]}, {'tool_choice': 'sometimes'},
             {'tool_choice': {'type': 'function', 'name': 'a'}}, {'tool_choice': 'required'},
-            {'reasoning': {'effort': 'max'}}, {'reasoning': {'summary': 'long'}}, {'reasoning': {'other': 1}},
+            {'reasoning': {'effort': 'ultra'}}, {'reasoning': {'summary': 'long'}}, {'reasoning': {'other': 1}},
             {'text': {'verbosity': 'loud'}}, {'text': {'other': 1}}, {'text': {'format': {'type': 'xml'}}},
             {'text': {'format': {'type': 'text', 'extra': 1}}}, {'text': {'format': {'type': 'json_schema'}}},
             {'text': {'format': {'type': 'json_schema', 'name': 'bad name', 'schema': {}}}},
@@ -1178,32 +1188,91 @@ class RelayVerificationTests(unittest.TestCase):
         details = {'Id': 'r' * 64, 'ProcessLabel': 'u:r:container_t:s0:c1,c2',
                    'MountLabel': 'u:r:container_file_t:s0:c1,c2', 'Pod': 'pod', 'Image': 'sha256:img',
                    'HostConfig': {'ReadonlyRootfs': True, 'IpcMode': 'private', 'PidMode': 'private',
-                                  'CgroupMode': 'private', 'SecurityOpt': ['no-new-privileges']},
+                                  'CgroupMode': 'private',
+                                  'SecurityOpt': ['no-new-privileges', f'seccomp={_spec()["seccomp"]}'],
+                                  'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
                    'Config': {'User': '0:0'}}
-        self.assertEqual(sb._verify_relay_static_config(details, 'img', 'pod', 's0:c3,c4', require_effective_caps=True),
+        seccomp = _spec()['seccomp']
+        self.assertEqual(sb._verify_relay_static_config(details, 'img', 'pod', 's0:c3,c4', require_effective_caps=True,
+                                                        seccomp=seccomp),
                          {1, 2})
         with self.assertRaisesRegex(RuntimeError, 'isolation verification'):
             sb._verify_relay_static_config({**details, 'Pod': 'other'}, 'img', 'pod', 's0:c3,c4',
-                                           require_effective_caps=True)
+                                           require_effective_caps=True, seccomp=seccomp)
         with self.assertRaisesRegex(RuntimeError, 'collided with agent'):
-            sb._verify_relay_static_config(details, 'img', 'pod', 's0:c1,c2', require_effective_caps=True)
+            sb._verify_relay_static_config(details, 'img', 'pod', 's0:c1,c2', require_effective_caps=True,
+                                           seccomp=seccomp)
 
     def test_prepared_isolation_needs_a_readiness_log(self):
         details = {'Id': 'r' * 64}
         with patch.object(sb, 'inspected', return_value=details), \
                 patch.object(sb, '_verify_relay_static_config', return_value={1, 2}):
             with self.assertRaisesRegex(RuntimeError, 'readiness path'):
-                sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True)
+                sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True,
+                                           seccomp=_spec()['seccomp'])
             with patch.object(sb, '_verify_prepared_relay_log', side_effect=RuntimeError('log checked')), \
                     self.assertRaisesRegex(RuntimeError, 'log checked'):
                 sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True,
-                                           ready_path=self.root / 'ready')
+                                           seccomp=_spec()['seccomp'], ready_path=self.root / 'ready')
 
     def test_container_removal_must_be_confirmed(self):
         with patch.object(sb, 'podman', return_value=types.SimpleNamespace(returncode=0)), \
                 self.assertRaisesRegex(RuntimeError, 'confirm container removal'):
             sb._remove_container_verified('c' * 64)
 
+
+
+class HardeningCheckTests(unittest.TestCase):
+    """The stored profile, the create arguments and the created agent are each checked."""
+
+    def test_the_stored_profile_must_be_the_launchers(self):
+        spec = _spec()
+        sb._check_seccomp_profile(spec)
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / os.path.basename(spec['seccomp'])
+            with self.assertRaisesRegex(RuntimeError, 'profile is missing'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.rmdir()
+            path.symlink_to(spec['seccomp'])
+            with self.assertRaisesRegex(RuntimeError, 'unreadable or unsafe'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.unlink()
+            path.write_bytes(b'{}')
+            path.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+
+    def test_create_arguments_must_carry_the_hardening(self):
+        spec = _spec()
+        sb._require_hardening(['create', *sb._hardening_args(spec), 'img'], spec)
+        with self.assertRaisesRegex(RuntimeError, 'lack the sandbox hardening'):
+            sb._require_hardening(['create', 'img'], spec)
+
+    def test_the_created_agent_must_report_exactly_the_applied_hardening(self):
+        spec = _spec()
+        good = {'HostConfig': {'SecurityOpt': ['no-new-privileges', f"label=level:{spec['level']}",
+                                               f"seccomp={spec['seccomp']}"],
+                               'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
+                'Mounts': [{'Type': 'bind', 'Destination': '/etc/opencode-xdg', 'RW': False}],
+                'Config': {
+                    'Labels': {'oc.hardening': spec['hardening']},
+                    'Env': [
+                        'XDG_CONFIG_HOME=/etc/opencode-xdg',
+                        'BASH_ENV=/etc/opencode-xdg/restore-xdg.sh',
+                        'ENV=/etc/opencode-xdg/restore-xdg.sh',
+                    ],
+                }}
+        with patch.object(sb, 'inspected', return_value=good):
+            sb._verify_agent_hardening('c' * 64, spec)
+        extra = {**good, 'HostConfig': {**good['HostConfig'],
+                                        'SecurityOpt': [*good['HostConfig']['SecurityOpt'], 'seccomp=unconfined']}}
+        for details in (extra, {**good, 'Config': {'Labels': {}}}, {}):
+            with self.subTest(details=details), patch.object(sb, 'inspected', return_value=details), \
+                    self.assertRaisesRegex(RuntimeError, 'hardening verification'):
+                sb._verify_agent_hardening('c' * 64, spec)
 
 class LockRootTests(unittest.TestCase):
     def test_lock_roots_are_absolute_normalized_and_resolve_a_root_owned_var_home(self):
@@ -1229,6 +1298,9 @@ class LockRootTests(unittest.TestCase):
             var_home = os.stat_result((0o40755, 0, 0, 0, os.getuid() or 1, 0, 0, 0, 0, 0))
             with patch.object(sb.os, 'lstat', lambda path: var_home if str(path) == '/var/home' else lstat(path)):
                 self.assertEqual(sb._normalize_lock_root(Path('/home/u/locks')), Path('/home/u/locks'))
+        real_home = os.stat_result((0o40755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        with patch.object(sb.os, 'lstat', lambda path: real_home if str(path) == '/home' else real_lstat(path)):
+            self.assertEqual(sb._normalize_lock_root(Path('/home/u/locks')), Path('/home/u/locks'))
         with patch.object(sb.os, 'lstat', side_effect=OSError), self.assertRaisesRegex(RuntimeError, 'Untrusted'):
             sb._normalize_lock_root(Path('/home/u/locks'))
 
@@ -1432,7 +1504,8 @@ class StoppedContainerTests(unittest.TestCase):
 def _spec(**changes):
     spec = {'instance': 'default', 'pod': 'oc-pod', 'agent': 'oc-agent', 'relay': 'oc-relay', 'relay_image': 'img',
             'agent_image': 'agent-img', 'agent_mem': '1g', 'level': 's0:c1,c2', 'sandbox': '/sandbox', 'cwd': 'proj',
-            'home_vol': 'oc-home', 'chromium': '', 'postgres': '', 'pg_secret': '', 'dind': '', 'dind_run': ''}
+            'home_vol': 'oc-home', 'chromium': '', 'postgres': '', 'pg_secret': '', 'dind': '', 'dind_run': '',
+            **hardening_spec()}
     spec.update(changes)
     return spec
 
@@ -1462,9 +1535,11 @@ class LaunchArgumentTests(unittest.TestCase):
             sb._build_relay_args(_spec(_prepared_pod='pod-id'), self.job, slot_index=1, defer_bind=True)
 
     def test_agent_arguments_mount_the_dind_socket_when_configured(self):
-        args = sb._build_agent_args(_spec(dind_run='/run/dind', pg_secret='pgpass'), Path('/cfg.json'))
+        xdg_dir = sb._prepare_session_opencode_xdg(_scratch(self))
+        args = sb._build_agent_args(_spec(dind_run='/run/dind', pg_secret='pgpass'), Path('/cfg.json'), xdg_dir)
         self.assertIn('DOCKER_HOST=unix:///run/dind/podman.sock', args)
         self.assertIn('PGPASSFILE=/run/secrets/oc-pgpass', args)
+        self.assertIn('XDG_CONFIG_HOME=/etc/opencode-xdg', args)
 
 
 class _Child:
@@ -1500,7 +1575,7 @@ class AgentAttachTests(unittest.TestCase):
         with patch.object(sb.subprocess, 'Popen', return_value=child), \
                 patch.object(sb, 'account_home', return_value=Path('/home/u')), \
                 patch.object(sb, 'podman', return_value=_done()):
-            return sb._launch_agent_tty('a' * 64, stop, ui_mode='full', **kwargs)
+            return sb._launch_agent_tty('a' * 64, stop, **kwargs)
 
     def test_a_stopped_or_interrupted_attach_is_cancelled(self):
         stop = threading.Event()
@@ -1724,7 +1799,7 @@ class SlotRelayStartTests(unittest.TestCase):
         self.job = types.SimpleNamespace(ready_path=self.root / 'ready.log', relay_ready_log=nullcontext,
                                          activate=lambda verify: verify(), ready_fd=None)
         self.handle = _full_handle(self.root, job=self.job, route_state=unittest.mock.Mock(return_value='pending'),
-                                   build_relay_args=lambda spec: ['create', '--name=oc-pod-relay-0', 'img'])
+                                   build_relay_args=lambda spec: ['create', *sb._hardening_args(spec), '--name=oc-pod-relay-0', 'img'])
         self.coordinator.register_slot(nullcontext(), self.handle, self.root)
 
     def start(self, spec, create=b'b' * 64 + b'\n'):
@@ -1748,7 +1823,7 @@ class SlotRelayStartTests(unittest.TestCase):
         coordinator = sb._SessionSlotCoordinator(self.stop)
         self.addCleanup(coordinator.release_slot_root_pins)
         coordinator.register_slot(nullcontext(), _full_handle(self.root, route_state=unittest.mock.Mock(
-            return_value='pending'), build_relay_args=lambda spec: ['create', 'img']), self.root)
+            return_value='pending'), build_relay_args=lambda spec: ['create', *sb._hardening_args(spec), 'img']), self.root)
         with self.assertRaisesRegex(ConnectionError, 'connection_retired'):
             self.coordinator, self.handle = coordinator, coordinator._slots[0].handle
             self.start(_spec())
@@ -1958,10 +2033,11 @@ class SessionTeardownTests(unittest.TestCase):
         self.addCleanup(self.coordinator.release_slot_root_pins)
 
     def test_an_incomplete_agent_id_is_refused(self):
-        plan = types.SimpleNamespace(admitted=[_item()], ui_mode='full')
+        plan = types.SimpleNamespace(admitted=[_item(scoped_id='openai--work', kind='openai')], ui_mode='full')
+        xdg_dir = sb._prepare_session_opencode_xdg(self.root)
         with patch.object(sb, 'podman', return_value=_done(b'short\n')), \
                 self.assertRaisesRegex(RuntimeError, 'complete agent container ID'):
-            sb._start_session_agent(_spec(), plan, Path('/cfg'), self.coordinator, None)
+            sb._start_session_agent(_spec(), plan, Path('/cfg'), xdg_dir, self.coordinator, None)
 
     def test_proof_slots_must_all_be_confirmed_released(self):
         cutover = types.SimpleNamespace(tracked_slot_keys=['disc-0'], tracked_slot_indices={'disc-0': 0})
@@ -2004,18 +2080,18 @@ class SessionTeardownTests(unittest.TestCase):
             sb._release_session_creation_guard(self.coordinator, self.stop, state)
         self.assertFalse(self.coordinator.guarded_creation)
         with self.assertRaisesRegex(ConnectionError, 'connection_retired'):
-            sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {}, None, ui_mode='full')
+            sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {}, None)
         self.stop.clear()
         runner = unittest.mock.Mock(return_value=0)
         cutover = types.SimpleNamespace(arm_turn_route='arm')
         with patch.object(self.coordinator, 'any_active', return_value=True):
             state = {'proof_options': types.SimpleNamespace(agent_runner=runner)}
             self.assertEqual(sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, state,
-                                                       cutover, ui_mode='full'), 0)
+                                                       cutover), 0)
             runner.assert_called_once_with('a' * 64, self.stop, 'arm')
             with self.assertRaisesRegex(RuntimeError, 'no verified launch receipt'):
                 sb._attach_session_worker('a' * 64, self.coordinator, self.stop, self.root, {'prepared_pod': 'p'},
-                                          None, ui_mode='full')
+                                          None)
 
 
 def _approval(**changes):
@@ -2099,6 +2175,147 @@ class SessionRunTests(unittest.TestCase):
             self.assertEqual(sb._qualify_session(_Term()), 1)
         with patch.object(sb, '_validate_spec', side_effect=lambda spec: spec):
             self.assertEqual(sb.run_interactive_session(_spec(), _Term(attended=False)), 2)
+
+
+class BrokerLockRetryAndStreamEndBehaviorTests(_BrokerCase):
+    def test_broker_busy_retry_fence_truncation_and_error_handling_edges(self):
+        import contextlib
+        from oc_openai.profiles import ProfileError
+        from oc_openai.session_broker import StreamAborted
+        from oc_openai.cli import Reason, RouteUnavailable
+
+        broker = self.broker(usage=False)
+
+        # 1. _check_selected_with_retry recovers from transient profile_storage_busy,
+        #    and aborts cleanly on non-busy ProfileError or turn revocation.
+        calls = {"n": 0}
+
+        def flaky_selected():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProfileError("profile_storage_busy")
+            return True
+
+        broker._is_selected = flaky_selected
+        broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+        self.assertEqual(calls["n"], 2)
+
+        broker._is_selected = lambda: (_ for _ in ()).throw(ProfileError("profile_storage_unavailable"))
+        with self.assertRaises(StreamAborted):
+            broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+        broker._is_selected = lambda: (_ for _ in ()).throw(ProfileError("profile_storage_busy"))
+        with patch.object(sb, "_TRANSIENT_LOCK_RETRY_SECONDS", 0.01):
+            with self.assertRaises(StreamAborted):
+                broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+        broker._revoked.set()
+        with self.assertRaises(StreamAborted):
+            broker._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+        broker._revoked.clear()
+        broker._is_selected = None
+
+        # 2. _verify_fenced_state_locked translates RouteUnavailable to StreamAborted("session_revoked"),
+        #    and _wait_transient_busy handles both turn revocation and busy deadline expiry.
+        @contextlib.contextmanager
+        def retired_fence():
+            raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+            yield
+
+        s_peer, s_client = socket.socketpair()
+        self.addCleanup(s_peer.close)
+        self.addCleanup(s_client.close)
+        broker._authorization = retired_fence
+        with self.assertRaises(StreamAborted):
+            broker._send_fenced(s_peer, b"data: hi\n\n")
+        broker._authorization = None
+
+        broker._revoked.set()
+        with self.assertRaises(StreamAborted):
+            broker._wait_transient_busy(time.monotonic() + 1.0)
+        broker._revoked.clear()
+
+        with self.assertRaises(TimeoutError):
+            broker._wait_transient_busy(time.monotonic() - 0.1)
+
+        # 3. _pump_upstream_events: trailing OSError on final chunked terminator counts as a failure
+        #    when response.completed was NOT delivered, whereas it is absorbed after completed delivery
+        #    on an interactive non-proof turn.
+        class _IncompleteProjector:
+            completed_seen = False
+            def finalize(self):
+                return []
+
+        def _fail_on_terminator(_peer, payload):
+            if payload == b"0\r\n\r\n":
+                raise OSError("broken pipe")
+
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            with self.assertRaises(OSError):
+                broker._pump_upstream_events(
+                    s_peer, [], _IncompleteProjector(), {"headers_sent": False, "delivered_completed": False}, None,
+                )
+
+        class _CompletedProjector:
+            completed_seen = True
+            def finalize(self):
+                return [b'event: response.completed\ndata: {"type":"response.completed"}\n\n']
+
+        st_done = {"headers_sent": False, "delivered_completed": False}
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            broker._pump_upstream_events(s_peer, [], _CompletedProjector(), st_done, None)
+        self.assertTrue(st_done["delivered_completed"])
+
+        # Proof-gated turns never absorb a trailing terminator error even after response.completed.
+        broker._proof_gate = object()
+        with patch.object(broker, "_send_fenced", side_effect=_fail_on_terminator):
+            with self.assertRaises(OSError):
+                broker._pump_upstream_events(
+                    s_peer, [], _CompletedProjector(), {"headers_sent": False, "delivered_completed": False}, None,
+                )
+        broker._proof_gate = None
+
+        # 4. _record_turn_error_flags skips backoff on profile_storage_busy and leaves non-busy untouched.
+        att_busy = {"skip_backoff": False, "clean_prestream_refusal": False}
+        broker._record_turn_error_flags(
+            ProfileError("profile_storage_busy"), att_busy, {"headers_sent": False}, "high",
+        )
+        self.assertTrue(att_busy["skip_backoff"])
+
+        att_other = {"skip_backoff": False, "clean_prestream_refusal": False}
+        broker._record_turn_error_flags(
+            ProfileError("profile_storage_unavailable"), att_other, {"headers_sent": False}, "high",
+        )
+        self.assertFalse(att_other["skip_backoff"])
+
+        # 5. _reply_peer_error falls back to generic closed-text error when effort/model are absent.
+        p_srv, p_cli = socket.socketpair()
+        self.addCleanup(p_srv.close)
+        self.addCleanup(p_cli.close)
+        broker._reply_peer_error(
+            p_srv,
+            "chatgpt_reasoning_effort_unsupported",
+            state={"requested_effort": None, "model": MODEL},
+        )
+        p_srv.shutdown(socket.SHUT_WR)
+        raw_reply = p_cli.recv(4096).decode("utf-8")
+        self.assertIn("400 Bad Request", raw_reply)
+        self.assertNotIn("Reasoning effort 'None'", raw_reply)
+
+        # 6. _handle_route_or_connection_error replies HTTP 503 storage_busy on profile_storage_busy.
+        p2_srv, p2_cli = socket.socketpair()
+        self.addCleanup(p2_srv.close)
+        self.addCleanup(p2_cli.close)
+        st_busy = {"headers_sent": False, "outcome": ""}
+        handled = broker._handle_route_or_connection_error(
+            p2_srv, threading.Event(), st_busy, ProfileError("profile_storage_busy"),
+        )
+        p2_srv.shutdown(socket.SHUT_WR)
+        busy_reply = p2_cli.recv(4096).decode("utf-8")
+        self.assertTrue(handled)
+        self.assertEqual(st_busy["outcome"], "profile_storage_busy")
+        self.assertIn("503 Service Unavailable", busy_reply)
+        self.assertIn("storage_busy", busy_reply)
 
 
 if __name__ == '__main__':

@@ -14,11 +14,19 @@ from threading import Lock
 import time
 from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlsplit
 
+from oc_providers.signin_ui import (
+    PAGE_CANCELLED,
+    PAGE_RECEIVED,
+    clean_redirect_response,
+    plain_page_response,
+)
 from .workstation_io import _send_once
 
 
 HOST = "127.0.0.1"
 CALLBACK_PATH = "/"
+RECEIVED_PATH = "/oauth2callback/received"
+CANCELLED_PATH = "/oauth2callback/cancelled"
 AUTHORITY = "accounts.google.com"
 AUTH_PATH = "/o/oauth2/v2/auth"
 AUTH_URL = f"https://{AUTHORITY}{AUTH_PATH}"
@@ -333,9 +341,13 @@ def _validate_callback_parameters(parameters):
     raise _CallbackRefused("incompatible Google callback", CallbackDiagnostic.PARAMETERS)
 
 
-def acknowledgement(accepted):
-    status = b"200 OK" if accepted else b"400 Bad Request"
-    body = b"Callback processed. Return to the terminal.\n" if accepted else b"Callback refused. Return to the terminal.\n"
+def acknowledgement(accepted, *, outcome: Outcome | None = None):
+    if accepted and outcome is Outcome.DENIED:
+        return clean_redirect_response(CANCELLED_PATH)
+    if accepted:
+        return clean_redirect_response(RECEIVED_PATH)
+    status = b"400 Bad Request"
+    body = b"Callback refused. Return to the terminal.\n"
     return (b"HTTP/1.1 " + status + b"\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
             b"Content-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\n"
             b"Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "
@@ -418,16 +430,22 @@ class CallbackGate:
         except (OSError, ValueError, RuntimeError):
             return False
 
-    def _available(self):
+    def _listener_available(self):
         try:
             return (time.monotonic() < self._deadline
                     and self._listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
                     and self._listener.getsockname() == self._address
                     and _socket_identity(self._listener) == self._listener_id
+                    and self._authority_alive())
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def _available(self):
+        try:
+            return (self._listener_available()
                     and self._native.getpeername() == self._native_address
                     and _socket_identity(self._native) == self._native_id
-                    and not _readable(self._native)
-                    and self._authority_alive())
+                    and not _readable(self._native))
         except (OSError, ValueError, RuntimeError):
             return False
 
@@ -562,10 +580,79 @@ class CallbackGate:
             connection.sendall(acknowledgement(False))
             return
         with self._fence, self._lock:
+            outcome = self._outcome
             accepted = (self._authority_alive()
-                        and (self._outcome is Outcome.DENIED or self._forwarded is not None))
-            if not accepted and self._outcome is Outcome.FORWARDED:
+                        and (outcome is Outcome.DENIED or self._forwarded is not None))
+            if not accepted and outcome is Outcome.FORWARDED:
                 self._forwarded = None
                 self._outcome = Outcome.UNCERTAIN
                 self._diagnostic = CallbackDiagnostic.HANDOFF_UNCONFIRMED
-            connection.sendall(acknowledgement(accepted))
+            connection.sendall(acknowledgement(accepted, outcome=outcome if accepted else None))
+
+    def _parse_result_page_request(self, head: bytes, expected_path: str) -> bool:
+        lines = head.split(b"\r\n")
+        if not lines or lines[0] != f"GET {expected_path} HTTP/1.1".encode("ascii"):
+            return False
+        expected_host = f"{HOST}:{self._address[1]}".encode("ascii")
+        hosts = []
+        for raw_line in lines[1:]:
+            if not raw_line:
+                continue
+            name, sep, value = raw_line.partition(b":")
+            if not sep:
+                return False
+            lower = name.strip().lower()
+            val = value.strip()
+            if lower == b"host":
+                hosts.append(val)
+            elif lower == b"transfer-encoding" or (lower == b"content-length" and val != b"0"):
+                return False
+        return hosts == [expected_host]
+
+    def _serve_one_result_request(
+        self, connection, peer, grace_until: float, expected_path: str, body: str,
+    ) -> bool:
+        with connection:
+            matched = False
+            try:
+                head, complete = _read_request(connection, min(grace_until, time.monotonic() + 0.5))
+                matched = (
+                    peer[0] == HOST and complete
+                    and self._parse_result_page_request(head, expected_path)
+                )
+            except (OSError, Refused):
+                matched = False
+            with suppress(OSError):
+                connection.settimeout(.2)
+                if matched:
+                    connection.sendall(plain_page_response("200 OK", body))
+                    return True
+                connection.sendall(plain_page_response("404 Not Found", "Not found.\n"))
+        return False
+
+    def serve_result_page(self, *, grace_seconds: float = 2.0, max_requests: int = 4) -> bool:
+        """Serve the clean query-free result page in a bounded read-only post-callback grace window."""
+        with self._fence, self._lock:
+            outcome = self._outcome
+        if outcome is Outcome.FORWARDED:
+            expected_path, body = RECEIVED_PATH, PAGE_RECEIVED
+        elif outcome is Outcome.DENIED:
+            expected_path, body = CANCELLED_PATH, PAGE_CANCELLED
+        else:
+            return False
+        grace_until = min(self._deadline, time.monotonic() + grace_seconds)
+        served = 0
+        while served < max_requests and self._listener_available():
+            remaining = grace_until - time.monotonic()
+            if remaining <= 0 or not _readable(self._listener, max(1, int(remaining * 1000))):
+                return False
+            try:
+                connection, peer = self._listener.accept()
+            except BlockingIOError:
+                continue
+            except (OSError, ValueError):
+                return False
+            served += 1
+            if self._serve_one_result_request(connection, peer, grace_until, expected_path, body):
+                return True
+        return False

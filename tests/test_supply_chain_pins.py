@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 
 from oc_openai.session_broker import generate_opencode_config
 from oc_providers import catalog as provider_catalog
+from oc_remote import templates as remote_templates
 
 BAKED_MCP_COMMAND = [
     "/usr/local/bin/chrome-devtools-mcp",
@@ -29,11 +30,12 @@ BAKED_MCP_COMMAND = [
 ]
 
 
-def _extract_heredoc(source: str, target_leaf: str, token: str = "EOF") -> str:
-    marker = f'atomic_host_file "$BUILD/{target_leaf}" 0644 <<\'{token}\'\n'
-    start = source.index(marker) + len(marker)
-    end = source.index(f"\n{token}\n", start)
-    return source[start:end]
+def _load_local_template(launcher_source: str, target_leaf: str) -> str:
+    if target_leaf == "Containerfile.relay":
+        assert f'emit_template {target_leaf} "$BUILD/{target_leaf}" 0644' in launcher_source
+    else:
+        assert "emit_template " in launcher_source and target_leaf in launcher_source
+    return remote_templates.emit_local_template(target_leaf)
 
 
 class SupplyChainPinningInvariants(unittest.TestCase):
@@ -41,9 +43,9 @@ class SupplyChainPinningInvariants(unittest.TestCase):
         self.launcher = (ROOT / "oc-sandbox").read_text(encoding="utf-8")
 
     def test_all_container_bases_and_default_dind_are_digest_pinned(self):
-        agent_cf = _extract_heredoc(self.launcher, "Containerfile.agent")
-        chrome_cf = _extract_heredoc(self.launcher, "Containerfile.chromium")
-        relay_cf = _extract_heredoc(self.launcher, "Containerfile.relay")
+        agent_cf = _load_local_template(self.launcher, "Containerfile.agent")
+        chrome_cf = _load_local_template(self.launcher, "Containerfile.chromium")
+        relay_cf = _load_local_template(self.launcher, "Containerfile.relay")
         for name, cf in (("agent", agent_cf), ("chromium", chrome_cf), ("relay", relay_cf)):
             from_lines = [line.strip() for line in cf.splitlines() if line.strip().startswith("FROM ")]
             self.assertTrue(from_lines, f"{name} Containerfile missing FROM")
@@ -61,7 +63,7 @@ class SupplyChainPinningInvariants(unittest.TestCase):
         self.assertNotIn("--nogpgcheck", chrome_cf)
 
     def test_chrome_devtools_mcp_is_baked_and_unified_across_all_three_configs(self):
-        agent_cf = _extract_heredoc(self.launcher, "Containerfile.agent")
+        agent_cf = _load_local_template(self.launcher, "Containerfile.agent")
         self.assertIn("chrome-devtools-mcp-1.14.0.tgz", agent_cf)
         self.assertIn("sha512sum -c -", agent_cf)
         self.assertIn("sha256sum -c -", agent_cf)
@@ -70,7 +72,7 @@ class SupplyChainPinningInvariants(unittest.TestCase):
         self.assertNotIn("npx ", agent_cf)
 
         # 1) oc-sandbox opencode-sandbox.json
-        sandbox_cfg = json.loads(_extract_heredoc(self.launcher, "opencode-sandbox.json"))
+        sandbox_cfg = json.loads(_load_local_template(self.launcher, "opencode-sandbox.json"))
         self.assertEqual(sandbox_cfg["mcp"]["chrome-devtools"]["command"], BAKED_MCP_COMMAND)
 
         # 2) oc_providers/catalog.py constant
@@ -83,6 +85,7 @@ class SupplyChainPinningInvariants(unittest.TestCase):
         # No npx or @latest Chrome DevTools MCP references remain in launcher or provider/broker code.
         for path in (
             ROOT / "oc-sandbox",
+            ROOT / "oc_remote" / "templates.py",
             ROOT / "oc_openai" / "session_broker.py",
             ROOT / "oc_providers" / "catalog.py",
         ):
@@ -95,12 +98,14 @@ class SupplyChainPinningInvariants(unittest.TestCase):
         zvm = re.search(r"^ZSH_VI_MODE_COMMIT=([0-9a-f]{40})$", self.launcher, re.MULTILINE)
         self.assertIsNotNone(omz, "OHMYZSH_COMMIT must be a 40-hex SHA")
         self.assertIsNotNone(zvm, "ZSH_VI_MODE_COMMIT must be a 40-hex SHA")
+        self.assertEqual(remote_templates.OHMYZSH_COMMIT, omz.group(1))
+        self.assertEqual(remote_templates.ZSH_VI_MODE_COMMIT, zvm.group(1))
         self.assertNotIn("host_git clone", self.launcher)
         self.assertIn("oh-my-zsh-pinned.receipt", self.launcher)
         self.assertIn("oh-my-zsh-host.receipt", self.launcher)
 
     def test_agent_container_default_path_excludes_writable_volume_bin(self):
-        agent_cf = _extract_heredoc(self.launcher, "Containerfile.agent")
+        agent_cf = _load_local_template(self.launcher, "Containerfile.agent")
         self.assertNotIn("/root/.opencode/bin", agent_cf)
 
     def test_updater_no_longer_downloads_or_runs_remote_shell_installer(self):
@@ -398,6 +403,10 @@ sys.exit(0)
                 dst.unlink()
             shutil.copyfile(ROOT / helper, dst)
             dst.chmod(0o644)
+        remote_dst = copy_dir / "oc_remote"
+        remote_dst.mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(ROOT / "oc_remote" / "templates.py", remote_dst / "templates.py")
+        (remote_dst / "templates.py").chmod(0o644)
         tools_dst = copy_dir / "tools"
         tools_dst.mkdir(mode=0o700, exist_ok=True)
         (tools_dst / "oc_net.py").write_text(

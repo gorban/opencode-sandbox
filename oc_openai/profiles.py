@@ -117,9 +117,11 @@ class Profiles:
                     _validate(state)
                 yield directory, state
         except ConnectionError as error:
+            if error.code == "connection_storage_busy":
+                raise ProfileError("profile_storage_busy") from None
             if error.code in {
                 "untrusted_connection_path", "untrusted_connection_file", "invalid_connection_state",
-                "connection_storage_busy", "connection_storage_unavailable",
+                "connection_storage_unavailable",
             }:
                 raise ProfileError("profile_storage_unavailable") from None
             raise

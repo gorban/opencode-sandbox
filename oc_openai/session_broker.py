@@ -1,9 +1,10 @@
 """Host-side interactive ChatGPT Responses broker and foreground pod supervisor."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import hmac
 import inspect
 import json
@@ -23,10 +24,13 @@ import tempfile
 import threading
 import time
 
+from oc_orchestrator.runtime import get_host_mode
 from oc_providers.catalog import (
     CHROME_DEVTOOLS_MCP_COMMAND,
+    DIALOG_REPAIR_MOUNT,
     LaunchRefusedError,
     build_multi_provider_opencode_config,
+    claude_dialog_repair_eligible,
     parse_provider_filter,
     plan_interactive_launch,
     validate_opencode_config,
@@ -46,7 +50,6 @@ from oc_providers.contracts import (
     RELAY_PORT_MIN,
     RelayMountPaths,
     SlotHandle,
-    UiMode,
 )
 from oc_providers.launch_limits import (
     BudgetExceededError,
@@ -76,7 +79,7 @@ from .profiles import ProfileError
 from .proof_gate import ProofGateError
 from .responses import encode_responses_body
 from .session_attach import filtered_attach_evidence, private_shared_file, verify_shared_file
-from .session_relay import READY_MARKER, readiness_mac
+from .session_relay import READY_MARKER, RELAY_MEMORY_LIMIT, readiness_mac
 from .managed import relay as relay_mod
 from .managed.runtime import (
     HOST_SPAWN,
@@ -102,23 +105,33 @@ from .session_protocol import (
     RequestRefused,
     SessionStreamProjector,
     StreamAborted,
+    VALID_REASONING_EFFORTS,
     encode_chunk,
     format_error_response,
     format_models_response,
-    sse_response_headers,
     parse_worker_request,
+    resolve_openai_model_metadata,
+    sse_response_headers,
 )
 
 SESSION_TTL_NS = 12 * 3600 * 10**9
 TURN_TIMEOUT_SECONDS = 300
+HIGH_EFFORT_TURN_TIMEOUT_SECONDS = 600
+_TRANSIENT_LOCK_RETRY_SECONDS = 5.0
+_HIGH_EFFORT_LEVELS = frozenset({"xhigh", "max"})
+_VALID_REASONING_EFFORT_SET = frozenset(VALID_REASONING_EFFORTS)
+_COMPLETED_FRAME_PREFIX = b"event: response.completed\n"
+_SESSION_INACTIVE_MSG = "ChatGPT session is no longer active."
 MAX_CLIENTS = 8
-MAX_REQUEST_FRAME = MAX_INTERACTIVE_HEADER + MAX_INTERACTIVE_BODY
+MAX_REQUEST_FRAME = MAX_INTERACTIVE_HEADER + 4 + MAX_INTERACTIVE_BODY
 REQUEST_LENGTH = struct.Struct("!I")
 USAGE_LOG_LIMIT = 512 * 1024
 USAGE_LOG_NAME = "session_usage.jsonl"
 _INSTANCE_NAME = re.compile(r"(?:default|[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\Z")
 _LEVEL_RE = re.compile(r"s0:c(\d+),c(\d+)\Z", re.ASCII)
 _MEM_RE = re.compile(r"[1-9]\d{0,5}[kmgKMG]?\Z", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_PROFILE_NAME_RE = re.compile(r"seccomp-([0-9a-f]{32})\.json\Z", re.ASCII)
 _REL_SEG_RE = re.compile(r"[A-Za-z0-9._@+-]+\Z")
 _TERM_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}\Z")
 _ATTACH_REAP_SECONDS = 2
@@ -142,6 +155,7 @@ _BASE_SPEC_KEYS = frozenset({
     "instance", "pod", "agent", "relay", "relay_image", "agent_image",
     "agent_mem", "level", "sandbox", "cwd", "home_vol", "chromium",
     "postgres", "pg_secret", "dind", "dind_run",
+    "seccomp", "seccomp_digest", "hardening",
 })
 _OPTIONAL_SPEC_KEYS = frozenset({"provider_filter", "cli_ui_mode"})
 _SPEC_KEYS = _BASE_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
@@ -161,6 +175,18 @@ _ERROR_MAP = {
     "chatgpt_plan_ineligible": (403, "plan_ineligible", "ChatGPT plan is not eligible for this route."),
     "chatgpt_route_unavailable": (503, "route_unavailable", "ChatGPT route is unavailable."),
     "chatgpt_request_unsupported": (400, "request_unsupported", "Request capability is unsupported."),
+    "chatgpt_reasoning_effort_unsupported": (
+        400,
+        "reasoning_effort_unsupported",
+        "Requested reasoning effort is not supported for this model on this ChatGPT plan.",
+    ),
+    "connection_storage_busy": (503, "storage_busy", "ChatGPT session state is temporarily busy; retry shortly."),
+    "profile_storage_busy": (503, "storage_busy", "ChatGPT profile state is temporarily busy; retry shortly."),
+    "provider_request_too_large": (
+        413,
+        "request_too_large",
+        "Request exceeds the sandbox size limit after reasoning expansion. Run /compact or start a new session to shorten the conversation.",
+    ),
     "chatgpt_usage_unavailable": (503, "usage_unavailable", "ChatGPT usage service is unavailable."),
     "chatgpt_unavailable": (503, "provider_unavailable", "OpenAI is temporarily unavailable."),
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
@@ -266,6 +292,27 @@ class ProofSessionOptions:
     on_slot_lease_released: object = None
 
 
+class _TransientFenceBusy(RuntimeError):
+    """Internal signal that a storage lock was momentarily busy during a fenced send."""
+
+
+def _classify_lock_error(error: BaseException) -> str:
+    """Return 'busy' for transient lock contention, else 'retired'."""
+    if isinstance(error, ConnectionError) and error.code == "connection_storage_busy":
+        return "busy"
+    if isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+        return "busy"
+    return "retired"
+
+
+def _requested_effort_from_body(body: dict) -> str | None:
+    reasoning = body.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = reasoning.get("effort")
+    return effort if type(effort) is str and effort in _VALID_REASONING_EFFORT_SET else None
+
+
 class SessionBroker:
     """Host-side UDS broker mediating multi-turn OpenCode Responses requests."""
 
@@ -332,6 +379,7 @@ class SessionBroker:
         self._wake_w: int | None = None
         self._accept_thread: threading.Thread | None = None
         self._watch_thread: threading.Thread | None = None
+        self._watch_busy_since: float | None = None
         self._socket_id: tuple[int, int] | None = None
 
     def _wake_accept_loop(self) -> None:
@@ -443,14 +491,27 @@ class SessionBroker:
             with suppress(Exception):
                 self._on_revoke()
 
-    def _binding_or_profile_is_retired(self) -> bool:
+    def _binding_or_profile_status(self) -> str:
         try:
             self._connection.require_active(self._binding)
-            return self._is_selected is not None and not self._is_selected()
-        except ConnectionError:
-            return True
+            if self._is_selected is not None and not self._is_selected():
+                return "retired"
+            return "active"
+        except (ConnectionError, ProfileError) as error:
+            return _classify_lock_error(error)
 
-    def _watch_revocation(self) -> None:
+    def _binding_or_profile_is_retired(self, *, now: float | None = None) -> bool:
+        """Return True when retired or continuously busy beyond the transient retry budget."""
+        status = self._binding_or_profile_status()
+        if status == "busy":
+            ts = time.monotonic() if now is None else now
+            if self._watch_busy_since is None:
+                self._watch_busy_since = ts
+            return (ts - self._watch_busy_since) >= _TRANSIENT_LOCK_RETRY_SECONDS
+        self._watch_busy_since = None
+        return status == "retired"
+
+    def _watch_revocation_loop(self) -> None:
         while not self._stopped.is_set():
             with self._lock:
                 if self._generic_revoked:
@@ -465,6 +526,12 @@ class SessionBroker:
             if check_exposure and self._exposure_mutated():
                 self._trigger_revocation(exposure=True)
             self._stopped.wait(0.15)
+
+    def _watch_revocation(self) -> None:
+        try:
+            self._watch_revocation_loop()
+        except Exception:
+            self._trigger_revocation()
 
     def _cancel_active_turns_locked(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
         exposure_only = exposure and not (self._generic_revoked or self._stopped.is_set())
@@ -667,11 +734,37 @@ class SessionBroker:
         if write_error is not None:
             raise write_error
 
+    def _is_turn_inactive(self) -> bool:
+        return self._stopped.is_set() or self._revoked.is_set() or not self._lease.active()
+
+    def _check_selected_with_retry(self, *, fail_exc) -> None:
+        if self._is_selected is None:
+            return
+        deadline = time.monotonic() + _TRANSIENT_LOCK_RETRY_SECONDS
+        while True:
+            if self._is_turn_inactive():
+                raise fail_exc()
+            try:
+                if not self._is_selected():
+                    raise fail_exc()
+                return
+            except ProfileError as error:
+                if _classify_lock_error(error) != "busy" or time.monotonic() >= deadline:
+                    raise fail_exc() from None
+                time.sleep(0.025)
+
     def _require_turn_active(self) -> None:
-        if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
+        if self._is_turn_inactive():
             raise StreamAborted("session_revoked")
-        if self._is_selected is not None and not self._is_selected():
+        self._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+    def _verify_fenced_state_locked(self, active_fence) -> None:
+        if self._is_turn_inactive():
             raise StreamAborted("session_revoked")
+        if self._authorization is None and self._is_selected is not None and not self._is_selected():
+            raise StreamAborted("session_revoked")
+        if active_fence is None:
+            self._connection.require_active(self._binding)
 
     def _send_slice_fenced(self, peer: socket.socket, chunk: memoryview) -> int:
         authorize = self._authorization or nullcontext
@@ -680,12 +773,7 @@ class SessionBroker:
         prev_timeout = peer.gettimeout()
         try:
             with authorize(), conn_fence(), self._lease.fence():
-                if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
-                    raise StreamAborted("session_revoked")
-                if self._authorization is None and self._is_selected is not None and not self._is_selected():
-                    raise StreamAborted("session_revoked")
-                if active_fence is None:
-                    self._connection.require_active(self._binding)
+                self._verify_fenced_state_locked(active_fence)
                 peer.setblocking(False)
                 try:
                     sent = peer.send(chunk)
@@ -696,17 +784,29 @@ class SessionBroker:
                 if sent <= 0:
                     raise OSError("peer closed during fenced send")
                 return sent
-        except (ConnectionError, ProfileError, RouteUnavailable):
+        except (ConnectionError, ProfileError) as error:
+            if _classify_lock_error(error) == "busy":
+                raise _TransientFenceBusy() from None
             raise StreamAborted("session_revoked") from None
+        except RouteUnavailable:
+            raise StreamAborted("session_revoked") from None
+
+    def _wait_transient_busy(self, deadline: float) -> None:
+        if self._is_turn_inactive():
+            raise StreamAborted("session_revoked")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("fenced peer write timed out")
+        time.sleep(min(0.025, rem))
 
     def _send_fenced(self, peer: socket.socket, payload: bytes) -> None:
         if not payload:
             return
         view = memoryview(payload)
         offset = 0
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _TRANSIENT_LOCK_RETRY_SECONDS
         while offset < len(view):
-            if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
+            if self._is_turn_inactive():
                 raise StreamAborted("session_revoked")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -714,7 +814,10 @@ class SessionBroker:
             _, writable, _ = select.select([], [peer], [], min(0.1, remaining))
             if not writable:
                 continue
-            offset += self._send_slice_fenced(peer, view[offset:])
+            try:
+                offset += self._send_slice_fenced(peer, view[offset:])
+            except _TransientFenceBusy:
+                self._wait_transient_busy(deadline)
 
     @contextmanager
     def _ordinary_hold_fence(self, write_ctx: dict[str, object] | None = None):
@@ -766,8 +869,8 @@ class SessionBroker:
             raise ConnectionError("connection_retired")
         if reason is not None:
             raise ConnectionError(reason)
-        if self._authorization is None and self._is_selected is not None and not self._is_selected():
-            raise ConnectionError("connection_retired")
+        if self._authorization is None:
+            self._check_selected_with_retry(fail_exc=lambda: ConnectionError("connection_retired"))
 
     def _enroll_possible_send(self, peer: socket.socket, cancel: threading.Event) -> None:
         with self._lock:
@@ -835,9 +938,11 @@ class SessionBroker:
 
     def _fail_closed_durable_settlement(self, reason: str) -> None:
         self._latch_in_memory_hold(reason)
+        # Release first: while the lock is held, another start takes the unsettled send for a running one.
+        live_lock = self._live_lock
+        if live_lock is not None:
+            live_lock.release_without_unlink()
         self._trigger_revocation(exposure=False)
-        if self._live_lock is not None:
-            self._live_lock.release_without_unlink()
 
     def _drain_pending_removals(self, *, wait: float = 0.5) -> None:
         if self._ordinary_hold_store is None or not self._account_key:
@@ -911,9 +1016,18 @@ class SessionBroker:
             attempt_state["settled"] = True
             turn_rec = self._active_turns.get(claim.claim_id)
         try:
-            usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+            if (
+                attempt_state.get("clean_prestream_refusal") is True
+                and not projector.completed_seen
+                and projector.events_seen == 0
+            ):
+                usage_pair: tuple[int, int] | None = (0, 0)
+                upstream_completed = True
+            else:
+                usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+                upstream_completed = projector.completed_seen
             result = self._request_budget.record_completed_usage(
-                claim, actual_usage=usage_pair, upstream_completed=projector.completed_seen,
+                claim, actual_usage=usage_pair, upstream_completed=upstream_completed,
             )
             self._settle_durable_hold(model, claim, result, usage_pair, wait=wait)
             if result in ("overage_hold", "telemetry_missing_hold", "telemetry_missing_warn"):
@@ -1048,6 +1162,7 @@ class SessionBroker:
         peer.settimeout(5)
         headers = sse_response_headers(budget_claim=claim)
         state["headers_sent"] = True
+        state["delivered_completed"] = False
         self._send_fenced(peer, headers)
         for event in upstream_events:
             self._require_turn_active()
@@ -1060,11 +1175,32 @@ class SessionBroker:
             tail = projector.finalize()
         for frame in tail:
             self._send_fenced(peer, encode_chunk(frame))
-        self._send_fenced(peer, b"0\r\n\r\n")
+            if projector.completed_seen and frame.startswith(_COMPLETED_FRAME_PREFIX):
+                state["delivered_completed"] = True
+        try:
+            self._send_fenced(peer, b"0\r\n\r\n")
+        except (OSError, StreamAborted):
+            if self._proof_gate is not None or not (projector.completed_seen and state["delivered_completed"]):
+                raise
+
+    def _record_turn_error_flags(
+        self, error: BaseException, attempt_state: dict[str, object], state: dict, requested_effort: str | None,
+    ) -> None:
+        if isinstance(error, ConnectionError):
+            if error.code in ("exposure_lock_busy", "ordinary_hold_lock_busy", "connection_storage_busy"):
+                attempt_state["skip_backoff"] = True
+            if (
+                error.code == "chatgpt_reasoning_effort_unsupported"
+                and not state["headers_sent"]
+                and requested_effort is not None
+            ):
+                attempt_state["clean_prestream_refusal"] = True
+                attempt_state["skip_backoff"] = True
+        elif isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+            attempt_state["skip_backoff"] = True
 
     def _stream_responses_turn(self, peer: socket.socket, parsed, cancel: threading.Event,
                                state: dict, *, arrival=None) -> tuple[str, tuple[int, int, int] | None]:
-        turn_deadline = min(time.monotonic() + TURN_TIMEOUT_SECONDS, self._lease.deadline_ns / 1e9)
         outbound_body = parsed.body
         allowed_tools = parsed.allowed_tools
         if self._proof_gate is not None:
@@ -1072,6 +1208,13 @@ class SessionBroker:
                 parsed.raw_body, arrival=arrival, job_incarnation=self._job_incarnation or "",
             )
             allowed_tools = frozenset()
+        requested_effort = _requested_effort_from_body(outbound_body)
+        state["requested_effort"] = requested_effort
+        state["model"] = parsed.model
+        turn_timeout = (
+            HIGH_EFFORT_TURN_TIMEOUT_SECONDS if requested_effort in _HIGH_EFFORT_LEVELS else TURN_TIMEOUT_SECONDS
+        )
+        turn_deadline = min(time.monotonic() + turn_timeout, self._lease.deadline_ns / 1e9)
         bounds = self._prepare_turn_budget(outbound_body)
         projector = SessionStreamProjector(
             model=parsed.model, local_response_id=self._next_response_id(), vault=self._vault,
@@ -1107,9 +1250,8 @@ class SessionBroker:
                             tool_calls=projector.tool_calls,
                         )
                     return "completed", projector.usage
-            except ConnectionError as error:
-                if error.code in ("exposure_lock_busy", "ordinary_hold_lock_busy"):
-                    attempt_state["skip_backoff"] = True
+            except (ConnectionError, ProfileError) as error:
+                self._record_turn_error_flags(error, attempt_state, state, requested_effort)
                 raise
             finally:
                 self._settle_turn_budget(parsed.model, attempt_state, projector)
@@ -1139,8 +1281,21 @@ class SessionBroker:
                 return "connection_retired"
             return "exposure_hold_active" if exposure_cancelled else code
 
-    def _reply_peer_error(self, peer: socket.socket, code: str) -> None:
+    def _reply_peer_error(self, peer: socket.socket, code: str, *, state: dict | None = None) -> None:
         status, error, message = _ERROR_MAP.get(code, (502, "provider_error", "OpenAI request failed."))
+        if code == "chatgpt_reasoning_effort_unsupported" and state is not None:
+            effort = state.get("requested_effort")
+            model = state.get("model")
+            if (
+                type(effort) is str
+                and effort in _VALID_REASONING_EFFORT_SET
+                and type(model) is str
+                and model in self._allowed_models
+            ):
+                message = (
+                    f"Reasoning effort '{effort}' is not supported for '{model}' on this ChatGPT plan. "
+                    "Choose a lower effort level."
+                )
         with suppress(OSError):
             if code in _EXPOSURE_REFUSALS:
                 timeout = peer.gettimeout()
@@ -1161,7 +1316,7 @@ class SessionBroker:
 
     def _reply_early_peer_refusal(self, peer: socket.socket, refusal: str) -> None:
         if refusal == "connection_retired":
-            self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
+            self._send_peer_error(peer, False, 401, "session_revoked", _SESSION_INACTIVE_MSG)
         else:
             self._reply_peer_error(peer, refusal)
 
@@ -1171,6 +1326,30 @@ class SessionBroker:
         if headers_sent:
             return None
         return self._classify_peer_error(peer, cancel, code)
+
+    def _handle_route_or_connection_error(
+        self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
+    ) -> bool:
+        if isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+            state["outcome"] = error.code
+            self._send_peer_error(
+                peer, state["headers_sent"], 503, "storage_busy",
+                "ChatGPT profile state is temporarily busy; retry shortly.",
+            )
+            return True
+        if isinstance(error, (ProfileError, RouteUnavailable)):
+            state["outcome"] = "connection_retired"
+            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", _SESSION_INACTIVE_MSG)
+            return True
+        if isinstance(error, ConnectionError):
+            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
+            if refusal is not None:
+                state["outcome"] = refusal
+                self._reply_peer_error(peer, refusal, state=state)
+                return True
+            state["outcome"] = error.code
+            return True
+        return False
 
     def _handle_peer_exception(
         self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
@@ -1211,19 +1390,8 @@ class SessionBroker:
             state["outcome"] = error.code
             self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
             return
-        if isinstance(error, RouteUnavailable):
-            state["outcome"] = "connection_retired"
-            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
-            return
-        if isinstance(error, (ConnectionError, StreamFailure)):
-            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
-            if refusal is not None:
-                state["outcome"] = refusal
-                self._reply_peer_error(peer, refusal)
-                return
-            state["outcome"] = error.code
-            return
-        state["outcome"] = "transport_error"
+        if not self._handle_route_or_connection_error(peer, cancel, state, error):
+            state["outcome"] = "transport_error"
 
     def _cleanup_peer(
         self, peer: socket.socket, cancel: threading.Event,
@@ -1275,7 +1443,7 @@ class SessionBroker:
             state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
         except (
             BudgetExceededError, OrdinaryHoldError, ProviderIntegrityError, RequestRefused, StreamAborted,
-            RouteUnavailable, ConnectionError, StreamFailure, OSError, EOFError,
+            ProfileError, RouteUnavailable, ConnectionError, OSError, EOFError,
         ) as error:
             self._handle_peer_exception(peer, cancel, state, error)
         finally:
@@ -1341,17 +1509,34 @@ class SessionBroker:
 
 
 def build_openai_provider_entry(
-    *, label: str, port: int, worker_token: str, models: tuple[str, ...]
+    *, label: str, port: int, worker_token: str, models: tuple[str, ...],
+    model_metadata: Mapping[str, object] | None = None,
 ) -> dict:
     """Build one OpenCode `providers[<id>]` entry pointing at an isolated OpenAI relay port."""
-    model_defs = {
-        slug: {
+    model_defs = {}
+    for slug in models:
+        meta = resolve_openai_model_metadata(slug, provided=model_metadata)
+        model_defs[slug] = {
             "name": slug,
-            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-            "limit": {"context": 128000, "output": 16384},
+            "capabilities": {
+                "tools": True,
+                "input": ["text"],
+                "output": ["text"],
+                "reasoning": {
+                    "supported": True,
+                    "effort": list(meta.reasoning_efforts),
+                },
+            },
+            "limit": {
+                "context": meta.context,
+                "input": meta.input,
+                "output": meta.output,
+            },
+            "variants": [
+                {"id": effort, "settings": {"reasoningEffort": effort}}
+                for effort in meta.reasoning_efforts
+            ],
         }
-        for slug in models
-    }
     return {
         "name": f"ChatGPT Subscription ({label})",
         "package": "@opencode/ai/providers/openai-compatible/responses",
@@ -1365,11 +1550,15 @@ def build_openai_provider_entry(
     }
 
 
-def generate_opencode_config(*, worker_token: str, models: tuple[str, ...]) -> dict:
+def generate_opencode_config(
+    *, worker_token: str, models: tuple[str, ...],
+    model_metadata: Mapping[str, object] | None = None,
+) -> dict:
     """Build the read-only /etc/opencode/opencode.json enforcing local-only ChatGPT routing."""
     default_model = "gpt-6.2-sol" if "gpt-6.2-sol" in models else models[0]
     provider = build_openai_provider_entry(
         label="Workstation Broker", port=RELAY_PORT_MIN, worker_token=worker_token, models=models,
+        model_metadata=model_metadata,
     )
     provider["name"] = "ChatGPT Subscription (Workstation Broker)"
     return {
@@ -1391,6 +1580,10 @@ def generate_opencode_config(*, worker_token: str, models: tuple[str, ...]) -> d
     }
 
 
+class SlotGrantUnavailable(JobRuntimeError):
+    """The provider grant changed before activation."""
+
+
 class _SessionJob:
     """Private /tmp/oc-chat-XXXXXXXX grant, socket, and proof directory for one session."""
 
@@ -1405,6 +1598,7 @@ class _SessionJob:
         self.proof_file = root / "proof" / "relay"
         self.source_dir = root / "source"
         self.opencode_config = root / "opencode" / "opencode.json"
+        self.opencode_xdg = root / "opencode-xdg"
         self.relay_proof = secrets.token_bytes(relay_mod.PROOF_SIZE)
         self.lease: relay_mod.Lease | None = None
         self._lifetime_fd: int | None = None
@@ -1445,6 +1639,7 @@ class _SessionJob:
             cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
             atomic_write(self.opencode_config, cfg_bytes)
             self.opencode_config.chmod(0o444)
+            _prepare_session_opencode_xdg(self.root)
         deadline_ns = time.monotonic_ns() + SESSION_TTL_NS
         active = relay_mod.grant_record(self.incarnation, self.generation, True)
         self.lease = relay_mod.Lease(self.grant, active, deadline_ns)
@@ -1452,7 +1647,7 @@ class _SessionJob:
     def activate(self, verify=None) -> None:
         with self.lease.fence():
             if self.lease.status() != "pending":
-                raise RuntimeError("session grant is no longer pending")
+                raise SlotGrantUnavailable("The workstation session grant is no longer pending")
             if verify is not None:
                 verify()
             atomic_write(self.grant / "state", self.lease.active_record)
@@ -1906,12 +2101,25 @@ def _verify_sibling_mcs(other_containers: list[str], relay_mcs: set[int]) -> Non
             raise RuntimeError(f"Relay MCS collided with sibling container {name}")
 
 
-def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
+def _valid_relay_security_opt(sec_opt: object, expected_level: str, seccomp: str) -> bool:
     if not isinstance(sec_opt, list) or type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
         return False
-    if sec_opt == ["no-new-privileges"]:
+    profile = f"seccomp={seccomp}"
+    if len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", profile}:
         return True
-    return len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}"}
+    return len(sec_opt) == 3 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}", profile}
+
+
+def _valid_core_limit(ulimits: object) -> bool:
+    """Podman reports the applied --ulimit core=0 as a single RLIMIT_CORE entry of 0/0."""
+    if not isinstance(ulimits, list):
+        return False
+    cores = [item for item in ulimits if isinstance(item, dict) and item.get("Name") == "RLIMIT_CORE"]
+    return (
+        len(cores) == 1
+        and type(cores[0].get("Soft")) is int and cores[0].get("Soft") == 0
+        and type(cores[0].get("Hard")) is int and cores[0].get("Hard") == 0
+    )
 
 
 def _random_relay_mcs_level(forbidden_level: str) -> str:
@@ -1925,7 +2133,7 @@ def _random_relay_mcs_level(forbidden_level: str) -> str:
             return f"s0:c{low},c{high}"
 
 
-def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool) -> bool:
+def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool, seccomp: str) -> bool:
     host = details["HostConfig"]
     config = details["Config"]
     caps_ok = (not details.get("EffectiveCaps")) if require_effective_caps else True
@@ -1937,7 +2145,8 @@ def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effecti
         and host.get("CgroupMode") == "private"
         and config.get("User") == "0:0"
         and caps_ok
-        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level)
+        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level, seccomp)
+        and _valid_core_limit(host.get("Ulimits"))
     )
 
 
@@ -1948,6 +2157,7 @@ def _verify_relay_static_config(
     agent_level: str,
     *,
     require_effective_caps: bool,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> set[int]:
     relay_mcs = _mcs_pair(details.get("ProcessLabel") or "")
@@ -1963,7 +2173,9 @@ def _verify_relay_static_config(
         or not labels_ok
         or details.get("Pod") != pod_id
         or not image_ok
-        or not _verify_relay_host_flags(details, relay_level, require_effective_caps=require_effective_caps)
+        or not _verify_relay_host_flags(
+            details, relay_level, require_effective_caps=require_effective_caps, seccomp=seccomp,
+        )
     ):
         raise RuntimeError("Relay container failed isolation verification")
     agent_match = _LEVEL_RE.fullmatch(agent_level)
@@ -1980,13 +2192,14 @@ def _verify_relay_prestart(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> None:
     """Verify relay config, mounts, and non-colliding MCS against agent and siblings BEFORE start."""
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=False, expected_id=expected_id,
+        require_effective_caps=False, seccomp=seccomp, expected_id=expected_id,
     )
     _verify_relay_mounts(details, job)
     _verify_sibling_mcs(other_containers, relay_mcs)
@@ -2000,13 +2213,14 @@ def _verify_relay_isolation(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     prepared: bool = False,
     ready_path: Path | None = None,
 ) -> bytes:
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=True, expected_id=relay_id if prepared else None,
+        require_effective_caps=True, seccomp=seccomp, expected_id=relay_id if prepared else None,
     )
     if prepared:
         resolved_ready = ready_path if ready_path is not None else getattr(job, "ready_path", None)
@@ -2397,9 +2611,59 @@ def _validate_spec(spec: dict) -> dict:
             or not IMAGE_ID.fullmatch(spec["agent_image"])
             or not _MEM_RE.fullmatch(spec["agent_mem"])
             or not _valid_sandbox_path(spec["sandbox"])
-            or not _valid_relpath(spec["cwd"])):
+            or not _valid_relpath(spec["cwd"])
+            or not _valid_hardening(spec)):
         raise ValueError("Malformed launch spec field")
     return _validate_spec_options(spec)
+
+
+def _valid_hardening(spec: dict) -> bool:
+    """The launcher's derived profile: its stored path, full digest and the label naming both."""
+    path, digest = spec["seccomp"], spec["seccomp_digest"]
+    name = _PROFILE_NAME_RE.fullmatch(os.path.basename(path))
+    return (
+        _SHA256_RE.fullmatch(digest) is not None
+        and name is not None and name.group(1) == digest[:32]
+        and os.path.isabs(path) and os.path.normpath(path) == path and "\n" not in path
+        and spec["hardening"] == f"seccomp-{digest[:32]}-core0"
+    )
+
+
+def _hardening_args(spec: dict) -> list[str]:
+    return [
+        "--security-opt", f"seccomp={spec['seccomp']}", "--ulimit", "core=0",
+        "--label", f"oc.hardening={spec['hardening']}",
+    ]
+
+
+def _check_seccomp_profile(spec: dict) -> None:
+    """Refuse unless the stored profile is still the launcher's: checked just before each create."""
+    try:
+        fd = os.open(spec["seccomp"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"The sandbox seccomp profile is missing or not visible from this environment: {spec['seccomp']}"
+        ) from None
+    except OSError:
+        raise RuntimeError("The sandbox seccomp profile is unreadable or unsafe") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & 0o022):
+            raise RuntimeError("The sandbox seccomp profile changed")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            body = source.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), spec["seccomp_digest"]):
+        raise RuntimeError("The sandbox seccomp profile changed")
+
+
+def _require_hardening(args: list[str], spec: dict) -> None:
+    hardening = _hardening_args(spec)
+    if not any(args[i:i + len(hardening)] == hardening for i in range(len(args))):
+        raise RuntimeError("Container arguments lack the sandbox hardening")
+    _check_seccomp_profile(spec)
 
 
 def _remove_stopped_owned_container(container_id: str) -> None:
@@ -2476,6 +2740,7 @@ def _remove_verified_predecessor(details, cid, instance, name, expected_pod):
 
 
 def _prepared_create_args(args: list[str], spec: dict) -> tuple[list[str], str | None]:
+    _require_hardening(args, spec)
     if "_prepared_pod" not in spec:
         return args, None
     marker = secrets.token_hex(16)
@@ -2601,8 +2866,9 @@ def _build_relay_args(
         *role_labels,
         "--http-proxy=false", "--image-volume=ignore", *log_args, "--restart=no",
         "--user=0:0", "--ipc=private", "--pid=private", "--cgroupns=private",
-        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args,
-        "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args, *_hardening_args(spec),
+        "--read-only", "--pids-limit=64",
+        f"--memory={RELAY_MEMORY_LIMIT}", f"--memory-swap={RELAY_MEMORY_LIMIT}",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.grant}:/grant:ro,Z,nosuid,nodev,noexec",
@@ -2613,16 +2879,225 @@ def _build_relay_args(
     ]
 
 
+_OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_CONFIG_MOUNT = "/etc/opencode/opencode.json"
+_STAGED_OPENCODE_CONFIG = Path(_OPENCODE_CONFIG_MOUNT).relative_to("/etc")
+_OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
+_OPENCODE_XDG_RESTORE_SCRIPT = (
+    f'if [ "${{XDG_CONFIG_HOME:-}}" = "{_OPENCODE_XDG_MOUNT}" ]; then unset XDG_CONFIG_HOME; fi\n'
+).encode("ascii")
+
+
+def _ensure_private_dir_fd(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise ValueError("Invalid opencode XDG directory owner")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _read_checked_restore_script(xdg_fd: int) -> bool:
+    fd = os.open(
+        _OPENCODE_XDG_RESTORE_NAME,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        dir_fd=xdg_fd,
+    )
+    with os.fdopen(fd, "rb") as stream:
+        fst = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.geteuid()
+            or fst.st_nlink != 1
+            or stat.S_IMODE(fst.st_mode) != 0o400
+        ):
+            return False
+        data = stream.read(len(_OPENCODE_XDG_RESTORE_SCRIPT) + 1)
+    return data == _OPENCODE_XDG_RESTORE_SCRIPT
+
+
+def _prepare_session_opencode_xdg(root: Path) -> Path:
+    """Create host-owned XDG_CONFIG_HOME mount with empty opencode/ and child-shell restore hook.
+
+    Host directories stay 0700 so shutil.rmtree(root) succeeds cleanly on teardown;
+    container enforcement relies on the kernel :ro,Z,nosuid,nodev,noexec bind mount.
+    """
+    _ensure_private_dir_fd(root)
+    xdg_dir = root / "opencode-xdg"
+    xdg_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(xdg_dir)
+    oc_dir = xdg_dir / "opencode"
+    oc_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(oc_dir)
+    restore_path = xdg_dir / _OPENCODE_XDG_RESTORE_NAME
+    atomic_write(restore_path, _OPENCODE_XDG_RESTORE_SCRIPT)
+    xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(
+            _OPENCODE_XDG_RESTORE_NAME,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=xdg_fd,
+        )
+        try:
+            os.fchmod(fd, 0o400)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(xdg_fd)
+    return _validate_opencode_xdg_dir(xdg_dir)
+
+
+def _validate_opencode_xdg_dir(xdg_dir: Path) -> Path:
+    if (
+        not isinstance(xdg_dir, Path)
+        or not xdg_dir.is_absolute()
+        or ".." in xdg_dir.parts
+        or any(ch in str(xdg_dir) for ch in (":", "\n", "\r", "\x00"))
+    ):
+        raise ValueError("Invalid opencode XDG config directory")
+    try:
+        xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            xdg_st = os.fstat(xdg_fd)
+            xdg_entries = set(os.listdir(xdg_fd))
+            oc_fd = os.open("opencode", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=xdg_fd)
+            try:
+                oc_st = os.fstat(oc_fd)
+                oc_nonempty = bool(os.listdir(oc_fd))
+            finally:
+                os.close(oc_fd)
+            restore_ok = _read_checked_restore_script(xdg_fd)
+        finally:
+            os.close(xdg_fd)
+    except OSError as exc:
+        raise ValueError("Missing opencode XDG config directory") from exc
+    uid = os.geteuid()
+    valid = (
+        xdg_st.st_uid == uid
+        and oc_st.st_uid == uid
+        and stat.S_IMODE(xdg_st.st_mode) == 0o700
+        and stat.S_IMODE(oc_st.st_mode) == 0o700
+        and xdg_entries == {"opencode", _OPENCODE_XDG_RESTORE_NAME}
+        and not oc_nonempty
+        and restore_ok
+    )
+    if not valid:
+        raise ValueError("Invalid opencode XDG config directory layout")
+    return xdg_dir
+
+
+def _validate_claude_mount_path(path: object, label: str) -> Path:
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or ".." in path.parts
+        or any(ch in str(path) for ch in (":", "\n", "\r", "\x00"))
+    ):
+        raise ValueError(f"Invalid Claude agent mount path: {label}")
+    return path
+
+
+def _validate_claude_staged_dir(
+    name: str, expected_mode: int, uid: int, *, dir_fd: int,
+) -> None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount directory: {name}") from exc
+    try:
+        st = os.fstat(fd)
+        has_entries = bool(os.listdir(fd))
+    finally:
+        os.close(fd)
+    if st.st_uid != uid or stat.S_IMODE(st.st_mode) != expected_mode or has_entries:
+        raise ValueError(f"Invalid Claude agent mount directory layout: {name}")
+
+
+def _validate_claude_staged_file(name: str, expected_mode: int, uid: int, *, dir_fd: int) -> None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount file: {name}") from exc
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != uid
+        or st.st_nlink != 1
+        or stat.S_IMODE(st.st_mode) != expected_mode
+    ):
+        raise ValueError(f"Invalid Claude agent mount file layout: {name}")
+
+
+_CLAUDE_STAGED_SHIM = "shim"
+_CLAUDE_STAGED_ROUTES = "routes.json"
+_CLAUDE_STAGED_EMPTY = "empty-config"
+
+
+def _validate_claude_dialog_repair_path(path: object, root: Path) -> None:
+    if path is None:
+        return
+    from oc_claude.t2c_session_adapter import validate_staged_dialog_repair
+
+    repair = _validate_claude_mount_path(path, "dialog repair")
+    if repair.parent != root:
+        raise ValueError("Claude dialog repair must be staged in the session root")
+    validate_staged_dialog_repair(repair)
+
+
+def _validate_claude_agent_mounts(claude_mounts):
+    shim_path = _validate_claude_mount_path(getattr(claude_mounts, "shim_path", None), _CLAUDE_STAGED_SHIM)
+    routes_path = _validate_claude_mount_path(getattr(claude_mounts, "routes_path", None), "routes")
+    empty_dir = _validate_claude_mount_path(getattr(claude_mounts, "empty_config_dir", None), _CLAUDE_STAGED_EMPTY)
+    parent = shim_path.parent
+    expected_names = (_CLAUDE_STAGED_SHIM, _CLAUDE_STAGED_ROUTES, _CLAUDE_STAGED_EMPTY)
+    if (
+        routes_path.parent != parent
+        or empty_dir.parent != parent
+        or (shim_path.name, routes_path.name, empty_dir.name) != expected_names
+    ):
+        raise ValueError("Invalid Claude agent mount parent directory")
+    uid = os.geteuid()
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount directory: {parent.name}") from exc
+    try:
+        parent_st = os.fstat(parent_fd)
+        entries = set(os.listdir(parent_fd))
+        if (
+            parent_st.st_uid != uid
+            or stat.S_IMODE(parent_st.st_mode) != 0o700
+            or entries != set(expected_names)
+        ):
+            raise ValueError(f"Invalid Claude agent mount directory layout: {parent.name}")
+        _validate_claude_staged_file(_CLAUDE_STAGED_SHIM, 0o500, uid, dir_fd=parent_fd)
+        _validate_claude_staged_file(_CLAUDE_STAGED_ROUTES, 0o400, uid, dir_fd=parent_fd)
+        _validate_claude_staged_dir(_CLAUDE_STAGED_EMPTY, 0o500, uid, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+    _validate_claude_dialog_repair_path(getattr(claude_mounts, "dialog_repair_dir", None), parent.parent)
+    return claude_mounts
+
+
 def _build_agent_args(
     spec: dict,
     config_source: _SessionJob | Path,
+    xdg_dir: Path,
     *,
     ui_mode: str = "full",
     provider_label: str = "managed",
+    claude_mounts=None,
 ) -> list[str]:
     if ui_mode not in ("full", "mini"):
         raise ValueError("Invalid ui_mode")
     config_path = config_source.opencode_config if isinstance(config_source, _SessionJob) else Path(config_source)
+    validated_xdg = _validate_opencode_xdg_dir(xdg_dir)
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
     args = [
         "create", "-it", "--rm", "--pull=never", "--name", spec["agent"],
         "--pod", spec.get("_prepared_pod", spec["pod"]),
@@ -2631,11 +3106,12 @@ def _build_agent_args(
         "--label", f"oc.ui_mode={ui_mode}",
         "--http-proxy=false", "--image-volume=ignore", "--restart=no",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--security-opt", f"label=level:{spec['level']}",
+        "--security-opt", f"label=level:{spec['level']}", *_hardening_args(spec),
         "--pids-limit=512", "--memory", spec["agent_mem"],
         "-v", f"{spec['sandbox']}:/sandbox",
         "-v", f"{spec['home_vol']}:/root:Z",
         "-v", f"{config_path}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
+        "-v", f"{validated_xdg}:{_OPENCODE_XDG_MOUNT}:ro,Z,nosuid,nodev,noexec",
         "-w", f"/sandbox/{spec['cwd']}",
         "-e", f"OC_INSTANCE={spec['instance']}",
         "-e", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -2645,7 +3121,23 @@ def _build_agent_args(
         "-e", "OPENCODE_DISABLE_FREE_MODELS=true",
         "-e", "OPENCODE_DISABLE_AUTOUPDATE=true",
         "-e", "OPENCODE_DISABLE_CLAUDE_CODE=true",
+        "-e", f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        "-e", f"BASH_ENV={restore_target}",
+        "-e", f"ENV={restore_target}",
     ]
+    if claude_mounts is not None:
+        validated_claude = _validate_claude_agent_mounts(claude_mounts)
+        args.extend([
+            "-v", f"{validated_claude.shim_path}:/run/oc-claude/shim:ro,Z,nosuid,nodev",
+            "-v", f"{validated_claude.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec",
+            "-v", f"{validated_claude.empty_config_dir}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec",
+            "-e", "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "-e", "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+        ])
+        repair = getattr(validated_claude, "dialog_repair_dir", None)
+        if repair is not None:
+            _validate_dialog_repair_entry(config_path, repair, ui_mode=ui_mode)
+            args.extend(["-v", f"{repair}:{DIALOG_REPAIR_MOUNT}:ro,Z,nosuid,nodev,noexec"])
     if spec["pg_secret"]:
         args.extend([
             "--secret", f"{spec['pg_secret']},type=mount,target=/run/secrets/oc-pgpass,mode=0600",
@@ -2660,6 +3152,9 @@ def _build_agent_args(
     args.append(spec["agent_image"])
     if ui_mode == "mini":
         args.append("mini")
+    # The background service writes service.json into XDG_CONFIG_HOME, which is mounted
+    # read-only here. A private server needs no such file and ends together with the UI.
+    args.append("--standalone")
     return args
 
 
@@ -2708,7 +3203,7 @@ def _poll_agent_exit(child: subprocess.Popen, stop_event: threading.Event) -> in
 
 
 def _launch_agent_tty(
-    agent_id: str, stop_event: threading.Event, *, ui_mode: UiMode,
+    agent_id: str, stop_event: threading.Event, *,
     container_selector: tuple[str, ...] | None = None, attach_evidence=None,
 ) -> int:
     uid = os.getuid()
@@ -2732,13 +3227,13 @@ def _launch_agent_tty(
         host_env.update(attach_evidence.variables)
     selector = container_selector if container_selector is not None else (agent_id,)
     options = () if attach_evidence is None else attach_evidence.options
-    # Podman's default detach sequence buffers the Ctrl-P used by Mini's Commands palette.
-    detach_options = ("--detach-keys=",) if ui_mode == "mini" else ()
+    # Podman's default Ctrl-P, Ctrl-Q detach sequence buffers Ctrl-P (OpenCode's Commands palette
+    # and dialog/autocomplete navigation in both Full and Mini) and lets Ctrl-P Ctrl-Q detach early.
     cmd = [
         HOST_SPAWN, "--env=", "/usr/bin/env", "-i",
         *(f"{k}={v}" for k, v in host_env.items()),
         "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null",
-        *options, "start", "-ai", *detach_options, *selector,
+        *options, "start", "-ai", "--detach-keys=", *selector,
     ]
     if stop_event.is_set():
         raise ConnectionError("connection_retired")
@@ -2800,6 +3295,7 @@ class _SessionSlotCoordinator:
         self._verified_creates: dict[str, _PreparedCreateReceipt] = {}
         self._retire_threads: list[threading.Thread] = []
         self._retire_thread_slots: dict[threading.Thread, int] = {}
+        self._post_exit_notices: list[Callable[[], str | None]] = []
         self._cleanup_error: Exception | None = None
         self.guarded_creation = False
         self.prepared_scope = False
@@ -2881,6 +3377,8 @@ class _SessionSlotCoordinator:
                     f"Slot index {handle.slot_index} is already registered.",
                 )
             self._slots[handle.slot_index] = state
+            if handle.post_exit_notice is not None:
+                self._post_exit_notices.append(handle.post_exit_notice)
             self._remember_slot_root_locked(resolved_root)
             should_revoke = handle.slot_index in self._pre_revoked or already_revoked
             self._pre_revoked.discard(handle.slot_index)
@@ -3343,6 +3841,16 @@ class _SessionSlotCoordinator:
         """Retire only the revoked slot; stop the whole session iff zero active slots remain."""
         self._start_slot_retirement(slot_index, stop_if_last=True)
 
+    def write_post_exit_notices(self, terminal: StreamTerminal) -> None:
+        with self._lock:
+            sources = tuple(self._post_exit_notices)
+        emitted: set[str] = set()
+        for source in sources:
+            notice = source()
+            if notice and notice not in emitted:
+                emitted.add(notice)
+                terminal.write(notice)
+
     def retire_slot_for_cutover(self, slot_index: int) -> None:
         """Retire the discovery slot cleanly during two-phase cutover without stopping the session."""
         self._start_slot_retirement(slot_index, stop_if_last=False)
@@ -3467,6 +3975,7 @@ def _write_session_opencode_config(root: Path, config_payload: dict) -> Path:
     cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
     atomic_write(cfg_path, cfg_bytes)
     cfg_path.chmod(0o444)
+    _prepare_session_opencode_xdg(root)
     return cfg_path
 
 
@@ -3526,6 +4035,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         expected_id=relay_id if receipt is not None else None,
     )
     _start_verified_relay(relay_id, receipt)
@@ -3536,6 +4046,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         prepared=receipt is not None,
         ready_path=handle.job.ready_path if receipt is not None else None,
     )
@@ -3911,13 +4422,153 @@ def _open_single_admitted_slot(
         )
 
 
+def _prepare_claude_session_mounts(root: Path, spec: dict, plan, adapters: dict, slot_ports: dict, slot_tokens: dict,
+                                  *, enable_dialog_repair: bool = False):
+    claude_items = [item for item in plan.admitted if item.spec.kind == "claude"]
+    if not claude_items:
+        return None
+    from oc_claude.t2c_launch import derive_host_workspace_path
+    from oc_claude.t2c_session_adapter import claude_opaque_model_id, prepare_claude_agent_mounts
+
+    mounts = prepare_claude_agent_mounts(
+        root, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens, enable_dialog_repair=enable_dialog_repair,
+    )
+    adapter = adapters.get("claude")
+    configure = getattr(adapter, "configure_launch_context", None)
+    if callable(configure):
+        foreign_labels = {
+            claude_opaque_model_id(item.spec.scoped_id, slug, slot_tokens[item.spec.scoped_id]): item.spec.label
+            for item in claude_items
+            for slug in item.models
+        }
+        configure(
+            derived_cwd=derive_host_workspace_path(spec["cwd"]),
+            claude_slot_count=len(claude_items),
+            foreign_model_labels=foreign_labels,
+        )
+    return mounts
+
+
+def _claude_mount_kwargs(claude_mounts) -> dict[str, object]:
+    return {"claude_mounts": claude_mounts} if claude_mounts is not None else {}
+
+
+_AGENT_BASE_MOUNTS = frozenset({
+    "/sandbox",
+    "/root",
+    _OPENCODE_CONFIG_MOUNT,
+    _OPENCODE_XDG_MOUNT,
+})
+_CLAUDE_AGENT_RO_MOUNTS = frozenset({
+    "/run/oc-claude/shim",
+    "/etc/oc-claude/routes.json",
+    "/run/oc-claude/empty-config",
+})
+_CLAUDE_AGENT_ENV = frozenset({
+    "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+    "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+})
+
+
+def _allowed_agent_mounts(spec: dict, *, claude_mounts=None) -> frozenset[str]:
+    allowed = set(_AGENT_BASE_MOUNTS)
+    if spec.get("pg_secret"):
+        allowed.add("/run/secrets/oc-pgpass")
+    if spec.get("dind_run"):
+        allowed.add("/run/dind")
+    if claude_mounts is not None:
+        allowed.update(_CLAUDE_AGENT_RO_MOUNTS)
+    if getattr(claude_mounts, "dialog_repair_dir", None) is not None:
+        allowed.add(DIALOG_REPAIR_MOUNT)
+    return frozenset(allowed)
+
+
+def _matches_staged_source(actual: object, expected: Path) -> bool:
+    if not isinstance(actual, str) or not actual:
+        return False
+    try:
+        st = os.lstat(expected)
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or os.path.islink(expected.parent)
+        or os.path.islink(expected.parent.parent)
+    ):
+        return False
+    canonical = os.path.realpath(expected)
+    return actual in {str(expected), canonical} and not os.path.islink(actual)
+
+
+def _valid_claude_agent_confinement(mounts: list[dict], env: list[str], claude_mounts) -> bool:
+    expected_sources = {
+        "/run/oc-claude/shim": claude_mounts.shim_path,
+        "/etc/oc-claude/routes.json": claude_mounts.routes_path,
+        "/run/oc-claude/empty-config": claude_mounts.empty_config_dir,
+    }
+    repair = getattr(claude_mounts, "dialog_repair_dir", None)
+    if repair is not None:
+        from oc_claude.t2c_session_adapter import validate_staged_dialog_repair
+
+        config_path = repair.parent / _STAGED_OPENCODE_CONFIG
+        _validate_dialog_repair_entry(config_path, repair, ui_mode="full")
+        validate_staged_dialog_repair(repair)
+        expected_sources[DIALOG_REPAIR_MOUNT] = repair
+        expected_sources[_OPENCODE_CONFIG_MOUNT] = config_path
+    claude_bindings = [
+        m for m in mounts if m["Destination"] in expected_sources
+    ]
+    claude_env = [
+        entry for entry in env
+        if entry.startswith(("OPENCODE_CLAUDE_PATH=", "CLAUDE_CONFIG_DIR="))
+    ]
+    return (
+        len(claude_bindings) == len(expected_sources)
+        and all(
+            m.get("Type") == "bind"
+            and m.get("RW") is False
+            and _matches_staged_source(m.get("Source"), expected_sources[m["Destination"]])
+            for m in claude_bindings
+        )
+        and len(claude_env) == len(_CLAUDE_AGENT_ENV)
+        and set(claude_env) == _CLAUDE_AGENT_ENV
+    )
+
+
+def _validate_dialog_repair_entry(config_path: Path, repair: Path | None, *, ui_mode: str) -> None:
+    config = json.loads(config_path.read_bytes())
+    if not isinstance(config, dict):
+        raise ValueError("Invalid staged OpenCode config")
+    if repair is not None:
+        if (ui_mode != "full" or config_path != repair.parent / _STAGED_OPENCODE_CONFIG
+                or config.get("plugins") != [DIALOG_REPAIR_MOUNT]):
+            raise ValueError("Claude dialog repair mount requires its exact Full config entry")
+    elif config.get("plugins", ["-opencode.tool.*"]) != ["-opencode.tool.*"]:
+        raise ValueError("OpenCode plugin entry does not match the staged mounts")
+
+
+def _validate_agent_claude_config(plan, config_path: Path, claude_mounts, proof_options) -> None:
+    has_claude = any(item.spec.kind == "claude" for item in plan.admitted)
+    if (claude_mounts is not None) != has_claude:
+        raise ValueError("Claude agent mounts must match admitted Claude slots")
+    repair = getattr(claude_mounts, "dialog_repair_dir", None)
+    if repair is not None and proof_options is not None:
+        raise ValueError("Claude dialog repair is outside hardened proof")
+    if has_claude and repair is None:
+        _validate_dialog_repair_entry(config_path, repair, ui_mode=plan.ui_mode)
+
+
 def _start_session_agent(
     spec: dict,
     plan,
     config_path: Path,
+    xdg_dir: Path,
     coordinator: _SessionSlotCoordinator,
     proof_options,
+    *,
+    claude_mounts=None,
 ) -> str:
+    _validate_agent_claude_config(plan, config_path, claude_mounts, proof_options)
     provider_label = (
         plan.admitted[0].spec.kind
         if len({item.spec.kind for item in plan.admitted}) == 1
@@ -3927,7 +4578,15 @@ def _start_session_agent(
     receipt = None
     try:
         args, marker = _prepared_create_args(
-            _build_agent_args(spec, config_path, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
+            _build_agent_args(
+                spec,
+                config_path,
+                xdg_dir,
+                ui_mode=plan.ui_mode,
+                provider_label=provider_label,
+                claude_mounts=claude_mounts,
+            ),
+            spec,
         )
         agent_id = podman(*args).stdout.decode("ascii").strip()
         if not IMAGE_ID.fullmatch(agent_id):
@@ -3942,8 +4601,82 @@ def _start_session_agent(
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise
     coordinator.record_container(agent_id)
+    _verify_agent_hardening(agent_id, spec, xdg_dir=xdg_dir, **_claude_mount_kwargs(claude_mounts))
     _notify_slot_finish(proof_options, "agent", agent_id)
     return agent_id
+
+
+def _valid_agent_xdg_confinement(
+    details: dict,
+    config: dict,
+    *,
+    allowed_mounts: frozenset[str] = _AGENT_BASE_MOUNTS,
+    xdg_dir: Path | None = None,
+    claude_mounts=None,
+) -> bool:
+    mounts = details.get("Mounts")
+    env = config.get("Env")
+    if (
+        not isinstance(mounts, list)
+        or not all(isinstance(m, dict) and isinstance(m.get("Destination"), str) for m in mounts)
+        or not isinstance(env, list)
+        or not all(isinstance(entry, str) for entry in env)
+    ):
+        return False
+    destinations = [m["Destination"] for m in mounts]
+    if len(set(destinations)) != len(destinations) or any(dest not in allowed_mounts for dest in destinations):
+        return False
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
+    expected_env = {
+        f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        f"BASH_ENV={restore_target}",
+        f"ENV={restore_target}",
+    }
+    xdg_env = [
+        entry for entry in env
+        if entry.startswith(("XDG_CONFIG_HOME=", "BASH_ENV=", "ENV=", "OPENCODE_CONFIG_DIR="))
+    ]
+    xdg_mounts = [m for m in mounts if m["Destination"] == _OPENCODE_XDG_MOUNT]
+    xdg_ok = (
+        len(xdg_mounts) == 1
+        and xdg_mounts[0].get("Type") == "bind"
+        and xdg_mounts[0].get("RW") is False
+        and (xdg_dir is None or _matches_staged_source(xdg_mounts[0].get("Source"), xdg_dir))
+        and len(xdg_env) == len(expected_env)
+        and set(xdg_env) == expected_env
+    )
+    if not xdg_ok:
+        return False
+    if claude_mounts is not None:
+        return _valid_claude_agent_confinement(mounts, env, claude_mounts)
+    return not any(
+        entry.startswith(("OPENCODE_CLAUDE_PATH=", "CLAUDE_CONFIG_DIR="))
+        for entry in env
+    )
+
+
+def _verify_agent_hardening(
+    agent_id: str,
+    spec: dict,
+    *,
+    xdg_dir: Path | None = None,
+    claude_mounts=None,
+) -> None:
+    """The created agent must carry the applied profile, core limit, label, and XDG confinement."""
+    details = inspected("container", "inspect", agent_id)
+    host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
+    config = details.get("Config") if type(details.get("Config")) is dict else {}
+    options = host.get("SecurityOpt")
+    labels = config.get("Labels")
+    expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
+    allowed_mounts = _allowed_agent_mounts(spec, claude_mounts=claude_mounts)
+    if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
+            or not _valid_core_limit(host.get("Ulimits"))
+            or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]
+            or not _valid_agent_xdg_confinement(
+                details, config, allowed_mounts=allowed_mounts, xdg_dir=xdg_dir, claude_mounts=claude_mounts,
+            )):
+        raise RuntimeError("Agent container failed hardening verification")
 
 
 def _all_proof_slots_lease_confirmed(
@@ -4019,7 +4752,7 @@ def _release_session_creation_guard(coordinator, stop_event, cleanup_state):
             raise ConnectionError("connection_retired")
 
 
-def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, *, ui_mode: UiMode):
+def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover):
     proof_options = cleanup_state.get("proof_options")
     if stop_event.is_set() or not coordinator.any_active():
         raise ConnectionError("connection_retired")
@@ -4028,7 +4761,7 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
         return proof_options.agent_runner(agent_id, stop_event, cutover.arm_turn_route)
     try:
         if cleanup_state.get("prepared_pod") is None:
-            return _launch_agent_tty(agent_id, stop_event, ui_mode=ui_mode)
+            return _launch_agent_tty(agent_id, stop_event)
         receipt = coordinator.verified_receipt(agent_id)
         if receipt is None:
             raise RuntimeError("Prepared worker has no verified launch receipt")
@@ -4036,7 +4769,7 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
             _verify_prepared_create(receipt)
             _release_session_creation_guard(coordinator, stop_event, cleanup_state)
             return _launch_agent_tty(
-                agent_id, stop_event, ui_mode=ui_mode, container_selector=receipt.selector, attach_evidence=evidence,
+                agent_id, stop_event, container_selector=receipt.selector, attach_evidence=evidence,
             )
     except _AgentTransportUnverified as error:
         coordinator._record_error(error)
@@ -4047,8 +4780,12 @@ def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, 
     if projection is not None:
         config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
     else:
+        use_claude_agent = getattr(adapters.get("claude"), "uses_claude_agent_provider", False) is True
         config_payload = build_multi_provider_opencode_config(
             plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+            claude_dialog_repair=proof_options is None and claude_dialog_repair_eligible(
+                plan, claude_agent_provider=use_claude_agent,
+            ),
         )
     if proof_options is not None:
         config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
@@ -4060,6 +4797,7 @@ def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, 
             slot_tokens=slot_tokens,
             proof_hardened=True,
             expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
+            claude_agent_provider=getattr(adapters.get("claude"), "uses_claude_agent_provider", False) is True,
         )
     return config_payload
 
@@ -4104,6 +4842,10 @@ def _run_multi_slot_session(
         config_payload = _session_worker_config(
             plan, adapters, slot_ports, slot_tokens, projection, proof_options,
         )
+        claude_mounts = _prepare_claude_session_mounts(
+            root, spec, plan, adapters, slot_ports, slot_tokens,
+            enable_dialog_repair=config_payload.get("plugins") == [DIALOG_REPAIR_MOUNT],
+        )
         config_path = _write_session_opencode_config(root, config_payload)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
@@ -4147,9 +4889,17 @@ def _run_multi_slot_session(
         checkpoint()
         if stop_event.is_set() or not coordinator.any_active():
             raise ConnectionError("connection_retired")
-        agent_id = _start_session_agent(spec, plan, config_path, coordinator, proof_options)
+        agent_id = _start_session_agent(
+            spec,
+            plan,
+            config_path,
+            root / "opencode-xdg",
+            coordinator,
+            proof_options,
+            **_claude_mount_kwargs(claude_mounts),
+        )
 
-        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
+        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover)
     finally:
         if prepared_route is not None:
             prepared_route.retire()
@@ -4158,6 +4908,7 @@ def _run_multi_slot_session(
                 coordinator, agent_id, cutover, proof_options, cleanup_state, root, terminal,
             ):
                 rc = 1
+        coordinator.write_post_exit_notices(terminal)
         _emit_budget_summary(terminal, budget_coord)
     return rc
 
@@ -4181,6 +4932,9 @@ def _spec_limits_match(plan_spec, cfg_spec) -> bool:
         getattr(plan_spec, "max_requests_per_instance", None) == getattr(cfg_spec, "max_requests_per_instance", None)
         and getattr(plan_spec, "max_concurrent_requests", None) == getattr(cfg_spec, "max_concurrent_requests", None)
         and getattr(plan_spec, "max_usage_tokens_per_instance", None) == getattr(cfg_spec, "max_usage_tokens_per_instance", None)
+        and getattr(plan_spec, "tools", "off") == getattr(cfg_spec, "tools", "off")
+        and getattr(plan_spec, "rolling_5h_tokens", None) == getattr(cfg_spec, "rolling_5h_tokens", None)
+        and getattr(plan_spec, "rolling_7d_tokens", None) == getattr(cfg_spec, "rolling_7d_tokens", None)
     )
 
 
@@ -4315,12 +5069,97 @@ def _qualify_session(terminal: StreamTerminal) -> int:
         terminal.error("An attended foreground workstation terminal is required for managed provider sessions.")
         return 2
     try:
+        if get_host_mode() != "distrobox":
+            raise JobRuntimeError("Managed provider sessions require devbox mode")
         check_devbox()
         check_host()
     except Exception:
         terminal.error("Interactive managed provider sessions require the qualified devbox host with SELinux enforcing.")
         return 1
     return 0
+
+
+def _existing_workspace_prefix(sandbox_dir: Path, cwd: str) -> str:
+    """Return the existing prefix of cwd under sandbox_dir, preserving any symlink or error component."""
+    existing_parts: list[str] = []
+    cur = sandbox_dir
+    for part in cwd.split("/"):
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            break
+        except OSError:
+            existing_parts.append(part)
+            break
+        existing_parts.append(part)
+        if not stat.S_ISDIR(st.st_mode):
+            break
+        cur = nxt
+    return "/".join(existing_parts)
+
+
+def _configure_claude_preflight_context_for_intent(active_adapters: dict, intent: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+
+    sandbox_dir = Path(intent["sandbox"])
+    cwd = intent["cwd"]
+    if intent.get("workspace_mode") == "automatic":
+        prefix = _existing_workspace_prefix(sandbox_dir, cwd)
+        derived_cwd = derive_host_workspace_path(prefix) if prefix else "/sandbox"
+    else:
+        derived_cwd = derive_host_workspace_path(cwd)
+    configure(derived_cwd=derived_cwd, mounted_homes=(sandbox_dir,))
+
+
+def _configure_claude_preflight_context(active_adapters: dict, spec: dict) -> None:
+    adapter = active_adapters.get("claude")
+    configure = getattr(adapter, "configure_preflight_context", None)
+    if not callable(configure):
+        return
+    from oc_claude.t2c_launch import derive_host_workspace_path
+    from oc_claude.t2c_preflight import scan_podman_volume_competing_credentials
+
+    derived_cwd = derive_host_workspace_path(spec["cwd"])
+    sandbox_dir = Path(spec["sandbox"])
+    home_vol = spec["home_vol"]
+    relay_image = spec["relay_image"]
+    selinux_level = spec["level"]
+
+    def _scan_home_vol() -> tuple[str, ...]:
+        return scan_podman_volume_competing_credentials(
+            home_vol,
+            relay_image=relay_image,
+            run_podman=podman,
+            selinux_level=selinux_level,
+        )
+
+    configure(
+        derived_cwd=derived_cwd,
+        mounted_homes=(sandbox_dir,),
+        home_vol_scanner=_scan_home_vol,
+    )
+
+
+def _verify_local_claude_workstation_preflight(plan, spec: dict) -> None:
+    if not any(item.spec.kind == "claude" for item in plan.admitted):
+        return
+    from oc_claude.t2c_preflight import (
+        WorkstationClaudePreflightError,
+        claude_unit_paths_for_plan,
+        verify_workstation_claude_preflight,
+    )
+
+    script_dir = Path(__file__).resolve().parent.parent
+    paths = claude_unit_paths_for_plan(plan, script_dir=script_dir)
+    try:
+        verify_workstation_claude_preflight(paths, sandbox_root=Path(spec["sandbox"]))
+    except WorkstationClaudePreflightError as exc:
+        raise LaunchRefusedError(exc.code, f"{exc.detail}. Next step: {exc.hint}.") from None
 
 
 def run_interactive_session(
@@ -4341,6 +5180,7 @@ def run_interactive_session(
     try:
         config, live_config_digest = _load_session_config(config_dir, proof_options)
         active_adapters, resolved_lock_dir = _resolve_adapters_and_lock_dir(adapters, lock_dir, proof_options)
+        _configure_claude_preflight_context(active_adapters, spec)
         plan = _resolve_session_plan(
             spec,
             config,
@@ -4349,6 +5189,7 @@ def run_interactive_session(
             proof_options,
             live_config_digest=live_config_digest,
         )
+        _verify_local_claude_workstation_preflight(plan, spec)
     except Exception as error:
         return _report_session_error(terminal, error)
 

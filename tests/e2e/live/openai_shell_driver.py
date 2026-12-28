@@ -31,7 +31,7 @@ import time
 from oc_openai.cli import StreamTerminal
 from oc_openai.exposure import ExposureLedger
 from oc_openai.live import make_backend
-from oc_openai.managed.runtime import HOST_SPAWN, account_home, check_devbox, check_host
+from oc_openai.managed.runtime import HOST_SPAWN, account_home, check_devbox, check_host, host_command
 from oc_openai.proof_gate import (
     EXPECTED_REPLY,
     PROOF_PROMPT,
@@ -50,7 +50,7 @@ from oc_openai.shell_cleanup_owner import (
     _run_podman,
 )
 from oc_providers.catalog import ResolvedLaunchPlan, _preflight_default_catalog
-from oc_providers.config import load_provider_config_with_digest
+from oc_providers.config import load_managed_provider_config_with_digest
 from oc_providers.contracts import format_model_name
 
 
@@ -1498,11 +1498,61 @@ def _verify_live_binding_intact(
         raise ProofGateError(_ERR_APPROVAL_DRIFT)
 
 
+def derive_driver_hardening(snapshot_root: Path, state_dir: Path) -> dict[str, str]:
+    """Derive and store the sandbox seccomp profile exactly as `oc-sandbox` does (`ensure_seccomp`)."""
+    script = (snapshot_root / "oc-sandbox").read_text(encoding="utf-8")
+    match = re.search(r"^SECCOMP_PY='(.*?)'$", script, re.MULTILINE | re.DOTALL)
+    if _is_devbox():
+        resolved = host_command(
+            "python3", "-I", "-c", "import os, sys; print(os.path.realpath(sys.argv[1]))",
+            str(state_dir), timeout=30,
+        )
+        resolved_text = resolved.stdout.decode("utf-8", errors="replace").strip()
+        if resolved.returncode != 0 or not resolved_text.startswith("/") or "\n" in resolved_text:
+            raise RuntimeError(f"could not resolve {state_dir} on the host")
+        real_state_dir = Path(resolved_text)
+    else:
+        real_state_dir = Path(os.path.realpath(state_dir))
+    res = _run_podman(["info", "--format", "{{.Host.Security.SECCOMPProfilePath}}"], timeout=30.0)
+    source = res.stdout.decode("utf-8", errors="replace").strip()
+    if match is None or res.returncode != 0 or not source.startswith("/") or "\n" in source:
+        raise RuntimeError("could not find the default seccomp profile")
+    # The profile path names a host file, so the host's Python reads it, as `host_python` does.
+    if _is_devbox():
+        derived = host_command("python3", "-I", "-c", match.group(1), source, timeout=30)
+    else:
+        derived = subprocess.run(["/usr/bin/python3", "-I", "-c", match.group(1), source],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    if derived.returncode != 0 or not derived.stdout:
+        raise RuntimeError("could not derive the sandbox seccomp profile")
+    digest = sha256(derived.stdout).hexdigest()
+    path = real_state_dir / f"seccomp-{digest[:32]}.json"
+    fd, temporary = tempfile.mkstemp(dir=real_state_dir, prefix=".oc-write.")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), 0o644)
+            output.write(derived.stdout)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+    dir_fd = os.open(real_state_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return {"seccomp": str(path), "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0"}
+
+
 def build_driver_session_spec(
     jspec: JournalSpec,
     *,
     relay_image_id: str,
     ui_mode: str,
+    hardening: dict[str, str],
     agent_mem: str = "4g",
 ) -> dict[str, str]:
     """Build the session spec matching `oc-sandbox` / `oc-sandbox --mini` fd-3 JSON schema."""
@@ -1525,6 +1575,9 @@ def build_driver_session_spec(
         "dind_run": "",
         "provider_filter": "",
         "cli_ui_mode": "mini" if ui_mode == "mini" else "default",
+        "seccomp": hardening["seccomp"],
+        "seccomp_digest": hardening["seccomp_digest"],
+        "hardening": hardening["hardening"],
     }
 
 
@@ -1547,6 +1600,7 @@ def _build_preflight_plan(provider_config, preflight_adapter, scoped_id: str, co
         initial_model=config.model,
         ui_mode=config.ui_mode,
         ui_source="cli",
+        launch=provider_config.launch,
     )
     admitted = _select_admitted_item(plan, scoped_id, config.model)
     return plan, admitted, hold_notes
@@ -1572,7 +1626,7 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
         role="relay", image_id=config.relay_image_id, built_images_path=built_images_path,
     )
 
-    provider_config, providers_cfg_digest = load_provider_config_with_digest(config_dir=config_dir)
+    provider_config, providers_cfg_digest = load_managed_provider_config_with_digest(config_dir=config_dir)
     if provider_config is None or providers_cfg_digest is None:
         raise ShellDriverError("providers.toml is required for configuration-first live OpenAI shell e2e")
     backend = make_backend()
@@ -1662,7 +1716,10 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
             lock_helper=config.snapshot_root / "oc-setup-lock.py",
             state_dir=state_dir,
         )
-        spec = build_driver_session_spec(jspec, relay_image_id=relay_image_id, ui_mode=config.ui_mode)
+        spec = build_driver_session_spec(
+            jspec, relay_image_id=relay_image_id, ui_mode=config.ui_mode,
+            hardening=derive_driver_hardening(config.snapshot_root, state_dir),
+        )
         proof_adapter = OpenAISessionAdapter(backend, proof_gate=proof_gate)
         pty_outcome = {"reply_observed": False}
 

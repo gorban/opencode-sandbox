@@ -475,21 +475,26 @@ def _validate_tool_config(value: object) -> dict[str, dict[str, str]]:
     return {"functionCallingConfig": {"mode": "AUTO"}}
 
 
-def _validate_generation_config(value: object) -> dict[str, int]:
+def _validate_generation_config(
+    value: object, *, max_output_tokens: int = _MAX_OUTPUT_TOKENS,
+) -> dict[str, int]:
     if value is None:
-        return {"maxOutputTokens": _MAX_OUTPUT_TOKENS}
+        return {"maxOutputTokens": max_output_tokens}
     if not isinstance(value, dict) or type(value) is not dict or not value.keys() <= _INFERENCE_GEN_KEYS:
         raise MetadataIngressError("Unmeasured generationConfig key refused")
     raw_max = value.get("maxOutputTokens")
     if raw_max is None:
-        return {"maxOutputTokens": _MAX_OUTPUT_TOKENS}
+        return {"maxOutputTokens": max_output_tokens}
     if type(raw_max) is not int or raw_max < 1:
         raise MetadataIngressError("Invalid maxOutputTokens")
-    return {"maxOutputTokens": min(raw_max, _MAX_OUTPUT_TOKENS)}
+    return {"maxOutputTokens": min(raw_max, max_output_tokens)}
 
 
 def _validate_inference_request_object(
-    req: object, *, policy: _ToolValidationPolicy | None = None,
+    req: object,
+    *,
+    policy: _ToolValidationPolicy | None = None,
+    max_output_tokens: int = _MAX_OUTPUT_TOKENS,
 ) -> dict[str, object]:
     allow_tools = policy is not None and policy.allow_tools
     allowed_keys = _INFERENCE_TOOLS_REQ_KEYS if allow_tools else _INFERENCE_REQ_KEYS
@@ -497,7 +502,9 @@ def _validate_inference_request_object(
         raise MetadataIngressError("Unmeasured request key refused by host forwarder")
     cleaned: dict[str, object] = {
         "contents": _validate_contents(req["contents"], policy=policy),
-        "generationConfig": _validate_generation_config(req.get("generationConfig")),
+        "generationConfig": _validate_generation_config(
+            req.get("generationConfig"), max_output_tokens=max_output_tokens
+        ),
     }
     if "systemInstruction" in req:
         cleaned["systemInstruction"] = _validate_system_instruction(req["systemInstruction"])
@@ -605,8 +612,11 @@ def validate_inference_request_body(
     allowed_callable_tools: frozenset[str] = frozenset(),
     allowed_thought_signatures: frozenset[str] = frozenset(),
     observed_denied_or_unknown_calls: frozenset[tuple[str, str | None]] = frozenset(),
+    max_output_tokens: int = _MAX_OUTPUT_TOKENS,
 ) -> tuple[bytes, int]:
     """Validate strict measured allowlist, clamp maxOutputTokens, scan canaries, and re-encode."""
+    if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= _MAX_OUTPUT_TOKENS:
+        raise MetadataIngressError("Invalid max_output_tokens bound")
     if not allowed_callable_tools <= allowed_declared_tools:
         raise MetadataIngressError("Invalid inference tool policy")
     policy = _ToolValidationPolicy(
@@ -630,7 +640,9 @@ def validate_inference_request_body(
     cleaned = {
         "model": expected_model,
         "project": parsed["project"],
-        "request": _validate_inference_request_object(parsed["request"], policy=policy),
+        "request": _validate_inference_request_object(
+            parsed["request"], policy=policy, max_output_tokens=max_output_tokens,
+        ),
     }
     reencoded = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(reencoded) > max_body:
@@ -650,8 +662,12 @@ class TurnPermit:
         allowed_callable_tools: frozenset[str] = frozenset(),
         allowed_thought_signatures: frozenset[str] = frozenset(),
         observed_denied_or_unknown_calls: frozenset[tuple[str, str | None]] = frozenset(),
+        max_output_tokens: int = _MAX_OUTPUT_TOKENS,
     ):
+        if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= _MAX_OUTPUT_TOKENS:
+            raise ValueError("max_output_tokens must be an integer between 1 and 65535")
         self.expected_model = expected_model
+        self.max_output_tokens = max_output_tokens
         self.allowed_declared_tools = frozenset(allowed_declared_tools)
         self.allowed_callable_tools = frozenset(allowed_callable_tools)
         if not self.allowed_callable_tools.issubset(self.allowed_declared_tools):

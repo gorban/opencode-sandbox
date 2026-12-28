@@ -309,14 +309,20 @@ describe('snapshot_seq (P2-1: the read point in the one global sequence)', () =>
 });
 
 describe('crew projection is consistent', () => {
-  it('header counts equal the list lengths in every crew scenario', () => {
+  it('header counts equal the open items in every crew scenario', () => {
+    // An anomaly row is open but carries no status (walkthrough 1.3).
+    const open = (i: O): boolean => i['status'] === 'pending' || i['pin_state'] === 'anomaly';
+    let anomalies = 0;
     for (const s of scenarios.filter((x) => x.world === 'crew' && x.frames['query.approvals.list'])) {
       const f = (n: string): O => frameOf(s, n) as O;
       if (!f('query.workspace.header')['ok']) continue;
       const h = f('query.workspace.header')['data'];
       expect(h.approval_inbox_pending, s.id).toBe(f('query.approvals.list')['data'].approvals.filter((a: O) => a['status'] === 'pending').length);
-      expect(h.human_inbox_open, s.id).toBe(f('query.inbox.list')['data'].items.filter((a: O) => a['status'] === 'pending').length);
+      const items = f('query.inbox.list')['data'].items as O[];
+      expect(h.human_inbox_open, s.id).toBe(items.filter(open).length);
+      anomalies += items.filter((i) => i['pin_state'] === 'anomaly').length;
     }
+    expect(anomalies).toBe(4);
     const dh = data('design-triage', 'query.workspace.header');
     expect(dh.approval_inbox_pending).toBe(data('design-triage', 'query.approvals.list').approvals.length);
     expect(dh.human_inbox_open).toBe(data('design-triage', 'query.inbox.list').items.length);

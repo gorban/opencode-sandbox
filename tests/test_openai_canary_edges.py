@@ -87,7 +87,11 @@ class _CanaryHost:
 
     PODMAN_FLAGS = ('--remote=false', '--default-mounts-file=/dev/null')
     VALUE_FLAGS = ('--network', '--name', '--label', '--memory', '--memory-swap', '--entrypoint', '--volume',
-                   '--env', '--tmpfs')
+                   '--env', '--tmpfs', '--security-opt', '--ulimit')
+    DEFAULT_SECCOMP = json.dumps({
+        'defaultAction': 'SCMP_ACT_ERRNO',
+        'syscalls': [{'names': ['read', 'add_key', 'keyctl', 'request_key'], 'action': 'SCMP_ACT_ALLOW'}],
+    }).encode('utf-8')
 
     def __init__(self, test):
         self.test = test
@@ -132,7 +136,16 @@ class _CanaryHost:
 
     def host_stat(self, *args):
         info = Path(args[-1]).lstat()
+        fmt = args[1] if len(args) >= 2 and args[0] == '-c' else '%d:%i:%u:%f'
+        if '%h' in fmt:
+            return f'{info.st_dev}:{info.st_ino}:{info.st_uid}:{info.st_mode:x}:{info.st_nlink}\n'.encode()
         return f'{info.st_dev}:{info.st_ino}:{info.st_uid}:{info.st_mode:x}\n'.encode()
+
+    def host_realpath(self, *args):
+        return (os.path.realpath(args[-1]) + '\n').encode()
+
+    def host_python3(self, *args):
+        return self.DEFAULT_SECCOMP
 
     def host_readlink(self, path):
         return f"{path.rsplit('/', 1)[1]}:[1]\n".encode()
@@ -141,6 +154,8 @@ class _CanaryHost:
         return getattr(self, 'podman_' + command)(*args)
 
     def podman_info(self, *args):
+        if any('SECCOMPProfilePath' in a for a in args):
+            return b'/usr/share/containers/seccomp.json\n'
         return b'true true v2\n'
 
     def podman_image(self, action, image):
@@ -152,7 +167,7 @@ class _CanaryHost:
         return json.dumps([self.containers[identifier]]).encode()
 
     def podman_create(self, *args):
-        options, index = {'--label': {}, '--env': [], '--tmpfs': {}}, 0
+        options, index = {'--label': {}, '--env': [], '--tmpfs': {}, '--security-opt': [], '--ulimit': []}, 0
         while args[index].startswith('--'):
             flag = args[index]
             if flag in self.VALUE_FLAGS:
@@ -160,7 +175,7 @@ class _CanaryHost:
                 if flag == '--label':
                     key, _, label = value.partition('=')
                     options[flag][key] = label
-                elif flag == '--env':
+                elif flag in ('--env', '--security-opt', '--ulimit'):
                     options[flag].append(value)
                 elif flag == '--tmpfs':
                     options[flag][value.partition(':')[0]] = value.partition(':')[2]
@@ -168,6 +183,8 @@ class _CanaryHost:
                     options[flag] = value
                 index += 2
             else:
+                if flag.startswith('--security-opt='):
+                    options['--security-opt'].append(flag.split('=', 1)[1])
                 index += 1
         image = args[index]
         self.test.assertLessEqual(CREATE_FLAGS, set(args[:index]))
@@ -177,6 +194,7 @@ class _CanaryHost:
         identifier = f'{self.created:064x}'
         memory = 1024**3 if options['--memory'] == '1g' else 128 * 1024**2
         categories = f's0:c{2 * self.created},c{2 * self.created + 1}'
+        ulimits = [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}] if 'core=0' in options['--ulimit'] else []
         self.containers[identifier] = {
             'Id': identifier, 'Name': options['--name'], 'Image': 'sha256:' + image,
             'Config': {'Labels': options['--label'], 'User': '0:0',
@@ -184,7 +202,8 @@ class _CanaryHost:
             'HostConfig': {'IpcMode': 'private', 'PidMode': 'private', 'CgroupMode': 'private',
                            'NetworkMode': options['--network'], 'ReadonlyRootfs': True, 'AutoRemove': True,
                            'PidsLimit': 192, 'Memory': memory, 'MemorySwap': memory,
-                           'SecurityOpt': ['no-new-privileges'], 'Tmpfs': options['--tmpfs']},
+                           'SecurityOpt': options['--security-opt'], 'Ulimits': ulimits,
+                           'Tmpfs': options['--tmpfs']},
             'NetworkSettings': {'Networks': {'none': {}}},
             'Mounts': [{'Type': 'bind', 'RW': False, 'Source': source, 'Destination': target, 'Mode': 'Z',
                         'Propagation': 'rprivate', 'Options': ['nosuid', 'nodev', 'noexec']}],
@@ -236,7 +255,11 @@ def _field(section, **values):
 
 def _placement(test):
     lifeline, cut = _lifeline(test)
-    return canary_runtime.CanaryPlacement(lifeline), cut
+    profile = canary_runtime.SECCOMP.prepare_run_seccomp_profile(
+        _scratch(test),
+        read_host_default_profile=lambda: _CanaryHost.DEFAULT_SECCOMP,
+    )
+    return canary_runtime.CanaryPlacement(lifeline, seccomp_profile=profile), cut
 
 
 def _start_pair(test, placement):
@@ -596,6 +619,72 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(command[:5], ('podman', 'exec', '-w', '/workspace', placement.ids['worker']))
         self.assertIn(f'local/{MODEL}', command)
         placement.close()
+
+    def test_canary_seccomp_loader_preparation_and_enforcement_fail_closed(self):
+        # Standalone loader checks directory/file trust and refuses bad trees or exec failures
+        with TemporaryDirectory() as td:
+            fake_root = Path(td)
+            fake_root.chmod(0o700)
+            oc_openai_dir = fake_root / 'oc_openai'
+            oc_openai_dir.mkdir(mode=0o700)
+            fake_mod = oc_openai_dir / 'canary_runtime.py'
+            fake_mod.touch(mode=0o600)
+            providers = fake_root / 'oc_providers'
+            providers.mkdir(mode=0o700)
+            sec_dst = providers / 'seccomp.py'
+            sec_dst.write_text(
+                (Path(canary_runtime.__file__).resolve().parents[1] / 'oc_providers' / 'seccomp.py').read_text(),
+                encoding='utf-8',
+            )
+            sec_dst.chmod(0o600)
+            with patch.object(canary_runtime, '__file__', str(fake_mod)):
+                providers.chmod(0o720)
+                with self.assertRaisesRegex(ValueError, 'unsafe helper directory'):
+                    canary_runtime._load_seccomp_module()
+                providers.chmod(0o700)
+                sec_dst.chmod(0o620)
+                with self.assertRaisesRegex(ValueError, 'unsafe seccomp helper'):
+                    canary_runtime._load_seccomp_module()
+                sec_dst.chmod(0o600)
+                with patch.object(canary_runtime.importlib.util, 'spec_from_file_location', return_value=None):
+                    with self.assertRaisesRegex(ValueError, 'unavailable seccomp helper spec'):
+                        canary_runtime._load_seccomp_module()
+                sec_dst.write_text('raise RuntimeError("broken canary helper")\n', encoding='utf-8')
+                saved = sys.modules.get('_oc_canary_seccomp')
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'broken canary helper'):
+                        canary_runtime._load_seccomp_module()
+                    self.assertNotIn('_oc_canary_seccomp', sys.modules)
+                finally:
+                    if saved is not None:
+                        sys.modules['_oc_canary_seccomp'] = saved
+
+        # prepare_seccomp_profile success + failure modes
+        run_dir = _scratch(self)
+        prof = canary_runtime.prepare_seccomp_profile(run_dir)
+        self.assertTrue(prof.path.is_file())
+        self.host.fault('podman', 'info', stdout=b'\xff\xfe\n')
+        with self.assertRaisesRegex(RuntimeFailure, 'invalid host default seccomp'):
+            canary_runtime.prepare_seccomp_profile(run_dir)
+        self.host.faults = []
+        self.host.fault('podman', 'info', stdout=b'relative/seccomp.json\n')
+        with self.assertRaisesRegex(RuntimeFailure, 'invalid host default seccomp'):
+            canary_runtime.prepare_seccomp_profile(run_dir)
+        self.host.faults = []
+        self.host.fault('python3', stdout=b'{bad-json')
+        with self.assertRaisesRegex(RuntimeFailure, 'unsafe seccomp profile'):
+            canary_runtime.prepare_seccomp_profile(run_dir)
+        self.host.faults = []
+
+        # Missing or tampered profile fails closed before podman create
+        lifeline, _ = _lifeline(self)
+        no_prof = canary_runtime.CanaryPlacement(lifeline)
+        with self.assertRaisesRegex(RuntimeFailure, 'missing seccomp profile'):
+            self.capture_started(no_prof)
+        placement, _ = _placement(self)
+        placement.seccomp_profile.path.write_bytes(b'{}')
+        with self.assertRaisesRegex(RuntimeFailure, 'unsafe seccomp profile'):
+            self.capture_started(placement)
 
 
 @contextmanager

@@ -1,13 +1,15 @@
 """Closed 23-row T2c NDJSON protocol codec, content caps, exact private-path tripwire (I6/I12), and I11 errors."""
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import re
 from typing import NoReturn
 
-from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS, _has_forbidden_control_chars, is_valid_uuid
+from oc_providers.claude_effort import VALID_EFFORT_LEVELS
+
+from .t2c_launch import T2cRefusal, _has_forbidden_control_chars, is_valid_uuid
 
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_JSON_DEPTH = 32
@@ -67,6 +69,12 @@ _SUB_HOOK_CB = "hook_callback"
 _SUB_SUCCESS = "success"
 _SUB_ERROR = "error"
 _SUB_INIT = "init"
+_HOLDER_CONTROL_ERROR_MESSAGES = {
+    _SUB_SET_MODEL: "Claude could not change the model. If your question was not answered, send it again.",
+    _SUB_APPLY_FLAG: "Claude could not change the thinking level. If your question was not answered, send it again.",
+    _SUB_CONTEXT_USAGE: "Claude could not report how much context is used.",
+    _SUB_INTERRUPT: "Claude could not confirm the stop and may still be working.",
+}
 _KEY_TYPE = "type"
 _KEY_SUBTYPE = "subtype"
 _KEY_REQUEST = "request"
@@ -103,7 +111,12 @@ _KEY_SDK_MANIFESTS = "sdkMcpServerManifests"
 _KEY_MCP_PREFIX = "mcp__opencode__"
 _KEY_FIRST_PARTY = "firstParty"
 _KEY_NONE_STR = "none"
-_KEY_DONT_ASK = "dontAsk"
+_KEY_DEFAULT = "default"
+_REMOTE_CONTROL_DISABLED_FIELDS: tuple[str, ...] = (
+    "remote_control_available",
+    "remote_control_auto_enable",
+    "ide_rc_auto_enable_gate",
+)
 _KEY_REDACT_PATH = "<redacted-path>"
 _KEY_TOOLS_LIST = "tools/list"
 _KEY_TOOLS_CALL = "tools/call"
@@ -118,6 +131,9 @@ DROP_LISTED_SYSTEM_SUBTYPES = frozenset({"status", "retry", "compact_boundary", 
 _FORBIDDEN_SCHEMA_KEYWORDS = frozenset({"$id", "$dynamicRef", "$recursiveRef", "$vocabulary"})
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z", re.ASCII)
 _SHORT_ID_RE = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z", re.ASCII)
+_SUBSCRIPTION_TYPE_RE = re.compile(r"[!-~]+(?: [!-~]+)*\Z", re.ASCII)
+_MAX_SUBSCRIPTION_TYPE_LEN = 32
+_DISALLOWED_SUBSCRIPTION_TYPES = frozenset({"none", "null", "unknown", "free"})
 _ALLOWED_STREAM_EVENTS = frozenset({
     "message_start", "content_block_start", "content_block_delta", "content_block_stop",
     "message_delta", "message_stop", _KEY_ERROR, "ping",
@@ -160,7 +176,7 @@ _ALLOWED_ASSISTANT_MSG_KEYS = frozenset({"id", _KEY_TYPE, "role", _KEY_MODEL, _K
 _ALLOWED_USER_ECHO_TOP_KEYS = frozenset({_KEY_TYPE, _KEY_SESSION_ID, _KEY_MESSAGE, "uuid", "parent_tool_use_id"})
 _ALLOWED_RESULT_KEYS = frozenset({
     _KEY_TYPE, _KEY_SUBTYPE, "is_error", _KEY_RESULT, "stop_reason", "usage", "num_turns",
-    "modelUsage", "permission_denials", "errors", _KEY_SESSION_ID, "uuid",
+    "modelUsage", "errors", _KEY_SESSION_ID, "uuid",
     "duration_ms", "duration_api_ms", "total_cost_usd",
 })
 
@@ -358,6 +374,69 @@ def decode_t2c_line(raw: bytes, *, direction: str = _DIR_S2H, max_bytes: int = M
 
 def encode_t2c_line(payload: Mapping[str, object]) -> bytes:
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+
+
+def is_valid_request_id(value: object) -> bool:
+    """Return True iff `value` is a bounded ASCII `request_id` accepted by the T2c control protocol."""
+    return type(value) is str and _SHORT_ID_RE.fullmatch(value) is not None
+
+
+def apply_error_result_message(frame: dict[str, object], message: str) -> dict[str, object]:
+    """Place `message` in every error-display field OpenCode 2.3.0 reads and drop raw upstream text."""
+    frame["is_error"] = True
+    frame[_KEY_RESULT] = message
+    frame["errors"] = [message]
+    frame.pop("permission_denials", None)
+    return frame
+
+
+def complete_token_usage(known: Mapping[str, int] | None = None) -> dict[str, int]:
+    """Fill all token counters read by the pinned client."""
+    return {key: (known or {}).get(key, 0) for key in sorted(_KNOWN_USAGE_INT_KEYS)}
+
+
+def build_error_result_frame(
+    message: str,
+    *,
+    session_id: str = "",
+    subtype: str = "error_during_execution",
+) -> dict[str, object]:
+    """Build a synthetic error `result` frame whose readable text OpenCode 2.3.0 always displays."""
+    return apply_error_result_message(
+        {
+            _KEY_TYPE: _TYPE_RESULT,
+            _KEY_SUBTYPE: subtype,
+            "is_error": True,
+            "num_turns": 0,
+            "usage": complete_token_usage(),
+            _KEY_SESSION_ID: session_id,
+        },
+        message,
+    )
+
+
+def encode_error_result_line(
+    message: str,
+    *,
+    session_id: str = "",
+    subtype: str = "error_during_execution",
+) -> bytes:
+    """Encode a synthetic error `result` frame as one NDJSON line."""
+    return encode_t2c_line(build_error_result_frame(message, session_id=session_id, subtype=subtype))
+
+
+def encode_control_error_response(request_id: str, message: str) -> bytes:
+    """Encode a `control_response` error frame after validating sandbox-supplied `request_id`."""
+    if not is_valid_request_id(request_id):
+        raise ValueError("invalid request_id")
+    return encode_t2c_line({
+        _KEY_TYPE: _TYPE_CTRL_RESP,
+        _KEY_RESPONSE: {
+            _KEY_SUBTYPE: "error",
+            _KEY_REQUEST_ID: request_id,
+            "error": message,
+        },
+    })
 
 
 def sanitize_prompt_text(text: object, *, max_bytes: int, field: str) -> str:
@@ -776,7 +855,10 @@ def _unpack_control_request(
     frame: Mapping[str, object], *, expected_subtype: str | None = None, direction: str = _DIR_S2H,
 ) -> tuple[str, dict[str, object]]:
     rclass = _REFUSAL_UPSTREAM if direction == _DIR_H2S else _REFUSAL_SANDBOX
-    if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID, _KEY_REQUEST} or frame[_KEY_TYPE] != _TYPE_CTRL_REQ:
+    base_keys = {_KEY_TYPE, _KEY_REQUEST_ID, _KEY_REQUEST}
+    extra = set(frame) - base_keys
+    flush_ok = direction == _DIR_H2S and extra == {"flush"} and type(frame.get("flush")) is bool
+    if not base_keys.issubset(frame) or (extra and not flush_ok) or frame[_KEY_TYPE] != _TYPE_CTRL_REQ:
         _refuse("invalid_control_request", direction=direction, message_type=_TYPE_CTRL_REQ, refusal_class=rclass)
     req_id, req = frame[_KEY_REQUEST_ID], frame[_KEY_REQUEST]
     if type(req_id) is not str or _SHORT_ID_RE.fullmatch(req_id) is None or type(req) is not dict:
@@ -802,22 +884,36 @@ def _validate_set_model_req(
     return req_id, _SUB_SET_MODEL, frame, None
 
 
+class UnsupportedEffortLevel(T2cRefusal):
+    """A well-formed effort request that can receive a local control response."""
+
+    def __init__(self, request_id: str) -> None:
+        super().__init__(
+            "unsupported_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel",
+        )
+        self.request_id = request_id
+
+
 def _validate_apply_flag_req(
-    req_id: str, req: Mapping[str, object], supported_efforts: frozenset[str],
+    req_id: str, req: Mapping[str, object], supported_efforts: Collection[str],
 ) -> tuple[str, str, dict[str, object], None]:
     if set(req) != {_KEY_SUBTYPE, "settings"} or type(req["settings"]) is not dict or set(req["settings"]) != {"effortLevel"}:
         _refuse("invalid_flag_settings", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="settings")
     level = req["settings"]["effortLevel"]
-    if level is not None and (type(level) is not str or level not in supported_efforts):
-        _refuse("invalid_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel")
+    if level is not None:
+        if type(level) is not str or level not in VALID_EFFORT_LEVELS:
+            _refuse("invalid_effort_level", message_type=_TYPE_CTRL_REQ, subtype=_SUB_APPLY_FLAG, field="effortLevel")
+        if level not in supported_efforts:
+            raise UnsupportedEffortLevel(req_id)
     frame = {_KEY_TYPE: _TYPE_CTRL_REQ, _KEY_REQUEST_ID: req_id, _KEY_REQUEST: {_KEY_SUBTYPE: _SUB_APPLY_FLAG, "settings": {"effortLevel": level}}}
     return req_id, _SUB_APPLY_FLAG, frame, None
 
 
 def validate_sandbox_control_request(
     frame: Mapping[str, object], *, allowed_opaque_models: Mapping[str, str],
-    supported_efforts: frozenset[str] = VALID_EFFORT_LEVELS,
+    supported_efforts: Collection[str],
 ) -> tuple[str, str, dict[str, object], str | None]:
+    """Validate request shape and effort membership against the supplied model capabilities."""
     req_id, req = _unpack_control_request(frame)
     sub = req[_KEY_SUBTYPE]
     if sub == _SUB_SET_MODEL:
@@ -962,6 +1058,11 @@ def verify_and_redact_initialize_response(
     body = resp[_KEY_RESPONSE]
     if body.get("claude_code_version") != pinned_claude_version:
         _refuse("claude_version_mismatch", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="claude_code_version", refusal_class=_REFUSAL_UPSTREAM)
+    for rc_field in _REMOTE_CONTROL_DISABLED_FIELDS:
+        if body.get(rc_field) is not False:
+            _refuse("remote_control_not_disabled", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field=rc_field, refusal_class=_REFUSAL_UPSTREAM)
+    if body.get("current_permission_mode") != _KEY_DEFAULT:
+        _refuse("unexpected_permission_mode", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="current_permission_mode", refusal_class=_REFUSAL_UPSTREAM)
     account = _verify_and_redact_account(body.get("account"))
     return {
         _KEY_TYPE: _TYPE_CTRL_RESP,
@@ -984,10 +1085,15 @@ def _verify_and_redact_account(account: object) -> dict[str, str]:
         _refuse("unexpected_api_key_source", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="apiKeySource", refusal_class=_REFUSAL_UPSTREAM)
     if account.get("apiProvider") != _KEY_FIRST_PARTY:
         _refuse("unexpected_api_provider", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="apiProvider", refusal_class=_REFUSAL_UPSTREAM)
-    token_source = account.get("tokenSource")
-    if type(token_source) is not str or not token_source or token_source == _KEY_NONE_STR:
-        _refuse("missing_token_source", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="tokenSource", refusal_class=_REFUSAL_UPSTREAM)
-    return {"apiKeySource": _KEY_NONE_STR, "apiProvider": _KEY_FIRST_PARTY, "tokenSource": token_source}
+    sub_type = account.get("subscriptionType")
+    if (
+        type(sub_type) is not str
+        or not 1 <= len(sub_type) <= _MAX_SUBSCRIPTION_TYPE_LEN
+        or _SUBSCRIPTION_TYPE_RE.fullmatch(sub_type) is None
+        or sub_type.lower() in _DISALLOWED_SUBSCRIPTION_TYPES
+    ):
+        _refuse("missing_subscription_type", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="subscriptionType", refusal_class=_REFUSAL_UPSTREAM)
+    return {"apiKeySource": _KEY_NONE_STR, "apiProvider": _KEY_FIRST_PARTY}
 
 
 def _check_system_init_frame(
@@ -998,11 +1104,18 @@ def _check_system_init_frame(
         is_valid_uuid(frame.get("uuid"))
         and frame.get(_KEY_SESSION_ID) == expected_holder_session
         and frame.get(_KEY_MODEL) == expected_real_model
-        and frame.get("permissionMode") == _KEY_DONT_ASK
-        and frame.get("apiKeySource") in (None, _KEY_NONE_STR)
+        and frame.get("permissionMode") == _KEY_DEFAULT
+        and frame.get("apiKeySource") == _KEY_NONE_STR
         and frame.get("claude_code_version") == pinned_claude_version
     )
-    if not basics_ok or frame.get("plugins") != [] or frame.get("slash_commands") != [] or frame.get("mcp_servers") != expected_servers:
+    if (
+        not basics_ok
+        or frame.get("plugins") != []
+        or frame.get("slash_commands") != []
+        or frame.get(_KEY_SKILLS) != []
+        or frame.get("terminal_slash_commands") not in (None, [])
+        or frame.get("mcp_servers") != expected_servers
+    ):
         _refuse("system_init_predicate_failed", direction=_DIR_H2S, message_type=_TYPE_SYSTEM, subtype=_SUB_INIT, refusal_class=_REFUSAL_UPSTREAM)
     tools = frame.get(_KEY_TOOLS)
     expected_prefixed = {f"{_KEY_MCP_PREFIX}{name}" for name in expected_tools}
@@ -1022,17 +1135,23 @@ def validate_system_frame(
     if sub != _SUB_INIT:
         _record_drop(drop_log, f"system:{sub}")
         return None
-    expected_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if expect_opencode_mcp else []
+    expected_incoming_servers = (
+        [{"name": _KEY_OPENCODE, "status": "connected", _KEY_SOURCE: "sdk"}]
+        if expect_opencode_mcp
+        else []
+    )
     _check_system_init_frame(
         frame, expected_holder_session=expected_holder_session, expected_real_model=expected_real_model,
-        pinned_claude_version=pinned_claude_version, expected_tools=expected_tools, expected_servers=expected_servers,
+        pinned_claude_version=pinned_claude_version, expected_tools=expected_tools,
+        expected_servers=expected_incoming_servers,
     )
+    outbound_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if expect_opencode_mcp else []
     return {
         _KEY_TYPE: _TYPE_SYSTEM, _KEY_SUBTYPE: _SUB_INIT, "uuid": frame["uuid"],
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd,
         _KEY_TOOLS: [f"{_KEY_MCP_PREFIX}{name}" for name in sorted(expected_tools)],
-        "mcp_servers": expected_servers, _KEY_MODEL: opaque_model_id,
-        "permissionMode": _KEY_DONT_ASK, "slash_commands": [], "plugins": [],
+        "mcp_servers": outbound_servers, _KEY_MODEL: opaque_model_id,
+        "permissionMode": _KEY_DEFAULT, "slash_commands": [], "plugins": [],
         "apiKeySource": _KEY_NONE_STR, "claude_code_version": pinned_claude_version,
     }
 
@@ -1041,9 +1160,21 @@ def _is_strict_rpc_id(value: object) -> bool:
     return type(value) in (int, str)
 
 
+MAX_MCP_META_KEYS = 16
+MAX_MCP_META_BYTES = 4096
+_KEY_META = "_meta"
+
+
+def _validate_and_drop_mcp_meta(meta: object, *, method: str) -> None:
+    if not isinstance(meta, dict) or type(meta) is not dict or len(meta) > MAX_MCP_META_KEYS or len(encode_t2c_line(meta)) > MAX_MCP_META_BYTES:
+        _refuse("invalid_mcp_meta", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+
+
 def _validate_mcp_tools_call_params(params: object, allowed_tools: frozenset[str]) -> dict[str, object]:
-    if not isinstance(params, dict) or not ({"name"} <= set(params) <= {"name", "arguments"}):
+    if not isinstance(params, dict) or not ({"name"} <= set(params) <= {"name", "arguments", _KEY_META}):
         _refuse("invalid_mcp_tools_call_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_KEY_TOOLS_CALL, refusal_class=_REFUSAL_UPSTREAM)
+    if _KEY_META in params:
+        _validate_and_drop_mcp_meta(params[_KEY_META], method=_KEY_TOOLS_CALL)
     name, args = params["name"], params.get("arguments", {})
     if type(name) is not str or name not in allowed_tools or type(args) is not dict:
         _refuse("unregistered_mcp_tool_call", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_KEY_TOOLS_CALL, refusal_class=_REFUSAL_UPSTREAM)
@@ -1057,11 +1188,16 @@ def _validate_holder_mcp_params(method: str, msg: Mapping[str, object], allowed_
     if method == _KEY_NOTIF_CANCEL:
         return _validate_mcp_cancel_params(params)
     if method == _SUB_INITIALIZE:
-        if type(params) is not dict or not set(params).issubset(_ALLOWED_MCP_INIT_PARAM_KEYS):
+        if type(params) is not dict or not set(params).issubset(_ALLOWED_MCP_INIT_PARAM_KEYS | {_KEY_META}):
             _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
-        return dict(params)
-    if params is not None and (type(params) is not dict or params):
-        _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+        if _KEY_META in params:
+            _validate_and_drop_mcp_meta(params[_KEY_META], method=method)
+        return {k: v for k, v in params.items() if k != _KEY_META}
+    if params is not None:
+        if type(params) is not dict or not set(params).issubset({_KEY_META}):
+            _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+        if _KEY_META in params:
+            _validate_and_drop_mcp_meta(params[_KEY_META], method=method)
     return {}
 
 
@@ -1164,14 +1300,6 @@ def _validate_holder_hook_callback(
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd, "hook_event_name": event_name,
         "tool_name": tool_name, "tool_input": tool_input, "tool_use_id": tool_use_id,
     }
-    if event_name == _KEY_POST_TOOL and "tool_response" in inp:
-        tool_resp = inp["tool_response"]
-        if type(tool_resp) not in (dict, list, str):
-            _refuse("invalid_hook_tool_response", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_HOOK_CB, refusal_class=_REFUSAL_UPSTREAM)
-        if len(encode_t2c_line({"v": tool_resp})) > MAX_STREAM_FRAME_BYTES:
-            _refuse("hook_tool_response_too_large", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_HOOK_CB, refusal_class=_REFUSAL_UPSTREAM)
-        tripwire.check_tree(tool_resp, message_type=_TYPE_CTRL_REQ, field="tool_response")
-        clean_input["tool_response"] = tool_resp
     return {
         _KEY_TYPE: _TYPE_CTRL_REQ, _KEY_REQUEST_ID: req_id,
         _KEY_REQUEST: {_KEY_SUBTYPE: _SUB_HOOK_CB, "callback_id": cb_id, "input": clean_input, "tool_use_id": tool_use_id},
@@ -1209,14 +1337,14 @@ def validate_stream_or_result_frame(
     if frame.get(_KEY_SESSION_ID) != expected_holder_session:
         _refuse("session_id_mismatch", direction=_DIR_H2S, message_type=kind, field=_KEY_SESSION_ID, refusal_class=_REFUSAL_UPSTREAM)
     raw_len = len(encode_t2c_line(frame))
-    paths, tw = _resolve_paths_and_tripwire(tripwire, private_paths)
+    _, tw = _resolve_paths_and_tripwire(tripwire, private_paths)
     if kind == _TYPE_STREAM_EVENT:
         return _validate_stream_event(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, allowed_tools=allowed_tools, tripwire=tw)
     if kind == _TYPE_ASSISTANT:
         return _validate_assistant_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, allowed_tools=allowed_tools, tripwire=tw)
     if kind == _TYPE_USER:
         return _validate_user_echo_frame(frame, raw_len=raw_len, session_alias=session_alias, tripwire=tw)
-    return _validate_result_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, tripwire=tw, paths=paths)
+    return _validate_result_frame(frame, raw_len=raw_len, session_alias=session_alias, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, tripwire=tw)
 
 
 def _copy_optional_frame_meta(frame: Mapping[str, object], out: dict[str, object], *, message_type: str) -> None:
@@ -1442,16 +1570,6 @@ def _normalize_result_errors(out: dict[str, object], *, require_list: bool) -> N
         out["errors"] = ["api_error"]
 
 
-def _scrub_metadata_tree(obj: object, paths: HolderPrivatePaths) -> object:
-    if isinstance(obj, str):
-        return paths.scrub_metadata(obj)
-    if isinstance(obj, dict):
-        return {(paths.scrub_metadata(k) if type(k) is str else k): _scrub_metadata_tree(v, paths) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub_metadata_tree(item, paths) for item in obj]
-    return obj
-
-
 def _rebuild_model_usage_entry(raw_entry: object) -> dict[str, int | float]:
     if not isinstance(raw_entry, dict):
         _refuse("invalid_model_usage", direction=_DIR_H2S, message_type=_TYPE_RESULT, field="modelUsage", refusal_class=_REFUSAL_UPSTREAM)
@@ -1466,14 +1584,13 @@ def _rebuild_model_usage_entry(raw_entry: object) -> dict[str, int | float]:
 
 
 def _validate_result_extras(
-    frame: Mapping[str, object], out: dict[str, object], *, opaque_model_id: str, real_model_slug: str, paths: HolderPrivatePaths,
+    frame: Mapping[str, object], out: dict[str, object], *, opaque_model_id: str, real_model_slug: str,
 ) -> None:
     if "usage" in frame:
         out["usage"] = _rebuild_known_usage(frame["usage"], message_type=_TYPE_RESULT)
     if "permission_denials" in frame:
         if type(frame["permission_denials"]) is not list:
             _refuse("invalid_permission_denials", direction=_DIR_H2S, message_type=_TYPE_RESULT, field="permission_denials", refusal_class=_REFUSAL_UPSTREAM)
-        out["permission_denials"] = _scrub_metadata_tree(frame["permission_denials"], paths)
     if "modelUsage" in frame:
         mu = frame["modelUsage"]
         if type(mu) is not dict:
@@ -1483,7 +1600,7 @@ def _validate_result_extras(
 
 def _validate_result_frame(
     frame: Mapping[str, object], *, raw_len: int, session_alias: str, opaque_model_id: str,
-    real_model_slug: str, tripwire: PrivatePathTripwire, paths: HolderPrivatePaths,
+    real_model_slug: str, tripwire: PrivatePathTripwire,
 ) -> dict[str, object]:
     if raw_len > MAX_RESULT_FRAME_BYTES:
         _refuse("invalid_result_frame", direction=_DIR_H2S, message_type=_TYPE_RESULT, refusal_class=_REFUSAL_UPSTREAM)
@@ -1500,7 +1617,7 @@ def _validate_result_frame(
         if type(out[_KEY_RESULT]) is not str:
             _refuse("invalid_result_value", direction=_DIR_H2S, message_type=_TYPE_RESULT, field=_KEY_RESULT, refusal_class=_REFUSAL_UPSTREAM)
         tripwire.check_text(out[_KEY_RESULT], message_type=_TYPE_RESULT, field=_KEY_RESULT)
-    _validate_result_extras(frame, out, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug, paths=paths)
+    _validate_result_extras(frame, out, opaque_model_id=opaque_model_id, real_model_slug=real_model_slug)
     return out
 
 
@@ -1563,7 +1680,13 @@ def validate_holder_control_response(
         err = resp.get(_KEY_ERROR)
         if type(err) is not str or len(err.encode("utf-8")) > MAX_ERROR_TEXT_BYTES:
             _refuse("invalid_holder_response_error", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)
-        return {_KEY_TYPE: _TYPE_CTRL_RESP, _KEY_RESPONSE: {_KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id, _KEY_ERROR: paths.scrub_metadata(err)}}
+        return {
+            _KEY_TYPE: _TYPE_CTRL_RESP,
+            _KEY_RESPONSE: {
+                _KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: req_id,
+                _KEY_ERROR: _HOLDER_CONTROL_ERROR_MESSAGES[expected_subtype],
+            },
+        }
     body = resp.get(_KEY_RESPONSE, {})
     if sub != _SUB_SUCCESS or type(body) is not dict:
         _refuse("invalid_holder_response_body", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class=_REFUSAL_UPSTREAM)

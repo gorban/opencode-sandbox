@@ -30,6 +30,9 @@ before relying on the isolation.
   `/dev/net/tun` on the host.
 - From a Distrobox session with `CONTAINER_ID` set, the launcher uses `distrobox-host-exec` for
   Podman and systemd. Run `curl` against published ports from the host.
+- ChatGPT subscription sign-in (`oc-sandbox openai connect LABEL`) needs PyJWT with crypto support
+  in the workstation or devbox Python. On Fedora devbox, install it with:
+  `sudo dnf install --repo=fedora,updates python3-jwt+crypto`.
 - Host [`mise`](https://mise.jdx.dev) (version `2026.10.21` or newer) for local HTTPS host tools
   (`tools/mise.toml` pins `conda:nss` 3.118 and `conda:openssl` 3.5.9). `mise` is never installed
   automatically; if missing, local HTTPS helpers fail with an explicit prerequisite message.
@@ -49,8 +52,8 @@ git clone https://github.com/gorban/opencode-sandbox.git "$HOME/code/opencode-sa
 
 For a ZIP installation, use GitHub's **Code → Download ZIP** on the
 [repository](https://github.com/gorban/opencode-sandbox). Extract the full archive and move the
-extracted directory to `~/code/opencode-sandbox` if that path is free. Git is optional for this
-installation. If the extraction dropped the executable bit, run
+extracted directory to `~/code/opencode-sandbox` if that path is free. Git in the launcher
+environment is optional for installation and launch. If the extraction dropped the executable bit, run
 `chmod +x "$HOME/code/opencode-sandbox/oc-sandbox"`. Keep the adjacent helper files with the launcher.
 
 Set up the command for either installation. The link command fails if the destination already exists.
@@ -83,6 +86,86 @@ initial build and downloads.
 
 See the [full command reference](docs/operations.md#usage), including working directories, rebuilds,
 security-key options and teardown.
+
+### Using a Claude subscription
+
+`oc-sandbox` needs Claude Code 2.1.355 in a folder of its own. No other version is accepted. If
+`~/.local/share/claude/versions/2.1.355` does not exist, install
+[exactly this version](https://code.claude.com/docs/en/setup#install-a-specific-version):
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.355
+```
+
+Claude Code's installer can delete old versions there on its own, so `oc-sandbox` needs a separate copy.
+`~/.local/bin/claude` is only a link. Make a folder that only you can open, outside
+`~/opencode-sandbox`:
+
+```bash
+mkdir -m 700 ~/.local/share/claude-code-2.1.355
+```
+
+Copy the program into it under the name `claude`:
+
+```bash
+cp --reflink=auto ~/.local/share/claude/versions/2.1.355 ~/.local/share/claude-code-2.1.355/claude
+```
+
+Your normal Claude Code can now move to a newer version again, for example with `claude update`. The copy
+stays as it is.
+
+Then sign in. Replace `work` with your name for the account:
+
+```bash
+oc-sandbox claude connect work --install-root ~/.local/share/claude-code-2.1.355
+```
+
+The folder must hold only the program itself, not a link. After signing in to Claude again, start a
+new session. The [operations guide](docs/operations.md#remote-claude-custody) describes the other
+account commands.
+
+Claude takes text input only, no images or PDFs, and starts without tools. With `tools = "on"` in the
+account's table (see below), Claude can use OpenCode's tools, which run only inside the sandbox. The
+default is `tools = "off"`.
+
+### Choosing a Claude subscription model
+
+The file `~/.config/oc-sandbox/providers.toml` is optional. Without it, a
+launch offers every signed-in account. With it, a launch offers only the
+accounts enabled there, so add a table for each account you use.
+
+To choose a model, set `default_model` in the account's table. Replace
+`work` with your label and `claude-opus-4-6` with a model listed for that
+account. In an existing table, keep the other settings.
+
+```toml
+[providers.claude.work]
+enabled = true
+auth_mode = "subscription"
+tools = "off"
+default_model = "claude-opus-4-6"
+```
+
+A `[launch]` default model for the selected account takes precedence.
+An unavailable configured model stops the launch. Without either setting,
+the launcher tries Sonnet 5.6, Sonnet 4.6, then the newest available other
+Sonnet, then Haiku. An account offering only Opus or Fable needs an
+explicit default. Reconnect to refresh the saved list of models.
+
+The picker shows a 200,000-token context window. While Claude works, the
+broker reserves up to two further calls. It renews the reservation as
+calls finish and before dispatching a tool reply that needs a new claim.
+Each call allows up to 1,000,000 input tokens plus the requested output
+limit of up to 32,768 tokens. At the default output limit, the budget
+needs at least 2,065,536 tokens remaining, including for Sonnet 4.6 and
+Opus 4.6.
+
+The smallest explicit output limit is 1,024 tokens. If Claude reaches the
+output limit during chat, OpenCode can ask it to continue twice. Each
+continuation sends the full conversation again and uses a new reservation.
+One question can therefore use three full inputs, and a long task can use
+more. If a summary reaches the output limit, OpenCode keeps the prior
+conversation.
 
 ## Guides
 
@@ -131,7 +214,7 @@ To regenerate `tools/mise.lock` after an intentional pin update (requires networ
 
 ```bash
 mise --cd tools lock
-python3 -I tools/lockcmp.py --strict tools/mise.lock <previous-lock>
+python3 -IB tools/lockcmp.py --strict tools/mise.lock <previous-lock>
 bash tests/host-tools-mise.sh
 ```
 

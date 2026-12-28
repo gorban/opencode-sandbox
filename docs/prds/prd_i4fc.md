@@ -36,9 +36,8 @@ blocks unsafe promotion of the relevant routes.
 - [ ] Before any route is called qualified, complete the applicable
   [I3a managed-worker isolation](prd_i3a.md),
   [M1 request, tool, and fallback controls](prd_m1.md),
-  [I4 route authorization](prd_i4.md), and provider-specific gates.
-  Claude subscription use also requires its
-  [Stage 0 authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing).
+  [I4 gateway and Claude host-holder gates](prd_i4.md#host-only-claude-subscription-routing),
+  and provider-specific technical checks.
   A synthetic result in I4fb is evidence, not runtime dispatch authority.
 - [ ] For each provider, prove the native holder cannot execute host-local
   tools, start provider-managed compute or network tools, or expose its login

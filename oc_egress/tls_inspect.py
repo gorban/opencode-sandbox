@@ -15,6 +15,7 @@ TLS_CONTENT_TYPE_HANDSHAKE = 0x16
 TLS_HANDSHAKE_CLIENT_HELLO = 0x01
 TLS_VALID_RECORD_VERSIONS: frozenset[bytes] = frozenset({b"\x03\x01", b"\x03\x03"})
 TLS_EXT_SERVER_NAME = 0x0000
+TLS_EXT_ALPN = 0x0010
 ECH_EXTENSION_TYPES: frozenset[int] = frozenset({0xFE0D, 0xFE0E})
 
 _ERR_TRUNCATED = "client_hello_truncated"
@@ -67,7 +68,7 @@ def _parse_sni_extension(ext_data: bytes) -> str:
     return entries[0]
 
 
-def _parse_extensions(ext_block: bytes) -> str:
+def _parse_extensions(ext_block: bytes, *, http11_only: bool) -> str:
     offset = 0
     seen_types: set[int] = set()
     sni_host: str | None = None
@@ -82,6 +83,8 @@ def _parse_extensions(ext_block: bytes) -> str:
             raise ValueError("ech_extension_rejected")
         if ext_type == TLS_EXT_SERVER_NAME:
             sni_host = _parse_sni_extension(ext_data)
+        if http11_only and ext_type == TLS_EXT_ALPN and ext_data != b"\x00\x09\x08http/1.1":
+            raise ValueError("alpn_not_http11")
     if sni_host is None:
         raise ValueError("sni_missing")
     return sni_host
@@ -112,7 +115,9 @@ def _skip_client_hello_body_prefix(payload: bytes) -> int:
     return offset
 
 
-def parse_client_hello_sni(handshake_payload: bytes) -> tuple[str | None, str | None]:
+def parse_client_hello_sni(
+    handshake_payload: bytes, *, http11_only: bool = False,
+) -> tuple[str | None, str | None]:
     """Parse a complete TLS ClientHello handshake message and return (sni_lower, error_reason)."""
     try:
         offset = _skip_client_hello_body_prefix(handshake_payload)
@@ -122,7 +127,7 @@ def parse_client_hello_sni(handshake_payload: bytes) -> tuple[str | None, str | 
         ext_block, offset = _read_vec(handshake_payload, offset, ext_total_len)
         if offset != len(handshake_payload):
             return None, _ERR_TRAILING
-        return _parse_extensions(ext_block), None
+        return _parse_extensions(ext_block, http11_only=http11_only), None
     except ValueError as exc:
         return None, str(exc)
 
@@ -209,6 +214,8 @@ def read_and_validate_client_hello(
     expected_host: str,
     max_bytes: int = 16384,
     timeout_s: float = 5.0,
+    *,
+    http11_only: bool = False,
 ) -> tuple[bytes | None, str | None]:
     """Read fragmented TLS ClientHello records, validate SNI & no-ECH, return exact wire bytes."""
     deadline = time.monotonic() + timeout_s
@@ -220,7 +227,7 @@ def read_and_validate_client_hello(
         return None, str(exc) or _ERR_MALFORMED
     if _has_pipelined_data(sock):
         return None, "pipelined_post_client_hello_bytes"
-    sni, err = parse_client_hello_sni(handshake)
+    sni, err = parse_client_hello_sni(handshake, http11_only=http11_only)
     if err is not None:
         return None, err
     if sni != expected_host.lower():

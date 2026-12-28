@@ -83,6 +83,7 @@ export const RULE = {
   evidencePages: 'semantic.evidence.total_pages',
   evidenceApproving: 'semantic.evidence.approving_action',
   uniqueProjectId: 'semantic.unique.project_id',
+  uniqueNodeRef: 'semantic.unique.node_ref',
   sortedEffects: 'semantic.sorted.reachable_effects',
   invalidateKey: 'semantic.invalidates.key'
 } as const;
@@ -142,27 +143,38 @@ function isLabel(text: string, max: number): boolean {
 
 // ---- Addr (4.1, 2.2; oc_address.py `parse_canonical_addr`) -------------------------------------------------------------------
 
-const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind', 'home']);
-const RESERVED_WORKER_NAMES: ReadonlySet<string> = new Set(['local', 'peer']);
+// The same names as in `oc_address.py`. A test compares them.
+export const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind', 'home']);
+export const RESERVED_WORKER_NAMES: ReadonlySet<string> = new Set(['local', 'peer', 'workstation']);
 
 const isInstanceAtom = (text: string): boolean => isLabel(text, 24) && !RESERVED_INSTANCE_NAMES.has(text);
 const isRemoteAtom = (text: string): boolean => isLabel(text, 32) && !RESERVED_WORKER_NAMES.has(text);
 
+/** The parts of an address. The kinds are those of `oc_address.py` and of `host_kind`. */
+export type AddrParts =
+  | { readonly kind: 'local' | 'peer'; readonly name: string }
+  | { readonly kind: 'remote'; readonly host: string; readonly name: string };
+
 /**
- * A canonical address: `NAME`, `REMOTE / NAME` (one space, slash, space) or `@PEER`, each atom ASCII lower case with digits and inner
- * hyphens, at most 24 (instance, peer) or 32 (remote) characters, and no reserved name. The grammar is the ASCII subset of
- * `oc_address.py`, so the control, surrogate and bidi `reject` list cannot match and needs no second pass (4.1 `Addr`; host question 8).
+ * Splits a canonical address: `NAME`, `REMOTE / NAME` (one space, slash, space) or `@PEER`, each atom ASCII lower case with digits and
+ * inner hyphens, at most 24 (instance, peer) or 32 (remote) characters, and no reserved name. Every other text gives null. The grammar
+ * is the ASCII subset of `oc_address.py`, so the control, surrogate and bidi `reject` list cannot match and needs no second pass
+ * (4.1 `Addr`; host question 8). This is the only place that splits an address.
  */
-export function isAddr(text: string): boolean {
+export function parseAddr(text: string): AddrParts | null {
   if (text.startsWith('@')) {
-    return isInstanceAtom(text.slice(1));
+    const name = text.slice(1);
+    return isInstanceAtom(name) ? { kind: 'peer', name } : null;
   }
   const parts = text.split(' / ');
   if (parts.length === 1) {
-    return isInstanceAtom(text);
+    return isInstanceAtom(text) ? { kind: 'local', name: text } : null;
   }
-  return parts.length === 2 && isRemoteAtom(parts[0]!) && isInstanceAtom(parts[1]!);
+  const [host, name] = parts as [string, string];
+  return parts.length === 2 && isRemoteAtom(host) && isInstanceAtom(name) ? { kind: 'remote', host, name } : null;
 }
+
+export const isAddr = (text: string): boolean => parseAddr(text) !== null;
 
 /** A wire `thread_id`: 1 to 32 lower-case label characters, first and last not a hyphen (oc_address.py `validate_thread_id`, 4.1). */
 export const isThreadId = (text: string): boolean => isLabel(text, 32);
@@ -931,18 +943,26 @@ const evidenceRule: Rule = (value, at) => {
   return tooLarge && approving ? fail(RULE.evidenceApproving, `${at.path}/actions`) : null;
 };
 
-/** Ids are unique where a section says so: a project `id` in `workspace.tree` (H19, fixtures.md). The second use is the one reported. */
-const projectIdRule: Rule = (value, at) => {
-  const seen = new Set<JsonValue>();
-  for (const [index, project] of asArray(value).entries()) {
-    const id = asObject(project)['id']!;
-    if (seen.has(id)) {
-      return fail(RULE.uniqueProjectId, `${at.path}/${index}/id`);
+/** Ids are unique where a section says so. The second use is the one reported. Python ports must guard `type(node_ref) is not int`. */
+const uniqueFieldRule =
+  (field: string, rule: string): Rule =>
+  (value, at) => {
+    const seen = new Set<JsonValue>();
+    for (const [index, entry] of asArray(value).entries()) {
+      const key = asObject(entry)[field]!;
+      if (seen.has(key)) {
+        return fail(rule, `${at.path}/${index}/${field}`);
+      }
+      seen.add(key);
     }
-    seen.add(id);
-  }
-  return null;
-};
+    return null;
+  };
+
+/** Project `id` is unique in `workspace.tree` (H19, fixtures.md). */
+const projectIdRule: Rule = uniqueFieldRule('id', RULE.uniqueProjectId);
+
+/** Stage `node_ref` is unique in `workflow.definition` `stages[]` (1.3; non-contiguous allowed). */
+const stageNodeRefRule: Rule = uniqueFieldRule('node_ref', RULE.uniqueNodeRef);
 
 /** `reachable_effects[]` is sorted (by code unit) and without a repeat (1.3 lease card; 5, `prdn-resume-reachable-effects`). */
 const sortedEffectsRule: Rule = (value, at) => {
@@ -974,6 +994,7 @@ export const RULE_TABLE: ReadonlyMap<string, Rule> = new Map<string, Rule>([
   [`${QUERIES}inbox_get_code_review_closed/actions`, actionsRule],
   [`${QUERIES}inbox_get_code_review_normal`, evidenceRule], // 1.3 Evidence; V2
   [`${QUERIES}data_workspace_tree/projects`, projectIdRule], // 2.4 ids unique; H19
+  [`${QUERIES}data_workflow_definition/stages`, stageNodeRefRule], // 1.3 workflow.definition; stage node_ref unique
   [`${QUERIES}resume_run/reachable_effects`, sortedEffectsRule], // 5 (prdn-resume-reachable-effects)
   [`${QUERIES}approval_workflow_run_lease/kind_body/reachable_effects`, sortedEffectsRule] // 1.3 lease card; 3.4 (a)
 ]);

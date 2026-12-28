@@ -74,8 +74,7 @@ startup without a prompt. Choosing a different route must resolve through a revi
 workstation-owned selector or an authenticated selection handoff within existing standing
 scope, without a confirmation dialog for valid standing authority. Phase 1 retires the
 old launch and its lease before activating a different route. A worker-visible picker row
-or PTY output alone is insufficient. Public multi-provider selection stays closed until
-that handoff is reviewed; defaulting the bound model is only an interim fixture.
+or PTY output alone is insufficient. Defaulting the bound model is only an interim fixture.
 
 Enforce discovery-only at a shared host gate before slot activation, including other
 providers whose existing adapters can dispatch on ordinary `open_slot`. Prove that a
@@ -186,7 +185,7 @@ provider or qualified transport evidence. One physical local write, a configured
 or a terminal result cannot account for native retries or model substitutions. Qualify
 the exact pinned deployment against success, refusal, overload, retry/fallback and
 lost-terminal faults using measured egress and independent attempt counts. The first
-live grant allows one provider attempt. Live dispatch stays closed if the native
+live grant allows one provider attempt. The route is not released if the native
 client can make a second or different attempt outside the host fence, or if the
 deployment cannot expose authoritative per-attempt evidence without accessing raw
 credentials. For a previously authorized send with incomplete settlement evidence,
@@ -302,8 +301,8 @@ independent recovery evidence and block reuse while retirement or settlement is 
   picker proposal, and a sibling using its own valid token. Claimed Mini support needs
   its own measured envelope. Google joins live only after I4c qualification.
 - Review real enrollment, holder profile/credential lifecycle, effective egress and
-  policy, real attempt evidence and recovery, the source/image manifest, and exact
-  provider authorization separately. Live I4f order is a separately opted-in orchestrator
+  policy, real attempt evidence and recovery, and the source/image manifest
+  separately. Live I4f order is a separately opted-in orchestrator
   canary followed by the corresponding managed sandbox canary. Each authorizes a fixed
   prompt and reviewed route by direct opt-in. Ordinary launches use the standing receipt.
   Final Human review remains open.
@@ -340,8 +339,7 @@ live activation.
 [Settings reference](https://code.claude.com/docs/en/settings-reference#disableallhooks)
 [Model fallback](https://code.claude.com/docs/en/model-config#fallback-model-chains)
 
-Anthropic's published terms distinguish native own-account sign-in and third-party
-subscription routing. I4 Stage 0 still requires coverage for this exact routing
-topology, entitlement and billing before a real prompt. The synthetic adapter has no
-provider account, live service or terms dependency.
-[Authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+The synthetic adapter has no provider account or live service dependency. Live
+Claude subscription routing follows the host-held Claude Code design in
+[DESIGN.md](../../i4/claude-host-holder/DESIGN.md) once its technical
+preconditions are met.

@@ -11,8 +11,12 @@ from typing import Any, Literal
 
 from oc_workflow.canonical import (
     AUDIT_GENESIS_HASH,
+    HOST_TIME_US_LIMIT_LABEL,
+    MAX_HOST_TIME_US,
     canonical_json_str,
     domain_sha256,
+    is_valid_host_time_us,
+    require_host_time_us,
     require_strict_int,
     validate_opaque_id,
 )
@@ -70,6 +74,7 @@ from oc_workflow.ports import (
     compute_resume_batch_card_digest,
     persisted_lease_expiry_reason,
     read_clock_bracket,
+    read_host_wall_us,
 )
 from oc_workflow.spool import OrphanSpoolCleanupReport, cleanup_orphan_gate_spools
 from oc_workflow.staging import (
@@ -87,6 +92,7 @@ from oc_workflow.store import (
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
     ensure_supervisor_meta_in_tx,
+    restore_paused_awakeables_in_tx,
     revoke_run_in_tx,
     verify_audit_chain,
     verify_sqlite_schema_hygiene,
@@ -734,7 +740,7 @@ def _suspend_and_coalesce_timers_in_tx(
     wake_grace_us: int,
 ) -> None:
     """Suspend pending timers and coalesce overdue deadlines behind wake_grace_us."""
-    min_fire_us = now_us + wake_grace_us
+    min_fire_us = require_host_time_us(now_us + wake_grace_us, label="fire_at_wall_us", min_value=0)
     conn.execute(
         """
         UPDATE workflow_timers
@@ -756,7 +762,9 @@ def _reschedule_timers_after_resume_in_tx(
     wake_grace_us: int,
 ) -> None:
     """Resume suspended/pending timers with wake_grace_us coalescing (zero overdue burst)."""
-    min_fire_us = resume_now_us + wake_grace_us
+    min_fire_us = require_host_time_us(
+        resume_now_us + wake_grace_us, label="fire_at_wall_us", min_value=0
+    )
     conn.execute(
         """
         UPDATE workflow_timers
@@ -775,20 +783,9 @@ def _restore_open_awakeables_in_tx(
     *,
     run_id: str,
     resume_now_us: int,
-) -> None:
-    """Restore open awakeable deadlines from paused_remaining_ttl_us on resume."""
-    conn.execute(
-        """
-        UPDATE workflow_awakeables
-           SET expires_at_us = ? + paused_remaining_ttl_us,
-               paused_remaining_ttl_us = NULL
-         WHERE run_id = ?
-           AND consumed_at_us IS NULL
-           AND invalidated_at_us IS NULL
-           AND paused_remaining_ttl_us IS NOT NULL
-        """,
-        (resume_now_us, run_id),
-    )
+) -> list[str]:
+    """Restore open awakeable deadlines from paused_remaining_ttl_us and bump open inbox items."""
+    return restore_paused_awakeables_in_tx(conn, run_id=run_id, now_us=resume_now_us)
 
 
 def _pause_run_in_tx(
@@ -1243,7 +1240,7 @@ def verify_callback_fence_in_tx(
     require_strict_int(lease_epoch, label="lease_epoch", min_value=0)
     require_strict_int(grant_generation, label="grant_generation", min_value=0)
     require_strict_int(current_epoch, label="current_epoch", min_value=1)
-    require_strict_int(decision_now_us, label="decision_now_us", min_value=0)
+    require_host_time_us(decision_now_us, label="decision_now_us", min_value=0)
 
     if lease_epoch != current_epoch:
         raise WorkflowStaleError(
@@ -1451,8 +1448,8 @@ class WorkflowRestartController:
         self.clock = clock
         self.degraded_port = degraded_port
         self.quota_ledger = quota_ledger
-        self.wake_grace_us = require_strict_int(wake_grace_us, label="wake_grace_us", min_value=0)
-        self.card_ttl_us = require_strict_int(card_ttl_us, label="card_ttl_us", min_value=1)
+        self.wake_grace_us = require_host_time_us(wake_grace_us, label="wake_grace_us", min_value=0)
+        self.card_ttl_us = require_host_time_us(card_ttl_us, label="card_ttl_us", min_value=1)
         self.require_clean_shutdown_guard: bool = (
             bool(getattr(lease_port, "requires_clean_shutdown_guard", False))
             if require_clean_shutdown_guard is None
@@ -1589,7 +1586,7 @@ class WorkflowRestartController:
             reconcile_interrupted_replay_grants_in_tx(
                 conn,
                 current_daemon_incarnation=new_incarnation,
-                now_wall_us=self.clock.wall_us(),
+                now_wall_us=read_host_wall_us(self.clock, label="now_wall_us"),
             )
         self._live_cards.clear()
         self._card_cache_index.clear()
@@ -1998,7 +1995,10 @@ class WorkflowRestartController:
             _REASON_DIGEST_MISMATCH,
             _REASON_OPERATOR_PAUSED,
         }
-        if (is_zero_dollar or is_metered_auto_resume) and not blocking:
+        lease_past_cap = not is_valid_host_time_us(
+            run.get("lease_expires_at_us"), min_value=1
+        ) or not is_valid_host_time_us(run.get("created_at_us"), min_value=0)
+        if (is_zero_dollar or is_metered_auto_resume) and not blocking and not lease_past_cap:
             fresh_gen = allocate_generations_in_tx(conn, count=1)[0]
             conn.execute(
                 """
@@ -2029,7 +2029,8 @@ class WorkflowRestartController:
         add_reasons = (
             set(boot_add)
             if (
-                (is_zero_dollar or is_metered_auto_resume)
+                not lease_past_cap
+                and (is_zero_dollar or is_metered_auto_resume)
                 and _REASON_OPERATOR_PAUSED in existing_reasons
             )
             else (boot_add | {_REASON_LEASE_RECONFIRM})
@@ -2105,7 +2106,7 @@ class WorkflowRestartController:
         validate_opaque_id(run_id, label="run_id")
         with self.store.write_tx() as conn:
             self._require_not_degraded()
-            now_us = self.clock.wall_us()
+            now_us = read_host_wall_us(self.clock, label="now_us")
             run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             if run is None or str(run["status"]) not in ("running", "paused"):
                 raise WorkflowPolicyError("RUN_NOT_PAUSABLE", f"Run {run_id!r} cannot be paused")
@@ -2140,7 +2141,7 @@ class WorkflowRestartController:
         validate_opaque_id(run_id, label="run_id")
         with self.store.write_tx() as conn:
             self._require_not_degraded()
-            now_us = self.clock.wall_us()
+            now_us = read_host_wall_us(self.clock, label="now_us")
             run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             if run is None or str(run["status"]) != "paused":
                 raise WorkflowPolicyError("RUN_NOT_PAUSED", f"Run {run_id!r} is not paused")
@@ -2164,7 +2165,7 @@ class WorkflowRestartController:
         operator_session.require_operator()
         self._require_not_degraded()
         if fresh_lease_ttl_us is not None:
-            require_strict_int(fresh_lease_ttl_us, label="fresh_lease_ttl_us", min_value=1)
+            require_host_time_us(fresh_lease_ttl_us, label="fresh_lease_ttl_us", min_value=1)
         normalized_include = self._normalize_include_run_ids(include_run_ids)
 
         with self.store.write_tx() as conn:
@@ -2293,7 +2294,8 @@ class WorkflowRestartController:
             else:
                 remaining_wall = max(1, fresh_exp - mint_now_us)
                 fresh_boot_exp = mint_boot_before_us + remaining_wall
-        if fresh_exp > _MAX_SQLITE_INT64 or fresh_boot_exp > _MAX_SQLITE_INT64:
+        require_host_time_us(fresh_exp, label="fresh_lease_expires_at_us", min_value=1)
+        if fresh_boot_exp > _MAX_SQLITE_INT64:
             raise WorkflowSchemaError(
                 "INT_OUT_OF_RANGE",
                 "fresh_lease_ttl_us overflows 64-bit integer timestamp",
@@ -2385,6 +2387,8 @@ class WorkflowRestartController:
         )
         if exp_reason is not None:
             excl.add("lease_expired")
+        if not is_valid_host_time_us(run.get("created_at_us"), min_value=0):
+            excl.add("created_at_out_of_range")
         if _verify_run_snapshot_in_tx(conn, run) is None:
             excl.add(_REASON_DIGEST_MISMATCH)
         if _has_uncertain_workflow_steps_in_tx(conn, str(run["run_id"])):
@@ -2512,8 +2516,15 @@ class WorkflowRestartController:
             )
         entries = tuple(entry_list)
         card_id = f"wfbatch_{secrets.token_hex(16)}"
-        card_expires_at_us = mint_now_us + self.card_ttl_us
+        card_expires_at_us = require_host_time_us(
+            mint_now_us + self.card_ttl_us, label="card_expires_at_us", min_value=1
+        )
         card_boottime_expires_at_us = mint_boot_before_us + self.card_ttl_us
+        if card_boottime_expires_at_us > _MAX_SQLITE_INT64:
+            raise WorkflowSchemaError(
+                "INT_OUT_OF_RANGE",
+                "card_boottime_expires_at_us overflows 64-bit integer timestamp",
+            )
         card_digest = compute_resume_batch_card_digest(
             card_id=card_id,
             daemon_incarnation=self.daemon_incarnation,
@@ -3172,7 +3183,7 @@ class WorkflowRestartController:
     ) -> None:
         with self.store.write_tx() as conn:
             self._require_not_degraded()
-            revoke_now_us = self.clock.wall_us()
+            revoke_now_us = read_host_wall_us(self.clock, label="now_us")
             run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             if run is not None and str(run["status"]) == "paused":
                 _revoke_run_in_tx(
@@ -3513,6 +3524,14 @@ class WorkflowRestartController:
             raise WorkflowPolicyError(
                 ERR_SNAPSHOT_INTEGRITY_FAILED,
                 f"Snapshot integrity failed for {run_id!r}",
+            )
+        if not is_valid_host_time_us(
+            run.get("lease_expires_at_us"), min_value=1
+        ) or not is_valid_host_time_us(run.get("created_at_us"), min_value=0):
+            raise WorkflowPolicyError(
+                ERR_OPERATOR_RECONFIRM_REQUIRED,
+                f"Run {run_id!r} requires {_REASON_LEASE_RECONFIRM}: persisted lease timestamps "
+                f"must be <= {MAX_HOST_TIME_US} ({HOST_TIME_US_LIMIT_LABEL})",
             )
 
         is_zero_dollar = _satisfies_zero_dollar_observe_only_in_tx(conn, run, lock_dict)

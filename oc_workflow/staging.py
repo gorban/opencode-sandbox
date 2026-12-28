@@ -17,6 +17,7 @@ from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
     canonical_json_bytes,
     domain_sha256,
+    require_host_time_us,
     require_strict_int,
     validate_hex_sha256,
     validate_opaque_id,
@@ -1081,7 +1082,7 @@ def write_revocation_tombstone(
 ) -> Path:
     """Atomically persist a durable O_NOFOLLOW revocation tombstone under state_dir/.revocations."""
     validate_opaque_id(run_id, label="run_id")
-    require_strict_int(revoked_at_us, label="revoked_at_us", min_value=0)
+    require_host_time_us(revoked_at_us, label="revoked_at_us", min_value=0)
     if type(revoked_by) is not str or not revoked_by or type(reason) is not str or not reason:
         raise WorkflowStoreError("INVALID_TOMBSTONE", "revoked_by and reason must be non-empty str")
     try:

@@ -2991,6 +2991,93 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                         requester=ORCHESTRATOR if cand["owner_role"] == "orchestrator" else OPERATOR,
                     )
 
+    def test_year_9999_boundary_and_rejections_with_clear_messages(self):
+        import copy
+        max_ms = 253_402_300_799_999
+        max_us = 253_402_300_799_999_999
+
+        # Exact boundary accepted in TypedPayload.digest(), +1 rejected with clear message
+        valid_tp = TypedPayload(
+            2, "1" * 32, "a" * 64, 1, SUBJECT, OPERATOR.identifier,
+            Intent.APPLY_ONCE, Operation.APPLY, "alias", oc_controller.Pin("t", "r", 1),
+            f"{TYPED_KIND_RUN_LEASE}:run_1", "ref_apply", "cap_apply",
+            10_000, TYPED_KIND_RUN_LEASE, max_ms, "b" * 64,
+        )
+        self.assertEqual(len(valid_tp.digest()), 64)
+        bad_tp = replace(valid_tp, expires_at_ms=max_ms + 1)
+        with self.assertRaisesRegex(ValueError, r"invalid v2 TypedPayload.*9999-12-31T23:59:59\.999Z"):
+            bad_tp.digest()
+        self.assertEqual(oc_controller.MAX_HOST_TIME_MS, max_ms)
+        self.assertEqual(oc_controller.MAX_HOST_TIME_US, max_us)
+
+        # Wave 1 run lease, resume batch, and clock/sum boundary on propose_typed
+        sample_box: list[object] = [(1_000, max_ms - 100, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=oc_controller._MAX_TICKS)
+        run_max = self._make_run_lease_body()
+        run_max["expires_at_ms"] = max_ms
+        st_exact = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_max, ttl_ms=100)
+        self.assertEqual(core.view(OPERATOR, st_exact.request_id).payload.expires_at_ms, max_ms)
+
+        # Sum overflow: wall_ms + ttl_ms == max_ms + 1 -> Unavailable with clear message
+        with self.assertRaisesRegex(
+            Unavailable, r"expires_at_ms \(wall_ms \+ ttl_ms\).*9999-12-31T23:59:59\.999Z"
+        ):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_max, ttl_ms=101)
+
+        # Direct ttl_ms > max_ms (even when controller lifetime == _MAX_TICKS) -> InvalidRequest
+        sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+        with self.assertRaisesRegex(InvalidRequest, r"ttl_ms.*9999-12-31T23:59:59\.999Z"):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_max, ttl_ms=max_ms + 1)
+
+        # Clock samples > max_ms (both 2-tuple and 3-tuple) -> Unavailable with clear message
+        for bad_sample in ((1_000, max_ms + 1), (1_000, max_ms + 1, 1_000)):
+            sample_box[0] = bad_sample
+            with self.assertRaisesRegex(Unavailable, r"wall_ms.*9999-12-31T23:59:59\.999Z"):
+                core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_max, ttl_ms=100)
+        sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+
+        # Typed bodies past year 9999: Wave 1 run lease, Wave 2 supervision, Wave 2 statechart, replay grant
+        run_bad = self._make_run_lease_body()
+        run_bad["expires_at_ms"] = max_ms + 1
+        with self.assertRaisesRegex(InvalidRequest, r"expires_at_ms.*9999-12-31T23:59:59\.999Z"):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_bad, ttl_ms=100)
+        sup_bad = self._make_supervision_run_lease_body()
+        sup_bad["expires_at_ms"] = max_ms + 1
+        with self.assertRaisesRegex(InvalidRequest, r"expires_at_ms.*9999-12-31T23:59:59\.999Z"):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=sup_bad, ttl_ms=100)
+        sc_bad = self._make_wave2_statechart_run_lease_body()
+        sc_bad["expires_at_ms"] = max_ms + 1
+        with self.assertRaisesRegex(InvalidRequest, r"expires_at_ms.*9999-12-31T23:59:59\.999Z"):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=sc_bad, ttl_ms=100)
+        replay_bad = self._make_calibration_replay_grant_body(expires_at_ms=max_ms + 1)
+        with self.assertRaisesRegex(InvalidRequest, r"expires_at_ms.*9999-12-31T23:59:59\.999Z"):
+            core.propose_typed(
+                JOB, APPLY, kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                body=replay_bad, ttl_ms=100, requester=OPERATOR,
+            )
+
+        # Resume batch: exact max_us accepted; card_expires_at_us and fresh_lease_expires_at_us +1 rejected
+        res_ok = self._make_resume_batch_body()
+        res_ok["card_expires_at_us"] = max_us
+        res_ok["eligible_entries"][0]["fresh_lease_expires_at_us"] = max_us
+        st_res = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=res_ok, ttl_ms=100)
+        self.assertTrue(st_res.request_id)
+
+        res_bad_card = copy.deepcopy(res_ok)
+        res_bad_card["card_expires_at_us"] = 0
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=res_bad_card, ttl_ms=100)
+        res_bad_card["card_expires_at_us"] = max_us + 1
+        with self.assertRaisesRegex(InvalidRequest, r"card_expires_at_us.*9999-12-31T23:59:59\.999999Z"):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=res_bad_card, ttl_ms=100)
+
+        res_bad_entry = copy.deepcopy(res_ok)
+        res_bad_entry["eligible_entries"][0]["fresh_lease_expires_at_us"] = max_us + 1
+        with self.assertRaisesRegex(
+            InvalidRequest, r"fresh_lease_expires_at_us.*9999-12-31T23:59:59\.999999Z"
+        ):
+            core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=res_bad_entry, ttl_ms=100)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,10 +7,18 @@ from enum import Enum
 import hmac
 import inspect
 import re
+import time
 from typing import Protocol
 
-from .config import LaunchDefaults, MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
-from .launch_limits import resolve_effective_instance_limits
+from . import claude_effort
+from .config import (
+    CLAUDE_ROLLING_5H_DEFAULT,
+    CLAUDE_ROLLING_7D_DEFAULT,
+    LaunchDefaults,
+    MAX_PROFILE_SET_MODELS_PER_MEMBER,
+    ProviderConfig,
+)
+from .launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS, resolve_effective_instance_limits
 from .contracts import (
     AUTH_MODES,
     AuthMode,
@@ -31,6 +39,7 @@ from .contracts import (
     ReadinessState,
     SelectionState,
     UiMode,
+    VALID_REASONING_EFFORTS,
     format_model_name,
     is_valid_instance_label,
     is_valid_model_slug,
@@ -57,21 +66,41 @@ _CANCELLED = "Cancelled."
 _ERR_INVALID_ENTRY = "invalid_provider_entry"
 _KEY_SCHEMA = "$schema"
 _OPENCODE_SCHEMA = "https://opencode.ai/config.json"
+DIALOG_REPAIR_MOUNT = "/etc/opencode/claude-dialog-repair"
 _PKG_OPENAI_RESPONSES = "@opencode/ai/providers/openai-compatible/responses"
 _PKG_OPENAI_CHAT = "@opencode/ai/providers/openai-compatible/chat"
 _INCLUDE_SLUG_RE = re.compile(r"[a-z0-9._-]{1,64}\Z", re.ASCII)
 _MODALITIES = frozenset({"text", "image"})
 _SETTINGS_ALLOWED_KEYS = frozenset({"baseURL", "apiKey", "store", "include"})
 _ENTRY_KEYS = frozenset({"name", "package", "settings", "models"})
-_MODEL_DEF_KEYS = frozenset({"name", "capabilities", "limit"})
-_CAPABILITY_KEYS = frozenset({"tools", "input", "output"})
-_LIMIT_KEYS = frozenset({"context", "output"})
+_MODEL_DEF_REQUIRED_KEYS = frozenset({"name", "capabilities", "limit"})
+_MODEL_DEF_OPTIONAL_KEYS = frozenset({"variants"})
+_MODEL_DEF_KEYS = _MODEL_DEF_REQUIRED_KEYS | _MODEL_DEF_OPTIONAL_KEYS
+_CAPABILITY_REQUIRED_KEYS = frozenset({"tools", "input", "output"})
+_CAPABILITY_OPTIONAL_KEYS = frozenset({"reasoning"})
+_CAPABILITY_KEYS = _CAPABILITY_REQUIRED_KEYS | _CAPABILITY_OPTIONAL_KEYS
+_LIMIT_REQUIRED_KEYS = frozenset({"context", "output"})
+_LIMIT_OPTIONAL_KEYS = frozenset({"input"})
+_LIMIT_KEYS = _LIMIT_REQUIRED_KEYS | _LIMIT_OPTIONAL_KEYS
+_VALID_REASONING_EFFORT_SET = frozenset(VALID_REASONING_EFFORTS)
 _NORMAL_TOP_KEYS = frozenset({_KEY_SCHEMA, "model", "update", "mcp", "providers", "policies"})
 _HARDENED_TOP_KEYS = frozenset(
     {_KEY_SCHEMA, "model", "update", "providers", "policies", "snapshots", "permissions", "plugins"}
 )
 _HARDENED_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "deny"}]
 _HARDENED_PLUGINS = ["-opencode.tool.*"]
+_CLAUDE_AGENT_PROVIDER = "claude-agent"
+_PROVIDER_USE_ACTION = "provider.use"
+
+
+def claude_opaque_model_id(scoped_id: str, slug: str, worker_token: str) -> str:
+    """Derive the launch-scoped opaque model ID `oc-claude-<16hex>` for one Claude instance+model."""
+    tag = hmac.digest(
+        worker_token.encode("utf-8"),
+        f"oc-claude-opaque-model:v1\0{scoped_id}\0{slug}".encode("utf-8"),
+        "sha256",
+    )[:8].hex()
+    return f"oc-claude-{tag}"
 
 APPROVED_OPENCODE_PACKAGES_BY_KIND: dict[str, frozenset[str]] = {
     "openai": frozenset({_PKG_OPENAI_RESPONSES}),
@@ -246,10 +275,17 @@ def _resolve_default_narrowed_label(
         )
     if config is not None and kind in config.provider_defaults:
         return config.provider_defaults[kind]
-    raise LaunchRefusedError(
-        "no_active_selection",
-        f"No active '{kind}' registration selected. Run `oc-sandbox {kind} connect <label>` first.",
-    )
+    command = f"Run `oc-sandbox {kind} connect <label>` first."
+    if kind == "claude":
+        registered = adapter.discover_instances()
+        if len(registered) == 1:
+            # It is not ready, or it would be selected. Its check gives the reason.
+            return registered[0].label
+        command = (
+            "Run `oc-sandbox claude connect <label> --install-root PATH` first, "
+            "or name a connected one with `--provider claude/<label>`."
+        )
+    raise LaunchRefusedError("no_active_selection", f"No active '{kind}' registration selected. {command}")
 
 
 def _resolve_narrowed_spec(
@@ -306,8 +342,10 @@ def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
 
 
 def _not_ready_detail(checked: InstancePreflight) -> str:
-    if checked.readiness is ReadinessState.NEEDS_VERIFY and checked.route_policy:
+    if checked.readiness in (ReadinessState.NEEDS_VERIFY, ReadinessState.DISCONNECTED) and checked.route_policy:
         return checked.route_policy
+    if checked.readiness is ReadinessState.READY:
+        return "empty_model_catalog: provider returned no valid models"
     return checked.readiness.value
 
 
@@ -451,6 +489,23 @@ def _resolve_exposure_holds(
     return admitted, acknowledged
 
 
+CLAUDE_MODEL_REQUIRED = (
+    "No Claude model is selected. Set default_model for this Claude account in "
+    "~/.config/oc-sandbox/providers.toml, then start again."
+)
+
+
+def _claude_subscription_default(models: tuple[str, ...]) -> str:
+    for preferred in ("claude-sonnet-5-6", "claude-sonnet-4-6"):
+        if preferred in models:
+            return preferred
+    for family in ("claude-sonnet", "claude-haiku"):
+        for model in models:
+            if model == family or model.startswith(family + "-"):
+                return model
+    raise LaunchRefusedError("default_model_unavailable", CLAUDE_MODEL_REQUIRED)
+
+
 def _select_model_for_instance(
     chosen: InstancePreflight, config: ProviderConfig | None
 ) -> str:
@@ -472,6 +527,8 @@ def _select_model_for_instance(
             "default_model_unavailable",
             f"Configured default model '{chosen.spec.default_model}' is unavailable on {chosen.spec.qualified_name}.",
         )
+    if chosen.spec.kind == "claude" and chosen.spec.auth_mode == "subscription":
+        return _claude_subscription_default(chosen.models)
     return chosen.models[0]
 
 
@@ -585,6 +642,42 @@ def _report_admitted_models(
         )
 
 
+def _write_claude_policy_disclosure(terminal: LaunchTerminal, item: InstancePreflight) -> None:
+    cap_5h = item.spec.rolling_5h_tokens or CLAUDE_ROLLING_5H_DEFAULT
+    cap_7d = item.spec.rolling_7d_tokens or CLAUDE_ROLLING_7D_DEFAULT
+    att = getattr(item.handle, "billing_attestation", None)
+    att_suffix = (
+        f", extra_usage={att.mode} (expires {att.expiry_iso_date()})"
+        if att is not None
+        else ""
+    )
+    terminal.write(
+        f"Claude policy for {item.spec.qualified_name}: tools={item.spec.tools}, "
+        f"rolling caps {cap_5h:,} tokens/5h, {cap_7d:,} tokens/7d{att_suffix}."
+    )
+    if att is not None:
+        if att.extra_usage_enabled:
+            terminal.write(
+                f"WARNING: Paid Extra Usage overage is enabled for {item.spec.qualified_name} "
+                f"(operator-approved until {att.expiry_iso_date()}); usage beyond your subscription "
+                "may incur pay-as-you-go charges."
+            )
+        elif att.needs_renewal_reminder(int(time.time())):
+            terminal.write(
+                f"Notice: Claude billing attestation for {item.spec.qualified_name} expires in fewer than 3 days "
+                f"({att.expiry_iso_date()}); renew with `oc-sandbox claude attest-billing {item.spec.label}`."
+            )
+    terminal.write(
+        f"Claude usage notice for {item.spec.qualified_name}: one OpenCode prompt can use additional Claude "
+        "side-calls (title, summary, or compaction) and oc-sandbox cannot read Anthropic's Extra Usage toggle directly."
+    )
+    terminal.write(
+        f"Claude email notice for {item.spec.qualified_name}: Claude Code includes your Anthropic account email "
+        "in model context; oc-sandbox blocks exact outbound matches unless you send the address in this launch, "
+        "which cannot prevent spelled-out, encoded, or partial leaks."
+    )
+
+
 def _write_launch_limits_disclosure(
     terminal: LaunchTerminal,
     launch_defaults: LaunchDefaults,
@@ -604,11 +697,26 @@ def _write_launch_limits_disclosure(
     )
     for item in admitted:
         eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch_defaults, item.spec)
-        if (eff_req, eff_conc, eff_tok) != default_tuple:
+        raw_conc = (
+            item.spec.max_concurrent_requests
+            if item.spec.max_concurrent_requests is not None
+            else launch_defaults.max_concurrent_requests
+        )
+        uncapped_conc = min(raw_conc, eff_req, launch_defaults.max_total_requests_per_launch)
+        claude_capped = item.spec.kind == "claude" and uncapped_conc > CLAUDE_MAX_CONCURRENT_REQUESTS
+        if (eff_req, eff_conc, eff_tok) != default_tuple or claude_capped:
+            conc_text = (
+                f"{eff_conc} concurrent (serialized for single-use token safety; "
+                f"Claude ceiling is {CLAUDE_MAX_CONCURRENT_REQUESTS} live spawn)"
+                if claude_capped
+                else f"{eff_conc} concurrent"
+            )
             terminal.write(
                 f"Per-launch limits override for {item.spec.qualified_name}: "
-                f"up to {eff_req} req, {eff_conc} concurrent, {eff_tok:,} tokens."
+                f"up to {eff_req} req, {conc_text}, {eff_tok:,} tokens."
             )
+        if item.spec.kind == "claude":
+            _write_claude_policy_disclosure(terminal, item)
 
 
 def plan_interactive_launch(
@@ -636,10 +744,17 @@ def plan_interactive_launch(
 
     _report_excluded(excluded, terminal)
     if not candidates:
+        if excluded:
+            causes = "; ".join(f"{item.kind}/{item.label}: {item.detail}" for item in excluded)
+            raise LaunchRefusedError(
+                "no_admitted_providers",
+                f"No provider instances are ready ({causes}).",
+            )
         raise LaunchRefusedError(
             "no_admitted_providers",
-            "No enabled, qualified provider instances are ready. Connect a provider (for example "
-            "`oc-sandbox openai connect personal`) or enable one in ~/.config/oc-sandbox/providers.toml.",
+            "No enabled, qualified provider instances are ready. Connect a provider "
+            "(`oc-sandbox openai connect LABEL`, `oc-sandbox google connect LABEL` or "
+            "`oc-sandbox claude connect LABEL --install-root PATH`) or enable one in ~/.config/oc-sandbox/providers.toml.",
         )
 
     admitted, acknowledged = _resolve_exposure_holds(candidates, excluded, terminal, narrowed=narrowed)
@@ -702,25 +817,97 @@ def _validate_modalities(values: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid provider model modality declaration.")
 
 
-def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
-    if not isinstance(defn, dict) or type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
+def _validate_reasoning_capability(slug: str, reasoning: object) -> None:
+    if (
+        not isinstance(reasoning, dict)
+        or type(reasoning) is not dict
+        or set(reasoning) != {"supported", "effort"}
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning capability for '{slug}'.")
+    if type(reasoning["supported"]) is not bool:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning support flag for '{slug}'.")
+    efforts = reasoning["effort"]
+    if (
+        type(efforts) is not list
+        or not efforts
+        or len(efforts) > len(VALID_REASONING_EFFORTS)
+        or any(type(item) is not str or item not in _VALID_REASONING_EFFORT_SET for item in efforts)
+        or len(set(efforts)) != len(efforts)
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning effort list for '{slug}'.")
+
+
+def _validate_model_variants(slug: str, variants: object, *, claude_efforts: tuple[str, ...] | None = None) -> None:
+    if (
+        not isinstance(variants, list)
+        or type(variants) is not list
+        or not variants
+        or len(variants) > len(VALID_REASONING_EFFORTS)
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variants for '{slug}'.")
+    setting = "reasoningEffort" if claude_efforts is None else "effort"
+    allowed_variants = _VALID_REASONING_EFFORT_SET if claude_efforts is None else claude_efforts
+    seen: set[str] = set()
+    for entry in variants:
+        if type(entry) is not dict or set(entry) != {"id", "settings"}:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variant entry for '{slug}'.")
+        vid = entry["id"]
+        settings = entry["settings"]
+        if (
+            type(vid) is not str
+            or vid not in allowed_variants
+            or vid in seen
+            or type(settings) is not dict
+            or set(settings) != {setting}
+            or settings[setting] != vid
+        ):
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variant setting for '{slug}'.")
+        seen.add(vid)
+    if claude_efforts is not None and tuple(variant["id"] for variant in variants) != claude_efforts:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude effort variants mismatch for '{slug}'.")
+
+
+def _validate_model_limits(slug: str, lim: object) -> None:
+    if type(lim) is not dict or not _LIMIT_REQUIRED_KEYS <= set(lim) <= _LIMIT_KEYS:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limits for '{slug}'.")
+    for key, bound in lim.items():
+        if type(bound) is not int or not 1 <= bound <= 10_000_000:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model {key} limit for '{slug}'.")
+    if lim["output"] > lim["context"] or ("input" in lim and lim["input"] > lim["context"]):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limit relation for '{slug}'.")
+
+
+def _validate_model_definition(
+    slug: str, defn: object, *, row_name: str, proof_hardened: bool, claude_efforts: tuple[str, ...] | None = None,
+) -> None:
+    if (
+        not isinstance(defn, dict)
+        or type(defn) is not dict
+        or not _MODEL_DEF_REQUIRED_KEYS <= set(defn) <= _MODEL_DEF_KEYS
+    ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
     if type(defn["name"]) is not str or defn["name"] != row_name:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
     caps = defn["capabilities"]
-    if type(caps) is not dict or set(caps) != _CAPABILITY_KEYS or type(caps["tools"]) is not bool:
+    if (
+        type(caps) is not dict
+        or not _CAPABILITY_REQUIRED_KEYS <= set(caps) <= _CAPABILITY_KEYS
+        or type(caps["tools"]) is not bool
+    ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model capabilities for '{slug}'.")
     if proof_hardened and caps["tools"] is not False:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Hardened proof model '{slug}' must disable tools.")
     _validate_modalities(caps["input"])
     _validate_modalities(caps["output"])
-    lim = defn["limit"]
-    if type(lim) is not dict or set(lim) != _LIMIT_KEYS:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limits for '{slug}'.")
-    for key in ("context", "output"):
-        bound = lim[key]
-        if type(bound) is not int or not 1 <= bound <= 10_000_000:
-            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model {key} limit for '{slug}'.")
+    if "reasoning" in caps:
+        if claude_efforts is not None:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model '{slug}' must use explicit effort variants.")
+        _validate_reasoning_capability(slug, caps["reasoning"])
+    _validate_model_limits(slug, defn["limit"])
+    if "variants" in defn:
+        _validate_model_variants(slug, defn["variants"], claude_efforts=claude_efforts)
+    elif claude_efforts:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Missing effort variants for Claude model '{slug}'.")
 
 
 def _validate_provider_settings(settings: object, *, assigned_port: int, assigned_token: str) -> None:
@@ -772,14 +959,108 @@ def _validate_provider_entry(
         _validate_model_definition(slug, defn, row_name=rows[slug], proof_hardened=proof_hardened)
 
 
-def _expected_policies(plan: ResolvedLaunchPlan) -> list[dict[str, str]]:
+def _expected_policies(plan: ResolvedLaunchPlan, *, claude_agent_provider: bool = False) -> list[dict[str, str]]:
     policies: list[dict[str, str]] = [
         {"action": "integration.connect", "resource": "*", "effect": "deny"},
-        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        {"action": _PROVIDER_USE_ACTION, "resource": "*", "effect": "deny"},
     ]
+    claude_added = False
     for item in plan.admitted:
-        policies.append({"action": "provider.use", "resource": item.spec.scoped_id, "effect": "allow"})
+        if claude_agent_provider and item.spec.kind == "claude":
+            if not claude_added:
+                policies.append({"action": _PROVIDER_USE_ACTION, "resource": _CLAUDE_AGENT_PROVIDER, "effect": "allow"})
+                claude_added = True
+        else:
+            policies.append({"action": _PROVIDER_USE_ACTION, "resource": item.spec.scoped_id, "effect": "allow"})
     return policies
+
+
+def _expected_config_model(
+    plan: ResolvedLaunchPlan, slot_tokens: Mapping[str, str], expected_model: str | None,
+    *, claude_agent_provider: bool = False,
+) -> str:
+    if not claude_agent_provider:
+        return expected_model or f"{plan.initial_provider_id}/{plan.initial_model}"
+    claude_ids = {item.spec.scoped_id for item in plan.admitted if item.spec.kind == "claude"}
+    if expected_model is not None:
+        prefix, sep, slug = expected_model.partition("/")
+        if sep and prefix in claude_ids:
+            return f"{_CLAUDE_AGENT_PROVIDER}/{claude_opaque_model_id(prefix, slug, slot_tokens[prefix])}"
+        return expected_model
+    if plan.initial_provider_id in claude_ids:
+        oid = claude_opaque_model_id(plan.initial_provider_id, plan.initial_model, slot_tokens[plan.initial_provider_id])
+        return f"{_CLAUDE_AGENT_PROVIDER}/{oid}"
+    return f"{plan.initial_provider_id}/{plan.initial_model}"
+
+
+def _validate_claude_agent_entry(
+    entry: object,
+    claude_items: Sequence[InstancePreflight],
+    *,
+    display_labels: Mapping[str, str],
+    slot_tokens: Mapping[str, str],
+    proof_hardened: bool,
+) -> None:
+    if not isinstance(entry, dict) or type(entry) is not dict or set(entry) != {"models"}:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Unexpected claude-agent provider entry schema.")
+    models = entry["models"]
+    expected_rows: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for item in claude_items:
+        sid = item.spec.scoped_id
+        rows = model_row_names(item, display_labels[sid])
+        for slug, row_name in rows.items():
+            expected_rows[claude_opaque_model_id(sid, slug, slot_tokens[sid])] = (
+                row_name, claude_effort.CLAUDE_MODEL_EFFORTS.get(slug, ()),
+            )
+    if not isinstance(models, dict) or type(models) is not dict or set(models) != set(expected_rows):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "claude-agent model map mismatch.")
+    for opaque_id, (row_name, efforts) in expected_rows.items():
+        defn = models[opaque_id]
+        _validate_model_definition(opaque_id, defn, row_name=row_name, proof_hardened=proof_hardened, claude_efforts=efforts)
+        if defn["capabilities"]["input"] != ["text"] or defn["capabilities"]["output"] != ["text"]:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model '{opaque_id}' must advertise text-only modalities.")
+
+
+def _validate_config_providers_block(
+    providers: object,
+    *,
+    plan: ResolvedLaunchPlan,
+    slot_ports: Mapping[str, int],
+    slot_tokens: Mapping[str, str],
+    proof_hardened: bool,
+    claude_agent_provider: bool,
+) -> None:
+    claude_items = [item for item in plan.admitted if claude_agent_provider and item.spec.kind == "claude"]
+    other_items = [item for item in plan.admitted if not (claude_agent_provider and item.spec.kind == "claude")]
+    expected_ids = {item.spec.scoped_id for item in other_items}
+    if claude_items:
+        expected_ids.add(_CLAUDE_AGENT_PROVIDER)
+    if not isinstance(providers, dict) or type(providers) is not dict or set(providers) != expected_ids:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config provider keys do not match admitted plan.")
+    display_labels = compute_display_labels(plan.admitted)
+    for item in other_items:
+        sid = item.spec.scoped_id
+        _validate_provider_entry(
+            providers[sid],
+            item,
+            display_label=display_labels[sid],
+            assigned_port=slot_ports[sid],
+            assigned_token=slot_tokens[sid],
+            proof_hardened=proof_hardened,
+        )
+    if claude_items:
+        _validate_claude_agent_entry(
+            providers[_CLAUDE_AGENT_PROVIDER],
+            claude_items,
+            display_labels=display_labels,
+            slot_tokens=slot_tokens,
+            proof_hardened=proof_hardened,
+        )
+
+
+def claude_dialog_repair_eligible(plan: ResolvedLaunchPlan, *, claude_agent_provider: bool) -> bool:
+    """The dialog repair applies to the built-in Claude route in Full mode."""
+    return plan.ui_mode == "full" and claude_agent_provider and any(item.spec.kind == "claude" for item in plan.admitted)
 
 
 def validate_opencode_config(
@@ -790,19 +1071,28 @@ def validate_opencode_config(
     slot_tokens: Mapping[str, str],
     proof_hardened: bool = False,
     expected_model: str | None = None,
+    claude_agent_provider: bool = False,
+    claude_dialog_repair: bool = False,
 ) -> None:
     """Validate the full worker opencode.json payload before and after proof hardening."""
     if not isinstance(config_payload, dict) or type(config_payload) is not dict:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config payload must be a dict.")
     expected_keys = _HARDENED_TOP_KEYS if proof_hardened else _NORMAL_TOP_KEYS
+    if claude_dialog_repair:
+        if (proof_hardened or not claude_dialog_repair_eligible(plan, claude_agent_provider=claude_agent_provider)
+                or config_payload.get("plugins") != [DIALOG_REPAIR_MOUNT]):
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid Claude dialog repair config.")
+        expected_keys = expected_keys | {"plugins"}
     if set(config_payload) != expected_keys:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config top-level keys do not match contract.")
     if config_payload[_KEY_SCHEMA] != _OPENCODE_SCHEMA or config_payload["update"] != "disable":
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config schema or update policy mismatch.")
-    target_model = expected_model or f"{plan.initial_provider_id}/{plan.initial_model}"
+    target_model = _expected_config_model(
+        plan, slot_tokens, expected_model, claude_agent_provider=claude_agent_provider,
+    )
     if config_payload["model"] != target_model:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config initial model mismatch.")
-    if config_payload["policies"] != _expected_policies(plan):
+    if config_payload["policies"] != _expected_policies(plan, claude_agent_provider=claude_agent_provider):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config policy list mismatch.")
     if proof_hardened and (
         config_payload["snapshots"] is not False
@@ -810,21 +1100,14 @@ def validate_opencode_config(
         or config_payload["plugins"] != _HARDENED_PLUGINS
     ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Hardened OpenCode proof config failed invariants.")
-    providers = config_payload["providers"]
-    expected_ids = {item.spec.scoped_id for item in plan.admitted}
-    if not isinstance(providers, dict) or type(providers) is not dict or set(providers) != expected_ids:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config provider keys do not match admitted plan.")
-    display_labels = compute_display_labels(plan.admitted)
-    for item in plan.admitted:
-        sid = item.spec.scoped_id
-        _validate_provider_entry(
-            providers[sid],
-            item,
-            display_label=display_labels[sid],
-            assigned_port=slot_ports[sid],
-            assigned_token=slot_tokens[sid],
-            proof_hardened=proof_hardened,
-        )
+    _validate_config_providers_block(
+        config_payload["providers"],
+        plan=plan,
+        slot_ports=slot_ports,
+        slot_tokens=slot_tokens,
+        proof_hardened=proof_hardened,
+        claude_agent_provider=claude_agent_provider,
+    )
 
 
 def _adapter_accepts_display_label(adapter: ProviderSessionAdapter) -> bool:
@@ -838,13 +1121,17 @@ def _adapter_accepts_display_label(adapter: ProviderSessionAdapter) -> bool:
 
 
 def snapshot_launch_selections(
-    provider_filter: str, adapters: Mapping[str, ProviderSessionAdapter]
+    provider_filter: str, adapters: Mapping[str, ProviderSessionAdapter], config: ProviderConfig | None,
 ) -> dict:
-    """Capture selections that can affect routing or the default model shown for approval."""
+    """Capture selections that can affect routing or the default model shown for approval.
+
+    A provider without an enabled instance in the configuration takes no part, so its accounts are not read.
+    """
     if provider_filter:
         kind, label = parse_provider_filter(provider_filter)
         return {kind: adapters[kind].selection_state()} if label is None and kind in adapters else {}
-    return {kind: adapter.selection_state() for kind, adapter in adapters.items()}
+    kinds = adapters.keys() if config is None else {spec.kind for spec in config.instances if spec.enabled}
+    return {kind: adapter.selection_state() for kind, adapter in adapters.items() if kind in kinds}
 
 
 def preflight_admission_route(adapter, spec, *, deadline, cancelled):
@@ -896,16 +1183,32 @@ CHROME_DEVTOOLS_MCP_COMMAND: tuple[str, ...] = (
 )
 
 
+def _with_claude_row_names(
+    entry: object, item: InstancePreflight, display_label: str, worker_token: str,
+) -> dict[str, dict]:
+    if not isinstance(entry, dict) or type(entry) is not dict:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model map mismatch for '{item.spec.scoped_id}'.")
+    models = entry.get("models")
+    rows = model_row_names(item, display_label)
+    expected = {claude_opaque_model_id(item.spec.scoped_id, slug, worker_token): row for slug, row in rows.items()}
+    if not isinstance(models, dict) or type(models) is not dict or set(models) != set(expected) or any(type(m) is not dict for m in models.values()):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model map mismatch for '{item.spec.scoped_id}'.")
+    return {oid: {**models[oid], "name": row} for oid, row in expected.items()}
+
+
 def build_multi_provider_opencode_config(
     *,
     plan: ResolvedLaunchPlan,
     adapters: Mapping[str, ProviderSessionAdapter],
     slot_ports: Mapping[str, int],
     slot_tokens: Mapping[str, str],
+    claude_dialog_repair: bool = False,
 ) -> dict:
     """Build and strictly validate one read-only /etc/opencode/opencode.json for all admitted slots."""
     display_labels = compute_display_labels(plan.admitted)
+    use_claude_agent = getattr(adapters.get("claude"), "uses_claude_agent_provider", False) is True
     providers_block: dict[str, dict] = {}
+    claude_models: dict[str, dict] = {}
     for item in plan.admitted:
         scoped_id = item.spec.scoped_id
         adapter = adapters[item.spec.kind]
@@ -923,11 +1226,18 @@ def build_multi_provider_opencode_config(
                 port=slot_ports[scoped_id],
                 worker_token=slot_tokens[scoped_id],
             )
-        providers_block[scoped_id] = _with_row_names(entry, item, dlabel)
+        if use_claude_agent and item.spec.kind == "claude":
+            claude_models.update(_with_claude_row_names(entry, item, dlabel, slot_tokens[scoped_id]))
+        else:
+            providers_block[scoped_id] = _with_row_names(entry, item, dlabel)
+    if claude_models:
+        providers_block[_CLAUDE_AGENT_PROVIDER] = {"models": claude_models}
 
     payload = {
         _KEY_SCHEMA: _OPENCODE_SCHEMA,
-        "model": f"{plan.initial_provider_id}/{plan.initial_model}",
+        "model": _expected_config_model(
+            plan, slot_tokens, None, claude_agent_provider=use_claude_agent,
+        ),
         "update": "disable",
         "mcp": {
             "chrome-devtools": {
@@ -936,14 +1246,18 @@ def build_multi_provider_opencode_config(
             }
         },
         "providers": providers_block,
-        "policies": _expected_policies(plan),
+        "policies": _expected_policies(plan, claude_agent_provider=use_claude_agent),
     }
+    if claude_dialog_repair:
+        payload["plugins"] = [DIALOG_REPAIR_MOUNT]
     validate_opencode_config(
         payload,
         plan=plan,
         slot_ports=slot_ports,
         slot_tokens=slot_tokens,
         proof_hardened=False,
+        claude_agent_provider=use_claude_agent,
+        claude_dialog_repair=claude_dialog_repair,
     )
     return payload
 

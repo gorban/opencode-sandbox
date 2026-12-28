@@ -65,6 +65,10 @@ VALID_AUDIENCE_ROLES: frozenset[str] = frozenset({"operator_only", "host_interna
 
 MAX_TASK_TITLE_BYTES = 200
 MAX_TASK_BRIEF_BYTES = 8192
+MAX_HOST_TIME_MS = 253_402_300_799_999
+MAX_HOST_TIME_US = 253_402_300_799_999_999
+HOST_TIME_MS_LIMIT_LABEL = "9999-12-31T23:59:59.999Z"
+HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
 WAVE1_RUN_PARAMETER_KEYS = frozenset(
     {"instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md"}
 )
@@ -347,6 +351,33 @@ def require_strict_int(
     if max_value is not None and value > max_value:
         raise WorkflowSchemaError("INT_OUT_OF_RANGE", f"{label} must be <= {max_value}")
     return value
+
+
+def require_host_time_ms(value: object, *, label: str, min_value: int = 0) -> int:
+    """Require an epoch-millisecond int within [min_value, MAX_HOST_TIME_MS] (year 9999)."""
+    parsed = require_strict_int(value, label=label, min_value=min_value)
+    if parsed > MAX_HOST_TIME_MS:
+        raise WorkflowSchemaError(
+            "INT_OUT_OF_RANGE",
+            f"{label} must be <= {MAX_HOST_TIME_MS} ({HOST_TIME_MS_LIMIT_LABEL})",
+        )
+    return parsed
+
+
+def require_host_time_us(value: object, *, label: str, min_value: int = 0) -> int:
+    """Require an epoch-microsecond int within [min_value, MAX_HOST_TIME_US] (year 9999)."""
+    parsed = require_strict_int(value, label=label, min_value=min_value)
+    if parsed > MAX_HOST_TIME_US:
+        raise WorkflowSchemaError(
+            "INT_OUT_OF_RANGE",
+            f"{label} must be <= {MAX_HOST_TIME_US} ({HOST_TIME_US_LIMIT_LABEL})",
+        )
+    return parsed
+
+
+def is_valid_host_time_us(value: Any, *, min_value: int = 0) -> bool:
+    """Return True iff value is an exact int epoch-microsecond timestamp within year 9999."""
+    return type(value) is int and min_value <= value <= MAX_HOST_TIME_US
 
 
 def require_strict_bool(value: object, *, label: str) -> bool:

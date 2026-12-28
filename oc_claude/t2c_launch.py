@@ -5,7 +5,10 @@ from dataclasses import dataclass
 import json
 import re
 
+from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, ORDERED_EFFORT_LEVELS, VALID_EFFORT_LEVELS
+
 PINNED_SDK_VERSION = "0.3.301"
+HOST_BWRAP_PATH = "/usr/bin/bwrap"
 SANDBOX_ROOT = "/sandbox"
 SANDBOX_EMPTY_CLAUDE_CONFIG_DIR = "/run/oc-claude/empty-config"
 MAX_WORKSPACE_PATH_BYTES = 256
@@ -24,6 +27,7 @@ _FLAG_ALLOWED_TOOLS = "--allowedTools"
 _FLAG_TOOLS = "--tools"
 _FLAG_SETTING_SOURCES = "--setting-sources"
 _FLAG_STRICT_MCP = "--strict-mcp-config"
+_FLAG_DISABLE_SLASH = "--disable-slash-commands"
 _FLAG_PERMISSION_MODE = "--permission-mode"
 _FLAG_INCLUDE_PARTIAL = "--include-partial-messages"
 _FLAG_NO_PERSIST = "--no-session-persistence"
@@ -32,8 +36,8 @@ _FLAG_EFFORT = "--effort"
 _FLAG_SESSION_ID = "--session-id"
 _ENV_MAX_OUTPUT = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
 _ENV_CONFIG_DIR = "CLAUDE_CONFIG_DIR"
+MIN_EXPLICIT_OUTPUT_TOKENS = 1_024
 
-VALID_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.ASCII)
 _OPAQUE_MODEL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}\Z", re.ASCII)
 _DECIMAL_INT_RE = re.compile(r"[1-9]\d{0,8}\Z", re.ASCII)
@@ -59,10 +63,18 @@ EXPECTED_SDK_ENV_CONSTANTS: dict[str, str] = {
     "ENABLE_TOOL_SEARCH": "false",
     "MAX_MCP_OUTPUT_TOKENS": "200000",
 }
+HOLDER_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
+HOLDER_CONNECTION_CLOSE_HEADER = "Connection: close"
+CLAUDE_WIRE_COUNT_VERSION = "2.1.355"
+INSTALL_ROOT_HELP = (
+    "PATH must be the absolute path of a folder that holds only the program file `claude` "
+    f"(version {CLAUDE_WIRE_COUNT_VERSION}): the program itself, not a link."
+)
 _HOLDER_HARDENING_ENV: dict[str, str] = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_UPDATES": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
     "DISABLE_TELEMETRY": "1",
     "DISABLE_ERROR_REPORTING": "1",
     "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
@@ -111,6 +123,18 @@ _MANAGED_SETTINGS: dict[str, object] = {
     "channelsEnabled": False,
     "forceLoginMethod": "claudeai",
 }
+_DISABLED_BUILTIN_PLUGINS: tuple[str, ...] = (
+    "cc-plugin-agents-md",
+    "cc-plugin-flag",
+    "cc-plugin-flag-gate",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-privacy",
+    "cc-plugin-sec-default",
+    "cc-plugin-verbs",
+)
+
+
+REFUSAL_NORMAL_STOP = "normal_stop"
 
 
 class T2cRefusal(ValueError):
@@ -138,6 +162,32 @@ class T2cRefusal(ValueError):
             "code": self.code, "direction": self.direction, "message_type": self.message_type,
             "subtype": self.subtype, "field": self.field, "refusal_class": self.refusal_class,
         }
+
+
+def format_connect_help(label: str) -> str:
+    """Say how to connect an account with the right program."""
+    return f"Run `oc-sandbox claude connect {label} --install-root PATH`. {INSTALL_ROOT_HELP}"
+
+
+class T2cVersionRefusal(T2cRefusal):
+    """The pinned binary reports a version outside the counted route."""
+
+    def __init__(self, observed_version: str):
+        super().__init__("claude_connection_policy_unmeasured", direction="host", field="claude_version")
+        self.user_message = (
+            f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}, but found {observed_version}."
+            if len(observed_version) <= 64 and re.fullmatch(r"\d+\.\d+\.\d+[\w.-]{0,32}", observed_version, re.ASCII)
+            else f"This version of oc-sandbox needs Claude Code {CLAUDE_WIRE_COUNT_VERSION}. Its version could not be verified."
+        ) + f" {format_connect_help('LABEL')}"
+
+
+class T2cEffortLaunchRefusal(T2cRefusal):
+    """Launch refusal with the host-resolved model and its advertised levels."""
+
+    def __init__(self, code: str, model_slug: str | None, allowed: tuple[str, ...] | frozenset[str]):
+        super().__init__(code, field="effort")
+        self.model_slug = model_slug
+        self.allowed_efforts = tuple(level for level in ORDERED_EFFORT_LEVELS if level in allowed)
 
 
 def is_valid_uuid(value: object) -> bool:
@@ -270,7 +320,7 @@ def _validate_flag_values(values: Mapping[str, str]) -> None:
 def _validate_model_and_effort(
     values: Mapping[str, str],
     allowed_opaque_models: Mapping[str, str],
-    model_supported_efforts: Mapping[str, frozenset[str]],
+    model_supported_efforts: Mapping[str, tuple[str, ...] | frozenset[str]],
 ) -> tuple[str | None, str | None, str | None]:
     opaque_model = values.get(_FLAG_MODEL)
     real_slug: str | None = None
@@ -282,10 +332,11 @@ def _validate_model_and_effort(
             raise T2cRefusal("unlisted_model_id", field="model")
     effort = values.get(_FLAG_EFFORT)
     if effort is not None:
+        allowed = model_supported_efforts.get(real_slug, ()) if real_slug is not None else ()
         if effort not in VALID_EFFORT_LEVELS:
-            raise T2cRefusal("invalid_effort_level", field="effort")
-        if real_slug is not None and effort not in model_supported_efforts.get(real_slug, VALID_EFFORT_LEVELS):
-            raise T2cRefusal("unsupported_effort_level", field="effort")
+            raise T2cEffortLaunchRefusal("invalid_effort_level", real_slug, allowed)
+        if effort not in allowed:
+            raise T2cEffortLaunchRefusal("unsupported_effort_level", real_slug, allowed)
     return opaque_model, real_slug, effort
 
 
@@ -301,6 +352,8 @@ def _classify_env_entry(
     if key == _ENV_MAX_OUTPUT:
         if _DECIMAL_INT_RE.fullmatch(val) is None or int(val) > max_output_cap:
             raise T2cRefusal("invalid_max_output_tokens", field=_ENV_MAX_OUTPUT)
+        if int(val) < MIN_EXPLICIT_OUTPUT_TOKENS:
+            raise T2cRefusal("claude_output_cap_too_low", field=_ENV_MAX_OUTPUT)
         return int(val), None
     return None, _classify_non_sdk_env(key, val)
 
@@ -343,7 +396,7 @@ def _validate_spawn_env(
 def validate_launch_inputs(
     argv: Sequence[object], cwd: object, env: Mapping[object, object], *,
     expected_derived_cwd: str, allowed_opaque_models: Mapping[str, str],
-    model_supported_efforts: Mapping[str, frozenset[str]] = (),
+    model_supported_efforts: Mapping[str, tuple[str, ...] | frozenset[str]] = CLAUDE_MODEL_EFFORTS,
     model_max_output_tokens: Mapping[str, int] = (),
     default_max_output_cap: int = 64_000, pinned_sdk_version: str = PINNED_SDK_VERSION,
 ) -> LaunchInputs:
@@ -353,7 +406,7 @@ def validate_launch_inputs(
     values, bools = _parse_argv_flags(argv)
     _validate_flag_values(values)
     opaque_model, real_slug, effort = _validate_model_and_effort(
-        values, allowed_opaque_models, dict(model_supported_efforts),
+        values, allowed_opaque_models, model_supported_efforts,
     )
     session_alias = values.get(_FLAG_SESSION_ID)
     if session_alias is not None and not is_valid_uuid(session_alias):
@@ -383,10 +436,10 @@ def build_holder_argv(launch: LaunchInputs, *, executable_path: str, holder_sess
         args.append(f"{_FLAG_EFFORT}={launch.effort}")
     args.extend([
         f"{_FLAG_ALLOWED_TOOLS}=mcp__opencode__*", f"{_FLAG_TOOLS}=", f"{_FLAG_SETTING_SOURCES}=",
-        _FLAG_STRICT_MCP, f"{_FLAG_PERMISSION_MODE}=dontAsk",
+        _FLAG_STRICT_MCP, _FLAG_DISABLE_SLASH, f"{_FLAG_PERMISSION_MODE}=default",
     ])
-    if launch.include_partial_messages:
-        args.append(_FLAG_INCLUDE_PARTIAL)
+    # Observe native length-stop and usage before a final result.
+    args.append(_FLAG_INCLUDE_PARTIAL)
     args.extend([
         f"{_FLAG_SESSION_ID}={holder_session_id}", _FLAG_NO_PERSIST, _FLAG_SETTINGS,
         json.dumps({"disableAllHooks": True}, separators=(",", ":"), ensure_ascii=True),
@@ -432,4 +485,15 @@ def build_holder_env(
 
 
 def managed_settings_payload() -> dict[str, object]:
-    return {**_MANAGED_SETTINGS, "permissions": {"deny": ["SendMessage", "ListAgents"]}}
+    disabled_plugins: dict[str, bool] = {}
+    for plugin in _DISABLED_BUILTIN_PLUGINS:
+        disabled_plugins[plugin] = False
+        disabled_plugins[f"{plugin}@builtin"] = False
+    return {
+        **_MANAGED_SETTINGS,
+        "enabledPlugins": disabled_plugins,
+        "extraKnownMarketplaces": {},
+        "strictKnownMarketplaces": [],
+        "permissions": {"deny": ["SendMessage", "ListAgents"]},
+        "sandbox": {"bwrapPath": HOST_BWRAP_PATH},
+    }

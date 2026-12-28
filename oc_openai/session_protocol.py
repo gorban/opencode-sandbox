@@ -1,6 +1,7 @@
 """Interactive OpenAI Responses sanitizer, vault, and fail-closed SSE projector."""
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hmac
 import json
@@ -9,10 +10,18 @@ import secrets
 
 from .connection_state import decode_json
 
-from oc_providers.launch_limits import ALLOWED_WARNING_TOKENS
+from oc_providers.contracts import VALID_REASONING_EFFORTS
+from oc_providers.launch_limits import (
+    ALLOWED_WARNING_TOKENS,
+    OPENAI_UPSTREAM_INPUT_LIMIT,
+    OPENAI_UPSTREAM_OUTPUT_LIMIT,
+)
 
 MAX_INTERACTIVE_HEADER = 16 * 1024
-MAX_INTERACTIVE_BODY = 4 * 1024 * 1024
+# 8 MiB fits a full 922k-token OpenCode /v1/responses JSON conversation (~9.1 bytes/token with
+# JSON escaping, tool calls, instructions, and compact oc_rs_ reasoning handles) so auto-compaction
+# triggers before the sandbox request ceiling is reached.
+MAX_INTERACTIVE_BODY = 8 * 1024 * 1024
 MAX_INTERACTIVE_EVENTS = 16_384
 MAX_INPUT_ITEMS = 512
 MAX_CONTENT_PARTS = 64
@@ -307,11 +316,128 @@ def _sanitize_tool_choice(choice):
     return {"type": "function", "name": choice["name"]}
 
 
+_VALID_REASONING_EFFORT_SET = frozenset(VALID_REASONING_EFFORTS)
+OPENAI_MIN_CONTEXT_LIMIT = 1024
+OPENAI_MAX_CONTEXT_LIMIT = OPENAI_UPSTREAM_INPUT_LIMIT + OPENAI_UPSTREAM_OUTPUT_LIMIT
+_OPENAI_FALLBACK_CONTEXT = 128_000
+_OPENAI_FALLBACK_OUTPUT = 16_384
+_MAX_UPSTREAM_REASONING_LEVELS = 32
+_DEFAULT_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+
+
+@dataclass(frozen=True)
+class OpenAIModelMetadata:
+    """Validated per-model OpenAI limits and supported reasoning efforts for OpenCode config."""
+
+    slug: str
+    context: int
+    input: int
+    output: int
+    reasoning_efforts: tuple[str, ...]
+
+
+# Per-model fallback reasoning effort sets used only when /v1/models omits supported_reasoning_levels.
+# Pinned source digest: ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652
+# Note: OpenCode 2.3.0's built-in catalog describes the OpenAI API route, not the ChatGPT subscription
+# route. Context/output windows therefore come from ChatGPT /v1/models context_window when present, and
+# fall back conservatively to 128_000 / 16_384 when omitted so we never over-promise unproven windows.
+# Larger model limits never raise launch/instance spending caps in oc_providers/launch_limits.py.
+_OPENAI_MODEL_EFFORT_FALLBACK_TABLE: dict[str, tuple[str, ...]] = {
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-6-luna efforts: none..max).
+    "gpt-6-luna": ("none", "low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-6-sol efforts: none..max).
+    "gpt-6-sol": ("none", "low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-6.1-terra efforts: none..max).
+    "gpt-6.1-terra": ("none", "low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-6-astra efforts: low..max).
+    "gpt-6-astra": ("low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-6.1-sol efforts: low..max).
+    "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 gpt-6.x family efforts (low..max).
+    "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.4 efforts: none..xhigh).
+    "gpt-5.4": ("none", "low", "medium", "high", "xhigh"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.5 efforts: none..xhigh).
+    "gpt-5.5": ("none", "low", "medium", "high", "xhigh"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.6 efforts: none..xhigh).
+    "gpt-5.6": ("none", "low", "medium", "high", "xhigh"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.6-codex efforts: none..xhigh).
+    "gpt-5.6-codex": ("none", "low", "medium", "high", "xhigh"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.4-mini efforts: none..high).
+    "gpt-5.4-mini": ("none", "low", "medium", "high"),
+    # Source: pinned opencode-2.3.0 built-in OpenAI catalog (gpt-5.4-nano efforts: none..high).
+    "gpt-5.4-nano": ("none", "low", "medium", "high"),
+}
+
+
+def _clamp_model_limits(context: int, output: int) -> tuple[int, int, int]:
+    bounded_ctx = max(OPENAI_MIN_CONTEXT_LIMIT, min(context, OPENAI_MAX_CONTEXT_LIMIT))
+    bounded_out = min(max(1, output), OPENAI_UPSTREAM_OUTPUT_LIMIT)
+    if bounded_out >= bounded_ctx:
+        bounded_out = max(1, bounded_ctx // 2)
+    bounded_in = min(max(1, bounded_ctx - bounded_out), OPENAI_UPSTREAM_INPUT_LIMIT)
+    return bounded_ctx, bounded_in, bounded_out
+
+
+def _extract_reasoning_efforts(raw_levels: object) -> tuple[str, ...]:
+    if not isinstance(raw_levels, list) or type(raw_levels) is not list or len(raw_levels) > _MAX_UPSTREAM_REASONING_LEVELS:
+        return ()
+    efforts: list[str] = []
+    seen: set[str] = set()
+    for item in raw_levels:
+        if type(item) is not dict:
+            continue
+        effort = item.get("effort")
+        if type(effort) is str and effort in _VALID_REASONING_EFFORT_SET and effort not in seen:
+            seen.add(effort)
+            efforts.append(effort)
+    return tuple(efforts)
+
+
+def parse_openai_model_metadata(slug: str, raw_model: Mapping[str, object] | None = None) -> OpenAIModelMetadata:
+    """Validate optional /v1/models metadata for one slug, falling back conservatively when absent."""
+    efforts = _OPENAI_MODEL_EFFORT_FALLBACK_TABLE.get(slug, _DEFAULT_REASONING_EFFORTS)
+    context = _OPENAI_FALLBACK_CONTEXT
+    output = _OPENAI_FALLBACK_OUTPUT
+    if isinstance(raw_model, Mapping):
+        raw_ctx = raw_model.get("context_window")
+        if type(raw_ctx) is int and raw_ctx >= OPENAI_MIN_CONTEXT_LIMIT:
+            context = min(raw_ctx, OPENAI_MAX_CONTEXT_LIMIT)
+            output = min(OPENAI_UPSTREAM_OUTPUT_LIMIT, max(1, context // 2))
+        parsed_efforts = _extract_reasoning_efforts(raw_model.get("supported_reasoning_levels"))
+        if parsed_efforts:
+            efforts = parsed_efforts
+    ctx, inp, out = _clamp_model_limits(context, output)
+    return OpenAIModelMetadata(slug=slug, context=ctx, input=inp, output=out, reasoning_efforts=efforts)
+
+
+def resolve_openai_model_metadata(
+    slug: str, *, provided: Mapping[str, object] | None = None
+) -> OpenAIModelMetadata:
+    """Return validated OpenAIModelMetadata from preflight metadata or the conservative fallback."""
+    if provided is not None:
+        item = provided.get(slug)
+        if (
+            isinstance(item, OpenAIModelMetadata)
+            and item.slug == slug
+            and type(item.context) is int
+            and type(item.output) is int
+        ):
+            ctx, inp, out = _clamp_model_limits(item.context, item.output)
+            efforts = tuple(
+                e for e in dict.fromkeys(item.reasoning_efforts)
+                if type(e) is str and e in _VALID_REASONING_EFFORT_SET
+            )
+            if efforts:
+                return OpenAIModelMetadata(slug=slug, context=ctx, input=inp, output=out, reasoning_efforts=efforts)
+    return parse_openai_model_metadata(slug)
+
+
 def _sanitize_reasoning(value) -> dict:
     _require_req(type(value) is dict and set(value) <= {"effort", "summary"})
     cleaned = {}
     if "effort" in value and value["effort"] is not None:
-        _require_req(value["effort"] in ("none", "minimal", "low", "medium", "high", "xhigh"))
+        _require_req(type(value["effort"]) is str and value["effort"] in _VALID_REASONING_EFFORT_SET)
         cleaned["effort"] = value["effort"]
     if "summary" in value and value["summary"] is not None:
         _require_req(value["summary"] in ("auto", "concise", "detailed"))
@@ -440,7 +566,13 @@ def parse_worker_request(raw: bytes, *, expected_token: str, allowed_models: fro
                          vault: ReasoningVault, expected_port: int = 8401) -> ParsedRequest:
     """Validate HTTP/1.1 framing, auth, CSRF headers, and sanitize the Responses payload."""
     head, end, body = raw.partition(b"\r\n\r\n")
-    _require_req(bool(end) and len(head) <= MAX_INTERACTIVE_HEADER and len(body) <= MAX_INTERACTIVE_BODY)
+    _require_req(bool(end) and len(head) <= MAX_INTERACTIVE_HEADER)
+    if len(body) > MAX_INTERACTIVE_BODY:
+        raise RequestRefused(
+            413,
+            "request_too_large",
+            "Request exceeds the 8 MiB sandbox size limit. Run /compact or start a new session to shorten the conversation.",
+        )
     request_line, *header_lines = head.split(b"\r\n")
     parts = request_line.split(b" ")
     _require_req(len(parts) == 3 and parts[2] == b"HTTP/1.1")
@@ -1247,7 +1379,8 @@ def format_error_response(
 ) -> bytes:
     reasons = {
         400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-        404: "Not Found", 429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable",
+        404: "Not Found", 413: "Payload Too Large", 429: "Too Many Requests",
+        502: "Bad Gateway", 503: "Service Unavailable",
     }
     reason = reasons.get(status, "Error")
     extra_headers = b""

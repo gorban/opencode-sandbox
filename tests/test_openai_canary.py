@@ -171,7 +171,7 @@ def _ok_events(model: str = "gpt-6.2-sol", *, resp_id: str = "resp_ok_1", text: 
 class CanaryLedgerTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-canary-test-", dir=home)))
         self.state = self.scratch / "state"
         self.state.mkdir(mode=0o700)
@@ -479,7 +479,7 @@ class CanaryLedgerTests(unittest.TestCase):
 class CanaryProtocolAndBrokerTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-canary-proto-", dir=home)))
         self.state = self.scratch / "state"
         self.state.mkdir(mode=0o700)
@@ -1095,6 +1095,7 @@ class CanaryRealPodmanTests(unittest.TestCase):
                 state_dir.mkdir(mode=0o700)
                 worker_token = secrets.token_hex(32)
                 worker_dir, relay_dir, proof = canary_runtime.seed_scratch(root, "gpt-6.2-sol", worker_token)
+                placement.seccomp_profile = canary_runtime.prepare_seccomp_profile(root, lifeline=placement.lifeline)
                 ledger = CanaryLedger(state_dir)
                 history = ledger.preflight()
 
@@ -1329,7 +1330,7 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             },
         }
         suppressed_wire = _chunked(c_line + f"data: {json.dumps(mod_evt)}\n\n".encode("ascii") + ok_line)
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (tempfile.TemporaryDirectory(prefix="oc-canary-tls-supp-", dir=home) as tmp,
               self._local_tls_server(server_ctx, suppressed_wire, clean_tls=True) as addrs,
               patch("oc_openai.responses._address_list", return_value=addrs),
@@ -2022,6 +2023,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             pkg_dir = fake_root / "oc_openai"
             drv_dir.mkdir(parents=True, mode=0o700)
             pkg_dir.mkdir(parents=True, mode=0o700)
+            orchestrator_dir = fake_root / "oc_orchestrator"
+            orchestrator_dir.mkdir(mode=0o700)
+            (orchestrator_dir / "runtime.py").write_text("# fixture runtime\n", encoding="ascii")
             os.chmod(fake_root, 0o700)
             marker = Path(tmp) / "bootstrap_ran"
             (drv_dir / "openai_canary_driver.py").write_bytes(
@@ -2039,8 +2043,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             os.chmod(pkg_dir / "__init__.py", 0o600)
 
             pinned_digest, _raw = drv_mod.snapshot_digest(fake_root)
-            captured_digest, _files = e2e_mod._capture_sources(fake_root, drv_dir / "openai_canary_driver.py")
+            captured_digest, files = e2e_mod._capture_sources(fake_root, drv_dir / "openai_canary_driver.py")
             self.assertEqual(pinned_digest, captured_digest)
+            self.assertEqual(files[Path("oc_orchestrator/runtime.py")], b"# fixture runtime\n")
 
             # Owner edits a first-party module by 1 byte -> launcher AND driver MUST refuse before exec().
             (pkg_dir / "__init__.py").write_text("# owner-edited\n", encoding="ascii")
@@ -2082,6 +2087,9 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             pkg_dir = fake_root / "oc_openai"
             drv_dir.mkdir(parents=True, mode=0o700)
             pkg_dir.mkdir(parents=True, mode=0o700)
+            orchestrator_dir = fake_root / "oc_orchestrator"
+            orchestrator_dir.mkdir(mode=0o700)
+            (orchestrator_dir / "__init__.py").write_text("# fixture package\n", encoding="ascii")
             os.chmod(fake_root, 0o700)
             pwn_marker = Path(tmp) / "pyc_pwned"
             ok_marker = Path(tmp) / "matched_ok"

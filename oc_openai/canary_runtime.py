@@ -8,6 +8,7 @@ is structurally incapable of making any provider request.
 import base64
 from contextlib import suppress
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,42 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def _load_seccomp_module():
+    root = Path(__file__).resolve().parents[1]
+    providers = root / "oc_providers"
+    seccomp_file = providers / "seccomp.py"
+    uid = os.geteuid()
+    for directory in (root, providers):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid) or (info.st_mode & 0o022):
+            raise ValueError(f"unsafe helper directory: {directory}")
+    dir_fd = os.open(providers, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        file_fd = os.open("seccomp.py", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            fst = os.fstat(file_fd)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(dir_fd)
+    if not stat.S_ISREG(fst.st_mode) or fst.st_uid not in (0, uid) or fst.st_nlink != 1 or (fst.st_mode & 0o022):
+        raise ValueError("unsafe seccomp helper source")
+    spec = importlib.util.spec_from_file_location("_oc_canary_seccomp", seccomp_file)
+    if spec is None or spec.loader is None:
+        raise ValueError("unavailable seccomp helper spec")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_oc_canary_seccomp"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("_oc_canary_seccomp", None)
+        raise
+    return module
+
+
+SECCOMP = _load_seccomp_module()
 
 
 OPEN_CODE = "edc96b3f8ef46d2309577c259167813fc943edd6e344db08848e48ec3ed4f278"
@@ -338,7 +375,39 @@ class PipeLifeline:
             raise OwnerLost("peer lifeline closed")
 
 
-def _verify_host_config(data: dict, *, image: str, network: str, env: dict, tmpfs: tuple[str, ...]) -> None:
+def prepare_seccomp_profile(root: Path, *, lifeline=None):
+    try:
+        source_path = podman(
+            "info", "--format", "{{.Host.Security.SECCOMPProfilePath}}", lifeline=lifeline,
+        ).stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise RuntimeFailure("invalid host default seccomp profile path") from None
+    if not source_path.startswith("/"):
+        raise RuntimeFailure("invalid host default seccomp profile path")
+
+    def read_default() -> bytes:
+        return host("python3", "-IB", "-c", SECCOMP.HOST_READ_DEFAULT_PROFILE_PY, source_path, lifeline=lifeline).stdout
+
+    def resolve_host(local_path: Path) -> str:
+        return host("realpath", "--", str(local_path), lifeline=lifeline).stdout.decode("utf-8").strip()
+
+    def read_host_identity(host_path: str) -> str:
+        return host("stat", "-c", "%d:%i:%u:%f:%h", "--", host_path, lifeline=lifeline).stdout.decode("ascii").strip()
+
+    try:
+        return SECCOMP.prepare_run_seccomp_profile(
+            root,
+            read_host_default_profile=read_default,
+            resolve_host_path=resolve_host,
+            read_host_file_identity=read_host_identity,
+        )
+    except (OSError, SECCOMP.SeccompProfileError, UnicodeDecodeError):
+        raise RuntimeFailure("unsafe seccomp profile") from None
+
+
+def _verify_host_config(
+    data: dict, *, image: str, network: str, env: dict, tmpfs: tuple[str, ...], seccomp_profile,
+) -> None:
     hc = data["HostConfig"]
     net = data["NetworkSettings"]
     cfg = data["Config"]
@@ -348,11 +417,14 @@ def _verify_host_config(data: dict, *, image: str, network: str, env: dict, tmpf
         "NetworkMode": network, "ReadonlyRootfs": True, "AutoRemove": True,
         "PidsLimit": 192, "Memory": memory, "MemorySwap": memory,
     }
+    try:
+        SECCOMP.verify_container_hardening(data, seccomp_profile, expected_selinux_level=None)
+    except (OSError, SECCOMP.SeccompProfileError):
+        raise RuntimeFailure("container settings failed restricted placement check") from None
     if (any(hc.get(k) != v for k, v in expected.items())
             or any(hc.get(k) for k in ("PortBindings", "PublishAllPorts", "Privileged", "CapAdd", "Devices"))
             or data.get("EffectiveCaps") or net.get("Ports") or cfg.get("ExposedPorts")
             or set(net.get("Networks") or {}) != {"none"} or cfg.get("User") != "0:0"
-            or hc.get("SecurityOpt") != ["no-new-privileges"]
             or data["Image"].removeprefix("sha256:") != image
             or parse_env_list(cfg["Env"]) != env
             or set(hc.get("Tmpfs") or {}) != set(tmpfs)):
@@ -374,8 +446,9 @@ def _verify_single_mount(data: dict, *, source: Path, target: str) -> None:
 class CanaryPlacement:
     """Create, verify, run, and verify teardown of the two disposable canary containers."""
 
-    def __init__(self, lifeline: PipeLifeline):
+    def __init__(self, lifeline: PipeLifeline, seccomp_profile=None):
         self.lifeline = lifeline
+        self.seccomp_profile = seccomp_profile
         self.label = secrets.token_hex(16)
         self.names = {role: f"oc-canary-{self.label}-{role}" for role in ("worker", "relay")}
         self.ids: dict[str, str] = {}
@@ -391,6 +464,12 @@ class CanaryPlacement:
     def create_and_start(self, role: str, image: str, network: str, source: Path, target: str,
                          env: dict[str, str], tmpfs: tuple[str, ...], executable: str, *args: str) -> str:
         self.lifeline.check()
+        if self.seccomp_profile is None:
+            raise RuntimeFailure("missing seccomp profile")
+        try:
+            hardening = SECCOMP.container_hardening_args(self.seccomp_profile)
+        except (OSError, SECCOMP.SeccompProfileError):
+            raise RuntimeFailure("unsafe seccomp profile") from None
         image_data = inspect_object("image", image, lifeline=self.lifeline)
         inherited = parse_env_list(image_data["Config"].get("Env") or [])
         if image_data["Id"].removeprefix("sha256:") != image or inherited.keys() - ALLOWED_IMAGE_ENV[image]:
@@ -399,7 +478,7 @@ class CanaryPlacement:
         cmd = [
             "create", "--rm", "--pull=never", "--network", network, "--name", self.names[role],
             "--label", f"{LABEL}={self.label}", "--http-proxy=false", "--user=0:0", "--cap-drop=all",
-            "--security-opt=no-new-privileges", "--read-only", "--read-only-tmpfs=false",
+            "--security-opt=no-new-privileges", *hardening, "--read-only", "--read-only-tmpfs=false",
             "--image-volume=ignore", "--log-driver=none", "--restart=no", "--pids-limit=192",
             "--ipc=private", "--pid=private", "--cgroupns=private", "--memory", memory,
             "--memory-swap", memory, "--entrypoint", executable,
@@ -415,7 +494,10 @@ class CanaryPlacement:
             raise RuntimeFailure("missing immutable container ID")
         self.ids[role] = identifier
         data = self._identity(identifier, role)
-        _verify_host_config(data, image=image, network=network, env=inherited | env | {"container": "podman"}, tmpfs=tmpfs)
+        _verify_host_config(
+            data, image=image, network=network, env=inherited | env | {"container": "podman"},
+            tmpfs=tmpfs, seccomp_profile=self.seccomp_profile,
+        )
         _verify_single_mount(data, source=source, target=target)
         self.lifeline.check()
         podman("start", identifier, lifeline=self.lifeline)
@@ -566,6 +648,7 @@ def _owner_main() -> int:
         start_msg = json.loads(_read_owner_line(0).decode("ascii"))
         if start_msg.get("start") is not True:
             return 2
+        placement.seccomp_profile = prepare_seccomp_profile(root, lifeline=lifeline)
         result = _run_owner_containers(placement, worker_dir, relay_dir, model)
     except (OwnerLost, RuntimeFailure, OSError, ValueError) as error:
         run_error = str(error)

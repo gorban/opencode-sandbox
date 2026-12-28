@@ -30,19 +30,31 @@ with tempfile.TemporaryDirectory(prefix='oc-leaf-') as tmp:
             target.unlink()
     # Run the exact generated-file section in a private fixture to verify writes do not follow links.
     for dirname, leaf, endtoken in [('BUILD', 'Containerfile.agent', 'EOF'), ('POLDIR', 'oc_chromium.cil', 'POL')]:
-        prefix_old = 'cat > "$' + dirname + '/' + leaf + '" <<\'' + endtoken + "'"
-        prefix_new = 'atomic_host_file "$' + dirname + '/' + leaf + '" 0644 <<\'' + endtoken + "'"
-        prefix = prefix_new if prefix_new in text else prefix_old
-        begin = text.index(prefix); end = text.index('\n' + endtoken + '\n', begin) + len(endtoken) + 2
-        fragment = text[begin:end]
-        if 'atomic_host_file() {' in text:
-            a = text.index('atomic_host_file() {'); b = text.index('\n}', a) + 2
-            fragment = text[a:b] + '\n' + fragment
+        if dirname == 'BUILD' and 'emit_template() {' in text:
+            funcs = []
+            for fname in ('in_sb', 'trusted_path', 'trusted_file', 'emit_template'):
+                a = text.index(fname + '() {'); b = text.index('\n}', a) + 2
+                funcs.append(text[a:b])
+            fragment = (
+                'die() { echo "$*" >&2; exit 2; }\n'
+                'sb_real=$(/usr/bin/realpath -m -- "$SB")\n'
+                + '\n'.join(funcs)
+                + f'\nemit_template {leaf} "$BUILD/{leaf}" 0644\n'
+            )
+        else:
+            prefix_old = 'cat > "$' + dirname + '/' + leaf + '" <<\'' + endtoken + "'"
+            prefix_new = 'atomic_host_file "$' + dirname + '/' + leaf + '" 0644 <<\'' + endtoken + "'"
+            prefix = prefix_new if prefix_new in text else prefix_old
+            begin = text.index(prefix); end = text.index('\n' + endtoken + '\n', begin) + len(endtoken) + 2
+            fragment = text[begin:end]
+            if 'atomic_host_file() {' in text:
+                a = text.index('atomic_host_file() {'); b = text.index('\n}', a) + 2
+                fragment = text[a:b] + '\n' + fragment
         for kind in ('symlink', 'hardlink'):
             target = (build if dirname == 'BUILD' else policy) / leaf
             if kind == 'symlink': target.symlink_to(sentinel)
             else: os.link(sentinel, target)
-            runenv = {**env, 'BUILD': str(build), 'POLDIR': str(policy)}
+            runenv = {**env, 'BUILD': str(build), 'POLDIR': str(policy), 'SB': str(sb), 'SCRIPT_DIR': str(source.parent)}
             r = subprocess.run(['bash', '-eu', '-c', fragment], cwd=base, env=runenv, capture_output=True, text=True)
             if r.returncode or sentinel.read_text() != 'unchanged\n':
                 failures.append(f'{leaf} {kind} writes through link')

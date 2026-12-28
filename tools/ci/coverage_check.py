@@ -19,12 +19,26 @@ import sonar_sandbox as sandbox  # noqa: E402
 from sonar_exec import PublishError  # noqa: E402
 
 ROOT = TOOLS.parents[1]
+REPORT_WARN_PERCENT = 80
 
 
 def incomplete(metrics):
     """Measured files with an uncovered line or branch."""
     return sorted(name for name, counts in metrics.items()
                   if counts['uncovered_lines'] or counts['uncovered_conditions'])
+
+
+def report_limit_notices(report):
+    """Early-warning notices when a report exceeds REPORT_WARN_PERCENT of REPORT_LIMIT."""
+    notices = []
+    for label, data in (('Python coverage report', report.xml), ('Generic coverage report', report.generic_xml)):
+        if data is not None and len(data) * 100 > coverage.REPORT_LIMIT * REPORT_WARN_PERCENT:
+            percent = len(data) * 100 // coverage.REPORT_LIMIT
+            notices.append(
+                f'::notice::{label} uses {len(data)} of {coverage.REPORT_LIMIT} bytes '
+                f'({percent}% of REPORT_LIMIT)'
+            )
+    return notices
 
 
 def measure(root, scratch):
@@ -46,6 +60,8 @@ def main():
         print(f'::error::{error}. A measured suite may have failed in the measurement container; '
               'the tests job runs the same suites with their output.')
         return 1
+    for notice in report_limit_notices(report):
+        print(notice)
     for name, counts in sorted(report.metrics.items()):
         print(f"{name}: {counts['lines_to_cover'] - counts['uncovered_lines']}/{counts['lines_to_cover']} lines, "
               f"{counts['conditions_to_cover'] - counts['uncovered_conditions']}/{counts['conditions_to_cover']} "

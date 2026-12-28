@@ -26,6 +26,9 @@ from oc_claude.fixture_custody import ANCHOR, FixtureCustody, _rename_without_re
 from oc_claude.fixture_protocol import (
     MAX_DELTAS, FixtureError, decode, encode, read_answer, validate_prompt,
 )
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 _A, _B, _C = (character * 32 for character in "abc")

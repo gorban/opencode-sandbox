@@ -107,6 +107,9 @@ from oc_providers.worker_handoff import (
     send_original_worker,
 )
 from tests.test_exposure_accounting import _PublicationCase, _ReservationCase
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def ready(kind, label, models, exposure_hold=None):

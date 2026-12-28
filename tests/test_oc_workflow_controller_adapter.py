@@ -4105,7 +4105,7 @@ class TestLeasePortEdges(unittest.TestCase):
             self.assertEqual(port._reconcile_unknown_kind("req-any"), oc_controller.Outcome.UNKNOWN)
         with self.store.read_conn() as conn:
             vanished = replace(card, eligible_entries=(replace(card.eligible_entries[0], run_id="run_gone"),))
-            self.assertEqual(port._load_reconciled_batch_grants(conn, vanished), [])
+            self.assertEqual(port._load_reconciled_batch_grants(conn, vanished), ([], []))
             with port._lock:
                 port._revoked_run_ids.add("run_mem")
             self.assertTrue(port._is_run_revoked_in_store_or_fs(conn, "run_mem", "running"))
@@ -5161,6 +5161,424 @@ allowed_orchestrator_signals = ["wake_lane_stalled"]
             ).fetchone()
         self.assertLessEqual(int(bt_row["expires_at_boot_us"]), controller_boot_exp_us)
         self.clk._now_us += 3_600 * 1_000_000
+
+    def test_write_and_sum_entries_and_ports_cap_at_year_9999(self) -> None:
+        from oc_workflow.ports import InMemoryWorkflowLeasePort, read_clock_bracket
+
+        MAX_HOST_TIME_MS = 253_402_300_799_999
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_MS_LIMIT_LABEL = "9999-12-31T23:59:59.999Z"
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        # build_workflow_run_lease_body & build_workflow_resume_batch_body
+        req, _ = _make_lease_request(self.plan, run_id="cap_run_1", instance_name="cap-inst-1")
+        body_ok = build_workflow_run_lease_body(
+            _OP_DASH, req, covered_lease_expires_at_ms=MAX_HOST_TIME_MS
+        )
+        self.assertEqual(body_ok["expires_at_ms"], MAX_HOST_TIME_MS)
+        with self.assertRaises(WorkflowSchemaError) as ctx_body:
+            build_workflow_run_lease_body(
+                _OP_DASH, req, covered_lease_expires_at_ms=MAX_HOST_TIME_MS + 1
+            )
+        self.assertEqual(ctx_body.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_body.exception.detail)
+
+        entry_ok = WorkflowResumeBatchEntry(
+            run_id="cap_run_1",
+            workflow_id=self.plan.workflow_id,
+            spec_digest=self.plan.spec_digest,
+            workflow_plan_digest=self.plan.workflow_plan_digest,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind=self.plan.route_kind,
+            instance_name="cap-inst-1",
+            autonomy="observe_only",
+            started_by_role="operator",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="a" * 64,
+            reserved_grant_generation=1,
+            target_scope=req.requested_target_scope,
+            allowed_orchestrator_signals=(),
+            reachable_effects=tuple(sorted(req.reachable_effects)),
+            remaining_limits_json="{}",
+            fresh_lease_expires_at_us=MAX_HOST_TIME_US,
+        )
+        card_bad = WorkflowResumeBatchCard(
+            card_id="wfbatch_" + "a" * 32,
+            daemon_incarnation=self.port.daemon_incarnation,
+            operator_session_id="sess_1",
+            card_expires_at_us=MAX_HOST_TIME_US + 1,
+            eligible_entries=(entry_ok,),
+            excluded_runs_with_reasons=(),
+            card_digest="0" * 64,
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx_card:
+            build_workflow_resume_batch_body(card_bad)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_card.exception.detail)
+        with self.assertRaises(WorkflowSchemaError) as ctx_ent:
+            adapter_mod._resume_entry_to_body_dict(
+                replace(entry_ok, fresh_lease_expires_at_us=MAX_HOST_TIME_US + 1)
+            )
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_ent.exception.detail)
+
+        # ControllerWorkflowLeasePort.__init__ default_card_ttl_ms > MAX_HOST_TIME_MS
+        with self.assertRaises(WorkflowSchemaError) as ctx_init:
+            ControllerWorkflowLeasePort(
+                store=self.store,
+                controller=self.ctrl,
+                proposer_job=self.port._proposer_job,
+                proposal_template=self.port._proposal_template,
+                fixture_adapter=self.port._fixture_adapter,
+                clock=self.clk,
+                daemon_incarnation=self.port.daemon_incarnation,
+                default_card_ttl_ms=MAX_HOST_TIME_MS + 1,
+            )
+        self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_init.exception.detail)
+
+        # propose_run_lease: requested_ttl_us > cap, card_ttl_ms > cap, sum > cap, exact sum OK
+        with self.assertRaises(WorkflowSchemaError) as ctx_ttl:
+            self.port.propose_run_lease(
+                _OP_DASH,
+                replace(req, requested_ttl_us=MAX_HOST_TIME_US + 1),
+                expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+            )
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_ttl.exception.detail)
+        with self.assertRaises(WorkflowSchemaError) as ctx_cttl:
+            self.port.propose_run_lease(
+                _OP_DASH,
+                req,
+                expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+                card_ttl_ms=MAX_HOST_TIME_MS + 1,
+            )
+        self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_cttl.exception.detail)
+
+        saved_now = self.clk._now_us
+        try:
+            # Clock past year 9999 rejected in read_clock_bracket; propose_run_lease translates
+            # broken host clock uniformly to WorkflowLeaseError("CONTROLLER_UNAVAILABLE") (P3-2)
+            self.clk._now_us = MAX_HOST_TIME_US + 1
+            with self.assertRaises(WorkflowSchemaError) as ctx_clk:
+                read_clock_bracket(self.clk)
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_clk.exception.detail)
+            with self.assertRaises(WorkflowLeaseError) as ctx_prl_clk:
+                self.port.propose_run_lease(
+                    _OP_DASH,
+                    req,
+                    expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+                )
+            self.assertEqual(ctx_prl_clk.exception.code, "CONTROLLER_UNAVAILABLE")
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_prl_clk.exception.detail)
+
+            # Sum overflow: propose_wall + requested_ttl_us == MAX_HOST_TIME_US + 1
+            self.clk._now_us = MAX_HOST_TIME_US - 5_000_000
+            with self.assertRaises(WorkflowSchemaError) as ctx_sum:
+                self.port.propose_run_lease(
+                    _OP_DASH,
+                    replace(req, requested_ttl_us=5_000_001),
+                    expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+                )
+            self.assertEqual(ctx_sum.exception.code, "INT_OUT_OF_RANGE")
+            self.assertIn("covered_lease_expires_at_us", ctx_sum.exception.detail)
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_sum.exception.detail)
+
+            # Controller wall_ms + card_ttl_ms sum overflow propagates clear message through adapter
+            with self.assertRaises(WorkflowLeaseError) as ctx_ctrl_sum:
+                self.port.propose_run_lease(
+                    _OP_DASH,
+                    replace(req, requested_ttl_us=5_000_000),
+                    expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+                    card_ttl_ms=6_000,
+                )
+            self.assertEqual(ctx_ctrl_sum.exception.code, "CONTROLLER_UNAVAILABLE")
+            self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_ctrl_sum.exception.detail)
+
+            # Exact boundary propose_wall + requested_ttl_us == MAX_HOST_TIME_US and card_ttl_ms fits
+            rcpt_exact = self.port.propose_run_lease(
+                _OP_DASH,
+                replace(req, requested_ttl_us=5_000_000),
+                expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+                card_ttl_ms=5_000,
+            )
+            self.assertTrue(rcpt_exact.request_id)
+        finally:
+            self.clk._now_us = saved_now
+
+        # Direct mint (_mint_direct_lease_in_tx) sum overflow + exact boundary
+        req_cli, _ = _make_lease_request(self.plan, run_id="cap_cli_1", instance_name="cap-cli-1")
+        req_cli = replace(req_cli, owner_principal=_OP_CLI.identifier)
+        disp = OperatorDisplayConfirmation(
+            workflow_plan_digest=req_cli.workflow_plan_digest,
+            spec_digest=req_cli.spec_digest,
+            reachable_effects=req_cli.reachable_effects,
+            route_kind=req_cli.route_kind,
+            run_parameters_digest=req_cli.run_parameters_digest,
+            limits_digest=req_cli.limits_digest,
+            confirmed_by=_OP_CLI.identifier,
+            confirmed_at_us=self.clk.wall_us(),
+        )
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowSchemaError) as ctx_msum:
+                self.port.mint_operator_lease(
+                    conn, _OP_CLI, replace(req_cli, requested_ttl_us=11),
+                    display_confirmation=disp,
+                    now_us=MAX_HOST_TIME_US - 10,
+                    boottime_us=self.clk.boottime_us(),
+                    boot_id=self.clk.boot_id(),
+                )
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_msum.exception.detail)
+            g_ok = self.port.mint_operator_lease(
+                conn, _OP_CLI, replace(req_cli, requested_ttl_us=10),
+                display_confirmation=disp,
+                now_us=MAX_HOST_TIME_US - 10,
+                boottime_us=self.clk.boottime_us(),
+                boot_id=self.clk.boot_id(),
+            )
+            self.assertEqual(g_ok.expires_at_us, MAX_HOST_TIME_US)
+
+        # record_resumed_grant & InMemoryWorkflowLeasePort parity
+        bad_spec = ResumedGrantSpec(
+            run_id="cap_res_1",
+            workflow_id=self.plan.workflow_id,
+            spec_digest=self.plan.spec_digest,
+            workflow_plan_digest=self.plan.workflow_plan_digest,
+            route_kind=self.plan.route_kind,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            instance_name="cap-res-1",
+            run_parameters_digest=req.run_parameters_digest,
+            grant_generation=1,
+            issued_at_us=saved_now,
+            expires_at_us=MAX_HOST_TIME_US + 1,
+            owner_principal=_OP_DASH.identifier,
+            owner_role="operator",
+            autonomy="observe_only",
+            effective_target_scope=req.requested_target_scope,
+            allowed_orchestrator_signals=frozenset(),
+            lane_caps=req.lane_caps,
+            nudge_caps_json=req.nudge_caps_json,
+            decisions_caps_json='{"max_spend_microusd":0}',
+            blind_check_caps_json='{"max_spend_microusd":0}',
+            boottime_expires_at_us=self.clk.boottime_us() + 1000,
+            boot_id=self.clk.boot_id(),
+        )
+        with self.assertRaises(WorkflowSchemaError) as ctx_rg:
+            self.port.record_resumed_grant(bad_spec)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_rg.exception.detail)
+
+        mem = InMemoryWorkflowLeasePort(daemon_incarnation="c" * 64)
+        with self.assertRaises(WorkflowSchemaError) as ctx_mrg:
+            mem.record_resumed_grant(bad_spec)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_mrg.exception.detail)
+        with self.assertRaises(WorkflowSchemaError) as ctx_mp:
+            mem.propose_run_lease(
+                _OP_DASH,
+                replace(req, requested_ttl_us=MAX_HOST_TIME_US + 1),
+                expected_workflow_plan_digest=self.plan.workflow_plan_digest,
+            )
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_mp.exception.detail)
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowSchemaError) as ctx_mm:
+                mem.mint_operator_lease(
+                    conn, _OP_CLI, replace(req_cli, requested_ttl_us=11),
+                    display_confirmation=disp,
+                    now_us=MAX_HOST_TIME_US - 10,
+                    boottime_us=self.clk.boottime_us(),
+                    boot_id=self.clk.boot_id(),
+                )
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_mm.exception.detail)
+        from oc_workflow.canonical import require_host_time_ms, require_host_time_us
+
+        self.assertEqual(require_host_time_ms(MAX_HOST_TIME_MS, label="t"), MAX_HOST_TIME_MS)
+        self.assertEqual(require_host_time_us(MAX_HOST_TIME_US, label="t"), MAX_HOST_TIME_US)
+        with self.assertRaises(WorkflowSchemaError) as ctx_ms:
+            require_host_time_ms(MAX_HOST_TIME_MS + 1, label="t_ms")
+        self.assertEqual(ctx_ms.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_ms.exception.detail)
+
+    def test_older_database_run_row_past_year_9999_fails_closed_on_reconcile(self) -> None:
+        import json
+        from oc_workflow.controller_adapter import _PendingResumeBatchProposal, _grant_from_sql_row
+        from oc_workflow.ports import WorkflowLeaseProposalReceipt
+        from tests.test_oc_workflow_store import _insert_dummy_run_in_tx
+
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        valid_caps = json.dumps(
+            {
+                "lane_caps": {"max_turns": 4, "max_review_rounds": 2, "max_spawns": 2},
+                "nudge_caps": {"max_total": 0, "max_per_target_per_hour": 0},
+                "decisions_caps": {"max_spend_microusd": 0},
+                "blind_check_caps": {"max_spend_microusd": 0},
+            }
+        )
+        with self.store.write_tx() as conn:
+            _insert_dummy_run_in_tx(conn, run_id="old_db_run", instance_name="old-db-inst")
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET lease_request_id = ?,
+                       lease_expires_at_us = ?,
+                       lease_caps_json = ?
+                 WHERE run_id = ?
+                """,
+                ("a" * 64, MAX_HOST_TIME_US + 1, valid_caps, "old_db_run"),
+            )
+            row = dict(conn.execute("SELECT * FROM workflow_runs WHERE run_id = 'old_db_run'").fetchone())
+
+        with self.assertRaises(WorkflowSchemaError) as ctx_row:
+            _grant_from_sql_row(row, daemon_incarnation=self.port.daemon_incarnation, revoked=False)
+        self.assertEqual(ctx_row.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_row.exception.detail)
+
+        outcome = self.port._reconcile_run_lease("a" * 64)
+        self.assertEqual(outcome, oc_controller.Outcome.SUCCEEDED)
+        rec = self.port.get_dispatch_receipt("a" * 64)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.outcome, oc_controller.Outcome.SUCCEEDED)
+        self.assertEqual(rec.error_code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, rec.error_message or "")
+        self.assertIsNone(self.port.get_grant("old_db_run"))
+        # Committed row must be revoked while settling SUCCEEDED so controller fence stays intact
+        with self.store.read_conn() as conn:
+            st_row = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = 'old_db_run'"
+            ).fetchone()
+        self.assertEqual(str(st_row["status"]), "revoked")
+
+        # _reconcile_resume_batch with one valid sibling (valid_db_run) + one bad older-DB row
+        # (bad_created_run with created_at_us > MAX_HOST_TIME_US): valid sibling keeps its grant,
+        # and only the bad run is revoked/quarantined!
+        valid_scope = json.dumps(
+            {
+                "target_selector": "launched_targets",
+                "bound_targets": [],
+                "allow_remote_workers": False,
+            }
+        )
+        with self.store.write_tx() as conn:
+            _insert_dummy_run_in_tx(conn, run_id="valid_db_run", instance_name="valid-db-inst")
+            _insert_dummy_run_in_tx(conn, run_id="bad_created_run", instance_name="bad-cr-inst")
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'running',
+                       lease_expires_at_us = ?,
+                       lease_boottime_expires_at_us = ?,
+                       lease_boot_id = ?,
+                       effective_target_scope_json = ?,
+                       lease_caps_json = ?
+                 WHERE run_id = 'valid_db_run'
+                """,
+                (
+                    self.clk.wall_us() + 60_000_000,
+                    self.clk.boottime_us() + 60_000_000,
+                    self.clk.boot_id(),
+                    valid_scope,
+                    valid_caps,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'running',
+                       created_at_us = ?,
+                       lease_expires_at_us = ?,
+                       lease_boottime_expires_at_us = ?,
+                       lease_boot_id = ?,
+                       effective_target_scope_json = ?,
+                       lease_caps_json = ?
+                 WHERE run_id = 'bad_created_run'
+                """,
+                (
+                    MAX_HOST_TIME_US + 1,
+                    self.clk.wall_us() + 60_000_000,
+                    self.clk.boottime_us() + 60_000_000,
+                    self.clk.boot_id(),
+                    valid_scope,
+                    valid_caps,
+                ),
+            )
+
+        card_id = "wfbatch_" + "b" * 32
+        card_req = "b" * 64
+        entry_valid = WorkflowResumeBatchEntry(
+            run_id="valid_db_run",
+            workflow_id=self.plan.workflow_id,
+            spec_digest=self.plan.spec_digest,
+            workflow_plan_digest=self.plan.workflow_plan_digest,
+            semantics_version=SEMANTICS_VERSION_WAVE1,
+            route_kind=self.plan.route_kind,
+            instance_name="valid-db-inst",
+            autonomy="observe_only",
+            started_by_role="operator",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="a" * 64,
+            reserved_grant_generation=2,
+            target_scope=EffectiveTargetScope("launched_targets", (), False),
+            allowed_orchestrator_signals=(),
+            reachable_effects=tuple(sorted(self.plan.reachable_effects)),
+            remaining_limits_json="{}",
+            fresh_lease_expires_at_us=self.clk.wall_us() + 60_000_000,
+        )
+        entry_bad = replace(entry_valid, run_id="bad_created_run", instance_name="bad-cr-inst")
+        card = WorkflowResumeBatchCard(
+            card_id=card_id,
+            daemon_incarnation=self.port.daemon_incarnation,
+            operator_session_id="sess_old",
+            card_expires_at_us=self.clk.wall_us() + 60_000_000,
+            eligible_entries=(entry_valid, entry_bad),
+            excluded_runs_with_reasons=(),
+            card_digest="c" * 64,
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_resume_batch_cards (
+                    card_id, daemon_incarnation, card_digest, operator_session_id,
+                    expires_at_us, card_boot_id, card_boottime_expires_at_us,
+                    entries_boottime_json, consuming_request_id, consumed_at_us, created_at_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?)
+                """,
+                (
+                    card_id, self.port.daemon_incarnation, "c" * 64, "sess_old",
+                    card.card_expires_at_us, self.clk.boot_id(), self.clk.boottime_us() + 60_000_000,
+                    card_req, self.clk.wall_us(), self.clk.wall_us(),
+                ),
+            )
+        pending_batch = _PendingResumeBatchProposal(
+            request_id=card_req,
+            card=card,
+            actor=_OP_DASH,
+            receipt=WorkflowLeaseProposalReceipt(card_req, card.card_digest, 1),
+        )
+        outcome_b = self.port._reconcile_resume_batch(card_req, pending_batch)
+        self.assertEqual(outcome_b, oc_controller.Outcome.SUCCEEDED)
+        valid_grant = self.port.get_grant("valid_db_run")
+        self.assertIsNotNone(valid_grant)
+        self.assertFalse(valid_grant.revoked)
+        self.assertIsNone(self.port.get_grant("bad_created_run"))
+        with self.store.read_conn() as conn:
+            bad_st = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = 'bad_created_run'"
+            ).fetchone()
+            ok_st = conn.execute(
+                "SELECT status FROM workflow_runs WHERE run_id = 'valid_db_run'"
+            ).fetchone()
+        self.assertEqual(str(bad_st["status"]), "revoked")
+        self.assertEqual(str(ok_st["status"]), "running")
+
+        # r2 P2-1: _enforce_post_commit_revocation under clock > year 9999 must NOT raise;
+        # it latches _unproved_revocation_latched and marks .coord_degraded fail-closed.
+        saved_now = self.clk._now_us
+        try:
+            self.clk._now_us = MAX_HOST_TIME_US + 1
+            self.port._enforce_post_commit_revocation("clock_bad_run", "c" * 64)
+            self.assertIn("clock_bad_run", self.port._revoked_run_ids)
+            self.assertTrue(self.port._unproved_revocation_latched)
+            self.assertTrue(adapter_mod.degraded_marker_present_or_unsafe(self.store.state_dir))
+        finally:
+            self.clk._now_us = saved_now
 
 
 if __name__ == "__main__":

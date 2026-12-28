@@ -9,7 +9,7 @@ This child tracks physical evidence for the shared GPT/Gemini proxy path and
 the separate Claude native-holder path. Synthetic results can qualify an
 implementation but grant no dispatch or live-provider authority. Runtime
 admission still requires current standing approval, route binding, lease,
-exposure policy, and the provider's own authorization gate.
+exposure policy, and the route's technical qualification gates.
 Use fake upstreams and synthetic credentials for every physical probe. Keep
 subscriptions, the operator's home, and agent-writable workspaces out of the
 probe guest.
@@ -34,7 +34,7 @@ probe guest.
   and teardown. Repeat for Mini where its stock route differs.
 - [ ] Qualify the distinct Claude native-holder topology with its own fake
   upstream, host-tool denial, process custody, and stock route evidence.
-  Complete [Claude Stage 0 authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
+  Complete the [host-only Claude technical preconditions](prd_i4.md#host-only-claude-subscription-routing)
   before a live subscription test; a GPT/Gemini proxy result does not qualify
   the Claude route.
 - [ ] Challenge the physical boundary on owner loss, monitor loss, stale

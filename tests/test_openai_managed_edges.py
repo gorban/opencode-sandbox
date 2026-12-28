@@ -933,10 +933,24 @@ class _Host:
         return {str(runtime.SELINUX_ENFORCE): b'1\n', runtime.FIPS_STATUS: b'0\n', str(runtime.BOOT_ID): self.boot,
                 str(runtime.SELINUX_PROCESS): HOST_CONTEXT}[path]
 
+    DEFAULT_SECCOMP = json.dumps({
+        'defaultAction': 'SCMP_ACT_ERRNO',
+        'syscalls': [{'names': ['read', 'add_key', 'keyctl', 'request_key'], 'action': 'SCMP_ACT_ALLOW'}],
+    }).encode('utf-8')
+
     def stat(self, *args):
         path = Path(args[-1])
         info = path.lstat()
+        fmt = args[1] if len(args) >= 2 and args[0] == '-c' else '%d:%i:%u:%f'
+        if '%h' in fmt:
+            return f'{info.st_dev}:{info.st_ino}:{info.st_uid}:{info.st_mode:x}:{info.st_nlink}\n'.encode()
         return runtime.directory_identity(info, 0 if path == runtime.SHARED_TMP else info.st_uid) + b'\n'
+
+    def realpath(self, *args):
+        return (os.path.realpath(args[-1]) + '\n').encode()
+
+    def python3(self, *args):
+        return self.DEFAULT_SECCOMP
 
     def findmnt(self, *args):
         return b'tmpfs\n'
@@ -959,6 +973,8 @@ class _Host:
         return getattr(self, 'podman_' + command)(*args)
 
     def podman_info(self, *args):
+        if any('SECCOMPProfilePath' in a for a in args):
+            return b'/usr/share/containers/seccomp.json\n'
         return b'true true v2\n'
 
     def podman_image(self, action, image):
@@ -972,7 +988,7 @@ class _Host:
         return json.dumps([self.containers[container_id]]).encode()
 
     def podman_create(self, *args):
-        options, index = {'--label': {}, '--volume': [], '--tmpfs': {}}, 0
+        options, index = {'--label': {}, '--volume': [], '--tmpfs': {}, '--security-opt': [], '--ulimit': []}, 0
         while args[index].startswith('--'):
             flag = args[index]
             if flag in ('--network', '--name', '--memory', '--workdir', '--env-file', '--memory-swap'):
@@ -980,14 +996,16 @@ class _Host:
             elif flag == '--label':
                 key, _, value = args[index + 1].partition('=')
                 options[flag][key] = value
-            elif flag == '--volume':
+            elif flag in ('--volume', '--security-opt', '--ulimit'):
                 options[flag].append(args[index + 1])
             elif flag == '--tmpfs':
                 destination, _, value = args[index + 1].partition(':')
                 options[flag][destination] = value + ',rprivate'
+            elif flag.startswith('--security-opt='):
+                options['--security-opt'].append(flag.split('=', 1)[1])
             index += 1 if '=' in flag or flag not in (
                 '--network', '--name', '--memory', '--workdir', '--env-file', '--memory-swap', '--label',
-                '--volume', '--tmpfs') else 2
+                '--volume', '--tmpfs', '--security-opt', '--ulimit') else 2
         image = args[index]
         role = options['--label'][runtime.ROLE_LABEL]
         env = ['PATH=/usr/bin', 'container=podman']
@@ -1003,11 +1021,13 @@ class _Host:
         container_id = f'{self.created:064x}'
         categories = f's0:c{2 * self.created},c{2 * self.created + 1}'
         memory = int(options['--memory'].removesuffix('b'))
+        ulimits = [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}] if 'core=0' in options['--ulimit'] else []
         self.containers[container_id] = {
             'Id': container_id, 'Name': options['--name'], 'Image': runtime.SHA256_PREFIX + image,
             'Config': {'Labels': options['--label'], 'Env': env, 'User': '0:0'},
             'HostConfig': {'NetworkMode': options['--network'], 'IpcMode': 'private', 'PidMode': 'private',
-                           'PidsLimit': 192, 'ReadonlyRootfs': True, 'SecurityOpt': ['no-new-privileges'],
+                           'PidsLimit': 192, 'ReadonlyRootfs': True, 'SecurityOpt': options['--security-opt'],
+                           'Ulimits': ulimits,
                            'Memory': memory, 'MemorySwap': memory, 'CgroupMode': 'private',
                            'Tmpfs': options['--tmpfs']},
             'NetworkSettings': {'Networks': {'none': {}}},
@@ -1249,6 +1269,8 @@ class JobLifecycleTests(_ManagedJob):
             (lambda details: details.update(Name='other'), 'identity did not match'),
             (lambda details: details['Config']['Env'].append('X=1'), 'Unexpected worker environment'),
             (lambda details: details['HostConfig'].update(PidsLimit=0), 'worker isolation settings'),
+            (lambda details: details['HostConfig'].update(SecurityOpt=['no-new-privileges']), 'worker isolation settings'),
+            (lambda details: details['HostConfig'].update(Ulimits=[]), 'worker isolation settings'),
             (relay_shares_worker_categories, 'distinct SELinux MCS'),
             (lambda details: details['Mounts'].pop(), 'worker mount count'),
             (lambda details: details['Mounts'][0].update(Mode='z'), 'worker bind mount'),
@@ -1303,6 +1325,33 @@ class JobLifecycleTests(_ManagedJob):
     def test_receipts_omit_the_grant_until_one_is_prepared(self):
         job = runtime.Job(self.shared / 'x', WORKER_IMAGE, RELAY_IMAGE, 'gpt', 'inc')
         self.assertNotIn('generation', json.loads(job._receipt_bytes()))
+
+    def test_managed_seccomp_preparation_and_enforcement_fail_closed(self):
+        sec_dir = self.shared / 'sec-prep'
+        sec_dir.mkdir(mode=0o700)
+        self.host.fault('podman', 'info', stdout=b'\xff\xfe\n')
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Invalid host default seccomp'):
+            runtime.prepare_seccomp_profile(sec_dir)
+        self.host.faults = []
+        self.host.fault('podman', 'info', stdout=b'relative/seccomp.json\n')
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Invalid host default seccomp'):
+            runtime.prepare_seccomp_profile(sec_dir)
+        self.host.faults = []
+        self.host.fault('python3', stdout=b'{bad-json')
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Unsafe managed seccomp'):
+            runtime.prepare_seccomp_profile(sec_dir)
+        self.host.faults = []
+
+        # Missing or tampered profile fails closed in _create and _verify_isolation
+        job = self.prepared()
+        job.seccomp_profile.path.write_bytes(b'{}')
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Unsafe managed seccomp'):
+            job._create('worker', mode='none', mounts={}, tmpfs={}, env={}, command=['true'], workdir='/workspace')
+        job.seccomp_profile = None
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Missing managed seccomp'):
+            job._create('worker', mode='none', mounts={}, tmpfs={}, env={}, command=['true'], workdir='/workspace')
+        with self.assertRaisesRegex(runtime.JobRuntimeError, 'Unexpected worker isolation'):
+            job._verify_isolation('worker', 'none', {'HostConfig': {}, 'NetworkSettings': {}, 'Config': {}})
 
 
 class JobRevocationTests(_ManagedJob):

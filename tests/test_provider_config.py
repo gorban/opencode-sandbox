@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -241,7 +242,7 @@ class ProviderConfigTests(unittest.TestCase):
         check(info(shared, 65534), current=Path("/tmp"), is_target=False, uid=1000)
         check(info(shared, 0), current=Path("/tmp"), is_target=False, uid=1000)
         # The world-writable exception needs every condition: exactly /tmp, as an ancestor, owned by
-        # root or nobody, with the sticky bit (PR #248 review, P3-1).
+        # root or nobody, with the sticky bit (PR #248 review, ).
         for name, status, current, is_target in (
             ("another owner", info(shared, 1001), Path("/tmp"), False),
             ("no sticky bit", info(stat.S_IFDIR | 0o777, 0), Path("/tmp"), False),
@@ -550,6 +551,48 @@ class LaunchLimitsCoreAndConfigTests(unittest.TestCase):
                     b_inv.record_completed_usage(claim, actual_usage=bad_usage, upstream_completed=True)  # type: ignore[arg-type]
                 self.assertEqual(inv_err.exception.code, "invalid_usage_tuple")
 
+    def test_completed_claim_cannot_authorize_a_write_or_fund_a_replacement(self):
+        from oc_providers.contracts import ProviderIntegrityError
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+        claim = budget.claim_before_write({}, worst_case_input=1_000, worst_case_output=1_000, attempts=2)
+        with self.assertRaises(ProviderIntegrityError) as invalid:
+            budget.record_completed_usage(claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=-1)
+        self.assertEqual(invalid.exception.code, "invalid_observed_attempts")
+        budget.recheck_reserved_claim(claim)
+        self.assertEqual(
+            budget.record_completed_usage(claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=1), "ok",
+        )
+
+        with self.assertRaises(ProviderIntegrityError) as recheck:
+            budget.recheck_reserved_claim(claim)
+        self.assertEqual(recheck.exception.code, "unknown_budget_claim")
+        with self.assertRaises(ProviderIntegrityError) as renewal:
+            budget.claim_before_write(
+                {}, worst_case_input=1_000, worst_case_output=1_000, attempts=2, replacing=(claim, 30, 1),
+            )
+        self.assertEqual(renewal.exception.code, "unknown_budget_claim")
+        self.assertEqual((budget._used, budget._usage_used), (1, 30))
+
+    def test_free_requests_are_booked_without_a_token_overage_hold(self):
+        from oc_providers.launch_limits import BudgetExceededError, LaunchBudgetCoordinator
+
+        for paid_calls, outcome in ((2, "ok"), (3, "overage_hold")):
+            with self.subTest(paid_calls=paid_calls):
+                coord = LaunchBudgetCoordinator(max_total_requests=2)
+                budget = coord.budget_for("claude--work", "claude/work", max_requests=2, max_concurrent=2)
+                claim = budget.claim_before_write({}, worst_case_input=1_000, worst_case_output=1_000, attempts=2)
+                result = budget.record_completed_usage(
+                    claim, actual_usage=(10, 20), upstream_completed=True, observed_attempts=paid_calls, free_requests=3,
+                )
+                self.assertEqual(result, outcome)
+                self.assertEqual((budget._used, coord._total_used), (paid_calls + 3,) * 2)
+                self.assertEqual((budget._usage_used, coord._total_usage_used), ((30,) * 2) if paid_calls == 2 else ((4_000,) * 2))
+                with self.assertRaises(BudgetExceededError) as refused:
+                    budget.check_claimable(worst_case_units=4_000, attempts=2)
+                self.assertEqual(refused.exception.code, "instance_request_limit_reached" if paid_calls == 2 else outcome)
+
     def test_providers_toml_limit_parsing_and_validation(self):
         from oc_providers.config import _parse_provider_config_bytes
 
@@ -634,11 +677,24 @@ max_usage_tokens_per_instance = 50000000
         self.assertIn("8 concurrent", override_lines[0])
         self.assertIn("2,000,000,000 tokens", override_lines[0])
 
+        # Claude per-profile concurrency is clamped to CLAUDE_MAX_CONCURRENT_REQUESTS (1)
+        from oc_providers.launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS, resolve_effective_instance_limits
+        self.assertEqual(CLAUDE_MAX_CONCURRENT_REQUESTS, 1)
+        cl_default = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        cl_ovr = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_concurrent_requests=6,
+        )
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(), cl_default)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(max_concurrent_requests=6), cl_default)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(), cl_ovr)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(max_requests_per_instance=1), cl_default)[1], 1)
+
 
 class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
     def _make_state(self):
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         td = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         td.chmod(0o700)
         state = td / "openai"
@@ -1136,6 +1192,68 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
         self.assertIn("extra", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64, detail="extra")))
         self.assertIn("overage_hold", _format_ordinary_hold_detail(OrdinaryHoldSummary(provider="openai", reason="overage_hold", digest="a" * 64)))
 
+    def test_account_stop_callbacks_are_once_only_and_independent(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        coordinator = LaunchBudgetCoordinator()
+        account = "c" * 64
+        release = threading.Event()
+        hanging = threading.Event()
+        raised = threading.Event()
+        healthy = threading.Event()
+        concurrent = threading.Event()
+        late = threading.Event()
+        recorded = []
+        lock = threading.Lock()
+
+        def note(name, event):
+            with lock:
+                recorded.append(name)
+            event.set()
+
+        def blocks():
+            note("hanging", hanging)
+            release.wait(timeout=4)
+
+        def fails():
+            note("raising", raised)
+            raise RuntimeError("fixture callback failure")
+
+        def republishes():
+            coordinator.latch_account_hold(account, "ambiguous_send_hold", origin="healthy")
+            note("healthy", healthy)
+
+        coordinator.register_account_stop(account, "hanging", blocks)
+        coordinator.register_account_stop(account, "raising", fails)
+        coordinator.register_account_stop(account, "healthy", republishes)
+        coordinator.register_account_stop(account, "cancelled", lambda: note("cancelled", threading.Event()))()
+        barrier = threading.Barrier(3)
+
+        def publish():
+            barrier.wait(timeout=2)
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+
+        def register():
+            barrier.wait(timeout=2)
+            coordinator.register_account_stop(account, "concurrent", lambda: note("concurrent", concurrent))
+
+        threads = [threading.Thread(target=action) for action in (publish, publish, register)]
+        for thread in threads:
+            thread.start()
+        try:
+            for thread in threads:
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+            for event in (hanging, raised, healthy, concurrent):
+                self.assertTrue(event.wait(timeout=2))
+            coordinator.register_account_stop(account, "late", lambda: note("late", late))
+            self.assertTrue(late.wait(timeout=2))
+            coordinator.latch_account_hold(account, "overage_hold", origin="origin")
+            with lock:
+                self.assertCountEqual(recorded, ["hanging", "raising", "healthy", "concurrent", "late"])
+        finally:
+            release.set()
+
     def test_ordinary_holds_full_edge_and_branch_coverage(self):
         from oc_providers import ordinary_holds as oh
         from oc_providers.ordinary_holds import (
@@ -1167,7 +1285,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                 oh._validate_sandbox_boundary(state, None)
             self.assertEqual(sb_e.exception.code, "hold_store_untrusted")
 
-        # L2G2-P2-2: missing <provider_state_dir> with create=True raises OrdinaryHoldError (not AssertionError).
+        # L2G2-missing <provider_state_dir> with create=True raises OrdinaryHoldError (not AssertionError).
         missing_store = OrdinaryHoldStore(td / "no-such-state-dir", "openai")
         with self.assertRaises(OrdinaryHoldError) as ms_e:
             missing_store.acquire_live_slot(acct)
@@ -1205,7 +1323,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             with self.assertRaises(OrdinaryHoldError):
                 oh._open_lock_file(pfd, "bad.lock", create=False, wait=0.0, clock=oh.time.monotonic, untrusted_code="u")
 
-            # _atomic_write_json oversized & failure before replace wraps OSError as hold_store_io_error (L2G2-P1-2)
+            # _atomic_write_json oversized & failure before replace wraps OSError as hold_store_io_error (L2G2-)
             with self.assertRaises(OrdinaryHoldError):
                 oh._atomic_write_json(pfd, "big.json", {"x": "a" * (oh.MAX_HOLD_BYTES + 10)})
             with patch("os.replace", side_effect=OSError(errno.ENOSPC, "no space")):
@@ -1250,7 +1368,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             oh._validate_pending_payload({"version": 9, "provider": "openai", "account_key": acct, "entries": {}},
                                          expected_provider="openai", expected_account_key=acct)
 
-        # L2G2-P2-1: Google store defaults require_scope_key=True; empty dir OK, missing key with account dir fails closed!
+        # L2G2-Google store defaults require_scope_key=True; empty dir OK, missing key with account dir fails closed!
         g_state = td / "g_empty"
         g_state.mkdir(mode=0o700)
         (g_state / "ordinary-holds").mkdir(mode=0o700)
@@ -1295,7 +1413,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                 with self.assertRaises(OrdinaryHoldError):
                     oh._sweep_idle_dead_live_locks(afd, set())
             bad_ll.unlink()
-            # _file_recovery_fingerprint: EACCES tolerated, ELOOP & samestat mismatch rejected (L2G2-P2-3)
+            # _file_recovery_fingerprint: EACCES tolerated, ELOOP & samestat mismatch rejected (L2G2-)
             (acct_dir / "fp-test.json").write_bytes(b"abc")
             (acct_dir / "fp-test.json").chmod(0o600)
             with patch("os.open", side_effect=OSError(errno.EACCES, "no")):
@@ -1310,7 +1428,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                     oh._file_recovery_fingerprint(afd, "fp-test.json")
                 self.assertEqual(ss_e.exception.code, "untrusted_hold_store")
             (acct_dir / "fp-test.json").unlink()
-            # L2G2-P1-2: _sweep_idle_dead_live_locks & _write_pending_locked wrap OSError as hold_store_io_error
+            # L2G2-_sweep_idle_dead_live_locks & _write_pending_locked wrap OSError as hold_store_io_error
             dead_sw = acct_dir / ("live-" + "c" * 32 + ".lock")
             dead_sw.write_bytes(b"")
             dead_sw.chmod(0o600)
@@ -1407,7 +1525,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             with self.assertRaises(OrdinaryHoldError) as st_e:
                 store.execute_recovery(plan_h)
             self.assertEqual(st_e.exception.code, "untrusted_hold_store")
-        # L2G2-P1-2: execute_recovery & _write_unique_archive_locked wrap storage OSError as hold_store_io_error
+        # L2G2-execute_recovery & _write_unique_archive_locked wrap storage OSError as hold_store_io_error
         rec_tmp = acct_dir / "recovered"
         rec_tmp.mkdir(mode=0o700, exist_ok=True)
         rec_tmp_fd = os.open(rec_tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -1510,6 +1628,35 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                     self.assertEqual(up.exception.code, "untrusted_hold_store")
         finally:
             live_keep.release_without_unlink()
+
+    def test_claude_instance_tools_and_rolling_caps_config_validation(self):
+        from oc_providers.config import ProviderConfigError, _parse_provider_config_bytes
+
+        sandbox = Path("/sandbox-none")
+        good = _parse_provider_config_bytes(
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\n"
+            b"tools = \"on\"\nrolling_5h_tokens = 200000000\nrolling_7d_tokens = 1200000000\n",
+            sandbox=sandbox,
+        )
+        spec = good.get("claude", "work")
+        self.assertIsNotNone(spec)
+        self.assertEqual((spec.tools, spec.rolling_5h_tokens, spec.rolling_7d_tokens), ("on", 200_000_000, 1_200_000_000))
+
+        default_claude = _parse_provider_config_bytes(
+            b"[providers.claude.personal]\nenabled = true\nauth_mode = \"subscription\"\n",
+            sandbox=sandbox,
+        ).get("claude", "personal")
+        self.assertEqual((default_claude.tools, default_claude.rolling_5h_tokens, default_claude.rolling_7d_tokens), ("off", None, None))
+
+        for bad_toml in (
+            b"[providers.openai.work]\nenabled = true\nauth_mode = \"subscription\"\ntools = \"on\"\n",
+            b"[providers.google.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 2000000\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\ntools = \"maybe\"\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 100\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 500000000\nrolling_7d_tokens = 100000000\n",
+        ):
+            with self.assertRaises(ProviderConfigError):
+                _parse_provider_config_bytes(bad_toml, sandbox=sandbox)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import contextlib
 from dataclasses import dataclass, replace
 import http.client
+import io
 import json
 import queue
 import re
@@ -29,6 +30,7 @@ MAX_STREAM = 2 * 1024 * 1024
 MAX_LINE = 256 * 1024
 MAX_EVENTS = 2048
 IO_TIMEOUT = 10
+_READ_SLICE_SECONDS = 0.25
 CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}[ \t]*(?:;[^\r\n]*)?\r\n\Z")
 _SSE_END = re.compile(rb"\r\n|[\r\n]")
 _STREAM_CODES = frozenset({
@@ -122,11 +124,11 @@ class StreamLimits:
 
 
 INTERACTIVE_STREAM_LIMITS = StreamLimits(
-    max_json=4 * 1024 * 1024,
+    max_json=12 * 1024 * 1024,
     max_stream=8 * 1024 * 1024,
     max_line=1024 * 1024,
     max_events=16_384,
-    io_timeout=30,
+    io_timeout=180,
 )
 
 
@@ -166,6 +168,12 @@ class Cancellation:
                 return False
             raise ConnectionError("openai_operation_timed_out")
         return True
+
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def is_stopped_or_retired(self) -> bool:
+        return (self._stopped is not None and self._stopped.is_set()) or self.event.is_set()
 
     def attach(self, sock):
         with self._lock:
@@ -279,13 +287,52 @@ class _HeaderReader:
         self._stream.close()
 
 
+class _CancellableRawReader(io.RawIOBase):
+    """Socket reader that enforces idle and turn deadlines via short slices so cancel acts in <1s."""
+
+    def __init__(self, sock, cancellation: Cancellation, idle_timeout: float):
+        self._sock = sock
+        self._cancellation = cancellation
+        self.idle_timeout = float(idle_timeout)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        if self._cancellation.is_stopped_or_retired():
+            raise TimeoutError("operation cancelled")
+        idle_deadline = time.monotonic() + self.idle_timeout
+        while True:
+            if self._cancellation.is_stopped_or_retired():
+                raise TimeoutError("operation cancelled")
+            remaining = min(idle_deadline - time.monotonic(), self._cancellation.remaining())
+            if remaining <= 0:
+                raise TimeoutError("read timed out")
+            self._sock.settimeout(min(_READ_SLICE_SECONDS, remaining))
+            try:
+                return self._sock.recv_into(buffer)
+            except TimeoutError:
+                continue
+
+
 class _StrictResponse(http.client.HTTPResponse):
-    def __init__(self, sock, *, max_line=None, keep_fp=False, **kwargs):
+    def __init__(self, sock, *, max_line=None, keep_fp=False, cancellation=None, idle_timeout=None, **kwargs):
         super().__init__(sock, **kwargs)
         self._max_line = MAX_LINE if max_line is None else max_line
         self._keep_fp = keep_fp
         self._oc_sock = sock
         self._oc_fp = None
+        self._oc_raw_reader: _CancellableRawReader | None = None
+        if (
+            cancellation is not None
+            and idle_timeout is not None
+            and isinstance(sock, socket.socket)
+        ):
+            raw_reader = _CancellableRawReader(sock, cancellation, idle_timeout)
+            old_fp = self.fp
+            self.fp = io.BufferedReader(raw_reader)
+            self._oc_raw_reader = raw_reader
+            old_fp.close()
 
     def _close_conn(self):
         if self._keep_fp and self.fp is not None:
@@ -627,7 +674,11 @@ def _verify_tls_close(response, limits, evidence):
     if not isinstance(sock, ssl.SSLSocket) or reader is None:
         evidence.tls_close = "error"
         raise ConnectionError("provider_network_error")
-    sock.settimeout(min(5.0, limits.io_timeout))
+    close_timeout = min(5.0, limits.io_timeout)
+    raw_reader = getattr(response, "_oc_raw_reader", None)
+    if isinstance(raw_reader, _CancellableRawReader):
+        raw_reader.idle_timeout = close_timeout
+    sock.settimeout(close_timeout)
     try:
         trailing = reader.read(1)
     except TimeoutError:
@@ -743,7 +794,10 @@ class OpenAITransport:
                     sock.sendall(packet[sent:])
                 cancellation.check()
                 with contextlib.closing(
-                    _StrictResponse(sock, method=method, max_line=active.max_line, keep_fp=keep_fp),
+                    _StrictResponse(
+                        sock, method=method, max_line=active.max_line, keep_fp=keep_fp,
+                        cancellation=cancellation, idle_timeout=active.io_timeout,
+                    ),
                 ) as response:
                     response.begin()
                     _validate_http(response)
@@ -775,6 +829,9 @@ class OpenAITransport:
                   allow_missing_media=False):
         active = _active_limits(limits)
         encoded = encode_responses_body(body, max_json=active.max_json)
+        reasoning = body.get("reasoning") if isinstance(body, dict) else None
+        raw_effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        requested_effort = raw_effort if type(raw_effort) is str else None
         evidence = None
         try:
             with self._request(API_HOST, RESPONSES, method="POST", body=encoded,
@@ -788,7 +845,9 @@ class OpenAITransport:
                         if error.code not in {"invalid_provider_json", "provider_response_too_large"}:
                             raise
                         error_body = {}
-                    raise ConnectionError(response_error(response.status, error_body))
+                    raise ConnectionError(
+                        response_error(response.status, error_body, requested_effort=requested_effort)
+                    )
                 evidence = _StreamEvidence()
                 yield _events(
                     response, cancellation, evidence, inspect_media=inspect_media,
@@ -802,10 +861,26 @@ class OpenAITransport:
             raise
 
 
-def response_error(status, body):
-    error = body.get("error")
+_EFFORT_REFUSAL_CODES = frozenset({
+    "subscription_sharing_unsupported_capability",
+    "unsupported_value",
+    "invalid_value",
+})
+
+
+def response_error(status, body, *, requested_effort: str | None = None):
+    error = body.get("error") if isinstance(body, dict) else None
     if isinstance(error, dict):
         code = error.get("code")
+        param = error.get("param")
+        if (
+            requested_effort is not None
+            and status in (400, 403)
+            and type(code) is str
+            and code in _EFFORT_REFUSAL_CODES
+            and param == "reasoning.effort"
+        ):
+            return "chatgpt_reasoning_effort_unsupported"
         known = {
             "subscription_sharing_usage_limit_exceeded": "chatgpt_usage_limit",
             "subscription_sharing_user_not_eligible": "chatgpt_plan_ineligible",

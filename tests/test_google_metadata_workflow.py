@@ -23,6 +23,9 @@ from oc_google.native_enrollment_acp import NativeAcpError
 from oc_google.native_service import NativeInvocation, NativeRetirementUnconfirmed
 from oc_google.registration import Enrollment, FileIdentity, Phase, RegistrationStatus, RegistrationUnavailable
 from oc_google.token_diagnostic import PostTokenDiagnostic, PostTokenStage, TokenDiagnostic
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class MetadataWorkflowTest(unittest.TestCase):
@@ -193,12 +196,12 @@ class MetadataWorkflowTest(unittest.TestCase):
                 def commit(service, *_, **kwargs):
                     self.assertIs(service.retired, identity)
                     if case == "commit expired":
-                        clock.return_value = 281
+                        clock.return_value = 701
                     raise primary
 
                 def drain():
                     if case == "drain expired":
-                        clock.return_value = 281
+                        clock.return_value = 701
                     raise primary
 
                 def finish_auth():
@@ -250,7 +253,7 @@ class MetadataWorkflowTest(unittest.TestCase):
             with self.subTest(case=case):
                 journal, profile, replica, enrollment, runtime, opened = self.workflow_fixture()
                 allowed = case != "decoy-only"
-                models = ("gemini-2.5-flash", "gemini-decoy") if allowed else ("gemini-decoy",)
+                models = ("gemini-2.5-flash",) if allowed else ()
                 outcome = ColdMetadataObservation(None, models, object())
                 phases = []
                 authorized = Mock(return_value=True)
@@ -333,6 +336,39 @@ class MetadataWorkflowTest(unittest.TestCase):
                         self.assertIs(diagnostic.stage(refusal.exception), expected_stage)
                         if case in {"commit-failed", "owner-lost-after-commit"}:
                             profile.verify_cold_source.assert_not_called()
+
+    def test_refresh_metadata_acp_intersection_and_early_refusals(self):
+        from oc_google.metadata_workflow import refresh_metadata
+
+        journal, profile, replica, enrollment, runtime, opened = self.workflow_fixture()
+        check = SimpleNamespace(enrollment=enrollment, nonce="a" * 32, is_refresh=True, prior_refresh_count=0)
+        journal.begin_catalog_refresh.return_value = check
+        journal.refresh_profile.return_value = nullcontext(profile)
+        outcome = ColdMetadataObservation(None, ("gemini-2.5-pro", "gemini-2.5-flash"), object())
+        profile.complete_cold_custody.return_value = RegistrationStatus(
+            enrollment.label, enrollment.registration_id, enrollment.generation, Phase.COLD_RETIREMENT_OBSERVED,
+        )
+        fake_acp = Mock(acp_selectable_models=("gemini-2.5-flash",))
+        with (
+            patch("oc_google.metadata_workflow.open_cold_service", side_effect=opened),
+            patch("oc_google.metadata_workflow.NativeEnrollmentAcp", return_value=fake_acp),
+            patch("oc_google.metadata_workflow.serve_cold_metadata", return_value=outcome),
+        ):
+            cat = refresh_metadata(
+                journal, runtime, runtime_scope=nullcontext(), destination=Mock(), authorized=lambda: True, fence=RLock(),
+            )
+        self.assertEqual(cat, BoundGoogleCatalog("google/fixture", "registration", "generation", "fixture", ("gemini-2.5-flash",)))
+
+        # Unauthorized owner and mismatched build digest fail closed before opening profile.
+        with self.assertRaisesRegex(MetadataWorkflowError, "owner is unavailable"):
+            refresh_metadata(
+                journal, runtime, runtime_scope=nullcontext(), destination=Mock(), authorized=lambda: False, fence=RLock(),
+            )
+        bad_runtime = SimpleNamespace(build=SimpleNamespace(digest="other-digest"))
+        with self.assertRaisesRegex(MetadataWorkflowError, "native build changed"):
+            refresh_metadata(
+                journal, bad_runtime, runtime_scope=nullcontext(), destination=Mock(), authorized=lambda: True, fence=RLock(),
+            )
 
     def test_cold_cleanup_error_preserves_the_primary_binding_failure(self):
         journal, profile, replica, enrollment, runtime, opened = self.workflow_fixture()

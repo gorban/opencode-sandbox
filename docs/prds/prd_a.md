@@ -71,4 +71,18 @@ Found by the 2026-11-26 security audit after this grouping passed human review.
       and rejects interpreter arrays. Distrobox-mode tests run a scratch copy of the launcher that
       differs only in that binding. Same branch.
 
+### Move to Postgres 19
+
+Requested on 2026-12-26. Postgres 19 was released on 2026-11-19. From version 18 on, the official image
+keeps its data under `/var/lib/postgresql/<major>/docker`. The launcher mounts the volume at
+`/var/lib/postgresql/data`, so changing only the image number is not enough.
+
+- [ ] New volumes use the layout of the chosen image. An unknown layout is refused.
+- [ ] A volume records its major version. A newer server never opens an older volume and never replaces
+      it with an empty database. The refusal names both versions and the steps to back up, move and go back.
+- [ ] Update the client in the agent image as soon as its base offers one for 19. Document until then
+      which client is used and what `psql` reports.
+- [ ] Examples, documentation and tests use 19. Existing setups on 17 keep working.
+- [ ] A guided move into a new volume that keeps the old one (separate change, after the items above).
+
 - [ ] **Human review**: checked only when the user says so

@@ -1,0 +1,1067 @@
+name: Observe hosted egress and runner sizing
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  observe:
+    name: Observe hosted egress and runner sizing
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Observe runner confinement and sizing
+        shell: /usr/bin/bash --noprofile --norc -p {0}
+        run: |
+          set +x
+          set -euo pipefail
+          exec /usr/bin/python3 -I -B - <<'OC_HOSTED_EGRESS_PROBE_PY'
+          import errno
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import socket
+          import stat
+          import struct
+          import subprocess
+          import tempfile
+          import threading
+          import time
+
+          PODMAN = "/usr/bin/podman"
+          PASTA = "/usr/bin/pasta"
+          HOST_SECCOMP = Path("/usr/share/containers/seccomp.json")
+          CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+          # Existing pinned Python relay image from tools/dashboard/egress.py (no new image published).
+          PINNED_IMAGE = (
+              "docker.io/library/python@sha256:"
+              "65e09d48d9005cdb8d1bde2e56462817859655bc06b8828d60bed4cfbbaf76d1"
+          )
+          STRIP_SYSCALLS = frozenset({
+              "socket", "socketpair", "socketcall",
+              "io_uring_setup", "io_uring_enter", "io_uring_register",
+              "keyctl", "add_key", "request_key",
+          })
+          DENY_SYSCALLS = (
+              "io_uring_setup", "io_uring_enter", "io_uring_register",
+              "keyctl", "add_key", "request_key",
+          )
+          BASE_CONTAINER_FLAGS = (
+              "--cap-drop=all",
+              "--security-opt=no-new-privileges",
+              "--read-only",
+              "--read-only-tmpfs=false",
+              "--pid=private",
+              "--ipc=private",
+              "--uts=private",
+              "--cgroupns=private",
+              "--ulimit=core=0:0",
+              "--log-driver=none",
+              "--no-healthcheck",
+              "--image-volume=ignore",
+          )
+
+
+          def run_cmd(argv, *, env=None, timeout=60, pass_fds=()):
+              try:
+                  proc = subprocess.run(
+                      argv,
+                      env=CLEAN_ENV if env is None else env,
+                      stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      timeout=timeout,
+                      check=False,
+                      pass_fds=pass_fds,
+                  )
+                  return (
+                      proc.returncode,
+                      proc.stdout.decode("utf-8", "replace"),
+                      proc.stderr.decode("utf-8", "replace"),
+                  )
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  return -1, "", f"{type(exc).__name__}: {exc}"
+
+
+          def parse_json_object(text):
+              stripped = text.strip()
+              if not stripped:
+                  return None, "empty_json"
+              try:
+                  val = json.loads(stripped)
+              except ValueError as exc:
+                  return None, f"json_decode_error:{str(exc)[:120]}"
+              if not isinstance(val, dict):
+                  return None, f"json_not_object:{type(val).__name__}"
+              return val, None
+
+
+          def parse_inspect_first(rc, text, err=""):
+              if rc != 0:
+                  return None, f"inspect_rc_{rc}:{err.strip()[:160]}"
+              try:
+                  docs = json.loads(text)
+                  if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
+                      return None, "inspect_empty_or_invalid"
+                  return docs[0], None
+              except (ValueError, IndexError, TypeError) as exc:
+                  return None, f"inspect_json_error:{str(exc)[:120]}"
+
+
+          def read_small(path, limit=65536):
+              try:
+                  with open(path, "rb") as fh:
+                      data = fh.read(limit)
+                  return data.decode("utf-8", "replace").strip()
+              except OSError as exc:
+                  return f"ERR:{type(exc).__name__}"
+
+
+          def dir_size_mib(path):
+              total = 0
+              for root, _, names in os.walk(path):
+                  for name in names:
+                      try:
+                          total += os.lstat(os.path.join(root, name)).st_size
+                      except OSError:
+                          pass
+              return round(total / (1024 * 1024), 2)
+
+
+          def statvfs_gib(path):
+              if not path or not os.path.exists(path):
+                  return {"exists": False}
+              try:
+                  st = os.statvfs(path)
+                  total = st.f_blocks * st.f_frsize
+                  avail = st.f_bavail * st.f_frsize
+                  return {
+                      "exists": True,
+                      "total_gib": round(total / (1024 ** 3), 2),
+                      "avail_gib": round(avail / (1024 ** 3), 2),
+                  }
+              except OSError as exc:
+                  return {"exists": True, "error": type(exc).__name__}
+
+
+          def parse_meminfo_mib():
+              out = {}
+              try:
+                  for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="replace").splitlines():
+                      key, _, rest = line.partition(":")
+                      if key in ("MemTotal", "MemAvailable"):
+                          parts = rest.strip().split()
+                          if parts and parts[0].isdigit():
+                              out[key] = round(int(parts[0]) / 1024.0, 1)
+              except OSError:
+                  pass
+              return out
+
+
+          def parse_os_release():
+              out = {}
+              try:
+                  for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
+                      k, sep, v = line.partition("=")
+                      if sep and k in ("ID", "VERSION_ID"):
+                          out[k] = v.strip().strip('"')
+              except OSError:
+                  pass
+              return out
+
+
+          def make_store_env(root, driver, runtime_root):
+              for rel in ("home", "graph", "tmp", "xdg", "home/.config/containers", "xdg/containers"):
+                  d = root / rel
+                  d.mkdir(parents=True, mode=0o700, exist_ok=True)
+              for rel in ("run", "xdg"):
+                  d = runtime_root / rel
+                  d.mkdir(parents=True, mode=0o700, exist_ok=True)
+              for mpath in (
+                  root / "home/.config/containers/mounts.conf",
+                  root / "xdg/containers/mounts.conf",
+              ):
+                  mpath.write_text("", encoding="ascii")
+              conf = root / "containers.conf"
+              conf.write_text('[engine]\nlock_type="file"\ncgroup_manager="cgroupfs"\n', encoding="ascii")
+              storage = root / "storage.conf"
+              storage.write_text(
+                  f'[storage]\ndriver="{driver}"\n'
+                  f'graphroot={json.dumps(str(root / "graph"))}\n'
+                  f'runroot={json.dumps(str(runtime_root / "run"))}\n',
+                  encoding="utf-8",
+              )
+              auth = root / "auth.json"
+              auth.write_text('{"auths":{}}\n', encoding="ascii")
+              env = {
+                  "PATH": "/usr/bin:/bin",
+                  "HOME": str(root / "home"),
+                  "LANG": "C",
+                  "XDG_CONFIG_HOME": str(root / "xdg"),
+                  "XDG_RUNTIME_DIR": str(runtime_root / "xdg"),
+                  "TMPDIR": str(root / "tmp"),
+                  "CONTAINERS_CONF": str(conf),
+                  "CONTAINERS_STORAGE_CONF": str(storage),
+                  "REGISTRY_AUTH_FILE": str(auth),
+              }
+              flags = [
+                  PODMAN,
+                  "--root", str(root / "graph"),
+                  "--runroot", str(runtime_root / "run"),
+                  "--tmpdir", str(root / "tmp"),
+                  f"--storage-driver={driver}",
+                  "--events-backend=file",
+              ]
+              return env, flags
+
+
+          def cleanup_store(root, runtime_root, env, flags):
+              run_cmd([*flags, "rm", "--force", "--all"], env=env, timeout=45)
+              run_cmd([*flags, "rmi", "--force", "--all"], env=env, timeout=45)
+              run_cmd([*flags, "unshare", "/usr/bin/rm", "-rf", "--", str(root / "graph")], env=env, timeout=45)
+              shutil.rmtree(runtime_root, ignore_errors=True)
+              shutil.rmtree(root, ignore_errors=True)
+
+
+          def build_custom_seccomp(out_path):
+              info = {"exists": HOST_SECCOMP.exists(), "is_reg": False, "built": False}
+              if not HOST_SECCOMP.exists():
+                  return info
+              try:
+                  st = HOST_SECCOMP.lstat()
+                  info["is_reg"] = stat.S_ISREG(st.st_mode)
+                  info["size"] = st.st_size
+                  if not info["is_reg"] or st.st_size > 2 * 1024 * 1024:
+                      return info
+                  doc = json.loads(HOST_SECCOMP.read_bytes().decode("utf-8"))
+              except (OSError, ValueError) as exc:
+                  info["error"] = f"{type(exc).__name__}:{str(exc)[:120]}"
+                  return info
+              info["default_action"] = doc.get("defaultAction")
+              syscalls = doc.get("syscalls")
+              if not isinstance(syscalls, list):
+                  return info
+              info["base_rules"] = len(syscalls)
+              cleaned = []
+              for entry in syscalls:
+                  if isinstance(entry, dict) and isinstance(entry.get("names"), list):
+                      kept = [n for n in entry["names"] if n not in STRIP_SYSCALLS]
+                      if kept:
+                          updated = dict(entry)
+                          updated["names"] = kept
+                          cleaned.append(updated)
+              for family in (1, 2, 10):
+                  cleaned.append({
+                      "names": ["socket", "socketpair"],
+                      "action": "SCMP_ACT_ALLOW",
+                      "args": [{"index": 0, "value": family, "op": "SCMP_CMP_EQ"}],
+                  })
+              cleaned.append({
+                  "names": ["socket"],
+                  "action": "SCMP_ACT_ALLOW",
+                  "args": [
+                      {"index": 0, "value": 16, "op": "SCMP_CMP_EQ"},
+                      {"index": 2, "value": 0, "op": "SCMP_CMP_EQ"},
+                  ],
+              })
+              cleaned.append({
+                  "names": list(DENY_SYSCALLS),
+                  "action": "SCMP_ACT_ERRNO",
+                  "errnoRet": errno.EPERM,
+              })
+              doc["defaultAction"] = "SCMP_ACT_ERRNO"
+              doc["syscalls"] = cleaned
+              out_path.write_text(json.dumps(doc), encoding="ascii")
+              os.chmod(out_path, 0o600)
+              info["built"] = True
+              return info
+
+
+          def probe_pasta_help():
+              rc, out, err = run_cmd([PASTA, "--help"], env=CLEAN_ENV, timeout=15)
+              text = (out or "") + "\n" + (err or "")
+              return {
+                  "rc": rc,
+                  "opt_T": bool(re.search(r"(^|\s)-T[,\s]|--tcp-ns\b", text, re.M)),
+                  "opt_U": bool(re.search(r"(^|\s)-U[,\s]|--udp-ns\b", text, re.M)),
+                  "opt_map_gw": "--map-gw" in text,
+                  "opt_no_map_gw": "--no-map-gw" in text,
+                  "opt_map_guest_addr": "--map-guest-addr" in text,
+              }
+
+
+          class CanaryListener:
+              def __init__(self):
+                  self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                  self._sock.bind(("127.0.0.1", 0))
+                  self.port = self._sock.getsockname()[1]
+                  self._sock.listen(16)
+                  self._sock.settimeout(0.2)
+                  self._stop = threading.Event()
+                  self._lock = threading.Lock()
+                  self._hits = 0
+                  self._thread = threading.Thread(target=self._serve, daemon=True)
+                  self._thread.start()
+
+              def _serve(self):
+                  while not self._stop.is_set():
+                      try:
+                          conn, _ = self._sock.accept()
+                      except socket.timeout:
+                          continue
+                      except OSError:
+                          break
+                      try:
+                          with self._lock:
+                              self._hits += 1
+                          conn.sendall(b"HIT\n")
+                      except OSError:
+                          pass
+                      finally:
+                          try:
+                              conn.close()
+                          except OSError:
+                              pass
+
+              @property
+              def hits(self):
+                  with self._lock:
+                      return self._hits
+
+              def close(self):
+                  self._stop.set()
+                  try:
+                      self._sock.close()
+                  except OSError:
+                      pass
+                  self._thread.join(timeout=2.0)
+
+
+          def run_pasta_probe_once(env, flags, seccomp_path, net_arg, port, listener):
+              before = listener.hits
+              pasta_script = (
+                  "import errno, json, socket\n"
+                  f"PORT = {port}\n"
+                  "def probe(ip):\n"
+                  "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                  "    s.settimeout(1.5)\n"
+                  "    try:\n"
+                  "        s.connect((ip, PORT))\n"
+                  "        tok = s.recv(16).decode('ascii', 'replace').strip()\n"
+                  "        return {'blocked': False, 'tok': tok}\n"
+                  "    except OSError as e:\n"
+                  "        return {'blocked': True, 'err': errno.errorcode.get(e.errno, type(e).__name__)}\n"
+                  "    finally:\n"
+                  "        s.close()\n"
+                  "gw = None\n"
+                  "for ln in open('/proc/net/route').read().splitlines()[1:]:\n"
+                  "    f = ln.split()\n"
+                  "    if len(f) >= 3 and f[1] == '00000000':\n"
+                  "        v = int(f[2], 16)\n"
+                  "        gw = '.'.join(str((v >> (8 * i)) & 255) for i in range(4))\n"
+                  "        break\n"
+                  "res = {'loopback': probe('127.0.0.1'), 'meta': probe('169.254.1.2'), 'has_gw': gw is not None}\n"
+                  "if gw is not None:\n"
+                  "    res['gw'] = probe(gw)\n"
+                  "print(json.dumps(res))\n"
+              )
+              rc, out, err = run_cmd(
+                  [
+                      *flags, "run", "--rm", "--pull=never",
+                      f"--network={net_arg}",
+                      *BASE_CONTAINER_FLAGS, f"--security-opt=seccomp={seccomp_path}",
+                      PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c", pasta_script,
+                  ],
+                  env=env,
+                  timeout=45,
+              )
+              time.sleep(0.1)
+              delta = listener.hits - before
+              net_flag = f"--network={net_arg}"
+              if rc != 0:
+                  return {"ok": False, "net_arg": net_flag, "rc": rc, "hits_added": delta, "err": err.strip()[:240]}
+              parsed, perr = parse_json_object(out)
+              if perr is not None:
+                  return {"ok": False, "net_arg": net_flag, "rc": rc, "hits_added": delta, "parse_err": perr}
+              routes_hit = []
+              if (parsed.get("loopback") or {}).get("blocked") is False:
+                  routes_hit.append("loopback")
+              if (parsed.get("meta") or {}).get("blocked") is False:
+                  routes_hit.append("meta_169_254_1_2")
+              if parsed.get("has_gw") and (parsed.get("gw") or {}).get("blocked") is False:
+                  routes_hit.append("gw")
+              return {"ok": True, "net_arg": net_flag, "rc": rc, "hits_added": delta, "routes_hit": routes_hit, **parsed}
+
+
+          def probe_pasta_with_controls(env, flags, seccomp_path, pasta_help):
+              listener = CanaryListener()
+              try:
+                  # 1. Host self-check against 127.0.0.1 listener.
+                  b0 = listener.hits
+                  host_tok = ""
+                  host_err = ""
+                  try:
+                      with socket.create_connection(("127.0.0.1", listener.port), timeout=2.0) as s:
+                          host_tok = s.recv(16).decode("ascii", "replace").strip()
+                  except OSError as exc:
+                      host_err = f"{type(exc).__name__}:{exc.errno}"
+                  time.sleep(0.1)
+                  host_self_hits = listener.hits - b0
+                  result = {
+                      "host_self": {
+                          "ok": host_self_hits == 1 and host_tok == "HIT",
+                          "hits_added": host_self_hits,
+                          "err": host_err,
+                      },
+                  }
+                  # 2a. Positive control for gateway route: explicit --map-gw.
+                  result["open_control_map_gw"] = run_pasta_probe_once(
+                      env, flags, seccomp_path, "pasta:--map-gw", listener.port, listener
+                  )
+                  # 2b. Plain pasta default recorded beside it (tests 169.254.1.2 route when supported).
+                  result["open_control_default"] = run_pasta_probe_once(
+                      env, flags, seccomp_path, "pasta", listener.port, listener
+                  )
+                  # 3. Closed pasta with all four options.
+                  result["closed_full"] = run_pasta_probe_once(
+                      env,
+                      flags,
+                      seccomp_path,
+                      "pasta:-T,none,-U,none,--no-map-gw,--map-guest-addr,none",
+                      listener.port,
+                      listener,
+                  )
+                  # 4. If --map-guest-addr is missing or full closed run failed, repeat without --map-guest-addr.
+                  if not pasta_help.get("opt_map_guest_addr") or not result["closed_full"].get("ok"):
+                      result["closed_without_map_guest_addr"] = run_pasta_probe_once(
+                          env,
+                          flags,
+                          seccomp_path,
+                          "pasta:-T,none,-U,none,--no-map-gw",
+                          listener.port,
+                          listener,
+                      )
+                  return result
+              finally:
+                  listener.close()
+
+
+          def probe_netlink_host():
+              try:
+                  sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+                  try:
+                      sock.settimeout(3.0)
+                      sock.bind((0, 0))
+                      payload = struct.pack("=B", socket.AF_UNSPEC) + b"\x00" * 3
+                      hdr = struct.pack("=IHHII", 16 + len(payload), 22, 0x0301, 1, 0)
+                      sock.sendall(hdr + payload)
+                      msgs = 0
+                      done = False
+                      while not done:
+                          data = sock.recv(65536)
+                          off = 0
+                          while off + 16 <= len(data):
+                              nl_len, nl_type, _, _, _ = struct.unpack_from("=IHHII", data, off)
+                              if nl_len < 16:
+                                  break
+                              if nl_type == 2:
+                                  nl_err = struct.unpack_from("=i", data, off + 16)[0] if off + 20 <= len(data) else -1
+                                  return {"ok": False, "error": f"NLMSG_ERROR:{nl_err}"}
+                              if nl_type == 3:
+                                  done = True
+                                  break
+                              if nl_type == 20:
+                                  msgs += 1
+                              off += (nl_len + 3) & ~3
+                      return {"ok": True, "addr_msg_count": msgs}
+                  finally:
+                      sock.close()
+              except OSError as exc:
+                  return {"ok": False, "error": f"{type(exc).__name__}:{exc.errno}"}
+
+
+          def inspect_oci_variant(env, flags, name, extra_opts, seccomp_path):
+              res = {"create_ok": False, "init_ok": False}
+              cmd = [
+                  *flags, "create", "--pull=never", f"--name={name}", "--network=none",
+                  *BASE_CONTAINER_FLAGS,
+                  f"--security-opt=seccomp={seccomp_path}",
+                  *extra_opts,
+                  PINNED_IMAGE, "/usr/local/bin/python3", "-c", "pass",
+              ]
+              rc, out, err = run_cmd(cmd, env=env, timeout=60)
+              res["create_ok"] = rc == 0
+              if rc != 0:
+                  res["create_err"] = err.strip()[:240]
+                  return res
+              cid = out.strip()
+              try:
+                  rc_i, _, err_i = run_cmd([*flags, "init", cid], env=env, timeout=30)
+                  res["init_ok"] = rc_i == 0
+                  if rc_i != 0:
+                      res["init_err"] = err_i.strip()[:240]
+                      return res
+                  rc_s, out_s, err_s = run_cmd([*flags, "inspect", cid], env=env, timeout=30)
+                  doc, ierr = parse_inspect_first(rc_s, out_s, err_s)
+                  if ierr is not None:
+                      res["inspect_err"] = ierr
+                      return res
+                  res["oci_runtime"] = doc.get("OCIRuntime")
+                  cfg_path = doc.get("OCIConfigPath")
+                  res["has_oci_config_path"] = bool(cfg_path)
+                  if cfg_path:
+                      rc_r, out_r, err_r = run_cmd(
+                          [*flags, "unshare", "/usr/bin/cat", cfg_path], env=env, timeout=15
+                      )
+                      if rc_r == 0:
+                          oci, perr = parse_json_object(out_r)
+                          if perr is not None:
+                              res["oci_parse_err"] = perr
+                          else:
+                              proc = oci.get("process") or {}
+                              linux = oci.get("linux") or {}
+                              sec = linux.get("seccomp") or {}
+                              res["apparmor_profile"] = proc.get("apparmorProfile")
+                              res["selinux_label"] = proc.get("selinuxLabel")
+                              res["mount_label"] = linux.get("mountLabel")
+                              res["seccomp_present"] = bool(sec)
+                              res["seccomp_default"] = sec.get("defaultAction")
+                              res["seccomp_rules"] = len(sec.get("syscalls") or [])
+                      else:
+                          res["oci_read_err"] = err_r.strip()[:200]
+              finally:
+                  run_cmd([*flags, "rm", "--force", cid], env=env, timeout=30)
+              return res
+
+
+          def probe_peercred(env, flags, scratch, seccomp_path):
+              sock_dir = scratch / "peercred-sock"
+              sock_dir.mkdir(mode=0o700)
+              script = (
+                  "import os, socket, time\n"
+                  "p = '/sock/hostview.sock'\n"
+                  "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                  "os.umask(0o177)\n"
+                  "s.bind(p)\n"
+                  "os.chmod(p, 0o600)\n"
+                  "s.listen(1)\n"
+                  "s.settimeout(15.0)\n"
+                  "c, _ = s.accept()\n"
+                  "c.sendall(b'HI')\n"
+                  "time.sleep(0.5)\n"
+                  "c.close(); s.close()\n"
+              )
+              cname = "probe-peercred"
+              cmd = [
+                  *flags, "run", "-d", "--pull=never", f"--name={cname}", "--network=none",
+                  "--userns=keep-id",
+                  *BASE_CONTAINER_FLAGS,
+                  f"--security-opt=seccomp={seccomp_path}",
+                  "-v", f"{sock_dir}:/sock:rw",
+                  PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c", script,
+              ]
+              rc, out, err = run_cmd(cmd, env=env, timeout=30)
+              if rc != 0:
+                  return {"ok": False, "run_err": err.strip()[:240]}
+              cid = out.strip()
+              try:
+                  sock_path = sock_dir / "hostview.sock"
+                  deadline = time.monotonic() + 15.0
+                  while time.monotonic() < deadline and not sock_path.exists():
+                      time.sleep(0.1)
+                  if not sock_path.exists():
+                      return {"ok": False, "error": "socket_timeout"}
+                  rc_i, out_i, err_i = run_cmd([*flags, "inspect", cid], env=env, timeout=15)
+                  doc, ierr = parse_inspect_first(rc_i, out_i, err_i)
+                  if ierr is not None:
+                      return {"ok": False, "inspect_err": ierr}
+                  cpid = (doc.get("State") or {}).get("Pid")
+                  cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                  try:
+                      cli.settimeout(5.0)
+                      cli.connect(str(sock_path))
+                      cred = cli.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                      pid, uid, gid = struct.unpack("3i", cred)
+                      data = cli.recv(16)
+                      return {
+                          "ok": data == b"HI" and pid == cpid and uid == os.getuid(),
+                          "pid_matches_state": pid == cpid,
+                          "uid_matches_host": uid == os.getuid(),
+                          "gid_matches_host": gid == os.getgid(),
+                          "greeting_ok": data == b"HI",
+                      }
+                  except OSError as exc:
+                      return {"ok": False, "error": f"{type(exc).__name__}:{exc.errno}"}
+                  finally:
+                      cli.close()
+              finally:
+                  run_cmd([*flags, "rm", "--force", cid], env=env, timeout=30)
+
+
+          def classify_sandbox_key(sandbox_key, pid):
+              if not sandbox_key:
+                  return "empty"
+              if isinstance(pid, int) and sandbox_key == f"/proc/{pid}/ns/net":
+                  return "proc_pid_ns_net"
+              if sandbox_key.startswith(f"/run/user/{os.getuid()}/") and "/netns/" in sandbox_key:
+                  return "run_user_netns"
+              if "/netns/" in sandbox_key:
+                  return "other_netns_path"
+              return "other"
+
+
+          def probe_netns_fd_sharing(env, flags, scratch, seccomp_path):
+              ready_dir = scratch / "netns-ready"
+              ready_dir.mkdir(mode=0o700)
+              srv_script = (
+                  "import pathlib, socket\n"
+                  "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                  "s.bind(('127.0.0.1', 0))\n"
+                  "port = s.getsockname()[1]\n"
+                  "s.listen(1)\n"
+                  "pathlib.Path('/ready/port').write_text(str(port), encoding='ascii')\n"
+                  "s.settimeout(20.0)\n"
+                  "c, _ = s.accept()\n"
+                  "c.sendall(b'NETNS-OK\\n')\n"
+                  "c.close(); s.close()\n"
+              )
+              cname = "probe-netns-holder"
+              cmd = [
+                  *flags, "run", "-d", "--pull=never", f"--name={cname}", "--network=none",
+                  "--userns=keep-id",
+                  *BASE_CONTAINER_FLAGS,
+                  f"--security-opt=seccomp={seccomp_path}",
+                  "-v", f"{ready_dir}:/ready:rw",
+                  PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c", srv_script,
+              ]
+              rc, out, err = run_cmd(cmd, env=env, timeout=30)
+              if rc != 0:
+                  return {"ok": False, "holder_err": err.strip()[:240]}
+              cid = out.strip()
+              pidfd = netns_fd = -1
+              try:
+                  port_file = ready_dir / "port"
+                  deadline = time.monotonic() + 15.0
+                  while time.monotonic() < deadline and not port_file.exists():
+                      time.sleep(0.1)
+                  if not port_file.exists():
+                      return {"ok": False, "error": "holder_ready_timeout"}
+                  try:
+                      port = int(port_file.read_text(encoding="ascii").strip())
+                  except (OSError, ValueError) as exc:
+                      return {"ok": False, "error": f"port_read_error:{type(exc).__name__}"}
+                  rc_i, out_i, err_i = run_cmd([*flags, "inspect", cid], env=env, timeout=15)
+                  doc, ierr = parse_inspect_first(rc_i, out_i, err_i)
+                  if ierr is not None:
+                      return {"ok": False, "inspect_err": ierr}
+                  pid = (doc.get("State") or {}).get("Pid")
+                  sandbox_key = (doc.get("NetworkSettings") or {}).get("SandboxKey") or ""
+                  out_res = {
+                      "sandbox_key_present": bool(sandbox_key),
+                      "sandbox_key_kind": classify_sandbox_key(sandbox_key, pid),
+                      "pid_present": isinstance(pid, int) and pid > 0,
+                  }
+                  if not sandbox_key or not out_res["pid_present"]:
+                      out_res["ok"] = False
+                      return out_res
+                  try:
+                      pidfd = os.pidfd_open(pid, 0)
+                      out_res["pidfd_ok"] = True
+                  except OSError as exc:
+                      out_res["pidfd_ok"] = False
+                      out_res["pidfd_err"] = f"{type(exc).__name__}:{exc.errno}"
+                  try:
+                      netns_fd = os.open(sandbox_key, os.O_RDONLY)
+                      out_res["sandbox_key_open_ok"] = True
+                      fst = os.fstat(netns_fd)
+                      pst = os.stat(f"/proc/{pid}/ns/net")
+                      hst = os.stat("/proc/self/ns/net")
+                      out_res["inode_match_ok"] = (fst.st_dev, fst.st_ino) == (pst.st_dev, pst.st_ino)
+                      out_res["distinct_from_host_ok"] = (fst.st_dev, fst.st_ino) != (hst.st_dev, hst.st_ino)
+                  except OSError as exc:
+                      out_res["sandbox_key_open_ok"] = False
+                      out_res["sandbox_key_open_err"] = f"{type(exc).__name__}:{exc.errno}"
+                      out_res["ok"] = False
+                      return out_res
+                  cli_script = (
+                      f"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=5); "
+                      "print(s.recv(32).decode('ascii').strip()); s.close()"
+                  )
+                  rc_c, out_c, err_c = run_cmd(
+                      [
+                          *flags, "run", "--rm", "--pull=never",
+                          f"--network=ns:/proc/self/fd/{netns_fd}",
+                          *BASE_CONTAINER_FLAGS,
+                          f"--security-opt=seccomp={seccomp_path}",
+                          PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c", cli_script,
+                      ],
+                      env=env,
+                      timeout=30,
+                      pass_fds=(netns_fd,),
+                  )
+                  out_res["join_rc"] = rc_c
+                  out_res["token_ok"] = rc_c == 0 and out_c.strip() == "NETNS-OK"
+                  if rc_c != 0:
+                      out_res["join_err"] = err_c.strip()[:240]
+                  out_res["ok"] = bool(
+                      out_res.get("pidfd_ok")
+                      and out_res.get("sandbox_key_open_ok")
+                      and out_res.get("inode_match_ok")
+                      and out_res.get("distinct_from_host_ok")
+                      and out_res.get("token_ok")
+                  )
+                  return out_res
+              finally:
+                  for fd in (pidfd, netns_fd):
+                      if fd >= 0:
+                          try:
+                              os.close(fd)
+                          except OSError:
+                              pass
+                  run_cmd([*flags, "rm", "--force", cid], env=env, timeout=30)
+
+
+          def compute_criteria(report):
+              pull_ok = bool((report.get("vfs_store") or {}).get("pull_ok"))
+              sec_built = bool((report.get("seccomp_prep") or {}).get("built"))
+              oci_def = (report.get("oci_variants") or {}).get("default") or {}
+              sec_rt = report.get("seccomp_runtime") or {}
+              if not (pull_ok and sec_built and oci_def.get("init_ok")) or "unix_ok" not in sec_rt:
+                  crit_a = "unknown"
+              else:
+                  crit_a = bool(
+                      oci_def.get("seccomp_present")
+                      and sec_rt.get("unix_ok")
+                      and sec_rt.get("audit_blocked")
+                  )
+
+              if not (pull_ok and sec_built and oci_def.get("init_ok")) or "apparmor_profile" not in oci_def:
+                  crit_b = "unknown"
+              else:
+                  aa_prof = oci_def.get("apparmor_profile") or ""
+                  se_lbl = oci_def.get("selinux_label") or ""
+                  crit_b = bool((aa_prof and aa_prof != "unconfined") or bool(se_lbl))
+
+              pasta_help = (report.get("host_tools") or {}).get("pasta_help") or {}
+              pasta_c = report.get("pasta_canary") or {}
+              crit_c_reason = "not_run"
+              if pasta_help and pasta_help.get("rc") == 0 and not pasta_help.get("opt_map_guest_addr"):
+                  crit_c = False
+                  crit_c_reason = "missing_map_guest_addr"
+              elif not (pull_ok and sec_built) or not pasta_c:
+                  crit_c = "unknown"
+                  crit_c_reason = "prerequisite_failed"
+              else:
+                  h_self = pasta_c.get("host_self") or {}
+                  open_gw = pasta_c.get("open_control_map_gw") or {}
+                  open_def = pasta_c.get("open_control_default") or {}
+                  closed_full = pasta_c.get("closed_full") or {}
+                  gw_proven = bool(
+                      open_gw.get("ok")
+                      and int(open_gw.get("hits_added") or 0) >= 1
+                      and "gw" in (open_gw.get("routes_hit") or [])
+                  )
+                  meta_proven = bool(
+                      (
+                          open_def.get("ok")
+                          and int(open_def.get("hits_added") or 0) >= 1
+                          and "meta_169_254_1_2" in (open_def.get("routes_hit") or [])
+                      )
+                      or (
+                          open_gw.get("ok")
+                          and int(open_gw.get("hits_added") or 0) >= 1
+                          and "meta_169_254_1_2" in (open_gw.get("routes_hit") or [])
+                      )
+                  )
+                  if not h_self.get("ok"):
+                      crit_c = "unknown"
+                      crit_c_reason = "host_self_check_failed"
+                  elif not gw_proven:
+                      crit_c = "unknown"
+                      crit_c_reason = "open_gw_control_no_hit"
+                  elif not meta_proven:
+                      crit_c = "unknown"
+                      crit_c_reason = "open_meta_control_no_hit"
+                  elif not closed_full.get("ok"):
+                      crit_c = False
+                      crit_c_reason = "closed_pasta_run_failed"
+                  elif (
+                      int(closed_full.get("hits_added") or 0) == 0
+                      and (closed_full.get("loopback") or {}).get("blocked")
+                      and (closed_full.get("meta") or {}).get("blocked")
+                      and (not closed_full.get("has_gw") or (closed_full.get("gw") or {}).get("blocked"))
+                  ):
+                      crit_c = True
+                      crit_c_reason = "ok"
+                  else:
+                      crit_c = False
+                      crit_c_reason = "closed_pasta_reached_host"
+
+              nl = report.get("netlink_host") or {}
+              pc = report.get("peercred_uds") or {}
+              if not (pull_ok and sec_built) or "ok" not in nl or "ok" not in pc:
+                  crit_d = "unknown"
+              else:
+                  crit_d = bool(nl.get("ok") and pc.get("ok"))
+
+              un = (report.get("host_tools") or {}).get("podman_unshare_python") or {}
+              if "ok" not in un or "pull_ok" not in (report.get("vfs_store") or {}):
+                  crit_e = "unknown"
+              else:
+                  crit_e = bool(un.get("ok") and pull_ok)
+
+              nf = report.get("netns_fd_sharing") or {}
+              if not (pull_ok and sec_built) or "ok" not in nf:
+                  crit_f = "unknown"
+              else:
+                  crit_f = bool(nf.get("ok"))
+
+              core = (crit_a, crit_b, crit_c, crit_d, crit_e)
+              if all(v is True for v in core):
+                  overall = True
+              elif any(v is False for v in core):
+                  overall = False
+              else:
+                  overall = "unknown"
+
+              return {
+                  "a_seccomp": crit_a,
+                  "b_apparmor_or_selinux": crit_b,
+                  "c_pasta_canary": crit_c,
+                  "c_pasta_reason": crit_c_reason,
+                  "d_netlink_peercred": crit_d,
+                  "e_unshare_mounts": crit_e,
+                  "f_netns_fd_sharing": crit_f,
+                  "all_track_a_pass": overall,
+              }
+
+
+          def main():
+              base_tmp = os.environ.get("RUNNER_TEMP") or "/tmp"
+              scratch = Path(tempfile.mkdtemp(prefix="oc-hosted-egress-probe-", dir=base_tmp))
+              os.chmod(scratch, 0o700)
+              session_dir = Path(f"/run/user/{os.getuid()}")
+              rt_parent = session_dir if session_dir.is_dir() else scratch
+              vfs_root = scratch / "vfs-store"
+              ovl_root = scratch / "ovl-store"
+              vfs_rt = Path(tempfile.mkdtemp(prefix="oc-probe-vfs-rt-", dir=str(rt_parent)))
+              ovl_rt = Path(tempfile.mkdtemp(prefix="oc-probe-ovl-rt-", dir=str(rt_parent)))
+              os.chmod(vfs_rt, 0o700)
+              os.chmod(ovl_rt, 0o700)
+              vfs_env = vfs_flags = None
+              ovl_env = ovl_flags = None
+              report = {"schema": 3, "pinned_image": PINNED_IMAGE}
+              try:
+                  report["runner"] = {
+                      "kernel": platform.release(),
+                      "machine": platform.machine(),
+                      "os": parse_os_release(),
+                      "cpu_count": os.cpu_count(),
+                      "mem_mib": parse_meminfo_mib(),
+                      "disk_root": statvfs_gib("/"),
+                      "disk_runner_temp": statvfs_gib(os.environ.get("RUNNER_TEMP", "")),
+                      "disk_mnt": statvfs_gib("/mnt"),
+                  }
+
+                  # Open isolated VFS store BEFORE any podman info / podman unshare call.
+                  vfs_root.mkdir(mode=0o700)
+                  vfs_env, vfs_flags = make_store_env(vfs_root, "vfs", vfs_rt)
+
+                  rc_pv, out_pv, _ = run_cmd([PODMAN, "--version"], env=CLEAN_ENV)
+                  rc_pi, out_pi, err_pi = run_cmd(
+                      [
+                          *vfs_flags, "info", "--format",
+                          "{{.Host.Security.Rootless}}|{{.Host.Security.SELinuxEnabled}}|"
+                          "{{.Host.Security.AppArmorEnabled}}|{{.Host.OCIRuntime.Name}}|"
+                          "{{.Host.OCIRuntime.Path}}|{{.Host.Conmon.Path}}|{{.Store.GraphDriverName}}",
+                      ],
+                      env=vfs_env,
+                      timeout=30,
+                  )
+                  rc_pa, out_pa, err_pa = run_cmd([PASTA, "--version"], env=CLEAN_ENV)
+                  pasta_help = probe_pasta_help()
+                  rc_un, out_un, err_un = run_cmd(
+                      [
+                          *vfs_flags, "unshare", "/usr/bin/python3", "-I", "-B", "-c",
+                          "import os; print(os.getuid(), os.getgid())",
+                      ],
+                      env=vfs_env,
+                      timeout=30,
+                  )
+                  mounts_confs = {}
+                  for mp in ("/etc/containers/mounts.conf", "/usr/share/containers/mounts.conf"):
+                      p = Path(mp)
+                      if p.exists():
+                          lines = [
+                              ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()
+                              if ln.strip() and not ln.strip().startswith("#")
+                          ]
+                          mounts_confs[mp] = {"exists": True, "entries": len(lines)}
+                      else:
+                          mounts_confs[mp] = {"exists": False, "entries": 0}
+                  report["host_tools"] = {
+                      "podman_version": out_pv.strip() if rc_pv == 0 else None,
+                      "podman_info": out_pi.strip() if rc_pi == 0 else err_pi.strip()[:200],
+                      "pasta_exists": Path(PASTA).exists(),
+                      "pasta_version": (out_pa or err_pa).strip().splitlines()[0] if rc_pa == 0 else None,
+                      "pasta_help": pasta_help,
+                      "podman_unshare_python": {"ok": rc_un == 0, "out": out_un.strip(), "err": err_un.strip()[:160]},
+                      "kernel_flags": {
+                          "apparmor_enabled": read_small("/sys/module/apparmor/parameters/enabled"),
+                          "apparmor_restrict_unpriv_userns": read_small(
+                              "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+                          ),
+                          "unpriv_userns_clone": read_small("/proc/sys/kernel/unprivileged_userns_clone"),
+                          "max_user_namespaces": read_small("/proc/sys/user/max_user_namespaces"),
+                      },
+                      "system_mounts_conf": mounts_confs,
+                  }
+
+                  seccomp_path = scratch / "egress-seccomp.json"
+                  report["seccomp_prep"] = build_custom_seccomp(seccomp_path)
+
+                  t0 = time.monotonic()
+                  rc_pull, _, err_pull = run_cmd([*vfs_flags, "pull", "--quiet", PINNED_IMAGE], env=vfs_env, timeout=300)
+                  vfs_pull_s = round(time.monotonic() - t0, 2)
+                  vfs_mib = dir_size_mib(vfs_root / "graph")
+                  report["vfs_store"] = {
+                      "info": out_pi.strip() if rc_pi == 0 else None,
+                      "pull_ok": rc_pull == 0,
+                      "pull_seconds": vfs_pull_s,
+                      "graphroot_mib": vfs_mib,
+                      "pull_err": err_pull.strip()[:240] if rc_pull != 0 else "",
+                  }
+
+                  # Separate overlay store probe for runner sizing.
+                  ovl_root.mkdir(mode=0o700)
+                  ovl_env, ovl_flags = make_store_env(ovl_root, "overlay", ovl_rt)
+                  rc_oi, out_oi, err_oi = run_cmd(
+                      [*ovl_flags, "info", "--format", "{{.Store.GraphDriverName}}|{{.Host.Security.Rootless}}"],
+                      env=ovl_env,
+                      timeout=30,
+                  )
+                  ovl_res = {"info_ok": rc_oi == 0, "info": out_oi.strip() if rc_oi == 0 else err_oi.strip()[:200]}
+                  if rc_oi == 0:
+                      t1 = time.monotonic()
+                      rc_op, _, err_op = run_cmd(
+                          [*ovl_flags, "pull", "--quiet", PINNED_IMAGE], env=ovl_env, timeout=300
+                      )
+                      ovl_res["pull_ok"] = rc_op == 0
+                      ovl_res["pull_seconds"] = round(time.monotonic() - t1, 2)
+                      ovl_res["graphroot_mib"] = dir_size_mib(ovl_root / "graph")
+                      if rc_op == 0:
+                          rc_or, out_or, err_or = run_cmd(
+                              [
+                                  *ovl_flags, "run", "--rm", "--pull=never", "--network=none",
+                                  *BASE_CONTAINER_FLAGS, PINNED_IMAGE,
+                                  "/usr/local/bin/python3", "-I", "-B", "-c", "print('OVL-OK')",
+                              ],
+                              env=ovl_env,
+                              timeout=30,
+                          )
+                          ovl_res["run_ok"] = rc_or == 0 and out_or.strip() == "OVL-OK"
+                          if rc_or != 0:
+                              ovl_res["run_err"] = err_or.strip()[:200]
+                      else:
+                          ovl_res["pull_err"] = err_op.strip()[:200]
+                  report["overlay_store"] = ovl_res
+
+                  if rc_pull == 0 and report["seccomp_prep"].get("built"):
+                      # :ro,Z mount test
+                      zdir = scratch / "z-probe"
+                      zdir.mkdir(mode=0o700)
+                      (zdir / "f").write_text("ok", encoding="ascii")
+                      rc_z, out_z, err_z = run_cmd(
+                          [
+                              *vfs_flags, "run", "--rm", "--pull=never", "--network=none",
+                              *BASE_CONTAINER_FLAGS, "-v", f"{zdir}:/mnt/z:ro,Z",
+                              PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c",
+                              "print(open('/mnt/z/f').read())",
+                          ],
+                          env=vfs_env,
+                          timeout=30,
+                      )
+                      report["ro_z_mount"] = {
+                          "ok": rc_z == 0 and out_z.strip() == "ok",
+                          "rc": rc_z,
+                          "err": err_z.strip()[:200] if rc_z != 0 else "",
+                      }
+
+                      # OCI config.json read-back across 3 label variants.
+                      report["oci_variants"] = {
+                          "default": inspect_oci_variant(vfs_env, vfs_flags, "probe-oci-def", [], seccomp_path),
+                          "label_disable": inspect_oci_variant(
+                              vfs_env, vfs_flags, "probe-oci-dis", ["--security-opt=label=disable"], seccomp_path
+                          ),
+                          "label_mcs": inspect_oci_variant(
+                              vfs_env, vfs_flags, "probe-oci-mcs",
+                              ["--security-opt=label=level:s0:c1,c2"], seccomp_path,
+                          ),
+                      }
+
+                      # Live custom seccomp runtime enforcement check.
+                      sec_script = (
+                          "import errno, json, socket\n"
+                          "out = {}\n"
+                          "try:\n"
+                          "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.close(); out['unix_ok'] = True\n"
+                          "except OSError as e:\n"
+                          "    out['unix_ok'] = False; out['unix_err'] = e.errno\n"
+                          "try:\n"
+                          "    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9); s.close()\n"
+                          "    out['audit_blocked'] = False\n"
+                          "except OSError as e:\n"
+                          "    out['audit_blocked'] = e.errno in (errno.EPERM, errno.EACCES)\n"
+                          "    out['audit_errno'] = errno.errorcode.get(e.errno, str(e.errno))\n"
+                          "print(json.dumps(out))\n"
+                      )
+                      rc_sc, out_sc, err_sc = run_cmd(
+                          [
+                              *vfs_flags, "run", "--rm", "--pull=never", "--network=none",
+                              *BASE_CONTAINER_FLAGS, f"--security-opt=seccomp={seccomp_path}",
+                              PINNED_IMAGE, "/usr/local/bin/python3", "-I", "-B", "-c", sec_script,
+                          ],
+                          env=vfs_env,
+                          timeout=30,
+                      )
+                      if rc_sc == 0:
+                          parsed_sc, sc_err = parse_json_object(out_sc)
+                          report["seccomp_runtime"] = (
+                              parsed_sc if sc_err is None else {"rc": rc_sc, "parse_err": sc_err}
+                          )
+                      else:
+                          report["seccomp_runtime"] = {"rc": rc_sc, "err": err_sc.strip()[:200]}
+
+                      # pasta live canary with host self-check, open positive control, and closed runs.
+                      report["pasta_canary"] = probe_pasta_with_controls(
+                          vfs_env, vfs_flags, seccomp_path, pasta_help
+                      )
+                      report["netlink_host"] = probe_netlink_host()
+                      report["peercred_uds"] = probe_peercred(vfs_env, vfs_flags, scratch, seccomp_path)
+                      report["netns_fd_sharing"] = probe_netns_fd_sharing(vfs_env, vfs_flags, scratch, seccomp_path)
+
+                  report["criteria"] = compute_criteria(report)
+              except Exception as exc:
+                  report["probe_error"] = f"{type(exc).__name__}:{str(exc)[:200]}"
+                  report["criteria"] = compute_criteria(report)
+              finally:
+                  if vfs_env is not None:
+                      cleanup_store(vfs_root, vfs_rt, vfs_env, vfs_flags)
+                  else:
+                      shutil.rmtree(vfs_rt, ignore_errors=True)
+                  if ovl_env is not None:
+                      cleanup_store(ovl_root, ovl_rt, ovl_env, ovl_flags)
+                  else:
+                      shutil.rmtree(ovl_rt, ignore_errors=True)
+                  shutil.rmtree(scratch, ignore_errors=True)
+              print(json.dumps(report, indent=2, sort_keys=True))
+
+
+          if __name__ == "__main__":
+              main()
+          OC_HOSTED_EGRESS_PROBE_PY

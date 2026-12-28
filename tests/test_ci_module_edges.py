@@ -487,8 +487,11 @@ class CloudEdgeTests(unittest.TestCase):
         found = {'analyses': [{'key': 'k' * 12, 'revision': 'a' * 40, 'date': NOW.isoformat()}]}
         with patch.object(cloud, 'sonar', _sonar({'project_analyses/search': found})):
             self.assertEqual(cloud.latest_main(), ('k' * 12, 'a' * 40, NOW))
-        with patch.object(cloud, '_ce_component', return_value={'queue': []}):
-            self.assertIsNone(cloud.task_snapshot(MAIN, 'task', NOW, ce_credential=b'synthetic-scanner-credential-12345'))
+        with patch.object(cloud, '_ce_component', return_value={'queue': []}), \
+                patch.object(cloud, '_ce_task', return_value={
+                    'task': {'id': 'task-123456', 'componentKey': cloud.PROJECT, 'status': 'IN_PROGRESS'},
+                }):
+            self.assertIsNone(cloud.task_snapshot(MAIN, 'task-123456', NOW, ce_credential=b'synthetic-scanner-credential-12345'))
 
     def test_analysis_identity_matches_the_revision_and_timing(self):
         with patch.object(cloud, 'latest_main', return_value=('an', 'a' * 40, NOW)):

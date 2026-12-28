@@ -11,7 +11,7 @@ import time
 from typing import Any, Literal, Protocol
 
 from oc_workflow.canonical import canonical_json_str
-from oc_workflow.ports import ClockPort, FakeClock, SystemClock
+from oc_workflow.ports import ClockPort, FakeClock, SystemClock, read_host_wall_us
 from oc_workflow.store import WorkflowStore
 
 BrokerErrorClass = Literal["rate_limit_429", "upstream_5xx", "transport_timeout"]
@@ -258,7 +258,7 @@ class HostMetricsAggregator:
         remote_worker: str = "local",
     ) -> None:
         now_mono = _clock_monotonic_us(self._clock)
-        now_wall = self._clock.wall_us()
+        now_wall = read_host_wall_us(self._clock, label="now_wall_us")
         boot_id = self._clock.boot_id()
         restored = self._load_persisted_progress_state(lane_key, boot_id=boot_id)
         carried_seq = self._load_max_progress_seq(lane_key)
@@ -363,7 +363,7 @@ class HostMetricsAggregator:
             lane_key=lane_key,
             claim_kind=claim_kind,
             summary_text=summary_text[:512],
-            received_wall_us=self._clock.wall_us(),
+            received_wall_us=read_host_wall_us(self._clock, label="received_wall_us"),
         )
         with self._lock:
             bucket = self._untrusted_claims.setdefault(lane_key, [])
@@ -497,7 +497,7 @@ class HostMetricsAggregator:
     ) -> bool:
         """Record strictly narrowed Class A progress. Returns True iff progress_seq advanced."""
         now_mono = _clock_monotonic_us(self._clock)
-        now_wall = self._clock.wall_us()
+        now_wall = read_host_wall_us(self._clock, label="now_wall_us")
         with self._lock:
             rec = self._lanes.get(lane_key)
             if rec is None:
@@ -566,7 +566,7 @@ class HostMetricsAggregator:
         *,
         human_input_lease_active: bool,
     ) -> TrustedLaneMetrics:
-        now_wall = self._clock.wall_us()
+        now_wall = read_host_wall_us(self._clock, label="captured_wall_us")
         now_boot = self._clock.boottime_us()
         now_mono = _clock_monotonic_us(self._clock)
         boot_id = self._clock.boot_id()
@@ -628,7 +628,7 @@ class HostMetricsAggregator:
             )
 
     def increment_rollup(self, lane_key: str, counter_name: str, delta: float = 1.0) -> None:
-        now_wall = self._clock.wall_us()
+        now_wall = read_host_wall_us(self._clock, label="now_wall_us")
         with self._lock:
             for res_s in _ROLLUP_RESOLUTIONS:
                 bucket_us = (now_wall // (res_s * 1_000_000)) * (res_s * 1_000_000)
@@ -638,7 +638,7 @@ class HostMetricsAggregator:
 
     def flush_rollups(self) -> int:
         """Flush buffered rollup deltas to metrics_rollups in one transaction and prune old buckets."""
-        now_wall = self._clock.wall_us()
+        now_wall = read_host_wall_us(self._clock, label="now_wall_us")
         with self._lock:
             if not self._pending_rollups:
                 return 0

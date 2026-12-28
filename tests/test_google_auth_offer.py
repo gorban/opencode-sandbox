@@ -218,7 +218,8 @@ class CallbackGateTest(unittest.TestCase):
             self.assertIs(gate.diagnostic, auth.CallbackDiagnostic.AUTHORITY_UNAVAILABLE)
             self.assert_no_native_bytes(recorder)
         with placement() as (gate, recorder, port):
-            self.assertEqual(self.exchange(gate, port, request(port, code=None)), auth.acknowledgement(True))
+            self.assertEqual(self.exchange(gate, port, request(port, code=None)),
+                             auth.acknowledgement(True, outcome=auth.Outcome.DENIED))
             self.assertIs(gate.outcome, auth.Outcome.DENIED)
             self.assertIs(gate.diagnostic, auth.CallbackDiagnostic.SIGN_IN_DENIED)
             self.assert_no_native_bytes(recorder)
@@ -647,17 +648,18 @@ class CallbackGateTest(unittest.TestCase):
             with self.subTest(suffix=suffix), placement() as (gate, recorder, port):
                 declined = self.exchange(gate, port, request(port, code=None, extra_query=suffix))
                 replay = self.exchange(gate, port, request(port))
-                self.assertEqual(declined, auth.acknowledgement(True))
+                self.assertEqual(declined, auth.acknowledgement(True, outcome=auth.Outcome.DENIED))
                 self.assertEqual(replay, auth.acknowledgement(False))
                 self.assertEqual(gate.outcome, auth.Outcome.DENIED)
                 self.assertIsNone(gate.take_forwarded())
                 self.assert_no_native_bytes(recorder)
+                self.assertIn(b"Location: /oauth2callback/cancelled\r\n", declined)
+                self.assertNotIn(b"Location:", replay)
                 for reply in (declined, replay):
                     self.assertNotIn(STATE.encode(), reply)
                     self.assertNotIn(CODE.encode(), reply)
                     self.assertNotIn(ISSUER.encode(), reply)
                     self.assertNotIn(b"operator declined", reply)
-                    self.assertNotIn(b"Location:", reply)
                     self.assertIn(b"Cache-Control: no-store\r\n", reply)
                     self.assertIn(b"Referrer-Policy: no-referrer\r\n", reply)
 
@@ -942,3 +944,122 @@ class CallbackGateEdgeTest(unittest.TestCase):
                 patch.object(gate, "_receive_callback", side_effect=OSError("reset")):
             self.assertEqual(self.exchange(gate, port, request(port)), auth.acknowledgement(False))
             self.assert_no_native_bytes(recorder)
+
+    def test_clean_redirect_and_read_only_result_page_for_forwarded_and_denied(self):
+        for denied, expected_path, expected_text in (
+            (False, auth.RECEIVED_PATH, b"Authorization received"),
+            (True, auth.CANCELLED_PATH, b"cancelled in this tab"),
+        ):
+            with self.subTest(denied=denied), placement() as (gate, _recorder, port):
+                req = request(port, code=None) if denied else request(port)
+                reply = self.exchange(gate, port, req)
+                self.assertIn(b"HTTP/1.1 303 See Other\r\n", reply)
+                self.assertIn(f"Location: {expected_path}\r\n".encode("ascii"), reply)
+                self.assertNotIn(b"?", reply)
+                self.assertNotIn(STATE.encode(), reply)
+                self.assertNotIn(CODE.encode(), reply)
+
+                def _serve():
+                    return gate.serve_result_page(grace_seconds=1.5, max_requests=4)
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(_serve)
+                    bad_reply = exchange(port, f"GET /wrong HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+                    self.assertIn(b"404 Not Found", bad_reply)
+                    good_reply = exchange(
+                        port,
+                        f"GET {expected_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"),
+                    )
+                    self.assertTrue(fut.result(timeout=2))
+                self.assertIn(b"200 OK", good_reply)
+                self.assertIn(expected_text, good_reply)
+                self.assertIn(b"Content-Security-Policy: default-src 'none'\r\n", good_reply)
+
+        # Edge branches: OPEN outcome returns False immediately; malformed headers / TE / CL / timeout return False.
+        with placement() as (gate, _recorder, port):
+            self.assertFalse(gate.serve_result_page(grace_seconds=0.1))
+            self.assertFalse(gate._parse_result_page_request(
+                b"GET /oauth2callback/received HTTP/1.1\r\nBadHeaderNoColon\r\n", auth.RECEIVED_PATH,
+            ))
+            self.assertFalse(gate._parse_result_page_request(
+                f"GET /oauth2callback/received HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n".encode(),
+                auth.RECEIVED_PATH,
+            ))
+            self.assertFalse(gate._parse_result_page_request(
+                f"GET /oauth2callback/received HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n".encode(),
+                auth.RECEIVED_PATH,
+            ))
+            self.assertTrue(gate._parse_result_page_request(
+                f"GET /oauth2callback/received HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode(),
+                auth.RECEIVED_PATH,
+            ))
+            self.exchange(gate, port, request(port))
+            self.assertFalse(gate.serve_result_page(grace_seconds=0.02, max_requests=1))
+            gate._native.close()
+            self.assertFalse(gate._available())
+            gate._listener.close()
+            self.assertFalse(gate.serve_result_page(grace_seconds=0.1, max_requests=1))
+
+    def test_serve_result_page_succeeds_after_native_replies_and_closes(self):
+        with placement() as (gate, recorder, port):
+            reply = self.exchange(gate, port, request(port))
+            self.assertIn(b"HTTP/1.1 303 See Other\r\n", reply)
+            recorder.settimeout(1)
+            self.assertIn(STATE.encode(), recorder.recv(4096))
+            # Real native peer replies on the forwarded socket and immediately closes it
+            # BEFORE the browser follows the 303 redirect to /oauth2callback/received.
+            recorder.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            recorder.close()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(gate.serve_result_page, grace_seconds=1.5, max_requests=4)
+                req_bytes = (
+                    f"GET {auth.RECEIVED_PATH} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "Accept: text/plain\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                good_reply = exchange(port, req_bytes)
+                self.assertTrue(fut.result(timeout=2))
+            self.assertIn(b"200 OK", good_reply)
+            self.assertIn(b"Authorization received", good_reply)
+
+        # Cover listener accept BlockingIOError retry, OSError exit, and _read_request Refused/OSError.
+        with placement() as (gate, _recorder, port):
+            self.exchange(gate, port, request(port))
+            real_accept = gate._listener.accept
+            accept_calls = [0]
+
+            class _FakeListener:
+                def __init__(self, wrapped):
+                    self._w = wrapped
+                def __getattr__(self, name):
+                    return getattr(self._w, name)
+                def accept(self):
+                    accept_calls[0] += 1
+                    if accept_calls[0] == 1:
+                        raise BlockingIOError
+                    raise OSError("closed")
+
+            orig_listener = gate._listener
+            try:
+                gate._listener = _FakeListener(orig_listener)
+                with patch.object(auth, "_readable", return_value=True):
+                    self.assertFalse(gate.serve_result_page(grace_seconds=0.5, max_requests=2))
+                self.assertEqual(accept_calls[0], 2)
+            finally:
+                gate._listener = orig_listener
+
+        with placement() as (gate, _recorder, port):
+            self.exchange(gate, port, request(port))
+            with (
+                patch.object(auth, "_read_request", side_effect=OSError("reset")),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                fut = pool.submit(gate.serve_result_page, grace_seconds=1.0, max_requests=1)
+                bad_reply = exchange(
+                    port,
+                    f"GET {auth.RECEIVED_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"),
+                )
+                self.assertFalse(fut.result(timeout=2))
+            self.assertIn(b"404 Not Found", bad_reply)

@@ -70,6 +70,9 @@ from oc_providers.standing_policy_records import (
     digest,
     encode_rules,
 )
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class OrdinaryEntryCodecTests(unittest.TestCase):
@@ -271,6 +274,22 @@ class _FakeAdapter:
         display_label: str | None = None,
     ) -> dict:
         label = display_label or preflight.spec.label
+        if getattr(self, "uses_claude_agent_provider", False) is True:
+            from oc_providers.catalog import claude_opaque_model_id
+            from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS
+
+            return {
+                "models": {
+                    claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): {
+                        "name": f"{slug} - {label}",
+                        "capabilities": {"tools": preflight.spec.tools == "on", "input": ["text"], "output": ["text"]},
+                        "limit": {"context": 200000, "output": 32768},
+                        **({"variants": [{"id": level, "settings": {"effort": level}} for level in efforts]}
+                           if (efforts := CLAUDE_MODEL_EFFORTS.get(slug)) else {}),
+                    }
+                    for slug in preflight.models
+                },
+            }
         return {
             "name": expected_provider_display_name(preflight, label),
             "package": "@opencode/ai/providers/openai-compatible/responses",
@@ -623,11 +642,13 @@ class ProviderCatalogTests(unittest.TestCase):
         with self.assertRaises(ProviderIntegrityError):
             disc_cm.__enter__()
 
-        reg = default_session_adapters(backend_factory=lambda: object())
+        with account_home(tmp_root):
+            reg = default_session_adapters(backend_factory=lambda: object())
         self.assertEqual(set(reg), {"openai", "google", "claude"})
         self.assertIs(reg["google"].is_qualified("subscription", "sandbox"), True)
         self.assertIs(reg["google"].is_qualified("api_key", "sandbox"), False)
-        self.assertIs(reg["claude"].is_qualified("subscription", "sandbox"), False)
+        self.assertIs(reg["claude"].is_qualified("subscription", "sandbox"), True)
+        self.assertIs(reg["claude"].is_qualified("api_key", "sandbox"), False)
 
     def test_validate_opencode_config_rejects_tampering_pre_and_post_hardening(self):
         import copy
@@ -710,6 +731,132 @@ class ProviderCatalogTests(unittest.TestCase):
                         mutated, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens,
                         proof_hardened=True, expected_model="google--personal/gemini-pro",
                     )
+
+    def test_validate_opencode_config_accepts_openai_variants_and_rejects_tampered_fields(self):
+        import copy
+        from oc_openai.session_broker import build_openai_provider_entry
+
+        oa_p = _spec("openai", "personal")
+        cfg = ProviderConfig(instances=(oa_p,), provider_defaults={}, launch=LaunchDefaults())
+
+        class _RealEntryAdapter(_FakeAdapter):
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                entry = build_openai_provider_entry(
+                    label=display_label or preflight.spec.label,
+                    port=port,
+                    worker_token=worker_token,
+                    models=preflight.models,
+                    model_metadata=preflight.model_metadata,
+                )
+                rows = model_row_names(preflight, display_label or preflight.spec.label)
+                for slug, mdef in entry["models"].items():
+                    mdef["name"] = rows[slug]
+                return entry
+
+        from oc_openai.session_protocol import parse_openai_model_metadata
+
+        luna_meta = parse_openai_model_metadata("gpt-6-luna", {"context_window": 1_050_000})
+        adapters = {
+            "openai": _RealEntryAdapter(
+                "openai",
+                preflights={
+                    "personal": InstancePreflight(
+                        oa_p, ReadinessState.READY, ("gpt-6-luna",),
+                        route_policy="sub", model_metadata={"gpt-6-luna": luna_meta},
+                    )
+                },
+            ),
+        }
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="",
+            cli_ui_mode="mini", config=cfg, adapters=adapters, terminal=_FakeTerminal(confirms=[True]),
+        )
+        slot_ports = {"openai--personal": 8401}
+        slot_tokens = {"openai--personal": "tok-oa"}
+        base_cfg = build_multi_provider_opencode_config(
+            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+        )
+        mdef = base_cfg["providers"]["openai--personal"]["models"]["gpt-6-luna"]
+        self.assertEqual(mdef["limit"], {"context": 1_050_000, "input": 922_000, "output": 128_000})
+        self.assertIn({"id": "max", "settings": {"reasoningEffort": "max"}}, mdef["variants"])
+        validate_opencode_config(base_cfg, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+
+        bad_mutations = (
+            ("variants_dict", lambda m: m.__setitem__("variants", {"max": {}})),
+            ("variants_unknown", lambda m: m.__setitem__("variants", [{"id": "ultra", "settings": {"reasoningEffort": "ultra"}}])),
+            ("variants_mismatch", lambda m: m.__setitem__("variants", [{"id": "max", "settings": {"reasoningEffort": "low"}}])),
+            ("variants_dup", lambda m: m.__setitem__("variants", [
+                {"id": "max", "settings": {"reasoningEffort": "max"}},
+                {"id": "max", "settings": {"reasoningEffort": "max"}},
+            ])),
+            ("reasoning_nonbool", lambda m: m["capabilities"].__setitem__("reasoning", {"supported": 1, "effort": ["max"]})),
+            ("reasoning_bad_effort", lambda m: m["capabilities"].__setitem__("reasoning", {"supported": True, "effort": ["ultra"]})),
+            ("limit_input_exceeds_ctx", lambda m: m["limit"].__setitem__("input", 2_000_000)),
+            ("limit_input_bool", lambda m: m["limit"].__setitem__("input", True)),
+        )
+        for label, mutate in bad_mutations:
+            with self.subTest(case=label):
+                mutated = copy.deepcopy(base_cfg)
+                mutate(mutated["providers"]["openai--personal"]["models"]["gpt-6-luna"])
+                with self.assertRaises(ProviderIntegrityError):
+                    validate_opencode_config(mutated, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+
+    def test_validate_opencode_config_rejects_malformed_reasoning_and_variant_entries(self):
+        import copy
+        from oc_providers.catalog import (
+            build_multi_provider_opencode_config,
+            plan_interactive_launch,
+            validate_opencode_config,
+        )
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+
+        oa_p = ProviderInstanceSpec(
+            kind="openai", label="personal", enabled=True, auth_mode="subscription",
+            tools="on", rolling_5h_tokens=200_000_000, rolling_7d_tokens=1_500_000_000,
+        )
+        config = ProviderConfig(
+            instances=(oa_p,),
+            provider_defaults={"openai": "personal"},
+            launch=LaunchDefaults(default_provider=("openai", "personal"), default_model="gpt-6-luna"),
+        )
+        oa_adapter = _FakeAdapter(
+            "openai",
+            preflights={"personal": InstancePreflight(oa_p, ReadinessState.READY, ("gpt-6-luna",))},
+        )
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+            config=config, adapters={"openai": oa_adapter}, terminal=_FakeTerminal(confirms=[True]),
+        )
+        cfg = build_multi_provider_opencode_config(
+            plan=plan,
+            adapters={"openai": oa_adapter},
+            slot_ports={"openai--personal": 8401},
+            slot_tokens={"openai--personal": "tok-o"},
+        )
+        model_def = cfg["providers"]["openai--personal"]["models"]["gpt-6-luna"]
+
+        bad_reasoning = copy.deepcopy(cfg)
+        bad_reasoning["providers"]["openai--personal"]["models"]["gpt-6-luna"]["capabilities"] = {
+            **model_def["capabilities"],
+            "reasoning": {"supported": True},  # missing 'effort'
+        }
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(
+                bad_reasoning, plan=plan,
+                slot_ports={"openai--personal": 8401}, slot_tokens={"openai--personal": "tok-o"},
+                expected_model="openai--personal/gpt-6-luna",
+            )
+
+        bad_variant = copy.deepcopy(cfg)
+        bad_variant["providers"]["openai--personal"]["models"]["gpt-6-luna"]["variants"] = [
+            {"id": "high"},  # missing 'settings'
+        ]
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(
+                bad_variant, plan=plan,
+                slot_ports={"openai--personal": 8401}, slot_tokens={"openai--personal": "tok-o"},
+                expected_model="openai--personal/gpt-6-luna",
+            )
 
 
 class OrdinaryDiscoveryTests(unittest.TestCase):
@@ -1265,6 +1412,16 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
             self.assertNotIn(marker, rendered + repr(messages))
 
 
+    def test_with_claude_row_names_rejects_non_dict_entry(self):
+        from oc_providers.catalog import _with_claude_row_names
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+        item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        with self.assertRaises(ProviderIntegrityError):
+            _with_claude_row_names("not-a-dict", item, "work", "tok")
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1426,10 +1583,18 @@ class CatalogRefusalTests(unittest.TestCase):
         claude = _FakeAdapter("claude")
         adapters = {"openai": openai, "claude": claude}
         snapshot = provider_catalog.snapshot_launch_selections
-        self.assertEqual(snapshot("", adapters), {"openai": openai.selection_state(), "claude": claude.selection_state()})
-        self.assertEqual(snapshot("openai", adapters), {"openai": openai.selection_state()})
-        self.assertEqual(snapshot("openai/work", adapters), {})
-        self.assertEqual(snapshot("google", adapters), {})
+        both = {"openai": openai.selection_state(), "claude": claude.selection_state()}
+        only_openai = {"openai": openai.selection_state()}
+        gpt, claude_on, claude_off = _spec("openai", "personal"), _spec("claude", "work"), _spec("claude", "work", enabled=False)
+        for config, expected in (
+            (None, both), (_config(gpt, claude_on), both), (_config(gpt), only_openai), (_config(gpt, claude_off), only_openai),
+            (_config(gpt, claude_off, _spec("claude", "home")), both), (_config(), {}),
+        ):
+            with self.subTest(config=config):
+                self.assertEqual(snapshot("", adapters, config), expected)
+                self.assertEqual(snapshot("openai", adapters, config), only_openai)
+                self.assertEqual(snapshot("openai/work", adapters, config), {})
+                self.assertEqual(snapshot("google", adapters, config), {})
 
 
 class PickerRowNameTests(unittest.TestCase):
@@ -4760,3 +4925,411 @@ class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
         self.assertEqual(len(rechecks), 1)
         proc.close()
         self.assertEqual(fake.open_fds, {0, 1, 2})
+
+
+class ClaudeCatalogIntegrationTests(unittest.TestCase):
+    def test_claude_multi_instance_merge_validation_and_tamper_refusal(self):
+        import copy
+        from oc_providers import claude_effort
+        from oc_providers.catalog import (
+            ResolvedLaunchPlan,
+            claude_opaque_model_id,
+            build_multi_provider_opencode_config,
+            plan_interactive_launch,
+            validate_opencode_config,
+        )
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+
+        cl_p = ProviderInstanceSpec(
+            kind="claude", label="personal", enabled=True, auth_mode="subscription",
+            tools="on", rolling_5h_tokens=200_000_000, rolling_7d_tokens=1_500_000_000,
+        )
+        cl_w = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
+        cfg = ProviderConfig(
+            instances=(cl_p, cl_w),
+            provider_defaults={"claude": "personal"},
+            launch=LaunchDefaults(default_provider=("claude", "personal"), default_model="claude-sonnet-4-6"),
+        )
+        claude_adapter = _FakeAdapter(
+            "claude",
+            preflights={
+                "personal": InstancePreflight(cl_p, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="t2c"),
+                "work": InstancePreflight(cl_w, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="t2c"),
+            },
+        )
+        claude_adapter.uses_claude_agent_provider = True
+        adapters = {"claude": claude_adapter}
+        term = _FakeTerminal(confirms=[True])
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+            config=cfg, adapters=adapters, terminal=term,
+        )
+        self.assertTrue(any("Claude policy for claude/personal: tools=on" in line for line in term.lines))
+        self.assertTrue(any("Claude policy for claude/work: tools=off" in line for line in term.lines))
+        self.assertTrue(any("side-calls" in line and "Extra Usage toggle directly" in line for line in term.lines))
+
+        # Point 14 + Point 17 billing attestation disclosure variants: normal off, <3d renewal reminder, and paid overage warning
+        import time as _time
+        from types import SimpleNamespace
+        from oc_claude.t2c_profiles import BillingAttestation
+
+        now_u = int(_time.time())
+        att_ok = BillingAttestation(1, "personal", "a" * 64, False, False, now_u - 86_400, now_u + 10 * 86_400)
+        att_soon = BillingAttestation(1, "personal", "a" * 64, False, False, now_u - 28 * 86_400, now_u + 2 * 86_400)
+        att_over = BillingAttestation(1, "work", "b" * 64, True, True, now_u - 86_400, now_u + 6 * 86_400)
+        for att_p, expect_soon in ((att_ok, False), (att_soon, True)):
+            t_b = _FakeTerminal(confirms=[True])
+            ad_b = _FakeAdapter(
+                "claude",
+                preflights={
+                    "personal": InstancePreflight(
+                        cl_p, ReadinessState.READY, ("claude-sonnet-4-6",),
+                        route_policy="t2c", handle=SimpleNamespace(billing_attestation=att_p),
+                    ),
+                    "work": InstancePreflight(
+                        cl_w, ReadinessState.READY, ("claude-sonnet-4-6",),
+                        route_policy="t2c", handle=SimpleNamespace(billing_attestation=att_over),
+                    ),
+                },
+            )
+            ad_b.uses_claude_agent_provider = True
+            plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg, adapters={"claude": ad_b}, terminal=t_b,
+            )
+            self.assertTrue(any("extra_usage=attested-off" in line for line in t_b.lines))
+            self.assertTrue(any("extra_usage=operator-approved-overage" in line for line in t_b.lines))
+            self.assertTrue(any("WARNING: Paid Extra Usage overage is enabled for claude/work" in line for line in t_b.lines))
+            self.assertEqual(
+                any("expires in fewer than 3 days" in line for line in t_b.lines),
+                expect_soon,
+            )
+
+        ports = {"claude--personal": 8401, "claude--work": 8402}
+        tokens = {"claude--personal": "tok-p", "claude--work": "tok-w"}
+        oc_cfg = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
+        oid_p = claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", "tok-p")
+        oid_w = claude_opaque_model_id("claude--work", "claude-sonnet-4-6", "tok-w")
+        self.assertEqual(oc_cfg["model"], f"claude-agent/{oid_p}")
+        self.assertEqual(set(oc_cfg["providers"]), {"claude-agent"})
+        self.assertEqual(set(oc_cfg["providers"]["claude-agent"]["models"]), {oid_p, oid_w})
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["name"], "Claude Sonnet 4.6 - personal")
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_w]["name"], "Claude Sonnet 4.6 - work")
+        sonnet_variants = [{"id": level, "settings": {"effort": level}} for level in ("low", "medium", "high", "max")]
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["variants"], sonnet_variants)
+        allow_policies = [p["resource"] for p in oc_cfg["policies"] if p["action"] == "provider.use" and p["effect"] == "allow"]
+        self.assertEqual(allow_policies, ["claude-agent"])
+
+        # expected_model mapping for proof_hardened Claude target
+        hardened = {
+            "$schema": oc_cfg["$schema"],
+            "model": f"claude-agent/{oid_w}",
+            "update": "disable",
+            "providers": {
+                "claude-agent": {
+                    "models": {
+                        oid: {**defn, "capabilities": {"tools": False, "input": ["text"], "output": ["text"]}}
+                        for oid, defn in oc_cfg["providers"]["claude-agent"]["models"].items()
+                    }
+                }
+            },
+            "policies": oc_cfg["policies"],
+            "snapshots": False,
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+            "plugins": ["-opencode.tool.*"],
+        }
+        validate_opencode_config(
+            hardened, plan=plan, slot_ports=ports, slot_tokens=tokens,
+            proof_hardened=True, expected_model="claude--work/claude-sonnet-4-6",
+            claude_agent_provider=True,
+        )
+        # Also test non-Claude expected_model pass-through & non-Claude initial model under claude_agent_provider=True
+        oa_p = _spec("openai", "personal")
+        oa_pf = InstancePreflight(oa_p, ReadinessState.READY, ("gpt-5.4",), route_policy="sub")
+        mixed_plan = ResolvedLaunchPlan(
+            admitted=(oa_pf, plan.admitted[0]), excluded=(), acknowledged_digests={},
+            initial_provider_id="openai--personal", initial_model="gpt-5.4", ui_mode="full", ui_source="default",
+        )
+        mixed_cfg = build_multi_provider_opencode_config(
+            plan=mixed_plan,
+            adapters={"openai": _FakeAdapter("openai"), "claude": claude_adapter},
+            slot_ports={"openai--personal": 8401, "claude--personal": 8402},
+            slot_tokens={"openai--personal": "tok-o", "claude--personal": "tok-p"},
+        )
+        self.assertEqual(mixed_cfg["model"], "openai--personal/gpt-5.4")
+        validate_opencode_config(
+            mixed_cfg, plan=mixed_plan,
+            slot_ports={"openai--personal": 8401, "claude--personal": 8402},
+            slot_tokens={"openai--personal": "tok-o", "claude--personal": "tok-p"},
+            expected_model="openai--personal/gpt-5.4",
+            claude_agent_provider=True,
+        )
+
+        # Reject tampered claude-agent schema, wrong model map, or image modality
+        bad_schema = copy.deepcopy(oc_cfg)
+        bad_schema["providers"]["claude-agent"]["settings"] = {}
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_schema, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        bad_models = copy.deepcopy(oc_cfg)
+        bad_models["providers"]["claude-agent"]["models"] = {}
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_models, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        bad_mod = copy.deepcopy(oc_cfg)
+        bad_mod["providers"]["claude-agent"]["models"][oid_p]["capabilities"]["input"] = ["text", "image"]
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_mod, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        invalid_effort_rows = (
+            ("missing", lambda row: row.pop("variants")),
+            ("empty", lambda row: row["variants"].clear()),
+            ("partial", lambda row: row["variants"].pop()),
+            ("wrong_order", lambda row: row["variants"].reverse()),
+            ("unsupported", lambda row: row["variants"].insert(3, {"id": "xhigh", "settings": {"effort": "xhigh"}})),
+            ("wrong_settings_key", lambda row: row["variants"][0]["settings"].update(reasoningEffort="low")),
+            ("duplicate", lambda row: row["variants"].append(row["variants"][0])),
+            ("generated", lambda row: row["capabilities"].update(reasoning={"supported": True, "effort": ["xhigh"]})),
+        )
+        for case, mutate in invalid_effort_rows:
+            with self.subTest(case=case):
+                tampered = copy.deepcopy(oc_cfg)
+                mutate(tampered["providers"]["claude-agent"]["models"][oid_p])
+                with self.assertRaises(ProviderIntegrityError) as exc:
+                    validate_opencode_config(tampered, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+                self.assertNotIn("claude-sonnet-4-6", str(exc.exception))
+
+        with patch.object(claude_effort, "CLAUDE_MODEL_EFFORTS", {}):
+            no_effort_config = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
+            for row in no_effort_config["providers"]["claude-agent"]["models"].values():
+                self.assertNotIn("variants", row)
+            with self.assertRaises(ProviderIntegrityError):
+                validate_opencode_config(oc_cfg, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        # Reject adapter returning malformed claude models dict in build_multi_provider_opencode_config
+        class _BadClaudeAdapter(_FakeAdapter):
+            uses_claude_agent_provider = True
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                return {"models": {"wrong-id": {}}}
+
+        with self.assertRaises(ProviderIntegrityError):
+            build_multi_provider_opencode_config(
+                plan=plan, adapters={"claude": _BadClaudeAdapter("claude")}, slot_ports=ports, slot_tokens=tokens,
+            )
+
+    def test_claude_concurrency_ceiling_disclosure_parity(self):
+        from oc_providers.launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS
+
+        self.assertEqual(CLAUDE_MAX_CONCURRENT_REQUESTS, 1)
+        cl_default = _spec("claude", "work")
+        cl_ovr6 = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_concurrent_requests=6,
+        )
+        cl_req1 = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=1,
+        )
+        for spec_i, cfg, expect_ceiling in (
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults()), True),
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults(max_concurrent_requests=6)), True),
+            (cl_ovr6, ProviderConfig((cl_ovr6,), {}, LaunchDefaults()), True),
+            (cl_ovr6, ProviderConfig((cl_ovr6,), {}, LaunchDefaults(max_concurrent_requests=1)), True),
+            (cl_req1, ProviderConfig((cl_req1,), {}, LaunchDefaults()), False),
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults(max_concurrent_requests=1)), False),
+        ):
+            adapter = _FakeAdapter(
+                "claude",
+                preflights={"work": InstancePreflight(spec_i, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="sub")},
+            )
+            term = _FakeTerminal(confirms=[True])
+            plan_interactive_launch(
+                instance_name="default", cwd="proj", provider_filter="claude/work",
+                cli_ui_mode="default", config=cfg, adapters={"claude": adapter}, terminal=term,
+            )
+            joined = "\n".join(term.lines)
+            if expect_ceiling:
+                self.assertIn(
+                    "1 concurrent (serialized for single-use token safety; Claude ceiling is 1 live spawn)",
+                    joined,
+                )
+            else:
+                self.assertNotIn("Claude ceiling is", joined)
+
+
+class MultiProviderNeedsVerifyReportingTests(unittest.TestCase):
+    @staticmethod
+    def _stub_adapter(specs, preflights):
+        class _Adapter:
+            def is_qualified(self, auth_mode, placement):
+                return auth_mode == "subscription" and placement == "sandbox"
+
+            def discover_instances(self):
+                return specs
+
+            def preflight_instance(self, spec):
+                return preflights[spec.label]
+
+            def active_label(self):
+                return None
+
+        return _Adapter()
+
+    def test_multi_provider_partial_ready_names_expired_and_launches_ready(self):
+        oa_exp = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        oa_ok = ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription")
+        adapters = {
+            "openai": self._stub_adapter(
+                (oa_exp, oa_ok),
+                {
+                    "personal": InstancePreflight(
+                        spec=oa_exp,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="sign_in_expired: Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal",
+                    ),
+                    "work": InstancePreflight(
+                        spec=oa_ok, readiness=ReadinessState.READY, models=("gpt-5",), route_policy="subscription",
+                    ),
+                },
+            )
+        }
+        term = _FakeTerminal(confirms=[True])
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="auto",
+            config=None, adapters=adapters, terminal=term,
+        )
+        self.assertEqual([item.spec.qualified_name for item in plan.admitted], ["openai/work"])
+        self.assertEqual([f"{ex.kind}/{ex.label}" for ex in plan.excluded], ["openai/personal"])
+        joined = "\n".join(term.lines)
+        self.assertIn("Excluded provider openai/personal: sign_in_expired:", joined)
+        self.assertIn("oc-sandbox openai connect personal", joined)
+
+    def test_multi_provider_none_ready_names_all_providers_and_causes_in_refusal(self):
+        oa_exp = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        gg_old = ProviderInstanceSpec(kind="google", label="work", enabled=True, auth_mode="subscription")
+        adapters = {
+            "openai": self._stub_adapter(
+                (oa_exp,),
+                {
+                    "personal": InstancePreflight(
+                        spec=oa_exp,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="sign_in_expired: Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal",
+                    ),
+                },
+            ),
+            "google": self._stub_adapter(
+                (gg_old,),
+                {
+                    "work": InstancePreflight(
+                        spec=gg_old,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="build_digest_mismatch: Google registration 'work' was enrolled with a different build; sign in again: `oc-sandbox google connect work`",
+                    ),
+                },
+            ),
+        }
+        term = _FakeTerminal(confirms=[True])
+        with self.assertRaises(LaunchRefusedError) as caught:
+            plan_interactive_launch(
+                instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="auto",
+                config=None, adapters=adapters, terminal=term,
+            )
+        self.assertEqual(caught.exception.code, "no_admitted_providers")
+        self.assertIn("openai/personal: sign_in_expired:", str(caught.exception))
+        self.assertIn("google/work: build_digest_mismatch:", str(caught.exception))
+
+        # Empty discovery (no candidates AND no excluded) -> generic connect guidance (catalog.py:717)
+        empty_adapters = {"openai": self._stub_adapter((), {})}
+        with self.assertRaises(LaunchRefusedError) as caught_empty:
+            plan_interactive_launch(
+                instance_name="default", cwd="/sandbox", provider_filter=None, cli_ui_mode=None,
+                config=None, adapters=empty_adapters, terminal=term,
+            )
+        self.assertEqual(caught_empty.exception.code, "no_admitted_providers")
+        self.assertIn("oc-sandbox openai connect LABEL", str(caught_empty.exception))
+
+    def test_ready_with_empty_models_detail_is_not_bare_ready(self):
+        from oc_providers.catalog import _not_ready_detail
+
+        spec = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        checked = InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=())
+        self.assertIn("empty_model_catalog", _not_ready_detail(checked))
+        disconnected = InstancePreflight(
+            spec=spec, readiness=ReadinessState.DISCONNECTED,
+            route_policy="not_signed_in: Not signed in. Run: oc-sandbox openai connect personal",
+        )
+        self.assertIn("Not signed in", _not_ready_detail(disconnected))
+
+    def test_signin_ui_helpers_are_pure_ascii_and_reject_unsafe_locations(self):
+        import email
+        import os
+        import time
+        from oc_providers import signin_ui
+
+        prev_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            window = signin_ui.format_signin_window(600, now=1_700_000_000.0)
+            self.assertTrue(window.isascii())
+            self.assertEqual(window, "Valid for 10 minutes (until 22:23 UTC).")
+            opened = signin_ui.format_link_opened(now=1_700_000_000.0)
+            self.assertTrue(opened.isascii())
+            self.assertEqual(opened, "Link opened at 22:13:20 UTC. Finish the sign-in in that browser.")
+        finally:
+            if prev_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = prev_tz
+            time.tzset()
+
+        redir = signin_ui.clean_redirect_response("/auth/received")
+        self.assertIn(b"HTTP/1.1 303 See Other\r\n", redir)
+        self.assertIn(b"Location: /auth/received\r\n", redir)
+        self.assertIn(b"Content-Security-Policy: default-src 'none'\r\n", redir)
+        for bad in (
+            "/auth/received?code=1",
+            "http://evil.example/",
+            "//evil.example/steal",
+            "/ok//bad",
+            "/a\r\nb",
+            "/../x",
+            "/nonascii\u00e9",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                signin_ui.clean_redirect_response(bad)
+
+        page = signin_ui.plain_page_response("200 OK", signin_ui.PAGE_RECEIVED)
+        self.assertIn(b"Cache-Control: no-store\r\n", page)
+        self.assertIn(b"X-Content-Type-Options: nosniff\r\n", page)
+        with self.assertRaises(ValueError):
+            signin_ui.plain_page_response("200 OK\r\nEvil: 1", "hi")
+
+        hdr_pf = email.message_from_string("Sec-Purpose: prefetch;prerender\n\n")
+        hdr_ok = email.message_from_string("Sec-Fetch-Site: none\n\n")
+        hdr_other = email.message_from_string("Sec-Purpose: navigate\n\n")
+        self.assertTrue(signin_ui.is_prefetch_request(hdr_pf))
+        self.assertFalse(signin_ui.is_prefetch_request(hdr_ok))
+        self.assertFalse(signin_ui.is_prefetch_request(hdr_other))
+        self.assertFalse(signin_ui.is_prefetch_request(None))
+        self.assertFalse(signin_ui.is_prefetch_request(object()))
+
+        class _NonStrHeaders:
+            def get_all(self, name):
+                return [123, "navigate"] if name == "Sec-Purpose" else None
+
+        self.assertFalse(signin_ui.is_prefetch_request(_NonStrHeaders()))
+
+        class _FakeMoment:
+            def __init__(self, tz, offset):
+                self._tz = tz
+                self._offset = offset
+            def tzname(self):
+                return self._tz
+            def strftime(self, fmt):
+                return self._offset
+
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("UTC", "+0000")), "UTC")
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("Hora estándar", "-0600")), "UTC-06:00")
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("Hora estándar", "")), "UTC")

@@ -19,6 +19,7 @@ from oc_workflow.canonical import (
     canonical_json_bytes,
     check_no_control_or_bidi,
     domain_sha256,
+    require_host_time_us,
     require_strict_int,
     validate_daemon_incarnation,
     validate_hex_sha256,
@@ -828,7 +829,7 @@ class Wave1SyntheticRouteDispatcher:
     ) -> None:
         if type(lease.revoked) is not bool:
             raise WorkflowLeaseError("INVALID_LEASE", "lease.revoked must be a strict bool")
-        require_strict_int(lease.expires_at_us, label="lease.expires_at_us", min_value=0)
+        require_host_time_us(lease.expires_at_us, label="lease.expires_at_us", min_value=0)
         if (
             lease.route_kind != WAVE1_SYNTHETIC_PROVIDER_ID
             or lease.semantics_version != SEMANTICS_VERSION_WAVE1
@@ -931,7 +932,7 @@ class Wave1SyntheticRouteDispatcher:
         validate_hex_sha256(live_job_incarnation, label="live_job_incarnation")
         validate_hex_sha256(presented_auth_token_sha256, label="presented_auth_token_sha256")
         require_strict_int(peer_uid, label="peer_uid", min_value=0)
-        require_strict_int(now_us, label="now_us", min_value=0)
+        require_host_time_us(now_us, label="now_us", min_value=0)
         require_strict_int(selection_epoch, label="selection_epoch", min_value=1)
 
         self._verify_lease_and_incarnations(

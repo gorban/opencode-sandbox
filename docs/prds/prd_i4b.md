@@ -23,8 +23,8 @@ and reuse from the intended workstation placement remain open.
   [offline probe](spikes/i4f/claude-live-route/stock_status_schema.py) reports only
   a redacted schema verdict. Observing the exact native status in an isolated profile
   remains part of the open fresh-process check above.
-- [ ] Record native sign-in evidence and keep subscription routing subject to
-  [I4 Stage 0](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing).
+- [ ] Record native sign-in evidence for the route in
+  [I4](prd_i4.md#host-only-claude-subscription-routing).
   Keep fresh sign-in and credential isolation qualification separate from worker acceptance.
 
 ### Local OpenCode acceptance
@@ -34,7 +34,7 @@ and an existing local Claude Pro registration. With an explicit title, tool
 plugins disabled and an empty workspace, it returned exactly `ok` and reported a
 normal stop. The operator's native credential file was mounted read-only in the
 stock workstation test namespace. This checks plan inference through stock
-OpenCode. The managed worker and the project launcher's live provider path remain
+OpenCode. A real run through the managed worker and the project launcher remains
 open.
 
 - [x] Qualify the project launcher with OpenCode and the native credential
@@ -50,11 +50,10 @@ open.
   credentials and have no live provider traffic. Run the delegated test under an
   exclusive, trusted nonroot test account. The native fixture cannot access the
   cgroup filesystem. The test account owns all host-side cgroup mutations.
-- [ ] Qualify the project's exact live topology and registration placement before
-  enabling subscription inference through that launcher.
+- [ ] Qualify the project's exact topology and registration placement with a real
+  account.
 - [ ] Qualify the offline native text holder with a fake child before wiring the
       ordinary Full and Mini managed launch. See the
       [native text walkthrough](spikes/i4f/claude-native-text/WALKTHROUGH.md).
 
-[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) ·
-[Claude Code authentication and compliance](https://code.claude.com/docs/en/legal-and-compliance)
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)

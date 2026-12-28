@@ -277,7 +277,9 @@ def verify_process(pid, started, state, entry, digest, *, arguments=()):
 
 
 def verify_supervisor(pid, started, state):
-    verify_process(pid, started, state, SUPERVISOR, state.supervisor_sha256, arguments=(b"--admission",))
+    verify_process(
+        pid, started, state, SUPERVISOR, state.supervisor_sha256, arguments=(b"--admission", b"distrobox"),
+    )
 
 
 def in_launch_tree(supervisor, pane):

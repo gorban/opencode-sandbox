@@ -50,15 +50,15 @@ def known_path(observed, *expected):
     return any(observed in (value, os.path.realpath(value)) for value in expected)
 
 
-def one_command(record, expected):
+def one_command(record, expected, *aliases):
     require(record.startswith("{ path=") and record.endswith(" }") and record.count("{") == record.count("}") == 1)
     path, argv_marker, rest = record.removeprefix("{ path=").partition(" ; argv[]=")
     command, errors_marker, _ = rest.partition(" ; ignore_errors=no ; ")
     require(argv_marker and errors_marker)
     runner = shlex.split(path)
     argv = shlex.split(command)
-    require(len(runner) == 1 and len(argv) == len(expected) and known_path(runner[0], expected[0]))
-    require(known_path(argv[0], expected[0]) and argv[1:] == expected[1:])
+    require(len(runner) == 1 and len(argv) == len(expected) and known_path(runner[0], expected[0], *aliases))
+    require(known_path(argv[0], expected[0], *aliases) and argv[1:] == expected[1:])
 
 
 def check_environment(record, sandbox, stage, caller_stage):
@@ -71,7 +71,7 @@ def check_environment(record, sandbox, stage, caller_stage):
     require(known_path(result.get("OC_BRIDGE_STAGE", ""), stage, caller_stage))
 
 
-def check_service(record, runner, sandbox, stage, caller_stage, phase):
+def check_service(record, runner, caller_runner, sandbox, stage, caller_stage, phase):
     require(record.get("Type") == "oneshot")
     require(set(record["TriggeredBy"].split()) <= {TIMER, LEGACY})
     require(not any(record[key] for key in ("WantedBy", "RequiredBy", "UpheldBy")))
@@ -86,11 +86,11 @@ def check_service(record, runner, sandbox, stage, caller_stage, phase):
     if record.get("ExecStartPre"):
         require(phase in {"existing", "disarmed"})
         one_command(record["ExecStartPre"], ["/usr/bin/sleep", "1"])
-    one_command(record["ExecStart"], [runner])
+    one_command(record["ExecStart"], [runner], caller_runner)
     check_environment(record["Environment"], sandbox, stage, caller_stage)
 
 
-def check_unit(raw, name, units, caller_units, runner, sandbox, stage, caller_stage, phase):
+def check_unit(raw, name, units, caller_units, runner, caller_runner, sandbox, stage, caller_stage, phase):
     record = properties(raw, IDENTITY_FIELDS | SERVICE_FIELDS)
     require(IDENTITY_FIELDS <= record.keys() and record["Id"] == name)
     load, active, job = (record[key] for key in ("LoadState", "ActiveState", "Job"))
@@ -103,7 +103,7 @@ def check_unit(raw, name, units, caller_units, runner, sandbox, stage, caller_st
         fragment = Path(record["FragmentPath"])
         require(fragment.name == name and known_path(str(fragment.parent), units, caller_units))
         if name == DRAIN:
-            check_service(record, runner, sandbox, stage, caller_stage, phase)
+            check_service(record, runner, caller_runner, sandbox, stage, caller_stage, phase)
         else:
             require(not record["DropInPaths"] and record["Triggers"] == DRAIN)
     require(name in {TIMER, LEGACY, DRAIN})

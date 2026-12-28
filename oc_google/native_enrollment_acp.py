@@ -6,6 +6,7 @@ import re
 import select
 
 from oc_orchestrator.protocol import bad_constant, unique
+from oc_providers.contracts import is_valid_model_slug
 
 from .metadata_destination import _remaining
 
@@ -35,6 +36,7 @@ class NativeEnrollmentAcp:
         self._phase = "new"
         self._buffer = bytearray()
         self._cold_session = None
+        self._acp_selectable_models: tuple[str, ...] | None = None
         self._completed_sign_in = False
         self._drained_sign_in = False
         self._drained_cold_session = False
@@ -159,6 +161,11 @@ class NativeEnrollmentAcp:
                 _SESSION_ID.fullmatch(result["sessionId"]) is None):
             raise NativeAcpError("Standalone Google ACP did not open an authenticated metadata session")
         self._cold_session = result["sessionId"]
+        self._acp_selectable_models = _extract_selectable_models(result)
+
+    @property
+    def acp_selectable_models(self) -> tuple[str, ...] | None:
+        return self._acp_selectable_models
 
     def drain_retired_metadata(self):
         """After revocation and stop, admit only the measured final catalog and EOF."""
@@ -201,6 +208,28 @@ class NativeEnrollmentAcp:
 
     def completed_for(self, process, *, cold):
         return process is self._process and (self._drained_cold_session if cold else self._drained_sign_in)
+
+
+def _collect_option_model_slugs(choices: list) -> tuple[str, ...]:
+    values: list[str] = []
+    seen: set[str] = set()
+    for entry in choices[:128]:
+        val = entry.get("value") if type(entry) is dict else None
+        if type(val) is str and is_valid_model_slug(val) and val not in seen:
+            seen.add(val)
+            values.append(val)
+    return tuple(values)
+
+
+def _extract_selectable_models(result: dict) -> tuple[str, ...] | None:
+    options_list = result.get("configOptions")
+    if type(options_list) is not list:
+        return None
+    for opt in options_list:
+        if type(opt) is dict and opt.get("id") == "model":
+            choices = opt.get("options")
+            return _collect_option_model_slugs(choices) if type(choices) is list else None
+    return None
 
 
 def _parse_frame(frame):

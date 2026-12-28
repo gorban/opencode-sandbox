@@ -141,7 +141,7 @@ A normal `oc-sandbox` launch (without `--provider`) loads the **enabled, qualifi
 instances covered by standing approval** for the selected placement. It projects each admitted
 instance under its stable provider label into OpenCode's read-only configuration behind isolated
 host brokers and relays. The operator can select and switch between models from multiple configured
-providers (for example, both OpenAI and Claude once each adapter and placement is qualified) without
+providers (for example, both OpenAI and Claude) without
 passing `--provider`. Switching happens in the stock picker and keeps the conversation, as
 decided in [I4f](prd_i4f.md#same-worker-provider-switching).
 
@@ -200,11 +200,8 @@ decided in [I4f](prd_i4f.md#same-worker-provider-switching).
     the exposure hold of one instance in an active multi-provider session immediately retires that
     instance's lease, broker, and relay (returning `401` with zero further upstream writes) while
     other admitted instances remain isolated; `select` is refused while any instance lease is active.
-- **Placement qualification gate:** A live combined OpenAI + Claude launch remains gated until the
-  exact Claude host-isolated launch topology clears qualification and review.
-  The [Stage 0 analysis](spikes/i4/claude-stage0/AUTHORIZATION.md) changes that topology: the
-  recommended primary route is a sandbox shim bridged to a hardened host holder, and the API-key
-  fallback is a broker route with no holder. Update this gate once the route is chosen.
+- **Claude placement:** Claude runs through the sandbox shim and the hardened host holder described in
+  [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md).
 - **Optional narrowing (`--provider KIND[/INSTANCE]`):** Passing `--provider KIND[/INSTANCE]`
   restricts one launch to a single already enabled instance, takes precedence over the default
   multi-provider catalog for that launch, and leaves persisted configuration and selections
@@ -260,8 +257,7 @@ The proposed CLI shape is `oc-sandbox <openai|claude|google> <connect|status|ver
 only. `verify` explicitly checks the active or requested registration from a fresh workstation
 process without inference. `select LABEL` picks an existing instance. `disconnect` revokes local
 routing for the selected instance first and preserves unrelated native sessions. Advertise supported actions as each
-adapter qualifies. Claude can guide the operator through native sign-in and verification while
-its separate worker subscription route remains unqualified.
+adapter qualifies. Claude guides the operator through native sign-in and verification.
 
 The trusted launcher preflights configured instances for the selected placement without
 inference. On a default launch, exclude instances that are disabled, unqualified, cleanly

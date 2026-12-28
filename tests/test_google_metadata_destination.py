@@ -1194,6 +1194,239 @@ class InferenceSseDestinationCoverageTests(unittest.TestCase):
         self.assertTrue(rec_big.complete_200_sse)
         self.assertEqual(rec_big.thought_signatures, (big_sig,))
 
+        # Non-200 closed upstream error.status parsing (<= 4096 bytes, strict JSON, zero error.message leakage).
+        for http_code, err_status in (
+            (403, "PERMISSION_DENIED"),
+            (404, "NOT_FOUND"),
+            (429, "RESOURCE_EXHAUSTED"),
+            (400, "INVALID_ARGUMENT"),
+        ):
+            raw_err = json.dumps({
+                "error": {"code": http_code, "message": "SENSITIVE_UPSTREAM_MSG_DO_NOT_LEAK", "status": err_status}
+            }).encode("utf-8")
+            rec_err = destination.parse_inference_sse_receipt(http_code, raw_err)
+            self.assertEqual(rec_err.status, http_code)
+            self.assertEqual(rec_err.upstream_error_status, err_status)
+            self.assertNotIn("SENSITIVE_UPSTREAM_MSG", repr(rec_err))
+
+        for bad_err_body in (
+            b"",
+            b"not json",
+            b'{"error":{"status":"INTERNAL"}}',
+            b'{"error":{"status":123}}',
+            b'{"error":"string"}',
+            b'["array"]',
+            b'{"error":{"status":"NOT_FOUND","status":"NOT_FOUND"}}',
+            b'{"error":{"status":"NOT_FOUND","x":NaN}}',
+            b'{"error":{"status":"NOT_FOUND","pad":"' + (b"a" * 5000) + b'"}}',
+            b"\xff\xfe",
+        ):
+            rec_bad_err = destination.parse_inference_sse_receipt(400, bad_err_body)
+            self.assertIsNone(rec_bad_err.upstream_error_status)
+        self.assertIsNone(destination._extract_upstream_error_status("not-bytes"))  # type: ignore[arg-type]
+
+
+class ExchangeRevokeProtocolTest(unittest.TestCase):
+    def _run_revoke_against(self, raw_response: bytes, *, body: bytes = b"token=fake-refresh-token-xyz",
+                            deadline_offset: float = 10.0):
+        from contextlib import contextmanager
+
+        sent_chunks: list[bytes] = []
+
+        class _FakeConn:
+            def __init__(self, payload: bytes):
+                self._buf = bytearray(payload)
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def sendall(self, data: bytes):
+                sent_chunks.append(data)
+
+            def recv(self, count: int) -> bytes:
+                if not self._buf:
+                    return b""
+                chunk = bytes(self._buf[:count])
+                del self._buf[:count]
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        @contextmanager
+        def fake_conn(host, deadline):
+            self.assertEqual(host, "oauth2.googleapis.com")
+            self.assertGreater(deadline, time.monotonic())
+            yield _FakeConn(raw_response)
+
+        with patch.object(destination, "_metadata_connection", side_effect=fake_conn):
+            outcome = destination.exchange_revoke(body, deadline=time.monotonic() + deadline_offset)
+        return outcome, b"".join(sent_chunks)
+
+    def test_exchange_refuses_revoke_route_and_request_requires_no_auth(self):
+        with self.assertRaisesRegex(destination._MetadataSetupError, "host-only"):
+            destination.exchange(
+                destination.MetadataRoute.REVOKE, authorization=None, body=b"token=abc",
+                deadline=time.monotonic() + 5.0, deliver=lambda send: send(),
+            )
+        with self.assertRaisesRegex(destination._MetadataSetupError, "authorization"):
+            destination._request(destination.MetadataRoute.REVOKE, b"Bearer abc", b"token=abc")
+
+    def test_exchange_revoke_accepts_200_empty_chunked_json_and_400_invalid_token(self):
+        from oc_google.metadata_destination import RevokeOutcome
+
+        # 200 empty (Content-Length: 0 without Content-Type)
+        out, req = self._run_revoke_against(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        self.assertIs(out, RevokeOutcome.ACCEPTED)
+        self.assertTrue(req.startswith(b"POST /revoke HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n"))
+        self.assertNotIn(b"Authorization:", req)
+        self.assertIn(b"Content-Type: application/x-www-form-urlencoded\r\n", req)
+        self.assertTrue(req.endswith(b"\r\n\r\ntoken=fake-refresh-token-xyz"))
+
+        # 200 empty with non-JSON Content-Type
+        out, _ = self._run_revoke_against(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        self.assertIs(out, RevokeOutcome.ACCEPTED)
+
+        # 200 zero-length chunked end (allow_empty=True)
+        out, _ = self._run_revoke_against(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        )
+        self.assertIs(out, RevokeOutcome.ACCEPTED)
+
+        # 200 JSON {}
+        out, _ = self._run_revoke_against(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        self.assertIs(out, RevokeOutcome.ACCEPTED)
+
+        # 400 invalid_token without error_description
+        out, _ = self._run_revoke_against(
+            b'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n'
+            b'{"error":"invalid_token"}'
+        )
+        self.assertIs(out, RevokeOutcome.INVALID_TOKEN)
+
+        # 400 invalid_token with bounded error_description
+        payload = b'{"error":"invalid_token","error_description":"Invalid Value"}'
+        out, _ = self._run_revoke_against(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+        )
+        self.assertIs(out, RevokeOutcome.INVALID_TOKEN)
+
+    def test_exchange_revoke_fails_closed_on_bad_inputs_statuses_framing_and_transport(self):
+        # Bad deadlines and bodies
+        with self.assertRaisesRegex(destination._MetadataSetupError, "deadline exceeds"):
+            destination.exchange_revoke(b"token=abc", deadline=time.monotonic() + 20.0)
+        for bad_body in ("token=abc", b"", b"other=abc", b"token=a b", b"token=" + b"a" * 4096):
+            with self.subTest(bad_body=str(bad_body)[:30]), self.assertRaises(destination._MetadataSetupError):
+                destination.exchange_revoke(bad_body, deadline=time.monotonic() + 5.0)
+
+        # Bad HTTP responses
+        bad_responses = [
+            b"HTTP/1.1 302 Found\r\nLocation: https://evil.test\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{x}",
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+            b'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{"error":"invalid_request"}',
+            b'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{"error":"invalid_token","extra":10}',
+            b'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 46\r\n\r\n{"error":"invalid_token","error_description":1}',
+            b'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{"error":"invalid_token","error":"duplicate"}',
+        ]
+        oversized_desc = b'{"error":"invalid_token","error_description":"' + b"x" * 513 + b'"}'
+        bad_responses.append(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(oversized_desc)}\r\n\r\n".encode("ascii") + oversized_desc
+        )
+        secret_tok = b"token=SECRET_REFRESH_CANARY_999"
+        for idx, raw in enumerate(bad_responses):
+            with self.subTest(bad_response=idx), self.assertRaises(destination.MetadataDestinationError) as ctx:
+                self._run_revoke_against(raw, body=secret_tok)
+            self.assertNotIn("SECRET_REFRESH_CANARY_999", str(ctx.exception))
+
+        # Pre-write OSError (before sendall) and expired deadline raise _MetadataSetupError (proven nothing sent)
+        with self.assertRaises(destination._MetadataSetupError):
+            destination.exchange_revoke(secret_tok, deadline=time.monotonic() - 1.0)
+
+        from contextlib import contextmanager
+
+        def boom_conn(host, deadline):
+            del host, deadline
+            raise OSError("network unreachable SECRET_REFRESH_CANARY_999")
+
+        with patch.object(destination, "_metadata_connection", side_effect=boom_conn):
+            with self.assertRaises(destination._MetadataSetupError) as ctx:
+                destination.exchange_revoke(secret_tok, deadline=time.monotonic() + 5.0)
+        self.assertNotIn("SECRET_REFRESH_CANARY_999", str(ctx.exception))
+
+        # Pre-write deadline expiry after connect raises _MetadataSetupError; post-write OSError raises MetadataDestinationError (not setup)
+        class _PreWriteTimeoutConn:
+            def settimeout(self, _t):
+                pass
+            def sendall(self, _d):
+                raise OSError("reset after write SECRET_REFRESH_CANARY_999")
+
+        @contextmanager
+        def ok_conn(host, deadline):
+            del host, deadline
+            yield _PreWriteTimeoutConn()
+
+        with patch.object(destination, "_metadata_connection", side_effect=ok_conn):
+            with self.assertRaises(destination.MetadataDestinationError) as ctx_post:
+                destination.exchange_revoke(secret_tok, deadline=time.monotonic() + 5.0)
+            self.assertIsNot(type(ctx_post.exception), destination._MetadataSetupError)
+            self.assertNotIn("SECRET_REFRESH_CANARY_999", str(ctx_post.exception))
+            with patch.object(destination, "_remaining", side_effect=[5.0, destination._MetadataDeadlineError("expired")]):
+                with self.assertRaises(destination._MetadataSetupError):
+                    destination.exchange_revoke(secret_tok, deadline=time.monotonic() + 5.0)
+
+    def test_revoke_route_is_excluded_from_confined_native_boundaries(self):
+        from oc_google import metadata_ingress, native_transport, registration
+
+        self.assertNotIn(destination.MetadataRoute.REVOKE, native_transport._ROUTES)
+        self.assertNotIn(destination.MetadataRoute.REVOKE, metadata_ingress._INITIAL_ROUTES)
+        self.assertNotIn(destination.MetadataRoute.REVOKE, registration._ENROLLMENT_ROUTES)
+        self.assertNotIn(destination.MetadataRoute.REVOKE, registration._COLD_ROUTES)
+
+    def test_pr1d_r3_revoke_body_rejects_empty_and_extra_params(self):
+        """PR 1d r3 Security P3-1: reject empty token= and extra form parameters before connecting."""
+        for bad_body in (
+            b"token=",
+            b"token=abc&client_id=evil",
+            b"token=abc%ZZ",
+            b"token=abc def",
+            b"token=%",
+            b"token=abc%4",
+            b"token=%41%4g",
+            b"token==abc",
+            b"token=abc\n",
+            b"xtoken=abc",
+            b"token",
+        ):
+            with self.subTest(bad_body=bad_body):
+                with patch.object(destination, "_metadata_connection", side_effect=AssertionError("must not connect")):
+                    with self.assertRaises(destination._MetadataSetupError):
+                        destination.exchange_revoke(bad_body, deadline=time.monotonic() + 5.0)
+        # Valid percent-encoded single-parameter token body passes validation and sends cleanly
+        outcome, sent = self._run_revoke_against(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            body=b"token=1%2F%2Fabc_def-123.~+9",
+        )
+        self.assertEqual(outcome, destination.RevokeOutcome.ACCEPTED)
+        self.assertIn(b"token=1%2F%2Fabc_def-123.~+9", sent)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,7 @@ _GRANT_RESOURCE_SCOPES = frozenset({
 _GRANT_EMAIL_SCOPES = frozenset({"https://www.googleapis.com/auth/userinfo.email", "email"})
 _ALLOWED_GRANT_SCOPES = _GRANT_RESOURCE_SCOPES | _GRANT_EMAIL_SCOPES | {"openid"}
 _MAX_FORM = 8192
+_MAX_REVOKE_FORM = 4096
 _MAX_BASIC = 2048
 _MAX_GRANT = 32768
 _MAX_TOKEN = 8192
@@ -261,3 +262,66 @@ def validate_cold_grant(body: bytes) -> AccessGrant:
     access = _access_from_grant(fields)
     _reject_identity_alias(fields, access)
     return AccessGrant(access, _native_body(fields, _ACCESS_FIELDS))
+
+
+def format_revoke_form(refresh_token: bytes) -> bytes:
+    """Encode one refresh token as a bounded POST /revoke form body."""
+    if type(refresh_token) is not bytes or not refresh_token or not refresh_token.isascii():
+        raise OAuthExchangeError("Invalid Google refresh token for revocation")
+    text = refresh_token.decode("ascii")
+    if not _REFRESH_TOKEN.fullmatch(text):
+        raise OAuthExchangeError("Invalid Google refresh token for revocation")
+    result = urlencode({"token": text}).encode("ascii")
+    if len(result) > _MAX_REVOKE_FORM:
+        raise OAuthExchangeError("Google revocation form exceeded the size limit")
+    return result
+
+
+def extract_refresh_token_from_grant(body: bytes) -> bytes | None:
+    """Extract a valid refresh_token from a raw HTTP 200 token JSON reply before grant validation."""
+    if type(body) is not bytes or not 0 < len(body) <= _MAX_GRANT:
+        return None
+    try:
+        fields = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if type(fields) is not dict:
+        return None
+    refresh = fields.get("refresh_token")
+    if type(refresh) is not str or not _REFRESH_TOKEN.fullmatch(refresh):
+        return None
+    return refresh.encode("ascii")
+
+
+class RefreshTokenBuffer:
+    """Ephemeral, redacted, non-picklable holder for one in-memory refresh token."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self, token: bytes):
+        format_revoke_form(token)
+        self._buf: bytearray | None = bytearray(token)
+
+    def form_body(self) -> bytes:
+        if self._buf is None:
+            raise OAuthExchangeError("Google refresh token was already cleared")
+        return format_revoke_form(bytes(self._buf))
+
+    def matches(self, other: "RefreshTokenBuffer") -> bool:
+        if type(other) is not RefreshTokenBuffer or self._buf is None or other._buf is None:
+            return False
+        return hmac.compare_digest(self._buf, other._buf)
+
+    def clear(self) -> None:
+        buf = self._buf
+        if buf is not None:
+            for index in range(len(buf)):
+                buf[index] = 0
+            buf.clear()
+            self._buf = None
+
+    def __repr__(self) -> str:
+        return "<RefreshTokenBuffer redacted>"
+
+    def __reduce_ex__(self, _protocol):
+        raise TypeError("Google refresh token must remain in memory")

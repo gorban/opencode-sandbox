@@ -69,7 +69,7 @@ def add_next_cache_line(text, trusted=False):
     if step in text:
         cache_step = ('      - name: Judge cache-record from base\n'
                       "        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}\n"
-                      '        run: ' + gate.judge_line('base', 'cache-record'))
+                      '        run: ' + (gate.judge_line_v2('base', 'cache-record') if gate.RESOLVE_BASE_LINE in text else gate.judge_line('base', 'cache-record')))
         return text.replace(step, step + '\n' + cache_step)
     return text.replace(old, old + '\n          ' + gate.judge_line('base', 'cache-record'))
 

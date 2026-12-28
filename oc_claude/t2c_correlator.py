@@ -13,8 +13,10 @@ from .t2c_protocol import (
 
 
 DEFAULT_ENTRY_DEADLINE_S = 120.0
+DEFAULT_TOOL_CALL_TIMEOUT_S = 7080.0
 LATE_REPLY_GRACE_S = 5.0
 MAX_CANCELLED_TOMBSTONES = 64
+MAX_EXPIRED_LONG_IDS = 128
 MAX_OUTSTANDING_SANDBOX_REQUESTS = 64
 MAX_SANDBOX_STRIKES_PER_JOB = 2
 LATE_CANCELLED_REPLY_IS_VIOLATION = False
@@ -74,6 +76,7 @@ class CorrelatedReply:
     triggers_upstream: bool
     discovered_tools: frozenset[str] | None = None
     receipt_code: str = ""
+    answers_tool: bool = False
 
 
 def _refuse(code: str, *, subtype: str = "", field: str = "") -> NoReturn:
@@ -112,11 +115,19 @@ def _handle_cancelled_reply(
 class ReplyCorrelator:
     """Tracks outstanding holder->sandbox requests, init-predicate state, and cancelled tombstones."""
 
-    def __init__(self, *, entry_timeout_s: float = DEFAULT_ENTRY_DEADLINE_S) -> None:
+    def __init__(
+        self,
+        *,
+        entry_timeout_s: float = DEFAULT_ENTRY_DEADLINE_S,
+        tool_entry_timeout_s: float = DEFAULT_TOOL_CALL_TIMEOUT_S,
+    ) -> None:
         self._entry_timeout_s = entry_timeout_s
+        self._tool_entry_timeout_s = tool_entry_timeout_s
         self._active: dict[str, PendingRequest] = {}
         self._consumed: set[str] = set()
         self._tombstones: dict[str, CancelledTombstone] = {}
+        self._interrupt_cancelled_tool_rpc_ids: dict[tuple[type, int | str], float] = {}
+        self._expired_long: dict[str, float] = {}
         self._sandbox_requests: dict[str, str] = {}
         self._init_predicate_passed = False
         self._notif_initialized_sent = False
@@ -135,11 +146,23 @@ class ReplyCorrelator:
         self._evict_expired(now)
         return any(e.kind == _SUB_MCP_MSG and e.mcp_method == _KEY_TOOLS_CALL for e in self._active.values())
 
+    def open_tool_or_hook_requests(self, *, now: float) -> frozenset[str]:
+        self._evict_expired(now)
+        return frozenset(
+            rid for rid, pending in self._active.items()
+            if pending.kind == _SUB_HOOK_CB or (pending.kind == _SUB_MCP_MSG and pending.mcp_method == _KEY_TOOLS_CALL)
+        )
+
+    def unanswered_tool_or_hook_requests(self, *, now: float) -> frozenset[str]:
+        return self.open_tool_or_hook_requests(now=now) | frozenset(self._expired_long)
+
     def reset_for_new_process(self) -> None:
         """Clear all active entries and tombstones on process exit so stale IDs are rejected."""
         self._active.clear()
         self._consumed.clear()
         self._tombstones.clear()
+        self._interrupt_cancelled_tool_rpc_ids.clear()
+        self._expired_long.clear()
         self._sandbox_requests.clear()
         self._init_predicate_passed = False
         self._notif_initialized_sent = False
@@ -225,6 +248,12 @@ class ReplyCorrelator:
                     refusal_class="upstream",
                 )
             self._cancel_tools_call_by_jsonrpc_id(jsonrpc_id, now=now)
+            self._store_active(PendingRequest(
+                request_id=request_id,
+                kind=_KEY_NOTIF_CANCEL,
+                deadline=now + self._entry_timeout_s,
+                mcp_method=method,
+            ))
             return True
         if jsonrpc_id is None or type(jsonrpc_id) is bool or type(jsonrpc_id) not in (int, str):
             raise T2cRefusal(
@@ -234,10 +263,13 @@ class ReplyCorrelator:
                 subtype=method,
                 refusal_class="upstream",
             )
+        if method == _KEY_TOOLS_CALL:
+            self._interrupt_cancelled_tool_rpc_ids.pop((type(jsonrpc_id), jsonrpc_id), None)
+        timeout_s = self._tool_entry_timeout_s if method == _KEY_TOOLS_CALL else self._entry_timeout_s
         self._store_active(PendingRequest(
             request_id=request_id,
             kind=_SUB_MCP_MSG,
-            deadline=now + self._entry_timeout_s,
+            deadline=now + timeout_s,
             jsonrpc_id=jsonrpc_id,
             mcp_method=method,
         ))
@@ -264,7 +296,12 @@ class ReplyCorrelator:
         ))
 
     def _store_active(self, entry: PendingRequest) -> None:
-        if entry.request_id in self._active or entry.request_id in self._consumed or entry.request_id in self._tombstones:
+        if (
+            entry.request_id in self._active
+            or entry.request_id in self._consumed
+            or entry.request_id in self._tombstones
+            or entry.request_id in self._expired_long
+        ):
             raise T2cRefusal(
                 "duplicate_holder_request_id",
                 direction=_DIR_H2S,
@@ -278,7 +315,7 @@ class ReplyCorrelator:
         """Move an active outstanding tool/hook entry into bounded cancelled_tombstones (Item 4b)."""
         self._evict_expired(now)
         entry = self._active.get(request_id)
-        if entry is None or entry.kind == _KEY_NOTIF_INIT:
+        if entry is None or entry.kind in (_KEY_NOTIF_INIT, _KEY_NOTIF_CANCEL):
             raise T2cRefusal(
                 "cancel_unknown_request",
                 direction=_DIR_S2H,
@@ -289,6 +326,16 @@ class ReplyCorrelator:
         self._active.pop(request_id)
         self._record_tombstone(entry, now=now)
 
+    def cancel_holder_request(self, request_id: str, *, now: float) -> bool:
+        """Move an active holder->sandbox request into tombstones; return False on benign unknown/finished race."""
+        self._evict_expired(now)
+        entry = self._active.get(request_id)
+        if entry is None:
+            return False
+        self._active.pop(request_id)
+        self._record_tombstone(entry, now=now)
+        return True
+
     def cancel_all_in_flight(self, *, now: float) -> None:
         """Move all active tool/hook entries into tombstones when `interrupt` cancels an in-flight turn."""
         self._evict_expired(now)
@@ -296,6 +343,15 @@ class ReplyCorrelator:
         for entry in cancelled:
             self._active.pop(entry.request_id)
             self._record_tombstone(entry, now=now)
+            if entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL and entry.jsonrpc_id is not None:
+                self._record_interrupt_cancelled_tool_rpc_id(entry.jsonrpc_id, expiry=min(entry.deadline, now + LATE_REPLY_GRACE_S))
+
+    def _record_interrupt_cancelled_tool_rpc_id(self, jsonrpc_id: int | str, *, expiry: float) -> None:
+        key = (type(jsonrpc_id), jsonrpc_id)
+        if key not in self._interrupt_cancelled_tool_rpc_ids and len(self._interrupt_cancelled_tool_rpc_ids) >= MAX_CANCELLED_TOMBSTONES:
+            oldest_key = min(self._interrupt_cancelled_tool_rpc_ids, key=self._interrupt_cancelled_tool_rpc_ids.__getitem__)
+            self._interrupt_cancelled_tool_rpc_ids.pop(oldest_key)
+        self._interrupt_cancelled_tool_rpc_ids[key] = expiry
 
     def _cancel_tools_call_by_jsonrpc_id(self, target_id: int | str | None, *, now: float) -> None:
         matches = (
@@ -306,31 +362,42 @@ class ReplyCorrelator:
             and entry.jsonrpc_id == target_id
         )
         found = next(matches, None)
-        if found is None:
-            raise T2cRefusal(
-                "cancel_unmatched_tools_call",
-                direction=_DIR_H2S,
-                message_type="control_request",
-                subtype=_KEY_NOTIF_CANCEL,
-                refusal_class="upstream",
-            )
-        self._active.pop(found.request_id)
-        self._record_tombstone(found, now=now)
+        if found is not None:
+            self._active.pop(found.request_id)
+            self._record_tombstone(found, now=now)
+            return
+        if target_id is not None and self._interrupt_cancelled_tool_rpc_ids.pop((type(target_id), target_id), None) is not None:
+            return
+        raise T2cRefusal(
+            "cancel_unmatched_tools_call",
+            direction=_DIR_H2S,
+            message_type="control_request",
+            subtype=_KEY_NOTIF_CANCEL,
+            refusal_class="upstream",
+        )
 
     def _record_tombstone(self, entry: PendingRequest, *, now: float) -> None:
         if len(self._tombstones) >= MAX_CANCELLED_TOMBSTONES:
             oldest_key = min(self._tombstones, key=lambda k: self._tombstones[k].cancelled_at)
             self._tombstones.pop(oldest_key)
+        expected_kind = _SUB_MCP_MSG if entry.kind in (_KEY_NOTIF_INIT, _KEY_NOTIF_CANCEL) else entry.kind
         self._tombstones[entry.request_id] = CancelledTombstone(
             request_id=entry.request_id,
-            expected_kind=entry.kind,
+            expected_kind=expected_kind,
             cancelled_at=now,
             original_deadline=entry.deadline,
         )
 
     def _evict_expired(self, now: float) -> None:
+        for rpc_key in [k for k, exp in self._interrupt_cancelled_tool_rpc_ids.items() if now > exp]:
+            self._interrupt_cancelled_tool_rpc_ids.pop(rpc_key)
         for req_id in [k for k, v in self._active.items() if now > v.deadline]:
-            self._active.pop(req_id)
+            entry = self._active.pop(req_id)
+            if entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL:
+                if len(self._expired_long) >= MAX_EXPIRED_LONG_IDS:
+                    oldest_key = min(self._expired_long, key=self._expired_long.__getitem__)
+                    self._expired_long.pop(oldest_key)
+                self._expired_long[req_id] = entry.deadline
 
     def correlate_sandbox_response(self, frame: Mapping[str, object], *, now: float) -> CorrelatedReply:
         """Correlate, validate, and atomically consume one sandbox `control_response`."""
@@ -353,6 +420,15 @@ class ReplyCorrelator:
             self._consumed.add(req_id)
             reply_kind = _validate_and_classify_tombstone_reply(resp)
             return _handle_cancelled_reply(tombstone, now=now, reply_kind=reply_kind)
+        if req_id in self._expired_long:
+            self._expired_long.pop(req_id)
+            self._consumed.add(req_id)
+            return CorrelatedReply(
+                action="expired_tool_reply",
+                canonical_frame=None,
+                triggers_upstream=False,
+                receipt_code="tool_call_expired",
+            )
         entry = self._active.pop(req_id, None)
         if entry is None:
             _refuse("unsolicited_or_expired_response", field=_KEY_REQUEST_ID)
@@ -362,8 +438,8 @@ class ReplyCorrelator:
         return self._correlate_success_variant(entry, resp)
 
     def _correlate_error_variant(self, entry: PendingRequest, resp: Mapping[str, object]) -> CorrelatedReply:
-        if entry.kind == _KEY_NOTIF_INIT:
-            _refuse("error_reply_to_notification", subtype=_KEY_NOTIF_INIT)
+        if entry.kind in (_KEY_NOTIF_INIT, _KEY_NOTIF_CANCEL):
+            _refuse("error_reply_to_notification", subtype=entry.kind)
         if set(resp) != {_KEY_SUBTYPE, _KEY_REQUEST_ID, _KEY_ERROR}:
             _refuse("unexpected_error_response_keys", subtype=entry.kind)
         err_text = resp[_KEY_ERROR]
@@ -373,16 +449,17 @@ class ReplyCorrelator:
             _KEY_TYPE: _TYPE_CTRL_RESP,
             _KEY_RESPONSE: {_KEY_SUBTYPE: _SUB_ERROR, _KEY_REQUEST_ID: entry.request_id, _KEY_ERROR: err_text},
         }
-        triggers = (entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL) or (
-            entry.kind == _SUB_HOOK_CB and entry.hook_event == "PostToolUse"
+        answers_tool = entry.kind == _SUB_MCP_MSG and entry.mcp_method == _KEY_TOOLS_CALL
+        triggers = answers_tool or (
+            entry.kind == _SUB_HOOK_CB and entry.hook_event in ("PreToolUse", "PostToolUse")
         )
-        return CorrelatedReply("forward", canonical, triggers_upstream=triggers)
+        return CorrelatedReply("forward", canonical, triggers_upstream=triggers, answers_tool=answers_tool)
 
     def _correlate_success_variant(self, entry: PendingRequest, resp: Mapping[str, object]) -> CorrelatedReply:
         if set(resp) != {_KEY_SUBTYPE, _KEY_REQUEST_ID, _KEY_RESPONSE} or type(resp[_KEY_RESPONSE]) is not dict:
             _refuse("unexpected_success_response_keys", subtype=entry.kind)
         body = resp[_KEY_RESPONSE]
-        if entry.kind == _KEY_NOTIF_INIT:
+        if entry.kind in (_KEY_NOTIF_INIT, _KEY_NOTIF_CANCEL):
             mcp_ack = body.get(_KEY_MCP_RESP)
             if (
                 set(body) != {_KEY_MCP_RESP}
@@ -393,7 +470,7 @@ class ReplyCorrelator:
                 or type(mcp_ack["id"]) is not int
                 or mcp_ack["id"] != 0
             ):
-                _refuse("invalid_notif_initialized_ack", subtype=_KEY_NOTIF_INIT)
+                _refuse("invalid_notif_initialized_ack", subtype=entry.kind)
             return CorrelatedReply("forward", {_KEY_TYPE: _TYPE_CTRL_RESP, _KEY_RESPONSE: dict(resp)}, triggers_upstream=False)
         if entry.kind == _SUB_MCP_MSG:
             if set(body) != {_KEY_MCP_RESP}:
@@ -416,6 +493,7 @@ class ReplyCorrelator:
                 canonical,
                 triggers_upstream=entry.mcp_method == _KEY_TOOLS_CALL,
                 discovered_tools=tools,
+                answers_tool=entry.mcp_method == _KEY_TOOLS_CALL,
             )
         clean_hook = validate_hook_callback_response(body, hook_event=entry.hook_event or "")
         canonical = {

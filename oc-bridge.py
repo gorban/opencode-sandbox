@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I
+#!/usr/bin/env -S python3 -IB
 """Host side of the oc-sandbox bridge (installed as ~/.local/bin/oc-bridge by oc-sandbox).
 
 Everything below OC_SB is writable by the sandboxed agent, at any moment. So this program never hands
@@ -25,6 +25,7 @@ Modes:  oc-bridge                 process the request queue (oc-bridge.service)
 import errno
 import fcntl
 from collections import Counter
+from contextlib import contextmanager
 from itertools import islice
 import json
 import os
@@ -275,9 +276,22 @@ def reserve_session():
         os.close(stage_fd)
 
 
+@contextmanager
+def fresh_stage_entries(stage_fd):
+    # Btrfs can omit sessions created while we waited for the stage lock.
+    scan_fd = os.open(".", DIR_FLAGS, dir_fd=stage_fd)
+    try:
+        if not os.path.samestat(os.fstat(stage_fd), os.fstat(scan_fd)):
+            raise Refused("bridge stage directory changed")
+        with os.scandir(scan_fd) as entries:
+            yield entries
+    finally:
+        os.close(scan_fd)
+
+
 def count_sessions(stage_fd):
     active = total = 0
-    with os.scandir(stage_fd) as entries:
+    with fresh_stage_entries(stage_fd) as entries:
         for entry in entries:
             if entry.is_dir(follow_symlinks=False):
                 total += 1
@@ -733,7 +747,7 @@ def drain_queue(bridge, q):
 def launch_session(session):
     # The transient unit does not inherit our environment.
     setenv = [f"--setenv={k}={os.environ[k]}" for k in CONFIG_VARS if k in os.environ]
-    subprocess.run([*LAUNCH, *setenv, "--", sys.executable, "-I", os.path.realpath(__file__),
+    subprocess.run([*LAUNCH, *setenv, "--", sys.executable, "-IB", os.path.realpath(__file__),
                     "session", session], check=True, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

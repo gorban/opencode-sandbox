@@ -172,10 +172,12 @@ class Payload:
                 self.format_version != 2
                 or self.kind not in _TYPED_KINDS
                 or type(self.expires_at_ms) is not int
-                or not 0 < self.expires_at_ms <= _MAX_TICKS
+                or self.expires_at_ms <= 0
                 or not _matches(self.body_digest, _DIGEST, 64)
             ):
                 raise ValueError("invalid v2 TypedPayload")
+            if self.expires_at_ms > MAX_HOST_TIME_MS:
+                raise ValueError(f"invalid v2 TypedPayload: {_MSG_HOST_TIME_MS_LIMIT}")
         else:
             raise ValueError("unsupported Payload subclass")
         encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -294,6 +296,14 @@ _INCARNATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _REQUEST_ID = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_TICKS = (1 << 63) - 1
+MAX_HOST_TIME_MS = 253_402_300_799_999
+MAX_HOST_TIME_US = 253_402_300_799_999_999
+_MSG_HOST_TIME_MS_LIMIT = (
+    f"timestamp exceeds year-9999 limit ({MAX_HOST_TIME_MS} ms, 9999-12-31T23:59:59.999Z)"
+)
+_MSG_HOST_TIME_US_LIMIT = (
+    f"timestamp exceeds year-9999 limit ({MAX_HOST_TIME_US} us, 9999-12-31T23:59:59.999999Z)"
+)
 _MAX_PROPOSALS_PER_JOB = 1024
 _PROBE_ATTEMPTS = 3
 # Proposal, decision, each attempt's outcome, an expiry/stale transition,
@@ -577,6 +587,25 @@ def _valid_pos_int(value: object) -> bool:
     return type(value) is int and 0 < value <= _MAX_TICKS
 
 
+def _require_host_time_ms(value: Any, *, label: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise InvalidRequest()
+    if value > MAX_HOST_TIME_MS:
+        raise InvalidRequest(f"{label}: {_MSG_HOST_TIME_MS_LIMIT}")
+
+
+def _require_host_time_us(value: Any, *, label: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise InvalidRequest()
+    if value > MAX_HOST_TIME_US:
+        raise InvalidRequest(f"{label}: {_MSG_HOST_TIME_US_LIMIT}")
+
+
+def _check_wall_ms(wall_ms: int) -> None:
+    if wall_ms > MAX_HOST_TIME_MS:
+        raise Unavailable(f"wall_ms: {_MSG_HOST_TIME_MS_LIMIT}")
+
+
 _MAX_JSON_DEPTH = 32
 
 
@@ -834,10 +863,10 @@ def _validate_supervision_common_fields(body: dict[str, Any]) -> None:
         or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
         or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
         or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
-        or not _valid_pos_int(body["expires_at_ms"])
         or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
     ):
         raise InvalidRequest()
+    _require_host_time_ms(body["expires_at_ms"], label="expires_at_ms")
 
 
 def _validate_supervision_decisions_and_blind_caps(
@@ -1286,9 +1315,9 @@ def _validate_calibration_replay_grant_body(body: dict[str, Any]) -> str:
         or not _matches(body["approved_decisions_route"], _DECISIONS_ROUTE_ID, 96)
         or not _valid_enum(body["approved_model_effort"], _VALID_REASONING_EFFORTS)
         or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
-        or not _valid_pos_int(body["expires_at_ms"])
     ):
         raise InvalidRequest()
+    _require_host_time_ms(body["expires_at_ms"], label="expires_at_ms")
     flags = body["diff_flags"]
     if (
         type(flags) is not dict
@@ -1506,9 +1535,9 @@ def _validate_wave2_statechart_run_lease_body(body: dict[str, Any]) -> str:
         or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
         or not _valid_enum(body["autonomy"], _VALID_AUTONOMY)
         or not _valid_enum(body["task_inputs_provenance"], _VALID_TASK_INPUTS_PROVENANCE)
-        or not _valid_pos_int(body["expires_at_ms"])
     ):
         raise InvalidRequest()
+    _require_host_time_ms(body["expires_at_ms"], label="expires_at_ms")
     _validate_run_inputs(body["inputs"])
     _validate_worker_target(body["worker_target"], body["target_scope"])
     if not _valid_sorted_str_list(body["allowed_orchestrator_signals"]):
@@ -1554,9 +1583,9 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
         or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
         or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
         or not _valid_enum(body["autonomy"], _VALID_AUTONOMY)
-        or not _valid_pos_int(body["expires_at_ms"])
     ):
         raise InvalidRequest()
+    _require_host_time_ms(body["expires_at_ms"], label="expires_at_ms")
     _validate_run_inputs(body["inputs"])
     _validate_target_scope(body["target_scope"])
     if not _valid_sorted_str_list(body["allowed_orchestrator_signals"]):
@@ -1649,7 +1678,6 @@ def _validate_resume_entry(entry: Any) -> None:
         or not _valid_enum(entry["autonomy"], _VALID_AUTONOMY)
         or type(entry["remaining_limits_json"]) is not str
         or not _valid_pos_int(entry["reserved_grant_generation"])
-        or not _valid_pos_int(entry["fresh_lease_expires_at_us"])
         or not _valid_tick(entry["state_version"])
         or not _valid_tick(entry["last_event_seq"])
         or not _matches(entry["head_hash"], _DIGEST, 64)
@@ -1657,6 +1685,7 @@ def _validate_resume_entry(entry: Any) -> None:
         or not _valid_sorted_str_list(entry["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
     ):
         raise InvalidRequest()
+    _require_host_time_us(entry["fresh_lease_expires_at_us"], label="fresh_lease_expires_at_us")
     if not is_wave2:
         _validate_target_scope(entry["target_scope"])
         if not set(entry["reachable_effects"]) <= _WAVE1_ALLOWED_EFFECTS:
@@ -1687,9 +1716,9 @@ def _validate_resume_batch_body(body: dict[str, Any]) -> str:
         or not _matches(body["card_digest"], _DIGEST, 64)
         or not _matches(body["daemon_incarnation"], _DIGEST, 64)
         or not _matches(body["operator_session_id"], _OPAQUE_ID, 128)
-        or not _valid_pos_int(body["card_expires_at_us"])
     ):
         raise InvalidRequest()
+    _require_host_time_us(body["card_expires_at_us"], label="card_expires_at_us")
     entries = body["eligible_entries"]
     excluded = body["excluded_runs_with_reasons"]
     if type(entries) is not list or len(entries) > _MAX_BATCH_ENTRIES or type(excluded) is not list:
@@ -1869,6 +1898,7 @@ class Controller:
         if type(sample) is tuple and len(sample) == 2:
             ticks, wall_ms = sample
             if _valid_tick(ticks) and _valid_tick(wall_ms):
+                _check_wall_ms(wall_ms)
                 return ticks, wall_ms, ticks
         if type(sample) is tuple and len(sample) == 3:
             boot_before, wall_ms, boot_after = sample
@@ -1878,6 +1908,7 @@ class Controller:
                 and _valid_tick(boot_after)
                 and boot_before <= boot_after
             ):
+                _check_wall_ms(wall_ms)
                 return boot_before, wall_ms, boot_after
         raise Unavailable()
 
@@ -2107,6 +2138,8 @@ class Controller:
                 or not 0 < ttl_ms <= self._lifetime
             ):
                 raise InvalidRequest()
+            if ttl_ms > MAX_HOST_TIME_MS:
+                raise InvalidRequest(f"ttl_ms: {_MSG_HOST_TIME_MS_LIMIT}")
             canonical_body, derived_scope = _validate_and_copy_typed_body(kind, body)
             body_digest = compute_controller_body_digest(kind, canonical_body)
             boot_before_ms, wall_ms, _ = self._now_sample()
@@ -2124,8 +2157,12 @@ class Controller:
                 )
             expires_at = boot_before_ms + effective_ttl_ms
             expires_at_ms = wall_ms + effective_ttl_ms
-            if expires_at > _MAX_TICKS or expires_at_ms > _MAX_TICKS:
+            if expires_at > _MAX_TICKS:
                 raise Unavailable()
+            if expires_at_ms > MAX_HOST_TIME_MS:
+                raise Unavailable(
+                    f"expires_at_ms (wall_ms + ttl_ms): {_MSG_HOST_TIME_MS_LIMIT}"
+                )
             request_id = self._mint_request_id(job)
             payload = TypedPayload(
                 2, self._incarnation, request_id, 1, job.subject,

@@ -45,7 +45,13 @@ _TOP_LEVEL_KEYS = frozenset({"provider_defaults", "providers", "launch"})
 _INSTANCE_KEYS = frozenset({
     "enabled", "auth_mode", "credential_ref", "cli_path", "default_model",
     "max_requests_per_instance", "max_concurrent_requests", "max_usage_tokens_per_instance",
+    "tools", "rolling_5h_tokens", "rolling_7d_tokens",
 })
+_CLAUDE_TOOLS_MODES = frozenset({"off", "on"})
+CLAUDE_ROLLING_5H_DEFAULT = 150_000_000
+CLAUDE_ROLLING_7D_DEFAULT = 1_000_000_000
+CLAUDE_ROLLING_5H_CEILING = 2_000_000_000
+CLAUDE_ROLLING_7D_CEILING = 20_000_000_000
 _LAUNCH_KEYS = frozenset({
     "default_provider", "default_model", "mini",
     "max_requests_per_instance", "max_total_requests_per_launch", "max_concurrent_requests",
@@ -302,6 +308,26 @@ def _parse_optional_limit(
         raise ProviderConfigError(_ERR_INVALID, str(exc)) from None
 
 
+def _parse_claude_instance_fields(
+    kind: ProviderId, table: dict, ctx: str,
+) -> tuple[str, int | None, int | None]:
+    has_claude_keys = any(key in table for key in ("tools", "rolling_5h_tokens", "rolling_7d_tokens"))
+    if kind != "claude":
+        if has_claude_keys:
+            raise ProviderConfigError(_ERR_INVALID, f"Claude-only fields are not supported in {ctx}")
+        return "off", None, None
+    raw_tools = table.get("tools", "off")
+    if type(raw_tools) is not str or raw_tools not in _CLAUDE_TOOLS_MODES:
+        raise ProviderConfigError(_ERR_INVALID, f"tools must be 'off' or 'on' in {ctx}")
+    r5h = _parse_optional_limit(table, "rolling_5h_tokens", MIN_USAGE_TOKENS_LIMIT, CLAUDE_ROLLING_5H_CEILING, ctx)
+    r7d = _parse_optional_limit(table, "rolling_7d_tokens", MIN_USAGE_TOKENS_LIMIT, CLAUDE_ROLLING_7D_CEILING, ctx)
+    eff_5h = r5h if r5h is not None else CLAUDE_ROLLING_5H_DEFAULT
+    eff_7d = r7d if r7d is not None else CLAUDE_ROLLING_7D_DEFAULT
+    if eff_7d < eff_5h:
+        raise ProviderConfigError(_ERR_INVALID, f"rolling_7d_tokens must be >= rolling_5h_tokens in {ctx}")
+    return raw_tools, r5h, r7d
+
+
 def _parse_single_instance(
     kind: ProviderId, label: str, table: object, *, sandbox: Path
 ) -> ProviderInstanceSpec:
@@ -325,6 +351,7 @@ def _parse_single_instance(
     max_tok = _parse_optional_limit(
         table, "max_usage_tokens_per_instance", MIN_USAGE_TOKENS_LIMIT, MAX_USAGE_TOKENS_PER_INSTANCE_CEILING, ctx,
     )
+    tools_mode, rolling_5h, rolling_7d = _parse_claude_instance_fields(kind, table, ctx)
     return ProviderInstanceSpec(
         kind=kind,
         label=label,
@@ -336,6 +363,9 @@ def _parse_single_instance(
         max_requests_per_instance=max_req,
         max_concurrent_requests=max_conc,
         max_usage_tokens_per_instance=max_tok,
+        tools=tools_mode,  # type: ignore[arg-type]
+        rolling_5h_tokens=rolling_5h,
+        rolling_7d_tokens=rolling_7d,
     )
 
 

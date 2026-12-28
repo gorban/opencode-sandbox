@@ -190,7 +190,7 @@ def verify_isolation(worker, relay):
     for item in (worker, relay):
         is_worker = item["Id"] == wid
         mounts = {mount["Destination"]: mount for mount in item["Mounts"]}
-        expected = {"/sandbox", "/root", "/etc/opencode/opencode.json"} if is_worker else {
+        expected = {"/sandbox", "/root", "/etc/opencode/opencode.json", "/etc/opencode-xdg"} if is_worker else {
             "/source", "/provider", "/grant", "/proof",
         }
         require(set(mounts) == expected and len(mounts) == len(item["Mounts"]),
@@ -200,7 +200,8 @@ def verify_isolation(worker, relay):
         if is_worker:
             require(mounts["/root"]["Type"] == "volume" and mounts["/root"]["Name"] == "oc-openai-home"
                     and mounts["/sandbox"]["RW"] is True and Path(mounts["/sandbox"]["Source"]) == SANDBOX
-                    and mounts["/etc/opencode/opencode.json"]["RW"] is False,
+                    and mounts["/etc/opencode/opencode.json"]["RW"] is False
+                    and mounts["/etc/opencode-xdg"]["RW"] is False,
                     "Managed worker home, job bind or read-only config differs")
         else:
             require(all(mount["RW"] is False for mount in mounts.values()), "Relay has a writable host mount")

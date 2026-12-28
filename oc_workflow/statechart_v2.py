@@ -29,6 +29,7 @@ from oc_workflow.canonical import (
     SPEC_DIGEST_DOMAIN,
     check_no_control_or_bidi,
     domain_sha256,
+    require_host_time_us,
     require_strict_bool,
     require_strict_int,
     validate_git_sha40,
@@ -2126,7 +2127,7 @@ def record_stage_output_in_tx(
     validate_opaque_id(stage_id, label="stage_id")
     validate_opaque_id(output_key, label="output_key")
     require_strict_int(attempt_epoch, label="attempt_epoch", min_value=1)
-    require_strict_int(recorded_at_us, label="recorded_at_us", min_value=0)
+    require_host_time_us(recorded_at_us, label="recorded_at_us", min_value=0)
     registry_key = (
         f"parallel.{stage_id}.{output_key}" if "." in stage_id else f"stages.{stage_id}.{output_key}"
     )

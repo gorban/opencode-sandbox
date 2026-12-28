@@ -10,15 +10,20 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -59,6 +64,9 @@ from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
 from oc_providers.registry import UnqualifiedProviderAdapter
 from tests import test_ordinary_discovery_reader as discovery_fixture
 from tests.test_prepared_provider_route import _ComposerCase
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _test_slot_handle(
@@ -79,7 +87,7 @@ def _test_slot_handle(
         job=SimpleNamespace(revoke=Mock(), lease=SimpleNamespace(active=lambda: True)),
         broker=SimpleNamespace(_revoked=revoked, close=Mock()),
         lease=None,
-        build_relay_args=build_relay_args or (lambda _: ["create"]),
+        build_relay_args=build_relay_args or (lambda spec: ["create", *broker._hardening_args(spec)]),
         mark_relay_created=Mock(),
         confirm_relay_removed=Mock(),
         authorize_lease_release=Mock(),
@@ -139,6 +147,7 @@ def valid_spec(sandbox, cwd="construct"):
         "sandbox": str(sandbox), "cwd": cwd, "home_vol": "oc-openai-home", "chromium": "oc-chromium",
         "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
         "provider_filter": "openai/personal", "cli_ui_mode": "mini",
+        **hardening_spec(),
     }
 
 
@@ -194,7 +203,7 @@ class AdmissionTests(unittest.TestCase):
         child.poll.return_value = None if outcome == "cancel" else outcome
         child.wait.return_value = 0
 
-        def create(_spec, _plan, _config, coordinator, _proof):
+        def create(_spec, _plan, _config, _xdg_dir, coordinator, _proof):
             if prepared:
                 coordinator._verified_creates[worker] = receipt
             return worker
@@ -258,14 +267,13 @@ class AdmissionTests(unittest.TestCase):
         runtime_dir = f"/run/user/{os.getuid()}"
         host_overrides = [f"CONTAINERS_CONF_OVERRIDE={self.state / 'worker-attach.conf'}"] if prepared else []
         event_options = ["--events-backend=file"] if prepared else []
-        detach_options = ["--detach-keys="] if expected_source in ("--mini", "providers.toml") else []
         popen.assert_called_once_with(
             [
                 "/usr/bin/host-spawn", "--env=", "/usr/bin/env", "-i",
                 "PATH=/usr/bin:/bin", f"HOME={home}", "TERM=xterm", f"XDG_RUNTIME_DIR={runtime_dir}",
                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus", *host_overrides,
                 "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null", *event_options,
-                "start", "-ai", *detach_options, *selector,
+                "start", "-ai", "--detach-keys=", *selector,
             ],
             env={
                 "PATH": "/usr/bin:/bin", "HOME": str(home), "TERM": "xterm",
@@ -273,7 +281,7 @@ class AdmissionTests(unittest.TestCase):
             },
         )
 
-    def test_attach_argv_enables_palette_for_resolved_mini_only(self):
+    def test_attach_argv_disables_detach_keys_for_full_and_mini(self):
         for cli, configured_mini, source in (
             ("mini", False, "--mini"),
             ("default", True, "providers.toml"),
@@ -293,10 +301,16 @@ class AdmissionTests(unittest.TestCase):
     def test_bootstrap_requires_launcher_and_does_not_inherit_control_descriptors(self):
         helper = self.state / "oc-openai-session.py"
         shutil.copy(Path(__file__).resolve().parents[1] / helper.name, helper)
-        for name in ("oc_openai", "oc_providers", "oc_orchestrator", "oc_google"):
+        admission_packages = runpy.run_path(str(Path(__file__).resolve().parents[1] / helper.name))["_ADMISSION_PACKAGES"]
+        self.assertIn("oc_openai", admission_packages)
+        self.assertIn("oc_google", admission_packages)
+        for name in admission_packages:
             package = self.state / name
             package.mkdir()
             (package / "__init__.py").touch()
+        (self.state / "oc_orchestrator" / "runtime.py").write_text(
+            "def configure_host_mode(mode): assert mode in ('local', 'distrobox')\n", encoding="ascii",
+        )
         (self.state / "oc_openai" / "cli.py").write_text(
             "def StreamTerminal(*streams): return streams\n", encoding="ascii",
         )
@@ -314,7 +328,7 @@ class AdmissionTests(unittest.TestCase):
         launcher = self.state / "oc-sandbox"
         launcher.write_text(
             "set -euo pipefail\n"
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'pid=$!\n'
             'IFS= read -r -t 3 -u "${ADMISSION[0]}" reply\n'
             '[[ $reply == VALID ]]\n'
@@ -327,7 +341,7 @@ class AdmissionTests(unittest.TestCase):
         )
         self.assertEqual(private.returncode, 0, private.stderr)
         direct = subprocess.run(
-            ["/usr/bin/python3", "-IB", str(helper), "--admission"],
+            ["/usr/bin/python3", "-IB", str(helper), "--admission", "distrobox"],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
         )
         self.assertEqual(direct.returncode, 1)
@@ -342,7 +356,7 @@ class AdmissionTests(unittest.TestCase):
 
         # Non-shebang bash forms (-s, omitted -p, option-argument like -o pipefail) must be refused.
         check_cmd = (
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'wait "$!"\n'
         )
         for label, argv, stdin_bytes in (
@@ -501,7 +515,7 @@ class AdmissionTests(unittest.TestCase):
                     patch.object(broker, "_qualify_session", return_value=qualification),
                     patch.object(admission, "load_managed_provider_config_with_digest", side_effect=configs),
                     patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                    patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                    patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                     patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
                     patch.object(admission, "_report_prepared_workspace"),
                     patch.object(broker, "_run_admitted_session") as guarded_effects,
@@ -513,6 +527,75 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(result, 1 if should_admit else 2)
                 self.assertEqual(planner.call_count, int(should_admit))
                 guarded_effects.assert_not_called()
+
+    def test_a_launch_asks_only_the_providers_it_can_use(self):
+        gpt = ProviderInstanceSpec("openai", "personal", True, "subscription")
+        intent = {**self.intent, "provider_filter": ""}
+        channel = SimpleNamespace(cancelled=threading.Event())
+        for title, others in (
+            ("not configured", ()), ("disabled", (ProviderInstanceSpec("claude", "work", False, "subscription"),)),
+        ):
+            openai = Mock(spec=("is_qualified", "active_label", "selection_state", "preflight_instance"))
+            openai.is_qualified.return_value = True
+            openai.active_label.return_value = "personal"
+            openai.selection_state.return_value = PersistedSelection(SelectionState.SELECTED, "personal")
+            openai.preflight_instance.return_value = InstancePreflight(
+                gpt, ReadinessState.READY, ("choice",), route_policy="subscription",
+            )
+            # Whatever a launch asks this adapter ends the test: it has no attribute at all.
+            adapters = {"openai": openai, "claude": Mock(spec=())}
+            loaded = ProviderConfig((gpt, *others), {}, LaunchDefaults()), "digest"
+            with (
+                self.subTest(title), patch.object(self.terminal, "confirm", return_value=True),
+                patch.object(admission, "load_managed_provider_config_with_digest", return_value=loaded),
+                patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=(adapters, self.state)),
+            ):
+                config, digest, used, _lock_dir, selection, plan = admission._plan_admitted_launch(
+                    intent, channel, self.terminal, time.monotonic() + 30.0, None,
+                )
+                self.assertEqual([item.spec for item in plan.admitted], [gpt])
+                admission._verify_admission_snapshot(intent, config, digest, used, selection)
+                openai.selection_state.return_value = PersistedSelection(SelectionState.SELECTED, "work")
+                with self.assertRaises(LaunchRefusedError) as drift:
+                    admission._verify_admission_snapshot(intent, config, digest, used, selection)
+                self.assertEqual(drift.exception.code, "launch_config_drift")
+
+    def test_a_direct_start_outside_the_devbox_refuses_before_any_socket(self):
+        def admit(provider_filter, terminal):
+            with make_channel() as (channel, send, receive):
+                send_frame(send, {**self.intent, "provider_filter": provider_filter})
+                result = admission.run_admission_session(channel, terminal)
+                self.assertEqual(select.select([receive], [], [], 0)[0], [])
+            return result
+
+        def run_admitted(provider_filter, terminal):
+            return broker.run_interactive_session(
+                {**valid_spec(self.sandbox), "provider_filter": provider_filter}, terminal,
+            )
+
+        # The host has no bridge to a host: that is what makes it no devbox. Nothing else is replaced in the check.
+        for start in (admit, run_admitted):
+            for provider_filter in ("", "claude", "claude/work", "google/work", "openai/personal"):
+                terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+                with (
+                    self.subTest(start=start.__name__, provider_filter=provider_filter),
+                    patch.object(StreamTerminal, "attended", return_value=True),
+                    patch.object(runtime, "HOST_SPAWN", str(self.state / "no-host-bridge")),
+                    patch.object(runtime, "host_command") as host_command,
+                    patch.object(socket, "socket") as opened,
+                    patch.object(broker, "_resolve_adapters_and_lock_dir") as adapters,
+                    patch.object(admission, "load_managed_provider_config_with_digest") as admission_config,
+                    patch.object(broker, "_load_session_config") as session_config,
+                    patch.object(broker, "_run_admitted_session") as effects,
+                ):
+                    self.assertEqual(start(provider_filter, terminal), 1)
+                    for step in (host_command, opened, adapters, admission_config, session_config, effects):
+                        step.assert_not_called()
+                    self.assertEqual(
+                        terminal.errors.getvalue(),
+                        "oc-sandbox openai: Interactive managed provider sessions require the qualified devbox host "
+                        "with SELinux enforcing.\n",
+                    )
 
     def test_selected_set_refuses_before_admission_even_with_explicit_provider(self):
         for provider_filter in ("", "openai/personal"):
@@ -571,7 +654,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(provider_config, "_read_trusted_toml_bytes", side_effect=(NAMED_SET, changed)),
                 patch.object(broker, "_qualify_session", return_value=0),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
-                patch.object(admission, "plan_interactive_launch", return_value=object()) as planner,
+                patch.object(admission, "plan_interactive_launch", return_value=SimpleNamespace(admitted=())) as planner,
                 patch.object(broker, "_run_admitted_session") as effects,
             ):
                 self.assertEqual(admission.run_admission_session(channel, self.terminal), 1)
@@ -605,16 +688,16 @@ class AdmissionTests(unittest.TestCase):
         provider = ProviderInstanceSpec("openai", "personal", True, "subscription")
         hold = ExposureHoldSummary("openai", 1, 0, "d" * 64)
         observed_hold = None
-        connection = Mock(spec=("models",))
+        connection = Mock(spec=("models_with_metadata",))
         backend = SimpleNamespace(profile_connection=lambda _label: (object(), connection, object()))
         adapter = OpenAISessionAdapter(backend)
 
         def discover(*_args, **_kwargs):
             nonlocal observed_hold
             observed_hold = hold
-            return ("choice",)
+            return ("choice",), {}
 
-        connection.models.side_effect = discover
+        connection.models_with_metadata.side_effect = discover
         with patch.object(adapter, "_inspect_shared_exposure", side_effect=lambda _backend: observed_hold):
             route = adapter.preflight_for_admission(
                 provider, deadline=time.monotonic() + 1, cancelled=threading.Event(),
@@ -624,8 +707,9 @@ class AdmissionTests(unittest.TestCase):
     def test_two_ack_boundaries_preserve_the_plan_and_release_guard(self):
         with make_channel() as (channel, send, receive):
             placement = {"spec": valid_spec(self.sandbox), "pod_id": POD_ID, "lifecycle_pid": 1234}
-            plan = object()
+            plan = SimpleNamespace(admitted=())
             stages = []
+            route_checks = []
             replies = []
             observed = threading.Event()
 
@@ -651,9 +735,12 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(spec, placement["spec"])
                 self.assertEqual(hooks["prepared_pod"], POD_ID)
                 hooks["checkpoint"]()
+                route_checks.append(revalidate.call_count)
                 hooks["before_lease"]()
+                route_checks.append(revalidate.call_count)
                 stages.append("created")
                 hooks["created"]()
+                route_checks.append(revalidate.call_count)
                 stages.append("attached")
                 return 0
 
@@ -665,12 +752,13 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(admission, "load_managed_provider_config_with_digest", return_value=(None, None)),
                 patch.object(broker, "_resolve_adapters_and_lock_dir", return_value=({}, self.state)),
                 patch.object(admission, "plan_interactive_launch", return_value=plan),
-                patch.object(admission, "revalidate_interactive_launch"),
+                patch.object(admission, "revalidate_interactive_launch") as revalidate,
                 patch.object(admission, "_lifecycle_guard", side_effect=guarded),
                 patch.object(admission, "_report_prepared_workspace"),
                 patch.object(broker, "_run_admitted_session", side_effect=create),
             ):
                 self.assertEqual(admission.run_admission_session(channel, self.terminal), 0)
+            self.assertEqual(route_checks, [1, 2, 3])
             self.assertTrue(observed.wait(3))
             self.assertEqual(replies, [b"ADMITTED\n", b"CREATED\n", b""])
             self.assertEqual(stages, ["guard held", "created", "guard released", "attached"])
@@ -736,7 +824,7 @@ class AdmissionTests(unittest.TestCase):
             )
             yield handle
 
-        def start_worker(_spec, worker_plan, cfg, _coordinator, proof_options):
+        def start_worker(_spec, worker_plan, cfg, _xdg_dir, _coordinator, proof_options):
             self.assertIsNone(proof_options)
             self.assertEqual(tuple(item.spec for item in worker_plan.admitted), (active,))
             self.assertEqual(worker_plan.ui_mode, "mini")
@@ -750,9 +838,8 @@ class AdmissionTests(unittest.TestCase):
             self.assertNotIn(grants[0][0].reference.value, cfg.read_text())
             return "e" * 64
 
-        def attach(_agent, coordinator, stopped, _root, cleanup, cutover, *, ui_mode):
+        def attach(_agent, coordinator, stopped, _root, cleanup, cutover):
             self.assertIsNone(cutover)
-            self.assertEqual(ui_mode, plan.ui_mode)
             broker._release_session_creation_guard(coordinator, stopped, cleanup)
             return 0
 
@@ -895,7 +982,7 @@ class AdmissionTests(unittest.TestCase):
 
         worker = "e" * 64
 
-        def start_worker(_spec, _plan, _config, coordinator, _proof):
+        def start_worker(_spec, _plan, _config, _xdg_dir, coordinator, _proof):
             coordinator._verified_creates[worker] = Mock()
             mark_drift("worker create")
             return worker
@@ -955,7 +1042,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(broker, "podman", side_effect=runtime.JobRuntimeError("Podman stop failed")) as stop,
                 self.assertRaises(runtime.JobRuntimeError),
             ):
-                broker._launch_agent_tty("e" * 64, stop_event, ui_mode="full")
+                broker._launch_agent_tty("e" * 64, stop_event)
             stop.assert_called_once_with("stop", "-t", "2", "e" * 64, check=False, timeout=6)
             self.assertIsNotNone(process.returncode, "Owned transport survived failed Podman stop")
         finally:
@@ -983,7 +1070,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker, "podman", return_value=rejected_stop),
             self.assertRaisesRegex(broker._AgentTransportUnverified, "Could not reap"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, {}, None)
         child.terminate.assert_called_once()
         child.kill.assert_called_once()
         self.assertEqual(child.wait.call_count, 2)
@@ -1019,7 +1106,7 @@ class AdmissionTests(unittest.TestCase):
         handle = _test_slot_handle(
             self.state,
             slot_index=0,
-            build_relay_args=lambda _: ["create", "--name", name, "--pod", POD_ID],
+            build_relay_args=lambda spec: ["create", *broker._hardening_args(spec), "--name", name, "--pod", POD_ID],
         )
         if is_relay:
             coordinator._slots[0] = broker._SlotState(nullcontext(), handle, self.state)
@@ -1044,9 +1131,10 @@ class AdmissionTests(unittest.TestCase):
             return inspect
 
         needle = "Cancelled create-phase inspection" if cancel_as_create_returns else "failed placement and ownership"
+        xdg_dir = broker._prepare_session_opencode_xdg(self.state)
         start = (
             partial(broker._start_slot_relay_deferred, spec, POD_ID, handle, coordinator, [], [], cancel)
-            if is_relay else partial(broker._start_session_agent, spec, plan, self.state / "config", coordinator, None)
+            if is_relay else partial(broker._start_session_agent, spec, plan, self.state / "config", xdg_dir, coordinator, None)
         )
         with (
             patch.object(broker, "podman", side_effect=host_create) as podman,
@@ -1203,7 +1291,7 @@ class AdmissionTests(unittest.TestCase):
             patch.object(broker.subprocess, "Popen", return_value=child),
             self.assertRaisesRegex(broker._AgentAttachUnverified, "attached worker selection"),
         ):
-            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None, ui_mode="full")
+            broker._attach_session_worker(worker, coordinator, stop_event, self.state, options, None)
         self.assertIsNone(coordinator._cleanup_error)
         evidence.verify.assert_called_once()
 

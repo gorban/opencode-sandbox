@@ -34,6 +34,7 @@ from oc_workflow.ports import (
     WorkflowLeasePort,
     WorkflowNudgePort,
     WorkflowNudgeRequest,
+    read_host_wall_us,
 )
 from oc_workflow.store import WorkflowStore, append_audit_log_in_tx, revoke_run_in_tx
 from oc_workflow.supervision_policy import OverlapCanaryScannerPort
@@ -70,7 +71,7 @@ def compute_nudge_incident_id(
 
 
 def _clock_boot_sample(clock: ClockPort) -> tuple[int, int, str]:
-    return int(clock.wall_us()), int(clock.boottime_us()), str(clock.boot_id())
+    return read_host_wall_us(clock, label="now_wall_us"), int(clock.boottime_us()), str(clock.boot_id())
 
 
 def frame_untrusted_excerpt(
@@ -1141,6 +1142,47 @@ class LocalFirstRevocationReport:
     incomplete_notice_item_id: str | None = None
 
 
+def _record_incomplete_revocation(
+    *,
+    store: WorkflowStore,
+    actor: Principal,
+    run_id: str,
+    reason: str,
+    clock: ClockPort,
+    now_wall_us: int | None,
+    errors: list[str],
+    emit_incomplete_notice_fn: Callable[[str, str, str, dict[str, Any]], str | None] | None,
+) -> str | None:
+    incomplete_item_id: str | None = None
+    if emit_incomplete_notice_fn is not None:
+        try:
+            incomplete_item_id = emit_incomplete_notice_fn(
+                "advisory",
+                "high",
+                f"incomplete_revocation:{run_id}",
+                {"errors": errors, "reason": reason, "run_id": run_id},
+            )
+        except Exception as exc:
+            errors.append(f"incomplete_notice_failed:{type(exc).__name__}")
+    try:
+        audit_ts = (
+            now_wall_us if now_wall_us is not None else read_host_wall_us(clock, label="now_wall_us")
+        )
+        with store.write_tx() as conn:
+            append_audit_log_in_tx(
+                conn,
+                actor=actor.identifier,
+                action="supervision_revocation_incomplete",
+                target=run_id,
+                outcome="incomplete",
+                detail={"errors": errors, "reason": reason, "run_id": run_id},
+                now_us=audit_ts,
+            )
+    except Exception as exc:
+        errors.append(f"audit_log_failed:{type(exc).__name__}")
+    return incomplete_item_id
+
+
 def revoke_supervision_run_local_first(
     *,
     store: WorkflowStore,
@@ -1171,12 +1213,13 @@ def revoke_supervision_run_local_first(
         except Exception as exc:
             errors.append(f"signal_port_revoke_failed:{type(exc).__name__}")
 
-    now_wall_us = clock.wall_us()
     try:
         lease_port.revoke_lease(actor, run_id, reason)
     except Exception as exc:
         errors.append(f"lease_port_revoke_failed:{type(exc).__name__}")
+    now_wall_us: int | None = None
     try:
+        now_wall_us = read_host_wall_us(clock, label="now_wall_us")
         with store.write_tx() as conn:
             revoke_run_in_tx(
                 conn,
@@ -1190,26 +1233,16 @@ def revoke_supervision_run_local_first(
 
     incomplete_item_id: str | None = None
     if errors:
-        if emit_incomplete_notice_fn is not None:
-            incomplete_item_id = emit_incomplete_notice_fn(
-                "advisory",
-                "high",
-                f"incomplete_revocation:{run_id}",
-                {"errors": errors, "reason": reason, "run_id": run_id},
-            )
-        try:
-            with store.write_tx() as conn:
-                append_audit_log_in_tx(
-                    conn,
-                    actor=actor.identifier,
-                    action="supervision_revocation_incomplete",
-                    target=run_id,
-                    outcome="incomplete",
-                    detail={"errors": errors, "reason": reason, "run_id": run_id},
-                    now_us=now_wall_us,
-                )
-        except Exception as exc:
-            errors.append(f"audit_log_failed:{type(exc).__name__}")
+        incomplete_item_id = _record_incomplete_revocation(
+            store=store,
+            actor=actor,
+            run_id=run_id,
+            reason=reason,
+            clock=clock,
+            now_wall_us=now_wall_us,
+            errors=errors,
+            emit_incomplete_notice_fn=emit_incomplete_notice_fn,
+        )
     return LocalFirstRevocationReport(
         run_id=run_id,
         revoked_edge_ids=tuple(revoked_edges),

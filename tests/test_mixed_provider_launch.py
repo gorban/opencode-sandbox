@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import select
 import shutil
@@ -34,6 +35,7 @@ import termios
 import threading
 import time
 import unittest
+
 from unittest.mock import patch
 
 from oc_openai import session_broker
@@ -88,6 +90,15 @@ from oc_providers.contracts import (
 from oc_providers.registry import UnqualifiedProviderAdapter
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+
+
+def setUpModule():
+    # Not at the top: other programs load this file where the shared fixtures are missing.
+    from tests.fixtures.seccomp_profile import guard_real_accounts
+
+    guard_real_accounts()
+
+
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
     return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 
@@ -98,6 +109,19 @@ _OWNER_PROBE_HEADER = "x-oc-owner-challenge"
 
 def _spec_obj(kind: ProviderId, label: str, *, enabled: bool = True, auth_mode: str = "subscription") -> ProviderInstanceSpec:
     return ProviderInstanceSpec(kind=kind, label=label, enabled=enabled, auth_mode=auth_mode)  # type: ignore[arg-type]
+
+
+def hardening_spec() -> dict:
+    """The stored-profile fixture, loaded on use: this module is also projected without tests/fixtures."""
+    module = sys.modules.get("oc_test_seccomp_profile")
+    if module is None:
+        from importlib.util import module_from_spec, spec_from_file_location
+        location = spec_from_file_location(
+            "oc_test_seccomp_profile", Path(__file__).resolve().parent / "fixtures" / "seccomp_profile.py")
+        module = module_from_spec(location)
+        location.loader.exec_module(module)
+        sys.modules["oc_test_seccomp_profile"] = module
+    return module.hardening_spec()
 
 
 def _make_launch_spec(
@@ -131,6 +155,7 @@ def _make_launch_spec(
         "dind_run": "",
         "provider_filter": provider_filter,
         "cli_ui_mode": cli_ui_mode,
+        **hardening_spec(),
     }
 
 
@@ -944,11 +969,14 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _prepare_stub_checkout(self) -> tuple[Path, Path, Path, Path]:
+        from tests.fixtures.seccomp_profile import launcher_uses_only_home
+
         checkout = self.root / "checkout"
         checkout.mkdir(mode=0o700)
         script_copy = checkout / "oc-sandbox"
         shutil.copy2(REPO_ROOT / "oc-sandbox", script_copy)
         script_copy.chmod(0o755)
+        launcher_uses_only_home(script_copy)
         for sibling in (
             "oc-bridge.py",
             "oc-bridge-unit.py",
@@ -962,6 +990,14 @@ class PublicCliConfigEntryTests(unittest.TestCase):
                 dst = checkout / sibling
                 shutil.copy2(src, dst)
                 dst.chmod(0o644)
+        (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
+        (checkout / "oc_remote" / "templates.py").chmod(0o644)
+        shutil.copytree(
+            REPO_ROOT / "oc_claude",
+            checkout / "oc_claude",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         # These CLI tests exercise provider handoff, with no real launch receipt.
         # Keep the recovery helper confined to this scratch checkout so a test
         # cannot reach host Podman through the production recovery dispatcher.
@@ -1026,7 +1062,7 @@ raise SystemExit(2)
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             f"out = {str(capture_file)!r}\n"
-            "if sys.argv[1:] == ['--admission']:\n"
+            "if len(sys.argv[1:]) == 2 and sys.argv[1] == '--admission' and sys.argv[2] in ('local', 'distrobox'):\n"
             "    with os.fdopen(3, 'rb', buffering=0) as rd, os.fdopen(4, 'wb', buffering=0) as wr:\n"
             "        intent_line = b''\n"
             "        while not intent_line.endswith(b'\\n'):\n"
@@ -1155,26 +1191,6 @@ esac
     def test_bare_without_toml_or_openai_state_stays_legacy_mode(self):
         script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
         home, env = self._prepare_home("legacy_home", script, stub_dir, with_toml=False)
-        # Patch detect_managed_mode inside the scratch copy to use scratch home as account_home
-        # so the test is independent of host developer state under real ~/.config/oc-sandbox.
-        py_stub = self.root / "acct_py"
-        py_stub.write_text(
-            "#!/usr/bin/python3 -I\n"
-            "import os, pwd, sys, types\n"
-            "fake = os.environ['HOME']\n"
-            "orig = pwd.getpwuid\n"
-            "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=fake, pw_uid=orig(uid).pw_uid)\n"
-            "code = sys.stdin.read()\n"
-            "sys.argv = ['-', sys.argv[-1]]\n"
-            "exec(compile(code, '<detect>', 'exec'), {'__name__': '__main__'})\n",
-            encoding="utf-8",
-        )
-        py_stub.chmod(0o755)
-        patched_src = script.read_text(encoding="utf-8").replace(
-            '/usr/bin/python3 -I - "$HOME"', f'{py_stub} - "$HOME"', 1,
-        )
-        script.write_text(patched_src, encoding="utf-8")
-        script.chmod(0o755)
         env["OC_OPENCODE_VERSION"] = "keep"
         res = subprocess.run(
             ["bash", str(script)],
@@ -1189,9 +1205,86 @@ esac
         self.assertIn("-v oc-home:/root", log_text)
         self.assertNotIn("oc-openai-home", log_text)
 
-    def test_bare_and_mini_with_toml_handoff_exact_fd3_and_reject_google_flag(self):
+    def test_bare_claude_only_profiles_enter_managed_mode_and_ignore_only_regular_reg_lock(self):
+        script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
+        home, env = self._prepare_home("claude_only_home", script, stub_dir, with_toml=False)
+
+        profiles_dir = home / ".local" / "state" / "oc-sandbox" / "claude" / "profiles"
+        profiles_dir.mkdir(parents=True, mode=0o700)
+        reg_lock = profiles_dir / ".registration.lock"
+        reg_lock.write_text("", encoding="ascii")
+        reg_lock.chmod(0o600)
+
+        # 1. Inert regular .registration.lock alone (post-disconnect) stays legacy unmanaged mode.
+        res_lock = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_lock.returncode, 0, res_lock.stderr)
+        self.assertFalse(capture_file.exists(), "Inert regular .registration.lock alone must not force managed mode")
+        self.assertIn("podman create -it --rm --name oc-agent", podman_log.read_text(encoding="utf-8"))
+
+        # 2. Real Claude profile directory (zero providers.toml, zero openai dir) enters managed mode.
+        pdir = profiles_dir / "personal"
+        pdir.mkdir(mode=0o700)
+        (pdir / "profile.json").write_text('{"label":"personal"}\n', encoding="utf-8")
+        podman_log.write_text("", encoding="utf-8")
+        res_prof = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_prof.returncode, 0, res_prof.stderr)
+        self.assertTrue(capture_file.exists(), "Claude-only profile must enter managed mode instead of legacy fallback")
+        self.assertNotIn("podman create -it --rm --name oc-agent", podman_log.read_text(encoding="utf-8"))
+        capture_file.unlink()
+        (pdir / "profile.json").unlink()
+        pdir.rmdir()
+
+        # 3. Damaged hidden staging entry (not .registration.lock) also routes to managed mode.
+        hidden_dmg = profiles_dir / ".partial-staging"
+        hidden_dmg.write_text("x", encoding="ascii")
+        res_hid = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_hid.returncode, 0, res_hid.stderr)
+        self.assertTrue(capture_file.exists(), "Hidden/damaged Claude profile state must route to managed mode")
+        capture_file.unlink()
+        hidden_dmg.unlink()
+
+        # 4. Symlinked .registration.lock routes to managed mode.
+        reg_lock.unlink()
+        reg_lock.symlink_to(home / "nowhere")
+        res_sym = subprocess.run(
+            ["bash", str(script)],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+        self.assertTrue(capture_file.exists(), "Symlinked .registration.lock must route to managed mode")
+        capture_file.unlink()
+        reg_lock.unlink()
+
+        # 5. Unreadable profiles dir fails closed with exit non-zero (never falls back to legacy).
+        profiles_dir.chmod(0o000)
+        try:
+            res_err = subprocess.run(
+                ["bash", str(script)],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(res_err.returncode, 0)
+            self.assertIn("cannot verify provider configuration state", res_err.stderr)
+            self.assertFalse(capture_file.exists())
+        finally:
+            profiles_dir.chmod(0o700)
+
+    def test_bare_mini_and_provider_with_toml_handoff_exact_fd3(self):
         script, stub_dir, capture_file, _podman_log = self._prepare_stub_checkout()
-        _home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
+        home, env = self._prepare_home("managed_home", script, stub_dir, with_toml=True)
+        (home / ".gitconfig").write_text(
+            '[user]\n name = " Example "\n email = git-fixture@example.invalid\n'
+            '[credential]\n helper = fixture-only\n',
+            encoding="utf-8",
+        )
 
         # 1. Bare `oc-sandbox` with trusted providers.toml -> MANAGED_MODE=1, provider_filter="", cli_ui_mode="default".
         res_bare = subprocess.run(
@@ -1199,6 +1292,10 @@ esac
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res_bare.returncode, 0, res_bare.stderr)
+        gitconfig = (home / ".local/share/oc-sandbox/build/gitconfig").read_text(encoding="utf-8")
+        self.assertIn('name = " Example "', gitconfig)
+        self.assertIn("email = git-fixture@example.invalid", gitconfig)
+        self.assertNotIn("fixture-only", gitconfig)
         captured_bare = json.loads(capture_file.read_text(encoding="utf-8"))
         self.assertEqual(captured_bare["spec"]["provider_filter"], "")
         self.assertEqual(captured_bare["spec"]["cli_ui_mode"], "default")
@@ -1218,15 +1315,8 @@ esac
         for forbidden in ("OPENAI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"):
             self.assertNotIn(forbidden, captured_mini["env"])
 
-        # 3. `--provider claude` and `--provider claude/personal` fail closed with exit 2; `--provider google` passes through.
-        for argv in (["--provider", "claude"], ["--provider", "claude/personal"]):
-            res_c = subprocess.run(
-                ["bash", str(script), *argv],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
-            self.assertIn("not yet qualified", res_c.stderr)
-        for target in ("google", "google/personal"):
+        # 3. `--provider` hands a Claude or Google target over unchanged.
+        for target in ("claude", "claude/personal", "google", "google/personal"):
             if capture_file.exists():
                 capture_file.unlink()
             res_g = subprocess.run(
@@ -1256,6 +1346,71 @@ esac
                 self.assertEqual(legacy_calls, [], legacy_calls)
                 if not args:
                     self.assertTrue(any("oc-openai-home" in line for line in calls))
+
+    def test_zip_launch_without_git_uses_only_pinned_image_fetches_for_missing_shell_sources(self):
+        script, stub_dir, capture_file, podman_log = self._prepare_stub_checkout()
+        # A ZIP checkout has adjacent helpers and no .git. Exclude host Git,
+        # network clients, Podman, systemd, and privilege escalation from PATH.
+        self.assertFalse((script.parent / ".git").exists())
+        utility_dir = self.root / "utilities"
+        utility_dir.mkdir()
+        for command in (
+            "awk", "basename", "bash", "cat", "chmod", "cp", "cut", "date", "dirname", "env",
+            "find", "flock", "grep", "id", "ln", "mkdir", "mktemp", "mv", "readlink", "realpath", "rm",
+            "rmdir", "sed", "seq", "sha256sum", "sleep", "sort", "stat", "timeout", "tr", "wc", "xargs",
+        ):
+            (utility_dir / command).symlink_to(Path("/usr/bin") / command)
+        source = script.read_text(encoding="utf-8")
+        pinned_source = {
+            key: re.search(rf"^{key}=(.+)$", source, re.MULTILINE)[1]
+            for key in ("OHMYZSH_URL", "OHMYZSH_COMMIT", "ZSH_VI_MODE_URL", "ZSH_VI_MODE_COMMIT")
+        }
+        for layout in ("fresh", "host-without-plugin", "host-with-plugin"):
+            with self.subTest(layout=layout):
+                home, env = self._prepare_home(layout, script, stub_dir, with_toml=True)
+                host_shell = home / ".oh-my-zsh"
+                if layout == "fresh":
+                    shutil.rmtree(host_shell)
+                elif layout == "host-without-plugin":
+                    (host_shell / "custom/plugins/zsh-vi-mode").rmdir()
+                env["PATH"] = f"{stub_dir}:{utility_dir}"
+                self.assertIsNone(shutil.which("git", path=env["PATH"]))
+                provider_config = home / ".config/oc-sandbox/providers.toml"
+                providers_before = provider_config.read_bytes()
+                podman_log.unlink(missing_ok=True)
+                capture_file.unlink(missing_ok=True)
+
+                result = subprocess.run(
+                    [str(script), "--mini"], env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(capture_file.read_text())["spec"]["cli_ui_mode"], "mini")
+                self.assertEqual(provider_config.read_bytes(), providers_before)
+                self.assertEqual(list(provider_config.parent.iterdir()), [provider_config])
+                self.assertFalse((home / ".local/share/oc-sandbox/openai").exists())
+
+                build = home / ".local/share/oc-sandbox/build"
+                cache = build / ("oh-my-zsh-pinned" if layout == "fresh" else "oh-my-zsh-host")
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+                config = (build / "gitconfig").read_text(encoding="utf-8")
+                self.assertIn("editor = vim", config)
+                self.assertIn("useRelativePaths = true", config)
+                self.assertNotIn("[user]", config)
+                agent_build, = [
+                    line for line in podman_log.read_text().splitlines()
+                    if line.startswith("podman build ") and " -t oc-agent " in line
+                ]
+                for key, value in pinned_source.items():
+                    component, field = key.rsplit("_", 1)
+                    needed = layout == "fresh" or (
+                        layout == "host-without-plugin" and component == "ZSH_VI_MODE"
+                    )
+                    self.assertEqual(f"--build-arg {component}_FETCH_{field}={value}" in agent_build, needed)
+                self.assertNotIn(" --secret ", agent_build)
+                self.assertNotIn(" --volume ", agent_build)
+                receipt = cache.with_suffix(".receipt").read_text(encoding="utf-8")
+                self.assertEqual("fetch=agent-image" in receipt, layout != "host-with-plugin")
 
 
 class MixedProviderContractAndLifecycleTests(unittest.TestCase):
@@ -1320,7 +1475,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             "job": object(),
             "broker": object(),
             "lease": object(),
-            "build_relay_args": lambda _spec: ["create", "opaque-relay"],
+            "build_relay_args": lambda spec: ["create", *session_broker._hardening_args(spec), "opaque-relay"],
             "relay_paths": RelayMountPaths(
                 source_dir=slot_root / "source",
                 provider_socket=sock_path,
@@ -2091,7 +2246,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from dataclasses import replace
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -2161,7 +2316,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for fail_step in ("final_broker_close", "final_job_revoke"):
             with self.subTest(fail_step=fail_step):
                 with tempfile.TemporaryDirectory(prefix="oc-mix-close-", dir=home) as home_raw:
@@ -2407,7 +2562,8 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 "HostConfig": {
                     "ReadonlyRootfs": True, "Privileged": False,
                     "IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
-                    "SecurityOpt": ["no-new-privileges", f"label=level:{level}"],
+                    "SecurityOpt": ["no-new-privileges", f"label=level:{level}", f"seccomp={spec['seccomp']}"],
+                    "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                 },
                 "Config": {"User": "0:0"},
                 "Mounts": [
@@ -2422,7 +2578,8 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         h_col, st_col, _ = self._make_opaque_slot(slot_index=0)
         h_col = SlotHandle(
             slot_index=0, scoped_id="google--personal", provider_label="google/personal", port=8402,
-            job=object(), broker=object(), lease=object(), build_relay_args=lambda _s: ["create"],
+            job=object(), broker=object(), lease=object(),
+            build_relay_args=lambda s: ["create", *session_broker._hardening_args(s)],
             relay_paths=paths, revoke_grant=h_col.revoke_grant, close_broker=h_col.close_broker,
             activate_route=h_col.activate_route, route_state=lambda: "pending",
             is_revoked=lambda: False, has_active_clients=lambda: False,
@@ -2502,7 +2659,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -2670,7 +2827,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-preacc-", dir=home))
         os.chmod(home_td, 0o700)
         sb_root = self.root / "pre_accept_prod"
@@ -2869,7 +3026,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-kenq-", dir=home))
         os.chmod(home_td, 0o700)
         sb_root = self.root / "kernel_enq_prod"
@@ -2982,7 +3139,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection, ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -3230,7 +3387,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         self.assertEqual(recorder, [])
 
         # Part B: production ProofGate.arm() and ProofGate.mark_relay_verified() rollback on failed rotation
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-rotf-", dir=home))
         os.chmod(home_td, 0o700)
         exp_dir = Path(home_td) / "exp"
@@ -3376,7 +3533,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mix-prehold-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -3463,7 +3620,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Case 1: Coordinated teardown path.
         with tempfile.TemporaryDirectory(prefix="oc-mix-clrsyn-", dir=home) as home_raw:
@@ -3592,7 +3749,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mix-matchhold-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -3667,7 +3824,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai import connection_state as cs_mod
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for mode in ("joined", "synchronous"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-dag-{mode}-", dir=home) as home_raw:
@@ -3809,7 +3966,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_state import ConnectionError as ConnError
         from oc_openai.session_adapter import _SlotReleaseGate
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Part A: Pre-claim denial during os.fsync(tmp_fd) — coordinated AND standalone.
         for path_kind in ("coordinated", "standalone_gate", "standalone_callable"):
@@ -3965,7 +4122,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-r7-coll-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -4022,7 +4179,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for scenario in ("missing_hold", "mutated_hold", "existing_settled"):
             with self.subTest(scenario=scenario):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-prepub-{scenario}-", dir=home) as home_raw:
@@ -4097,7 +4254,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for mode in ("joined", "synchronous", "standalone"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-eio-{mode}-", dir=home) as home_raw:
@@ -4205,7 +4362,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Path 1: Caller Step 2 GC under hold-delete dir-fsync EIO.
         with tempfile.TemporaryDirectory(prefix="oc-r7-gc-caller-", dir=home) as home_raw:
@@ -4316,7 +4473,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError, Store
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # 1. Clean first connection (non-existent dir & empty 0o700 dir) vs missing state.lock with hold.
         with tempfile.TemporaryDirectory(prefix="oc-r7-neg-", dir=home) as home_raw:
@@ -4492,7 +4649,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-r8-bound-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -4588,7 +4745,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for timing in ("hold_before_exit", "hold_after_absent_before_finalize", "clean_absent_no_hold"):
             with self.subTest(timing=timing):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r8-abs-{timing}-", dir=home) as home_raw:
@@ -4677,7 +4834,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_job import PhysicalHost
         from oc_openai.profile_backend import ProfileBackend
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
 
         with tempfile.TemporaryDirectory(prefix="oc-r9-disc-", dir=home) as home_raw:
@@ -4776,7 +4933,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_job import PhysicalHost
         from oc_openai.profile_backend import ProfileBackend
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
 
         with tempfile.TemporaryDirectory(prefix="oc-r10-ret-", dir=home) as home_raw:
@@ -4870,7 +5027,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-evfail-", dir=home))
         os.chmod(home_td, 0o700)
         exp_dir = Path(home_td) / "exp"
@@ -5190,18 +5347,30 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         lvl = session_broker._random_relay_mcs_level(agent_level)
         self.assertRegex(lvl, r"^s0:c\d+,c\d+$")
         self.assertNotEqual(lvl, agent_level)
-        self.assertTrue(session_broker._valid_relay_security_opt(["no-new-privileges"], lvl))
-        self.assertTrue(session_broker._valid_relay_security_opt(["no-new-privileges", f"label=level:{lvl}"], lvl))
-        self.assertTrue(session_broker._valid_relay_security_opt([f"label=level:{lvl}", "no-new-privileges"], lvl))
+        profile = hardening_spec()["seccomp"]
+        applied = f"seccomp={profile}"
+        valid = session_broker._valid_relay_security_opt
+        self.assertTrue(valid(["no-new-privileges", applied], lvl, profile))
+        self.assertTrue(valid(["no-new-privileges", f"label=level:{lvl}", applied], lvl, profile))
+        self.assertTrue(valid([applied, f"label=level:{lvl}", "no-new-privileges"], lvl, profile))
         for bad_opt in (
-            ["label=disable"],
-            ["no-new-privileges", "label=disable"],
+            ["no-new-privileges"],
+            ["no-new-privileges", f"label=level:{lvl}"],
+            ["label=disable", applied],
+            ["no-new-privileges", "label=disable", applied],
             ["no-new-privileges", "seccomp=unconfined"],
-            ["no-new-privileges", f"label=level:{agent_level}"],
-            ["no-new-privileges", f"label=level:{lvl}", "extra"],
+            ["no-new-privileges", f"label=level:{lvl}", "seccomp=/elsewhere/seccomp.json"],
+            ["no-new-privileges", f"label=level:{agent_level}", applied],
+            ["no-new-privileges", f"label=level:{lvl}", applied, "extra"],
             "no-new-privileges",
         ):
-            self.assertFalse(session_broker._valid_relay_security_opt(bad_opt, lvl), f"accepted {bad_opt!r}")
+            self.assertFalse(valid(bad_opt, lvl, profile), f"accepted {bad_opt!r}")
+        core = session_broker._valid_core_limit
+        self.assertTrue(core([{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))
+        self.assertTrue(core([{"Name": "RLIMIT_NOFILE", "Soft": 1, "Hard": 2}, {"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))
+        for bad in ([], None, [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}],
+                    [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_CORE", "Soft": 1, "Hard": 1}]):
+            self.assertFalse(core(bad), f"accepted {bad!r}")
 
     def test_prepared_timed_out_fallback_relay_uses_verified_receipt_and_fails_closed(self):
         # Gate 4 regression (M1): under prepared_scope=True, timed-out fallback relay cleanup must
@@ -5288,11 +5457,11 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             ui_mode="mini",
             ui_source="test",
         )
-        cfg_path = self.root / "opencode.json"
-        cfg_path.write_text("{}\n", encoding="utf-8")
+        cfg_path = session_broker._write_session_opencode_config(self.root, {})
+        xdg_dir = self.root / "opencode-xdg"
         with patch.object(session_broker, "podman", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                session_broker._start_session_agent(spec, plan, cfg_path, coord, None)
+                session_broker._start_session_agent(spec, plan, cfg_path, xdg_dir, coord, None)
         self.assertIsNotNone(coord._cleanup_error)
         self.assertIn("unverified", str(coord._cleanup_error))
 
@@ -5671,7 +5840,7 @@ class _SyntheticPodAdapter:
             yield handle
 
     @contextmanager
-    def open_discovery_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke):
+    def open_discovery_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke, request_budget=None):
         cfg = {"slot_index": slot_index, "slot_root": slot_root, "port": port, "worker_token": worker_token}
         with self._open_phase(preflight, cfg, discovery_only=True) as handle:
             yield handle
@@ -5983,7 +6152,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
             encoding="utf-8",
         )
         toml_path.chmod(0o600)
-        _, cfg_digest = load_provider_config_with_digest(config_dir=cfg_dir)
+        config, cfg_digest = load_provider_config_with_digest(config_dir=cfg_dir)
         self.assertIsNotNone(cfg_digest)
         podman(
             "run", "--rm", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -6000,6 +6169,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
             "canary_content": canary_content, "sentinel_dir": sentinel_dir,
             "sentinel_path": sentinel_path, "sentinel_marker": sentinel_marker,
             "cfg_dir": cfg_dir, "lock_dir": lock_dir, "cfg_digest": cfg_digest,
+            "launch": config.launch,
         }
 
     def test_managed_supervisor_synthetic_mini_proof_real_podman(self):
@@ -6016,6 +6186,8 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
         pod_name = f"oc-{instance}"
         home_vol = f"{pod_name}-openai-home"
         ws = self._prepare_mini_proof_workspace(suffix, agent_img_id)
+        seccomp_dir = Path(tempfile.mkdtemp(prefix=f"oc-mproof-seccomp-{suffix}-", dir=SHARED_TMP))
+        seccomp_dir.chmod(0o700)
         created_slot_roots: list[Path] = []
         created_relay_ids: dict[str, str] = {}
 
@@ -6047,6 +6219,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
                 admitted=(oa_adapter.preflight_instance(oa_p), oa_adapter.preflight_instance(oa_w), gg_adapter.preflight_instance(gg_p)),
                 excluded=(), initial_provider_id="google--personal", initial_model=SYNTHETIC_MODEL,
                 ui_mode="mini", ui_source="--mini", acknowledged_digests={},
+                launch=ws["launch"],
             )
             approval = ProofApproval(
                 run_id=secrets.token_hex(16), instance_label="personal", scoped_provider_id="google--personal",
@@ -6137,10 +6310,14 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
                     return True
 
             err_stream = io.StringIO()
-            spec = _make_launch_spec(
-                instance=instance, sandbox=str(ws["sandbox_root"]), cwd=str(ws["cwd_rel"]),
-                level="s0:c211,c212", relay_image=relay_img_id, agent_image=agent_img_id, cli_ui_mode="mini",
-            )
+            real_hardening = shell_driver.derive_driver_hardening(Path(__file__).resolve().parents[1], seccomp_dir)
+            spec = {
+                **_make_launch_spec(
+                    instance=instance, sandbox=str(ws["sandbox_root"]), cwd=str(ws["cwd_rel"]),
+                    level="s0:c211,c212", relay_image=relay_img_id, agent_image=agent_img_id, cli_ui_mode="mini",
+                ),
+                **real_hardening,
+            }
             proof_opts = ProofSessionOptions(
                 proof_gate=_SyntheticMiniProofGate(approval),
                 preconfirmed_plan=plan,
@@ -6174,6 +6351,7 @@ class ManagedSupervisorSyntheticMiniProofTests(unittest.TestCase):
             podman("volume", "rm", "-f", home_vol, check=False, timeout=10)
             for key in ("sandbox_root", "sentinel_dir", "cfg_dir", "lock_dir"):
                 shutil.rmtree(ws[key], ignore_errors=True)
+            shutil.rmtree(seccomp_dir, ignore_errors=True)
 
 
 class MixedVersionCompatibilityTests(unittest.TestCase):
@@ -6186,7 +6364,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
         from oc_openai import session_broker
         from oc_providers import config as cfg_mod
 
-        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mv-home-", dir=real_home) as tmp_root:
             os.chmod(tmp_root, 0o700)
             home_dir = Path(tmp_root) / "home"
@@ -6638,6 +6816,460 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             self.assertEqual(final_state["version"], 1)
             self.assertNotIn("worker_leases", final_state)
             conn.require_switchable()
+
+    def test_claude_session_mounts_and_agent_args_wiring(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            "home_vol": "oc-openai-home", "level": "s0:c1,c2", "agent_mem": "2g",
+            "agent_image": "a" * 64, "relay_image": "b" * 64, "sandbox": "/tmp/sbox", "cwd": "proj",
+            **hardening_spec(),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+
+            args_no_claude = session_broker._build_agent_args(spec, cfg_path, xdg_dir)
+            self.assertIn("OPENCODE_DISABLE_CLAUDE_CODE=true", args_no_claude)
+            self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_no_claude)
+            self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args_no_claude)
+
+            oa_item = InstancePreflight(
+                ProviderInstanceSpec(kind="openai", label="p", enabled=True, auth_mode="subscription"),
+                ReadinessState.READY, ("gpt-5.4",),
+            )
+            plan_oa = ResolvedLaunchPlan((oa_item,), (), {}, "openai--p", "gpt-5.4", "full", "default")
+            self.assertIsNone(session_broker._prepare_claude_session_mounts(root, spec, plan_oa, {}, {"openai--p": 8401}, {"openai--p": "t"}))
+
+            cl_item = InstancePreflight(
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+                ReadinessState.READY, ("claude-sonnet-4-6",),
+            )
+            plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+            configured = {}
+
+            class _FakeClaudeAdapter:
+                def configure_launch_context(self, **kw):
+                    configured.update(kw)
+
+            staged = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {"claude": _FakeClaudeAdapter()},
+                {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+            self.assertEqual(os.stat(staged.routes_path).st_mode & 0o777, 0o400)
+            self.assertEqual(os.stat(staged.shim_path).st_mode & 0o777, 0o500)
+            self.assertEqual(configured["derived_cwd"], "/sandbox/proj")
+            self.assertEqual(configured["claude_slot_count"], 1)
+
+            args_with_claude = session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=staged)
+            # OPENCODE_DISABLE_CLAUDE_CODE=true stays set even when Claude is on
+            # (in opencode-2.3.0 it only disables reading .claude config/skills, not claude-agent).
+            self.assertIn("OPENCODE_DISABLE_CLAUDE_CODE=true", args_with_claude)
+            self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_with_claude)
+            self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args_with_claude)
+            self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", args_with_claude)
+            self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", args_with_claude)
+            self.assertIn(f"{staged.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec", args_with_claude)
+            self.assertIn(f"seccomp={spec['seccomp']}", args_with_claude)
+            self.assertIn("core=0", args_with_claude)
+            self.assertIn(f"oc.hardening={spec['hardening']}", args_with_claude)
+            self.assertEqual(session_broker._claude_mount_kwargs(None), {})
+            self.assertEqual(session_broker._claude_mount_kwargs(staged), {"claude_mounts": staged})
+
+            # Also handle adapter without configure_launch_context cleanly
+            staged2 = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {"claude": object()},
+                {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged2)
+
+    def test_start_session_agent_with_xdg_confinement_and_claude_mounts_together(self):
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        base_spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "oc-pg", "dind": "oc-dind",
+            "dind_run": "/run/dind-host", "home_vol": "oc-openai-home", "level": "s0:c1,c2",
+            "agent_mem": "2g", "agent_image": "a" * 64, "relay_image": "b" * 64,
+            "sandbox": "/tmp/sbox", "cwd": "proj", **hardening_spec(),
+        }
+        cl_item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+        fake_id = "c" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            real_base = Path(td) / "var-home"
+            real_base.mkdir(mode=0o700)
+            link_base = Path(td) / "home-alias"
+            link_base.symlink_to(real_base)
+            user_home = link_base / "user"
+            user_home.mkdir(mode=0o700)
+            root = user_home / "session-root"
+            root.mkdir(mode=0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+            staged = session_broker._prepare_claude_session_mounts(
+                root, base_spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+            self.assertNotEqual(str(staged.shim_path), os.path.realpath(staged.shim_path))
+
+            # Verify both exact staged spelling and canonical (realpath) spelling pass
+            for use_canonical in (False, True):
+                with self.subTest(use_canonical=use_canonical):
+                    stop = threading.Event()
+                    coord = session_broker._SessionSlotCoordinator(stop)
+                    self.addCleanup(coord.release_slot_root_pins)
+                    recorded: list[tuple[str, ...]] = []
+
+                    def fake_podman(*args, _rec=recorded):
+                        _rec.append(args)
+                        return subprocess.CompletedProcess(args, 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b"")
+
+                    def fmt(p: Path) -> str:
+                        return os.path.realpath(p) if use_canonical else str(p)
+
+                    good_inspect = {
+                        "HostConfig": {
+                            "SecurityOpt": [
+                                "no-new-privileges",
+                                f"label=level:{base_spec['level']}",
+                                f"seccomp={base_spec['seccomp']}",
+                            ],
+                            "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+                        },
+                        "Mounts": [
+                            {"Type": "bind", "Destination": "/sandbox", "RW": True},
+                            {"Type": "volume", "Destination": "/root", "RW": True},
+                            {"Type": "bind", "Destination": "/etc/opencode/opencode.json", "RW": False},
+                            {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": fmt(xdg_dir), "RW": False},
+                            {"Type": "bind", "Destination": "/run/secrets/oc-pgpass", "RW": False},
+                            {"Type": "bind", "Destination": "/run/dind", "RW": True},
+                            {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": fmt(staged.shim_path), "RW": False},
+                            {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": fmt(staged.routes_path), "RW": False},
+                            {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": fmt(staged.empty_config_dir), "RW": False},
+                        ],
+                        "Config": {
+                            "Labels": {"oc.hardening": base_spec["hardening"]},
+                            "Env": [
+                                "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                                "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                                "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                                "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                                "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+                            ],
+                        },
+                    }
+                    with (
+                        patch.object(session_broker, "podman", side_effect=fake_podman),
+                        patch.object(session_broker, "inspected", return_value=good_inspect),
+                    ):
+                        cid = session_broker._start_session_agent(
+                            base_spec, plan_cl, cfg_path, xdg_dir, coord, None, claude_mounts=staged,
+                        )
+                    self.assertEqual(cid, fake_id)
+                    self.assertEqual(len(recorded), 1)
+                    argv = list(recorded[0])
+                    self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", argv)
+                    self.assertIn(f"{staged.shim_path}:/run/oc-claude/shim:ro,Z,nosuid,nodev", argv)
+                    self.assertIn(f"{staged.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn(f"{staged.empty_config_dir}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", argv)
+                    self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", argv)
+
+    def test_start_session_agent_refuses_foreign_mount_with_xdg_and_claude_mounts(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            "home_vol": "oc-openai-home", "level": "s0:c1,c2", "agent_mem": "2g",
+            "agent_image": "a" * 64, "relay_image": "b" * 64, "sandbox": "/tmp/sbox", "cwd": "proj",
+            **hardening_spec(),
+        }
+        cl_item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+        oa_item = InstancePreflight(
+            ProviderInstanceSpec(kind="openai", label="p", enabled=True, auth_mode="subscription"),
+            ReadinessState.READY, ("gpt-5.4",),
+        )
+        plan_oa = ResolvedLaunchPlan((oa_item,), (), {}, "openai--p", "gpt-5.4", "full", "default")
+        fake_id = "d" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+            staged = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+
+            base_mounts = [
+                {"Type": "bind", "Destination": "/sandbox", "RW": True},
+                {"Type": "volume", "Destination": "/root", "RW": True},
+                {"Type": "bind", "Destination": "/etc/opencode/opencode.json", "RW": False},
+                {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": str(xdg_dir), "RW": False},
+            ]
+            claude_only_mounts = [
+                {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": str(staged.shim_path), "RW": False},
+                {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.routes_path), "RW": False},
+                {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": str(staged.empty_config_dir), "RW": False},
+            ]
+            base_env = [
+                "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                "ENV=/etc/opencode-xdg/restore-xdg.sh",
+            ]
+            claude_env = [
+                *base_env,
+                "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+            ]
+
+            def make_inspect(mounts_list, env_list):
+                return {
+                    "HostConfig": {
+                        "SecurityOpt": [
+                            "no-new-privileges",
+                            f"label=level:{spec['level']}",
+                            f"seccomp={spec['seccomp']}",
+                        ],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+                    },
+                    "Mounts": mounts_list,
+                    "Config": {
+                        "Labels": {"oc.hardening": spec["hardening"]},
+                        "Env": env_list,
+                    },
+                }
+
+            def with_claude_source(idx: int, new_src):
+                updated = [dict(m) for m in claude_only_mounts]
+                if new_src is None:
+                    updated[idx].pop("Source", None)
+                else:
+                    updated[idx]["Source"] = new_src
+                return [*base_mounts, *updated]
+
+            bad_cases = (
+                ("foreign-mount-with-claude", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/tmp/foreign", "RW": False}],
+                    claude_env,
+                )),
+                ("shadow-xdg-submount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/etc/opencode-xdg/opencode", "RW": False}],
+                    claude_env,
+                )),
+                ("duplicate-xdg-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": str(xdg_dir), "RW": False}],
+                    claude_env,
+                )),
+                ("wrong-xdg-source", plan_oa, None, make_inspect(
+                    [*base_mounts[:-1], {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": "/tmp/other-xdg", "RW": False}],
+                    base_env,
+                )),
+                ("missing-xdg-source", plan_oa, None, make_inspect(
+                    [*base_mounts[:-1], {"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+                    base_env,
+                )),
+                ("wrong-shim-source", plan_cl, staged, make_inspect(with_claude_source(0, "/tmp/evil-shim"), claude_env)),
+                ("wrong-routes-source", plan_cl, staged, make_inspect(with_claude_source(1, "/tmp/evil-routes.json"), claude_env)),
+                ("wrong-empty-source", plan_cl, staged, make_inspect(with_claude_source(2, "/tmp/evil-empty"), claude_env)),
+                ("swapped-shim-and-routes", plan_cl, staged, make_inspect(
+                    [
+                        *base_mounts,
+                        {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": str(staged.routes_path), "RW": False},
+                        {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.shim_path), "RW": False},
+                        claude_only_mounts[2],
+                    ],
+                    claude_env,
+                )),
+                ("swapped-routes-and-empty", plan_cl, staged, make_inspect(
+                    [
+                        *base_mounts,
+                        claude_only_mounts[0],
+                        {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.empty_config_dir), "RW": False},
+                        {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": str(staged.routes_path), "RW": False},
+                    ],
+                    claude_env,
+                )),
+                ("missing-shim-source", plan_cl, staged, make_inspect(with_claude_source(0, None), claude_env)),
+                ("missing-routes-source", plan_cl, staged, make_inspect(with_claude_source(1, None), claude_env)),
+                ("missing-empty-source", plan_cl, staged, make_inspect(with_claude_source(2, None), claude_env)),
+                ("writable-claude-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, {**claude_only_mounts[0], "RW": True}, *claude_only_mounts[1:]],
+                    claude_env,
+                )),
+                ("missing-claude-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts[:-1]],
+                    claude_env,
+                )),
+                ("non-string-mount-dest", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": ["bad"], "RW": False}],
+                    claude_env,
+                )),
+                ("claude-mount-without-claude-slot", plan_oa, None, make_inspect(
+                    [*base_mounts, claude_only_mounts[0]],
+                    base_env,
+                )),
+                ("claude-env-without-claude-slot", plan_oa, None, make_inspect(
+                    base_mounts,
+                    [*base_env, "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim"],
+                )),
+                ("unexpected-dind-mount", plan_oa, None, make_inspect(
+                    [*base_mounts, {"Type": "bind", "Destination": "/run/dind", "RW": True}],
+                    base_env,
+                )),
+            )
+
+            for case_name, case_plan, case_mounts, bad_inspect in bad_cases:
+                with self.subTest(case=case_name):
+                    stop = threading.Event()
+                    coord = session_broker._SessionSlotCoordinator(stop)
+                    self.addCleanup(coord.release_slot_root_pins)
+                    with (
+                        patch.object(
+                            session_broker,
+                            "podman",
+                            return_value=subprocess.CompletedProcess(("create",), 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b""),
+                        ),
+                        patch.object(session_broker, "inspected", return_value=bad_inspect),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "hardening verification"):
+                            session_broker._start_session_agent(
+                                spec,
+                                case_plan,
+                                cfg_path,
+                                xdg_dir,
+                                coord,
+                                None,
+                                **session_broker._claude_mount_kwargs(case_mounts),
+                            )
+
+            # Symlink inside staged folder, symlinked root (expected.parent.parent), and nonexistent source must be refused
+            link_target = root / "real-file"
+            link_target.write_text("x", encoding="ascii")
+            staged_link = root / "staged-link"
+            staged_link.symlink_to(link_target)
+            self.assertFalse(session_broker._matches_staged_source(str(staged_link), staged_link))
+            self.assertFalse(session_broker._matches_staged_source(str(link_target), staged_link))
+            self.assertFalse(session_broker._matches_staged_source(str(root / "does-not-exist"), root / "does-not-exist"))
+            linked_root = root / "linked-root"
+            linked_root.symlink_to(root)
+            linked_shim = linked_root / "claude" / "shim"
+            self.assertFalse(session_broker._matches_staged_source(str(linked_shim), linked_shim))
+            self.assertFalse(session_broker._matches_staged_source(os.path.realpath(linked_shim), linked_shim))
+            # Staging rejects symlinked root and wrong owner without following symlinks
+            with self.assertRaises(OSError):
+                session_broker._prepare_claude_session_mounts(
+                    linked_root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+                )
+            fake_other_uid = os.stat_result((0o040700, 1, 1, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+            with patch.object(os, "fstat", return_value=fake_other_uid):
+                with self.assertRaisesRegex(ValueError, "owner"):
+                    session_broker._prepare_claude_session_mounts(
+                        root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+                    )
+            from oc_claude import t2c_session_adapter as _t2c_sa
+            dir_root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                with patch.object(os, "fstat", return_value=fake_other_uid):
+                    with self.assertRaisesRegex(ValueError, "owner"):
+                        _t2c_sa._open_private_dir_fd(dir_root_fd, "claude", mode=0o700)
+            finally:
+                os.close(dir_root_fd)
+
+            # Plan vs claude_mounts parity in _start_session_agent
+            stop = threading.Event()
+            coord = session_broker._SessionSlotCoordinator(stop)
+            self.addCleanup(coord.release_slot_root_pins)
+            with self.assertRaisesRegex(ValueError, "admitted Claude slots"):
+                session_broker._start_session_agent(spec, plan_oa, cfg_path, xdg_dir, coord, None, claude_mounts=staged)
+            with self.assertRaisesRegex(ValueError, "admitted Claude slots"):
+                session_broker._start_session_agent(spec, plan_cl, cfg_path, xdg_dir, coord, None)
+
+            # _build_agent_args validates Claude mount paths, types, ownership, links, and modes
+            bad_mounts_cases = (
+                ("relative-path", ClaudeAgentMounts(Path("rel/shim"), staged.routes_path, staged.empty_config_dir)),
+                ("dotdot-path", ClaudeAgentMounts(staged.shim_path.parent / ".." / "shim", staged.routes_path, staged.empty_config_dir)),
+                ("colon-in-path", ClaudeAgentMounts(root / "bad:shim", staged.routes_path, staged.empty_config_dir)),
+                ("mismatched-parents", ClaudeAgentMounts(staged.shim_path, root / "routes.json", staged.empty_config_dir)),
+                ("bad-basenames", ClaudeAgentMounts(root / "missing" / "shim", root / "missing" / "routes.json", root / "missing" / "empty")),
+                ("missing-parent-dir", ClaudeAgentMounts(root / "missing" / "shim", root / "missing" / "routes.json", root / "missing" / "empty-config")),
+            )
+            for label, bad_mounts in bad_mounts_cases:
+                with self.subTest(bad_mounts=label):
+                    with self.assertRaises(ValueError):
+                        session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=bad_mounts)
+
+            # Symlinked shim, wrong file mode, missing file, non-empty empty-config dir, wrong parent mode
+            tamper_root = root / "tamper"
+            tamper_root.mkdir(mode=0o700)
+            t_staged = session_broker._prepare_claude_session_mounts(
+                tamper_root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            os.chmod(t_staged.shim_path, 0o600)
+            with self.assertRaisesRegex(ValueError, "file layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.shim_path, 0o500)
+
+            t_staged.shim_path.unlink()
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.shim_path.symlink_to(link_target)
+            with self.assertRaisesRegex(ValueError, "Missing Claude agent mount file"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.shim_path.unlink()
+            t_staged.shim_path.write_text("#!/usr/bin/python3 -IB\n", encoding="ascii")
+            os.chmod(t_staged.shim_path, 0o500)
+
+            os.chmod(t_staged.empty_config_dir, 0o700)
+            (t_staged.empty_config_dir / "junk").write_text("x", encoding="ascii")
+            os.chmod(t_staged.empty_config_dir, 0o500)
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.empty_config_dir, 0o700)
+            (t_staged.empty_config_dir / "junk").unlink()
+            os.chmod(t_staged.empty_config_dir, 0o500)
+
+            # Symlinked empty-config dir must be refused with O_DIRECTORY | O_NOFOLLOW
+            t_staged.empty_config_dir.rmdir()
+            t_staged.empty_config_dir.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "Missing Claude agent mount directory"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.empty_config_dir.unlink()
+            t_staged.empty_config_dir.mkdir(mode=0o500)
+
+            # Extra stray file inside claude/ directory must be refused
+            stray_f = t_staged.shim_path.parent / "extra"
+            stray_f.write_text("x", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            stray_f.unlink()
+
+            os.chmod(t_staged.shim_path.parent, 0o755)
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.shim_path.parent, 0o700)
 
 
 if __name__ == "__main__":

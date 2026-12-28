@@ -213,8 +213,19 @@ def _verify_existing_build(store_fd: int, digest: str) -> bool:
         os.close(build_fd)
 
 
+def _listdir_fresh(dir_fd: int) -> list[str]:
+    # Btrfs can omit entries created after open. A dup shares that view.
+    scan_fd = os.open(".", _DIRECTORY, dir_fd=dir_fd)
+    try:
+        if not os.path.samestat(os.fstat(dir_fd), os.fstat(scan_fd)):
+            raise OSError(errno.ESTALE, "Directory changed during enumeration")
+        return os.listdir(scan_fd)
+    finally:
+        os.close(scan_fd)
+
+
 def _prune_store_entries(store_fd: int, current_digest: str) -> None:
-    for entry in sorted(os.listdir(store_fd)):
+    for entry in sorted(_listdir_fresh(store_fd)):
         if entry == current_digest or entry == ".verified-builds.lock":
             continue
         if entry.startswith(_STAGING_PREFIX) or _DIGEST_RE.fullmatch(entry) is not None:

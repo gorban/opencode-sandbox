@@ -12,6 +12,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import Mock, patch
 
 from google_picker_fixture import (
@@ -33,6 +36,9 @@ from oc_providers.catalog import (
     validate_opencode_config,
 )
 from oc_providers.config import _parse_provider_config_bytes, hash_providers_config_bytes
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _request(job, *, port, token, body=None):
@@ -672,7 +678,8 @@ class GooglePickerFixtureTests(unittest.TestCase):
         scoped = item.spec.scoped_id
         port = self.ports[scoped]
         pod_id, relay_id = "a" * 64, "b" * 64
-        spec = {"_prepared_pod": pod_id, "pod": "oc", "instance": "default", "relay_image": "c" * 64}
+        spec = {"_prepared_pod": pod_id, "pod": "oc", "instance": "default", "relay_image": "c" * 64,
+                **hardening_spec()}
         label = "system_u:system_r:container_t:s0:c1,c2"
         stop = threading.Event()
         coordinator = Mock()

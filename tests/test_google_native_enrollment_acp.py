@@ -352,3 +352,41 @@ class NativeEnrollmentAcpTest(unittest.TestCase):
                                   ([entry, entry, {**entry, "name": "usage"}], "Unexpected standby")):
             with self.subTest(message=message), self.assertRaisesRegex(NativeAcpError, message):
                 acp_module._check_catalog_notice(notice(commands), "s")
+
+    def test_finish_metadata_session_captures_optional_acp_model_config_options(self):
+        self.initialize()
+        self.acp.open_metadata_session()
+        self.reply(
+            2,
+            result={
+                "sessionId": "cold-session",
+                "configOptions": [
+                    {"id": "thinking", "options": [{"value": "high"}]},
+                    {
+                        "id": "model",
+                        "options": [
+                            {"value": "gemini-2.5-pro"},
+                            {"value": "gemini-2.5-flash"},
+                            {"value": "gemini-2.5-pro"},
+                            {"value": "BAD SLUG"},
+                            {"value": 123},
+                            "not-a-dict",
+                        ],
+                    },
+                ],
+            },
+        )
+        self.acp.finish_metadata_session()
+        self.assertEqual(self.acp.acp_selectable_models, ("gemini-2.5-pro", "gemini-2.5-flash"))
+
+        # Malformed or absent configOptions leaves acp_selectable_models as None; empty options list returns ().
+        for bad_cfg in (None, "bad", [{"id": "other"}], [{"id": "model", "options": "bad"}]):
+            with self.subTest(bad_cfg=bad_cfg):
+                result = {"sessionId": "cold-session"}
+                if bad_cfg is not None:
+                    result["configOptions"] = bad_cfg
+                self.assertIsNone(acp_module._extract_selectable_models(result))
+        self.assertEqual(
+            acp_module._extract_selectable_models({"sessionId": "cold-session", "configOptions": [{"id": "model", "options": []}]}),
+            (),
+        )

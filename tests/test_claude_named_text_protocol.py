@@ -8,11 +8,16 @@ import time
 import unittest
 
 from e2e import claude_named_text_child as child
+from oc_claude import t2c_accounting, t2c_profiles, t2c_session_adapter
 from oc_claude import t2c_correlator as t2c_corr
 from oc_claude import t2c_launch as t2c_launch
 from oc_claude import t2c_protocol as t2c_proto
 from oc_claude import text_protocol as wire
 from oc_openai.session_protocol import RequestRefused
+from oc_providers import claude_effort
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 MODEL = "claude-fixture"
@@ -256,6 +261,7 @@ _T2C_OPAQUE_OPUS = "oc-claude-work-opus46"
 _T2C_REAL_SONNET = "claude-sonnet-4-6"
 _T2C_REAL_OPUS = "claude-opus-4-6"
 _T2C_MODELS = {_T2C_OPAQUE_WORK: _T2C_REAL_SONNET, _T2C_OPAQUE_OPUS: _T2C_REAL_OPUS}
+_T2C_SUPPORTED_EFFORTS = ("low", "medium", "high", "max")
 _T2C_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
 _T2C_JPG_B64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 16).decode("ascii")
 _T2C_GIF_B64 = base64.b64encode(b"GIF89a" + b"\x00" * 16).decode("ascii")
@@ -387,14 +393,85 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         self.assertIsNone(probe.session_alias)
         self.assertFalse(probe.include_partial_messages)
 
-        with_effort_no_model = t2c_launch.validate_launch_inputs(
-            ["/run/oc-claude/shim", "--effort", "low"],
-            "/sandbox",
-            _t2c_base_env(),
-            expected_derived_cwd="/sandbox",
-            allowed_opaque_models=_T2C_MODELS,
+    def test_launch_effort_uses_the_exact_model_and_preserves_output_limits(self):
+        efforts_4_6 = (None, "low", "medium", "high", "max")
+        models = (
+            (_T2C_OPAQUE_WORK, _T2C_REAL_SONNET, efforts_4_6),
+            (_T2C_OPAQUE_OPUS, _T2C_REAL_OPUS, efforts_4_6),
+            ("oc-claude-work-sonnet56", "claude-sonnet-5-6", (None, "low", "medium", "high", "xhigh", "max")),
         )
-        self.assertEqual(with_effort_no_model.effort, "low")
+        admitted = {opaque: real for opaque, real, _ in models}
+        for opaque_model, real_model, efforts in models:
+            for effort in efforts:
+                with self.subTest(model=real_model, effort=effort):
+                    args = ["/shim", f"--model={opaque_model}", "--settings", '{"disableAllHooks":true}']
+                    if effort is not None:
+                        args.extend(("--effort", effort))
+                    launch = t2c_launch.validate_launch_inputs(
+                        args, "/sandbox", _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="64000"),
+                        expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+                    )
+                    self.assertEqual(launch.real_model_slug, real_model)
+                    self.assertEqual(launch.effort, effort)
+                    holder_argv = t2c_launch.build_holder_argv(
+                        launch, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
+                    )
+                    effort_flags = [arg for arg in holder_argv if arg.startswith("--effort")]
+                    self.assertEqual(effort_flags, [] if effort is None else [f"--effort={effort}"])
+                    context, model_output = t2c_profiles.claude_reservation_limits(real_model)
+                    holder_env = t2c_launch.build_holder_env(
+                        pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-holder/cfg",
+                        home_dir="/run/oc-holder/home", tmp_dir="/run/oc-holder/tmp", runtime_dir="/run/oc-holder/rt",
+                        max_output_tokens=launch.max_output_tokens, model_max_output=model_output,
+                    )
+                    self.assertEqual(holder_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32768")
+                    self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", holder_env)
+                    self.assertEqual(t2c_accounting.compute_claude_call_reservation(
+                        context_window=context, requested_max_output=launch.max_output_tokens, model_max_output=model_output,
+                    ), (context, 32_768, context + 32_768))
+
+    def test_launch_refuses_effort_without_model_evidence(self):
+        admitted = {**_T2C_MODELS, "preview": "claude-sonnet-4-6-preview"}
+        sonnet_hint = "Allowed effort levels for Claude Sonnet 4.6 are low, medium, high, max."
+        opus_hint = "Allowed effort levels for Claude Opus 4.6 are low, medium, high, max."
+        default_hint = "No explicit Claude effort level is available. Choose Default."
+        cases = (
+            (_T2C_OPAQUE_WORK, "xhigh", "unsupported_effort_level", sonnet_hint),
+            (_T2C_OPAQUE_OPUS, "xhigh", "unsupported_effort_level", opus_hint),
+            ("preview", "low", "unsupported_effort_level", default_hint),
+            (None, "low", "unsupported_effort_level", default_hint),
+            (_T2C_OPAQUE_WORK, "sandbox-value", "invalid_effort_level", sonnet_hint),
+            (_T2C_OPAQUE_WORK, "", "invalid_effort_level", sonnet_hint),
+        )
+        for model, effort, code, hint in cases:
+            with self.subTest(model=model, effort=effort):
+                args = ["/shim", f"--effort={effort}"]
+                if model is not None:
+                    args.append(f"--model={model}")
+                with self.assertRaises(t2c_launch.T2cEffortLaunchRefusal) as error:
+                    t2c_launch.validate_launch_inputs(
+                        args, "/sandbox", _t2c_base_env(),
+                        expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+                    )
+                self.assertEqual(error.exception.receipt(), {
+                    "code": code, "direction": "sandbox_to_holder", "message_type": "launch",
+                    "subtype": "", "field": "effort", "refusal_class": "sandbox",
+                })
+                self.assertEqual(error.exception.model_slug, admitted.get(model))
+                self.assertEqual(t2c_session_adapter._format_authenticated_refusal_message(error.exception), hint)
+
+        default = t2c_launch.validate_launch_inputs(
+            ["/shim", "--model=preview"], "/sandbox", _t2c_base_env(),
+            expected_derived_cwd="/sandbox", allowed_opaque_models=admitted,
+        )
+        self.assertEqual(default.real_model_slug, "claude-sonnet-4-6-preview")
+        self.assertIsNone(default.effort)
+
+    def test_effort_refusal_with_no_display_name_lists_the_allowed_levels(self):
+        self.assertEqual(
+            claude_effort.format_effort_refusal(("low", "medium")),
+            "Allowed Claude effort levels are low, medium.",
+        )
 
     def test_validate_launch_inputs_rejects_tampering_and_disallowed_flags_env(self):
         for bad_cwd in (None, "/sandbox/other"):
@@ -426,6 +503,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             ["/shim", "--settings", '{"disableAllHooks":NaN}'],
             ["/shim", "--settings", '{"disableAllHooks":1}'],
             ["/shim", "--settings", '{"disableAllHooks":false}'],
+            ["/shim", "--settings", '{"disableAllHooks":true,"effortLevel":"high"}'],
             ["/shim", "--model", 123],
         ]
         for bad_argv in bad_argvs:
@@ -448,6 +526,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             _t2c_base_env(CLAUDE_AGENT_SDK_VERSION="9.9.9"),
             _t2c_base_env(ENABLE_TOOL_SEARCH="true"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="0"),
+            _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="1023"),
             _t2c_base_env(CLAUDE_CODE_MAX_OUTPUT_TOKENS="999999"),
             _t2c_base_env(CLAUDE_CONFIG_DIR="/tmp/evil"),
             _t2c_base_env(ANTHROPIC_API_KEY="sk-ant-test"),
@@ -455,6 +534,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             _t2c_base_env(CLAUDE_CODE_USE_BEDROCK="1"),
             _t2c_base_env(CLAUDE_CODE_OAUTH_TOKEN="tok"),
             _t2c_base_env(CLAUDE_CODE_SIMPLE="1"),
+            _t2c_base_env(CLAUDE_CODE_EFFORT_LEVEL="high"),
             _t2c_base_env(LD_PRELOAD="/tmp/a.so"),
         ]
         for bad_env in bad_sandbox_envs:
@@ -493,6 +573,9 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         )
         self.assertIn(f"--model={_T2C_REAL_SONNET}", argv)
         self.assertIn("--effort=medium", argv)
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertIn("--permission-mode=default", argv)
+        self.assertNotIn("--permission-mode=dontAsk", argv)
         self.assertIn("--no-session-persistence", argv)
         self.assertIn(f"--session-id={_T2C_UUID_B}", argv)
         self.assertNotIn(_T2C_UUID_A, " ".join(argv))
@@ -504,8 +587,11 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         probe_argv = t2c_launch.build_holder_argv(
             probe, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
         )
-        self.assertNotIn("--include-partial-messages", probe_argv)
+        self.assertFalse(probe.include_partial_messages)
+        self.assertIn("--include-partial-messages", probe_argv)
+        self.assertIn("--disable-slash-commands", probe_argv)
         self.assertNotIn("--model=", " ".join(probe_argv))
+        self.assertFalse(any(arg.startswith("--effort") for arg in probe_argv))
 
         for bad_exec, bad_sid in (
             ("relative", _T2C_UUID_B),
@@ -550,6 +636,35 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         self.assertEqual(ms["crossSessionInbound"], "refuse")
         self.assertEqual(ms["forceLoginMethod"], "claudeai")
         self.assertEqual(ms["permissions"], {"deny": ["SendMessage", "ListAgents"]})
+        self.assertEqual(ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        self.assertEqual(ms["extraKnownMarketplaces"], {})
+        self.assertEqual(ms["strictKnownMarketplaces"], [])
+        expected_plugins = {
+            "cc-plugin-agents-md": False,
+            "cc-plugin-agents-md@builtin": False,
+            "cc-plugin-flag": False,
+            "cc-plugin-flag@builtin": False,
+            "cc-plugin-flag-gate": False,
+            "cc-plugin-flag-gate@builtin": False,
+            "cc-plugin-plugin-authoring": False,
+            "cc-plugin-plugin-authoring@builtin": False,
+            "cc-plugin-privacy": False,
+            "cc-plugin-privacy@builtin": False,
+            "cc-plugin-sec-default": False,
+            "cc-plugin-sec-default@builtin": False,
+            "cc-plugin-verbs": False,
+            "cc-plugin-verbs@builtin": False,
+        }
+        self.assertEqual(ms["enabledPlugins"], expected_plugins)
+        ms["sandbox"]["bwrapPath"] = "/tmp/mutated"
+        ms["enabledPlugins"]["cc-plugin-flag"] = True
+        ms["extraKnownMarketplaces"]["evil"] = {"source": "git"}
+        ms["strictKnownMarketplaces"].append("evil")
+        fresh_ms = t2c_launch.managed_settings_payload()
+        self.assertEqual(fresh_ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        self.assertEqual(fresh_ms["enabledPlugins"], expected_plugins)
+        self.assertEqual(fresh_ms["extraKnownMarketplaces"], {})
+        self.assertEqual(fresh_ms["strictKnownMarketplaces"], [])
 
 
 class TestClaudeT2cProtocol(unittest.TestCase):
@@ -606,7 +721,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             direction="sandbox_to_holder",
         )
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-            t2c_proto.validate_sandbox_control_request(bad_req_id, allowed_opaque_models=_T2C_MODELS)
+            t2c_proto.validate_sandbox_control_request(
+                bad_req_id, allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
+            )
         self.assertEqual(ctx.exception.refusal_class, "sandbox")
 
     def test_prompt_sanitization_private_path_metadata_scrub_and_error_mapping(self):
@@ -960,32 +1077,32 @@ class TestClaudeT2cProtocol(unittest.TestCase):
 
         req_id, sub, out, foreign = t2c_proto.validate_sandbox_control_request(
             {"type": "control_request", "request_id": "r1", "request": {"subtype": "set_model", "model": _T2C_OPAQUE_OPUS}},
-            allowed_opaque_models=_T2C_MODELS,
+            allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
         )
         self.assertEqual((req_id, sub, out["request"]["model"], foreign), ("r1", "set_model", _T2C_REAL_OPUS, None))
         _, _, _, foreign_id = t2c_proto.validate_sandbox_control_request(
             {"type": "control_request", "request_id": "r2", "request": {"subtype": "set_model", "model": "oc-personal-sonnet"}},
-            allowed_opaque_models=_T2C_MODELS,
+            allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
         )
         self.assertEqual(foreign_id, "oc-personal-sonnet")
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r3", "request": {"subtype": "apply_flag_settings", "settings": {"effortLevel": None}}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[2]["request"]["settings"]["effortLevel"],
             None,
         )
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r4", "request": {"subtype": "get_context_usage", "detail": "summary"}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[1],
             "get_context_usage",
         )
         self.assertEqual(
             t2c_proto.validate_sandbox_control_request(
                 {"type": "control_request", "request_id": "r5", "request": {"subtype": "interrupt"}},
-                allowed_opaque_models=_T2C_MODELS,
+                allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
             )[1],
             "interrupt",
         )
@@ -1003,7 +1120,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             {"type": "control_request", "request_id": "r1", "request": {"subtype": "mcp_set_servers"}},
         ):
             with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_proto.validate_sandbox_control_request(bad_cr, allowed_opaque_models=_T2C_MODELS)
+                t2c_proto.validate_sandbox_control_request(
+                    bad_cr, allowed_opaque_models=_T2C_MODELS, supported_efforts=_T2C_SUPPORTED_EFFORTS,
+                )
 
     def test_holder_to_sandbox_init_system_control_stream_result_and_budgets(self):
         init_reply = {
@@ -1014,8 +1133,12 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 "response": {
                     "commands": ["secret"],
                     "agents": ["a"],
-                    "account": {"email": "u@example.invalid", "organization": "org", "apiProvider": "firstParty", "tokenSource": "oauth"},
+                    "account": {"email": "secret-user@example.invalid", "organization": "org", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                     "claude_code_version": "2.1.257",
+                    "remote_control_available": False,
+                    "remote_control_auto_enable": False,
+                    "ide_rc_auto_enable_gate": False,
+                    "current_permission_mode": "default",
                 },
             },
         }
@@ -1025,17 +1148,70 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         )
         body = redacted["response"]["response"]
         self.assertEqual(body["commands"], [])
-        self.assertEqual(body["account"], {"apiKeySource": "none", "apiProvider": "firstParty", "tokenSource": "oauth"})
-        for bad_ir in (
+        self.assertEqual(body["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
+        serialized_redacted = json.dumps(redacted)
+        self.assertNotIn("secret-user@example.invalid", serialized_redacted)
+        self.assertNotIn("Claude Max", serialized_redacted)
+        self.assertNotIn("subscriptionType", serialized_redacted)
+        valid_init_body = {
+            "claude_code_version": "2.1.257",
+            "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"},
+            "remote_control_available": False,
+            "remote_control_auto_enable": False,
+            "ide_rc_auto_enable_gate": False,
+            "current_permission_mode": "default",
+        }
+        for ok_sub in ("max", "pro", "Claude Max", "a" * 32):
+            ok_reply = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "r1", "response": {
+                    **valid_init_body,
+                    "account": {"email": "leak@example.invalid", "apiProvider": "firstParty", "subscriptionType": ok_sub},
+                }},
+            }
+            ok_out = t2c_proto.verify_and_redact_initialize_response(
+                ok_reply, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
+            )
+            self.assertEqual(ok_out["response"]["response"]["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
+        bad_init_cases = [
             {"type": "other", "response": {}},
             {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "x"}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "pending_permission_requests": [{"id": "1"}], "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "9.0", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": "bad"}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiKeySource": "env", "apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "bedrock", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "none"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "pending_permission_requests": [{"id": "1"}], "response": dict(valid_init_body)}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "claude_code_version": "9.0"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": "bad"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiKeySource": "env", "apiProvider": "firstParty", "subscriptionType": "Claude Max"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "bedrock", "subscriptionType": "Claude Max"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "firstParty"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "dontAsk"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "bypassPermissions"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != "current_permission_mode"}}},
+        ]
+        for bad_sub in (
+            None, 123, "", " ", " max", "max ", "Claude  Max", "max\t", "max\n", "max\x00",
+            "a" * 33, "max\u00e9", "none", "None", "NONE", "null", "NULL", "unknown", "Unknown", "free", "Free",
         ):
+            bad_sub_reply = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "r1", "response": {
+                    **valid_init_body,
+                    "account": {"email": "private-email@example.invalid", "apiProvider": "firstParty", "subscriptionType": bad_sub},
+                }},
+            }
+            with self.assertRaises(t2c_launch.T2cRefusal) as sub_ctx:
+                t2c_proto.verify_and_redact_initialize_response(
+                    bad_sub_reply, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
+                )
+            self.assertEqual(sub_ctx.exception.code, "missing_subscription_type")
+            self.assertEqual(sub_ctx.exception.field, "subscriptionType")
+            err_blob = str(sub_ctx.exception) + json.dumps(sub_ctx.exception.receipt())
+            self.assertNotIn("private-email@example.invalid", err_blob)
+            if isinstance(bad_sub, str) and len(bad_sub.strip()) >= 2:
+                self.assertNotIn(bad_sub, err_blob)
+        for rc_key in ("remote_control_available", "remote_control_auto_enable", "ide_rc_auto_enable_gate"):
+            bad_init_cases.append({"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != rc_key}}})
+            for bad_rc_val in (True, 0, "false", None):
+                bad_init_cases.append({"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, rc_key: bad_rc_val}}})
+        for bad_ir in bad_init_cases:
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_proto.verify_and_redact_initialize_response(
                     bad_ir, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
@@ -1047,7 +1223,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 "subtype": "success", "request_id": "r1",
                 "pending_permission_requests": [], "pending_user_dialog_requests": [],
                 "future_meta": True,
-                "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}, "future_body": 1},
+                "response": {**valid_init_body, "future_body": 1},
             },
         }
         redacted_ep = t2c_proto.verify_and_redact_initialize_response(
@@ -1080,9 +1256,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         sys_init = {
             "type": "system", "subtype": "init", "uuid": _T2C_UUID_A, "session_id": _T2C_UUID_B,
             "cwd": "/host/secret", "tools": ["mcp__opencode__read"],
-            "mcp_servers": [{"name": "opencode", "status": "connected"}],
-            "model": _T2C_REAL_SONNET, "permissionMode": "dontAsk",
-            "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+            "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+            "model": _T2C_REAL_SONNET, "permissionMode": "default",
+            "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
         }
         clean_sys = t2c_proto.validate_system_frame(
             sys_init,
@@ -1093,11 +1269,11 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         self.assertEqual(clean_sys["session_id"], _T2C_UUID_A)
         self.assertEqual(clean_sys["model"], _T2C_OPAQUE_WORK)
         self.assertEqual(clean_sys["cwd"], "/sandbox")
-        # P2-2: apiKeySource omitted or None is also accepted on system/init (real OAuth mode)
-        sys_init_none_key = {k: v for k, v in sys_init.items() if k != "apiKeySource"}
+        self.assertEqual(clean_sys["mcp_servers"], [{"name": "opencode", "status": "connected"}])
+        # terminal_slash_commands: [] is also accepted on system/init
         self.assertEqual(
             t2c_proto.validate_system_frame(
-                sys_init_none_key,
+                {**sys_init, "terminal_slash_commands": []},
                 expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A,
                 expected_real_model=_T2C_REAL_SONNET, opaque_model_id=_T2C_OPAQUE_WORK,
                 pinned_claude_version="2.1.257", expected_tools=frozenset({"read"}), expect_opencode_mcp=True, derived_cwd="/sandbox",
@@ -1107,9 +1283,25 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         for bad_sys in (
             {"type": "system", "subtype": 1},
             {"type": "system", "subtype": ""},
+            {**sys_init, "permissionMode": "dontAsk"},
             {**sys_init, "permissionMode": "bypassPermissions"},
+            {k: v for k, v in sys_init.items() if k != "apiKeySource"},
+            {**sys_init, "apiKeySource": None},
             {**sys_init, "apiKeySource": "env"},
+            {k: v for k, v in sys_init.items() if k != "skills"},
+            {**sys_init, "skills": ["builtin-skill"]},
+            {**sys_init, "terminal_slash_commands": ["help"]},
+            {**sys_init, "terminal_slash_commands": "[]"},
+            {**sys_init, "plugins": ["cc-plugin-flag"]},
+            {**sys_init, "slash_commands": ["/help"]},
             {**sys_init, "mcp_servers": []},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected"}]},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected", "source": "user"}]},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk", "extra": "x"}]},
+            {**sys_init, "mcp_servers": [
+                {"name": "opencode", "status": "connected", "source": "sdk"},
+                {"name": "other", "status": "connected", "source": "sdk"},
+            ]},
             {**sys_init, "tools": ["Bash"]},
         ):
             with self.assertRaises(t2c_launch.T2cRefusal):
@@ -1162,7 +1354,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
         )
         self.assertEqual(sub_post, "hook_callback")
-        self.assertEqual(clean_post["request"]["input"]["tool_response"]["content"][0]["text"], "PDF read")
+        self.assertNotIn("tool_response", clean_post["request"]["input"])
 
         mcp_req = {
             "type": "control_request", "request_id": "mc1",
@@ -1205,7 +1397,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "session_id": _T2C_UUID_A}}},
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "tool_name": "Bash"}}},
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "tool_use_id": "other"}}},
-            {**post_hook_req, "request": {**post_hook_req["request"], "input": {**post_hook_req["request"]["input"], "tool_response": 123}}},
             {**mcp_req, "request": {**mcp_req["request"], "server_name": "evil"}},
             {**mcp_req, "request": {**mcp_req["request"], "message": {"jsonrpc": "2.0", "id": 1, "method": "resources/read"}}},
             {**mcp_req, "request": {**mcp_req["request"], "message": {"jsonrpc": "2.0", "id": True, "method": "ping"}}},
@@ -1231,12 +1422,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_proto.validate_holder_control_request(
                     mcp_req, allowed_tools=frozenset({"read"}), registered_hook_ids={},
-                    expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
-                )
-        with mock.patch.object(t2c_proto, "MAX_STREAM_FRAME_BYTES", 10):
-            with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_proto.validate_holder_control_request(
-                    post_hook_req, allowed_tools=frozenset({"read"}), registered_hook_ids={"hook_1": "PostToolUse"},
                     expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
                 )
         # P2-3: hook_callback refuses empty/non-UUID holder context
@@ -1290,7 +1475,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 self.assertIs(rewritten["is_error"], False)
                 self.assertEqual(rewritten["errors"], ["rate_limit_error", "api_error"])
             if good_h2s["type"] == "result" and "permission_denials" in good_h2s:
-                self.assertNotIn("/home/alice", str(rewritten["permission_denials"]))
+                self.assertNotIn("permission_denials", rewritten)
                 self.assertEqual(list(rewritten["modelUsage"].keys()), [_T2C_OPAQUE_WORK])
                 self.assertNotIn("canonicalModel", rewritten["modelUsage"][_T2C_OPAQUE_WORK])
 
@@ -1302,8 +1487,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A,
             opaque_model_id=_T2C_OPAQUE_WORK, real_model_slug=_T2C_REAL_SONNET, tripwire=tw_only,
         )
-        self.assertNotIn("/home/alice", str(res_inherited["permission_denials"]))
-        self.assertNotIn("a1b2c3d4e5f67890", str(res_inherited["permission_denials"]))
+        self.assertNotIn("permission_denials", res_inherited)
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             t2c_proto.validate_stream_or_result_frame(
                 {"type": "result", "session_id": _T2C_UUID_B, "subtype": "success", "is_error": False},
@@ -1412,13 +1596,13 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             )["response"]["response"],
             {"totalTokens": 5},
         )
-        self.assertIn(
-            "<redacted-path>",
+        self.assertEqual(
             t2c_proto.validate_holder_control_response(
                 {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "fail /home/alice/x"}},
-                expected_subtype="set_model",
+                expected_subtype="get_context_usage",
                 private_paths=priv_paths,
-            )["response"]["error"],
+            )["response"],
+            {"subtype": "error", "request_id": "r1", "error": "Claude could not report how much context is used."},
         )
         for bad_hresp, exp_sub in (
             ({"type": "other"}, "set_model"),
@@ -1575,7 +1759,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             for leak_ctrl in (
                 {"type": "control_request", "request_id": "mc_leak", "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"content": p}}}}},
                 {"type": "control_request", "request_id": "hk_leak1", "request": {"subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "tu1", "input": {"session_id": _T2C_UUID_B, "cwd": "/x", "hook_event_name": "PreToolUse", "tool_name": "mcp__opencode__write", "tool_input": {"path": p}, "tool_use_id": "tu1"}}},
-                {"type": "control_request", "request_id": "hk_leak2", "request": {"subtype": "hook_callback", "callback_id": "hook_1", "tool_use_id": "tu1", "input": {"session_id": _T2C_UUID_B, "cwd": "/x", "hook_event_name": "PostToolUse", "tool_name": "mcp__opencode__write", "tool_input": {"path": "/sandbox/a"}, "tool_response": {"text": p}, "tool_use_id": "tu1"}}},
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
                     t2c_proto.validate_holder_control_request(
@@ -1779,8 +1962,8 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         # Recorded system/init + stream_event + assistant + PreToolUse + tools/call + PostToolUse + result
         t2c_proto.validate_system_frame(
             {"type": "system", "subtype": "init", "uuid": "a98415d8-68e3-446a-b2fd-e41decc5237b", "session_id": holder_sid, "cwd": "/tmp/scratch/work",
-             "tools": ["mcp__opencode__edit", "mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
-             "model": real_slug, "permissionMode": "dontAsk", "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
+             "tools": ["mcp__opencode__edit", "mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+             "model": real_slug, "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
             expected_holder_session=holder_sid, session_alias=alias_sid, expected_real_model=real_slug, opaque_model_id=opaque,
             pinned_claude_version="2.1.257", expected_tools=tools, expect_opencode_mcp=True, derived_cwd="/sandbox/work",
         )
@@ -1811,7 +1994,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             recorded_post, allowed_tools=tools, registered_hook_ids=hooks,
             expected_holder_session=holder_sid, session_alias=alias_sid, derived_cwd="/sandbox/work", tripwire=tw,
         )
-        self.assertEqual(out_post["request"]["input"]["tool_response"]["content"][0]["text"], "PDF read successfully")
+        self.assertNotIn("tool_response", out_post["request"]["input"])
 
 
 class TestClaudeT2cCorrelator(unittest.TestCase):

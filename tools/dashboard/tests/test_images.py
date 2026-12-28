@@ -999,8 +999,8 @@ class CanaryTests(Base):
             self.assertTrue(listener.hits()[0].startswith('127.0.0.1 <- 127.0.0.1'))
             directory = listener.directory
         self.assertFalse(directory.exists())
-        self.assertEqual(host.listener_runs[0][0], images.CANARY_LISTENER)
-        self.assertEqual(host.listener_runs[0][1][1], str(listener.port))
+        self.assertEqual(host.listener_runs[-1][0], images.CANARY_LISTENER)
+        self.assertEqual(host.listener_runs[-1][1][1], str(listener.port))
 
     def test_the_listener_stops_when_told_to(self):
         host = FakeHost(self.tmp)

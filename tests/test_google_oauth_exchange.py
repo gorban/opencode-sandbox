@@ -414,5 +414,44 @@ class RefreshFormTest(unittest.TestCase):
                 validate_refresh_form(native, pinned_credential=record)
 
 
+class RevokeHelpersTest(unittest.TestCase):
+    def test_format_revoke_form_encodes_and_rejects_invalid_tokens(self):
+        from oc_google.oauth_exchange import RefreshTokenBuffer, extract_refresh_token_from_grant, format_revoke_form
+
+        self.assertEqual(format_revoke_form(b"1//abc+def/ghi=1"), b"token=1%2F%2Fabc%2Bdef%2Fghi%3D1")
+        for bad in ("not-bytes", b"", b"has space", b"line\nbreak", b"\xff", b"!" * 2000):
+            with self.subTest(bad=bad), self.assertRaises(OAuthExchangeError):
+                format_revoke_form(bad)
+
+        raw_bad_scope = grant(scope="https://www.googleapis.com/auth/drive")
+        self.assertEqual(extract_refresh_token_from_grant(raw_bad_scope), REFRESH.encode("ascii"))
+        for bad_reply in (
+            "not-bytes", b"", b"x" * 33000, b"{not-json", b"[]", b"{}",
+            b'{"refresh_token":123}', b'{"refresh_token":"has space"}',
+            b'{"refresh_token":"a","refresh_token":"b"}', b'{"refresh_token":"a","x":NaN}',
+        ):
+            with self.subTest(bad_reply=bad_reply[:40]):
+                self.assertIsNone(extract_refresh_token_from_grant(bad_reply))
+
+        buf = RefreshTokenBuffer(b"1//secret-refresh-token-value")
+        same = RefreshTokenBuffer(b"1//secret-refresh-token-value")
+        diff = RefreshTokenBuffer(b"1//other-refresh-token-value")
+        self.assertTrue(buf.matches(same))
+        self.assertFalse(buf.matches(diff))
+        self.assertFalse(buf.matches(object()))
+        same.clear()
+        diff.clear()
+        self.assertFalse(buf.matches(same))
+        self.assertNotIn("secret-refresh-token-value", repr(buf))
+        self.assertEqual(buf.form_body(), b"token=1%2F%2Fsecret-refresh-token-value")
+        with self.assertRaisesRegex(TypeError, "must remain in memory"):
+            pickle.dumps(buf)
+        buf.clear()
+        buf.clear()
+        self.assertFalse(buf.matches(buf))
+        with self.assertRaisesRegex(OAuthExchangeError, "already cleared"):
+            buf.form_body()
+
+
 if __name__ == "__main__":
     unittest.main()

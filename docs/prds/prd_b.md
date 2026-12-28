@@ -52,13 +52,40 @@ mid-session. Related: [prd_h](prd_h.md) (warm start: shared setup done once unde
       lookup or writable-volume precedence), verified opt-in 2.x updates (`OC_OPENCODE_VERSION`
       plus `OC_OPENCODE_SHA256`, executed via kernel-sealed `memfd` in `oc-opencode-run.py`), and
       explicit unverified compatibility mode (`OC_OPENCODE_VERSION=keep`).
+- [ ] Switch `postgresql17-client` to `postgresql19-client` in `Containerfile.agent` when the pinned
+      OpenCode base moves to Alpine 3.25+ with a native package (do not pull from Alpine `edge` or
+      third-party repositories).
 - [x] Qualification (`agy/target3-supply-chain-pins`, integrated with `5c69e91`): the 14-file
       runtime manifest (`0804998`, `oc-sandbox` SHA-256 `92de6c5f419cbb247fcc3d4c53ad0a8d0c3822d8fa80cb6b5c7e9aed6e0edb30`)
       passed all 48 headless parallel acceptance checks with verified cleanup in a clean
       SELinux-enforcing rootless Fedora 45 VM; subsequent follow-up hardened legacy Oh My Zsh
       staging confinement and cache-layout validation with real-Podman `tests/security.sh` (335/0),
       portable CI suites, and locked quality checks (`ShellCheck 0.9.0`).
+- [ ] Qualify the Git-free launcher fallback. With Git
+      absent from the launcher environment, the offline ZIP-launch regression reaches the
+      managed `--mini` handoff and sends commit-pinned image build arguments only for missing
+      shell sources. It covers fresh setup, a host shell without the plugin, and a complete
+      host shell. The real-Podman security suite exercises the existing sandbox and image
+      ownership checks with a local fixture image. Clean Fedora acceptance remains open.
+      The guest must build cold from the public `oc-sandbox -n -K` entry point without host
+      Git, compare both baked shell file hashes, and run the regular headless parallel suite
+      with Git available and verified cleanup. Guest acceptance requires reviewed, scoped egress.
+- [ ] **Claude dialog repair upgrade gate.** Before upgrading the pinned OpenCode version,
+      run the native gate with the exact packaged plugin and the pinned Claude Code binary.
+      Check closed questions, declined permissions and continuation after Esc interrupts
+      a running shell tool. Run an equally fast record-only control. Also check queued and
+      parallel results, prior history, a second Esc, concurrent and subagent sessions, other
+      providers, real tool errors, an idle timeout, model and agent changes, and follow-up
+      after completed tools. Verify the tool result, permission decision, holder, usage and
+      cleanup for each expected path.
 
 Estimated time: 0.5–1 day.
+
+## Claude dialog repair availability
+
+Ordinary Full Claude launches load the repair. Mini has no dialog repair. If OpenCode reports
+that the plugin failed to load, you may need to resend the first question after closing a
+dialog. On a remote sandbox, the first Claude question after a closed dialog may have to be
+sent again.
 
 - [ ] **Human review**: checked only when the user says so

@@ -69,7 +69,8 @@ class RelativeRepository(unittest.TestCase):
     def test_every_path_argument_is_made_absolute(self):
         args = gate.build_parser().parse_args(['plan', '--repo', 'a', '--dir', 'b', '--base-dir', 'c', '--root', 'd', '--lock', 'e', '--manifest-out', 'f',
                                                '--summary', 'g', '--output', 'h', '--source', 'i', '--out', 'j', '--template', 'k', '--template-next', 'l',
-                                               '--trusted-template', 'm', '--trusted-template-next', 'n'])
+                                               '--trusted-template', 'm', '--trusted-template-next', 'n',
+                                               '--head-repo', 'o', '--base-repo', 'p'])
         gate.absolute_arguments(args)
         for name in gate.PATH_ARGUMENTS:
             value = vars(args)[name]
@@ -117,7 +118,8 @@ class TheWorkflowCommandLines(unittest.TestCase):
                     'GITHUB_STEP_SUMMARY': self.summary, 'RUNNER_TEMP': self.top, 'src': 'base'}
 
     def argv(self, line, extra=()):
-        words = [re.sub(r'\$(\w+)', lambda m: self.env.get(m.group(1), m.group(0)), w) for w in shlex.split(line)]
+        expanded = line.replace('$(git -C base rev-parse --verify HEAD)', self.sha)
+        words = [re.sub(r'\$(\w+)', lambda m: self.env.get(m.group(1), m.group(0)), w) for w in shlex.split(expanded)]
         index = next(i for i, w in enumerate(words) if w.endswith('tools/dashboard/gate.py'))
         words[index] = str(GATE)
         return words + list(extra)

@@ -1,6 +1,6 @@
 """Contract checks for the portable CI runner using scratch fixtures and stubs."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 import io
 import json
 import os
@@ -925,6 +925,18 @@ class CoverageTests(unittest.TestCase):
                 root, scratch = measure.call_args.args
                 self.assertEqual((root, scratch), (ci.ROOT, Path(directory) / 'coverage-check'))
                 self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+        with patch.object(check.coverage, 'REPORT_LIMIT', 100):
+            self.assertEqual(check.report_limit_notices(check.coverage.Coverage(b'x' * 80, {}, b'y' * 80)), [])
+            self.assertEqual(check.report_limit_notices(check.coverage.Coverage(b'x' * 80, {}, None)), [])
+            near = check.coverage.Coverage(b'x' * 81, {'oc_controller.py': full}, b'y' * 85)
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'RUNNER_TEMP': directory}), \
+                    patch.object(check, 'measure', return_value=near), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(check.main(), 0)
+                text = out.getvalue()
+                self.assertIn('::notice::Python coverage report uses 81 of 100 bytes (81% of REPORT_LIMIT)', text)
+                self.assertIn('::notice::Generic coverage report uses 85 of 100 bytes (85% of REPORT_LIMIT)', text)
 
     def test_coverage_check_measures_with_the_consumers_harness_and_checks(self):
         from tools.ci import coverage_check as check
@@ -1095,27 +1107,38 @@ class PrWorkflowTests(unittest.TestCase):
             'group: ci-pr-${{ github.event.pull_request.number || github.run_id }}',
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
         ])
-        self.assertEqual(set(self.jobs), {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'required'})
+        self.assertEqual(
+            set(self.jobs),
+            {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'opencode-launch-smoke', 'required'},
+        )
         invariants_job = workflow_blocks(self.jobs['invariants'], 4)
         tests_job = workflow_blocks(self.jobs['tests'], 4)
         quality_job = workflow_blocks(self.jobs['quality'], 4)
         dashboard_job = workflow_blocks(self.jobs['dashboard-tool-tests'], 4)
+        smoke_job = workflow_blocks(self.jobs['opencode-launch-smoke'], 4)
         required_job = workflow_blocks(self.jobs['required'], 4)
         self.assertNotIn('needs', invariants_job)
         self.assertNotIn('needs', quality_job)
+        self.assertNotIn('needs', smoke_job)
         self.assertEqual(stripped(invariants_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(tests_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(quality_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(dashboard_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(smoke_job['permissions']), ['contents: read'])
+        self.assertEqual(smoke_job['timeout-minutes'], ['5'])
         self.assertEqual(dashboard_job['if'], ["${{ github.event_name == 'push' }}"])
         self.assertEqual(required_job['permissions'], ['{}'])
         self.assertEqual(required_job['name'], ['oc-sandbox / required'])
-        self.assertEqual(required_job['needs'], ['[invariants, tests, quality, dashboard-tool-tests]'])
+        self.assertEqual(
+            required_job['needs'],
+            ['[invariants, tests, quality, dashboard-tool-tests, opencode-launch-smoke]'],
+        )
         self.assertEqual(required_job['if'], ['${{ always() }}'])
         invariants_text = '\n'.join(self.jobs['invariants'])
         tests_text = '\n'.join(self.jobs['tests'])
         quality_text = '\n'.join(self.jobs['quality'])
         dashboard_text = '\n'.join(self.jobs['dashboard-tool-tests'])
+        smoke_text = '\n'.join(self.jobs['opencode-launch-smoke'])
         required_text = '\n'.join(self.jobs['required'])
         self.assertIn('exec python3 -B tools/ci/run.py invariants', invariants_text)
         self.assertIn('exec python3 -B tools/ci/run.py tests --jobs auto', tests_text)
@@ -1127,10 +1150,34 @@ class PrWorkflowTests(unittest.TestCase):
         dashboard_gate_job = workflow_blocks(dashboard_wf_jobs['gate'], 4)
         self.assertIn("GIT_CONFIG_NOSYSTEM: '1'", stripped(dashboard_gate_job['env']))
         self.assertIn(dashboard_cmd, '\n'.join(dashboard_wf_jobs['gate']))
-        for text in (invariants_text, tests_text, quality_text, dashboard_text):
+        for text in (invariants_text, tests_text, quality_text, dashboard_text, smoke_text):
             self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', text)
+        templates = (ci.ROOT / 'oc_remote/templates.py').read_text(encoding='utf-8')
+        from_match = re.search(
+            r'^FROM (ghcr\.io/anomalyco/opencode:2\.3\.0@sha256:[0-9a-f]{64})$',
+            templates,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(from_match)
+        self.assertEqual(stripped(smoke_job['env']), [f'OPENCODE_IMAGE: {from_match.group(1)}'])
+        self.assertIn('for attempt in 1 2; do', smoke_text)
         self.assertIn(
-            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]',
+            'timeout --kill-after=5s 90 podman --remote=false --default-mounts-file=/dev/null pull --quiet -- "$OPENCODE_IMAGE"',
+            smoke_text,
+        )
+        # The hosted image makes /usr/share writable for everyone, and the check refuses such a profile.
+        self.assertRegex(
+            smoke_text,
+            r'profile=/usr/share/containers/seccomp\.json\n +sudo chmod 0644 -- "\$profile"\n'
+            r""" +\[\[ "\$\(stat --format='%F %a %u' -- "\$profile"\)" == 'regular file 644 0' \]\]\n"""
+            r'(?s:.)*exec python3 -IB tests/opencode_launch_smoke\.py',
+        )
+        self.assertIn('exec python3 -IB tests/opencode_launch_smoke.py', smoke_text)
+        self.assertIn('--entrypoint /usr/local/bin/opencode', smoke_text)
+        self.assertIn('--no-selinux', smoke_text)
+        self.assertIn('SELinux', self.text)
+        self.assertIn(
+            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success && "$OPENCODE_SMOKE_RESULT" == success ]]',
             required_text,
         )
         self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == success ]]', required_text)
@@ -1144,7 +1191,7 @@ class PrWorkflowTests(unittest.TestCase):
                 self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                 self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
         checkouts = self.text.count('uses: actions/checkout@')
-        self.assertEqual(checkouts, 4)
+        self.assertEqual(checkouts, 5)
         self.assertEqual(self.text.count('persist-credentials: false'), checkouts)
         self.assertEqual(self.text.count('ref: ${{ github.sha }}'), checkouts)
         self.assertNotIn('secrets.', self.text)
@@ -1599,6 +1646,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', 'tests/worktree_state_regressions.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_supervisor.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_update.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_launch_smoke.py'),
             ('bash', 'tests/postgres-host.sh'),
             ('python3', '-B', 'tests/parallel-isolated-test.py'),
             ('python3', '-B', 'tests/parallel-isolated.py'),
@@ -1664,6 +1712,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
              '-p', 'test_interactive_sandbox_e2e_offline.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_vm_harness.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_held_musl_records.py'),
@@ -2261,54 +2310,8 @@ class ParallelTests(unittest.TestCase):
             # and block on a write > F_GETPIPE_SZ with a non-raising SIGTERM latch like
             # supervise(); stop_workers closes pipe_fd before signalling so the worker
             # unblocks via EPIPE, deletes its scratch dir, and exits without SIGKILL.
-            scratch_marker = root / 'sibling-scratch'
-            scratch_marker.mkdir(mode=0o700)
-            ready_flag = root / 'sibling-ready'
-            (root / 'verbose_sibling.py').write_text(
-                'import fcntl, os, pathlib, shutil, signal\n'
-                'latched = False\n'
-                'def latch(_sig, _frame):\n'
-                '    global latched\n'
-                '    latched = True\n'
-                'signal.signal(signal.SIGTERM, latch)\n'
-                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
-                'assert pipe_sz > 0\n'
-                'os.set_blocking(1, False)\n'
-                'filled = 0\n'
-                'for chunk in (b"F" * 4096, b"F"):\n'
-                '    while True:\n'
-                '        try:\n'
-                '            filled += os.write(1, chunk)\n'
-                '        except BlockingIOError:\n'
-                '            break\n'
-                'assert filled >= pipe_sz\n'
-                'os.set_blocking(1, True)\n'
-                f'pathlib.Path({str(ready_flag)!r}).write_text(f"{{pipe_sz}},{{filled}}")\n'
-                'try:\n'
-                '    os.write(1, b"X" * (pipe_sz * 2))\n'
-                'except BrokenPipeError:\n'
-                '    pass\n'
-                'finally:\n'
-                f'    shutil.rmtree({str(scratch_marker)!r})\n'
-            )
-            sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
-                                     (sys.executable, '-B', str(root / 'verbose_sibling.py')))
             with lifecycle.supervise() as sup:
-                worker = _spawn_raw(sibling_suite, root, ci.worker_environment(), sup, 0)
-                deadline = ci.time.monotonic() + 5
-                while not ready_flag.exists() and ci.time.monotonic() < deadline:
-                    ci.time.sleep(0.01)
-                self.assertTrue(ready_flag.exists())
-                pipe_sz_str, filled_str = ready_flag.read_text().split(',')
-                self.assertGreater(int(pipe_sz_str), 0)
-                self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
-                self.assertIsNone(worker.proc.poll())
-                t0 = ci.time.monotonic()
-                ci.stop_workers({0: worker}, sup)
-                self.assertLess(ci.time.monotonic() - t0, 2.0)
-                self.assertTrue(sup.drained)
-                self.assertFalse(scratch_marker.exists())
-                self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+                self._run_verbose_sibling_stop_check(root, sup)
 
             # Same guarantee through run_parallel_tests: failing suite triggers stop_workers
             # while active sibling writes 2 * F_GETPIPE_SZ bytes in its SIGTERM finally block.
@@ -2368,6 +2371,116 @@ class ParallelTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'== {ci.SUITES[bridge_idx].name} ==', result.stdout)
+
+    def _run_verbose_sibling_stop_check(self, root, sup, *, worker_env=None, after_ready=None):
+        scratch_marker = root / 'sibling-scratch'
+        scratch_marker.mkdir(mode=0o700)
+        ready_flag = root / 'sibling-ready'
+        ready_tmp = root / 'sibling-ready.tmp'
+        (root / 'verbose_sibling.py').write_text(
+            'import fcntl, os, pathlib, shutil, signal\n'
+            'latched = False\n'
+            'def latch(_sig, _frame):\n'
+            '    global latched\n'
+            '    latched = True\n'
+            'signal.signal(signal.SIGTERM, latch)\n'
+            'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+            'assert pipe_sz > 0\n'
+            'os.set_blocking(1, False)\n'
+            'filled = 0\n'
+            'for chunk in (b"F" * 4096, b"F"):\n'
+            '    while True:\n'
+            '        try:\n'
+            '            filled += os.write(1, chunk)\n'
+            '        except BlockingIOError:\n'
+            '            break\n'
+            'assert filled >= pipe_sz\n'
+            'os.set_blocking(1, True)\n'
+            f'tmp = pathlib.Path({str(ready_tmp)!r})\n'
+            'tmp.write_text(f"{pipe_sz},{filled}")\n'
+            f'os.replace(tmp, {str(ready_flag)!r})\n'
+            'try:\n'
+            '    os.write(1, b"X" * (pipe_sz * 2))\n'
+            'except BrokenPipeError:\n'
+            '    pass\n'
+            'finally:\n'
+            f'    shutil.rmtree({str(scratch_marker)!r})\n'
+        )
+        sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
+                                 (sys.executable, '-B', str(root / 'verbose_sibling.py')))
+        worker = _spawn_raw(sibling_suite, root, worker_env or ci.worker_environment(), sup, 0)
+        stopped = False
+        try:
+            deadline = ci.time.monotonic() + 5
+            while not ready_flag.exists() and ci.time.monotonic() < deadline:
+                ci.time.sleep(0.01)
+            self.assertTrue(ready_flag.exists())
+            pipe_sz_str, filled_str = ready_flag.read_text().split(',')
+            self.assertGreater(int(pipe_sz_str), 0)
+            self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
+            self.assertIsNone(worker.proc.poll())
+            if after_ready is not None:
+                after_ready(worker)
+            t0 = ci.time.monotonic()
+            ci.stop_workers({0: worker}, sup)
+            stopped = True
+            self.assertLess(ci.time.monotonic() - t0, 2.0)
+            self.assertTrue(sup.drained)
+            self.assertFalse(scratch_marker.exists())
+            self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+        finally:
+            if not stopped:
+                _stop_worker_cleanup(worker, sup)
+
+    def test_verbose_sibling_ready_marker_is_atomic_under_delayed_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = root / 'slow_site'
+            site.mkdir(mode=0o700)
+            (site / 'sitecustomize.py').write_text(
+                'import pathlib, time\n'
+                'def _slow_write_text(self, data, encoding=None, errors=None, newline=None):\n'
+                '    with open(self, "w", encoding=encoding, errors=errors, newline=newline) as fh:\n'
+                '        time.sleep(0.15)\n'
+                '        return fh.write(data)\n'
+                'pathlib.Path.write_text = _slow_write_text\n'
+            )
+            env = {**ci.worker_environment(), 'PYTHONPATH': str(site)}
+            with lifecycle.supervise() as sup:
+                self._run_verbose_sibling_stop_check(root, sup, worker_env=env)
+
+    def test_verbose_sibling_failure_drains_worker_without_hiding_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seen = []
+
+            def fail_after_ready(worker):
+                seen.append(worker)
+                raise RuntimeError('simulated sibling assertion failure')
+
+            with lifecycle.supervise() as sup:
+                with self.assertRaisesRegex(RuntimeError, 'simulated sibling assertion failure'):
+                    self._run_verbose_sibling_stop_check(root, sup, after_ready=fail_after_ready)
+                self.assertTrue(sup.drained)
+                self.assertEqual(len(seen), 1)
+                self.assertIsNotNone(seen[0].proc.poll())
+            with lifecycle.supervise() as next_sup:
+                self.assertTrue(next_sup.drained)
+
+
+def _stop_worker_cleanup(worker, sup):
+    try:
+        ci.stop_workers({0: worker}, sup)
+    except Exception:
+        if worker.proc.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(worker.proc.pid, signal.SIGKILL)
+            with suppress(subprocess.SubprocessError):
+                worker.proc.wait(timeout=2)
+        if worker.pipe_fd is not None:
+            with suppress(OSError):
+                os.close(worker.pipe_fd)
+            worker.pipe_fd = None
 
 
 def _fd_open(fd):
@@ -2991,7 +3104,7 @@ class RenovateConfigTests(unittest.TestCase):
     def image_pattern(self):
         (manager,) = self.config['customManagers']
         self.assertEqual(manager['customType'], 'regex')
-        self.assertEqual(manager['managerFilePatterns'], ['/^oc-sandbox$/'])
+        self.assertEqual(manager['managerFilePatterns'], ['/^oc-sandbox$/', '/^oc_remote\\/templates\\.py$/'])
         self.assertEqual(manager['datasourceTemplate'], 'docker')
         (pattern,) = manager['matchStrings']
         # Renovate uses RE2, which has no lookaround or backreferences.
@@ -3018,7 +3131,10 @@ class RenovateConfigTests(unittest.TestCase):
 
     def test_scope_is_launcher_images_and_ci_tools(self):
         self.assertEqual(self.config['enabledManagers'], ['custom.regex', 'mise'])
-        self.assertEqual(self.config['includePaths'], ['oc-sandbox', 'tools/ci/mise.toml', 'tools/ci/mise.lock'])
+        self.assertEqual(
+            self.config['includePaths'],
+            ['oc-sandbox', 'oc_remote/templates.py', 'tools/ci/mise.toml', 'tools/ci/mise.lock'],
+        )
         self.assertEqual(self.config['minimumReleaseAge'], '7 days')
         self.assertEqual(self.config['minimumReleaseAgeBehaviour'], 'timestamp-required')
         self.assertEqual(self.config['internalChecksFilter'], 'strict')
@@ -3038,13 +3154,14 @@ class RenovateConfigTests(unittest.TestCase):
 
     def test_every_digest_pinned_launcher_image_is_matched(self):
         pattern = self.image_pattern()
-        launcher = (self.ROOT / 'oc-sandbox').read_text(encoding='utf-8')
-        matches = list(pattern.finditer(launcher))
-        self.assertGreaterEqual(len(matches), 1)
-        self.assertEqual(len(matches), launcher.count('@sha256:'))
-        for found in matches:
-            self.assertRegex(found.group('depName'), r'^[a-z0-9.-]+\.[a-z]+/')
-            self.assertTrue(found.group('currentValue'))
+        for rel in ('oc-sandbox', 'oc_remote/templates.py'):
+            text = (self.ROOT / rel).read_text(encoding='utf-8')
+            matches = list(pattern.finditer(text))
+            self.assertGreaterEqual(len(matches), 1, rel)
+            self.assertEqual(len(matches), text.count('@sha256:'), rel)
+            for found in matches:
+                self.assertRegex(found.group('depName'), r'^[a-z0-9.-]+\.[a-z]+/')
+                self.assertTrue(found.group('currentValue'))
 
     def test_image_pattern_forms(self):
         pattern = self.image_pattern()

@@ -13,6 +13,7 @@ import uuid
 from oc_workflow.canonical import (
     check_no_control_or_bidi,
     compute_run_parameters_digest,
+    require_host_time_us,
     require_strict_bool,
     require_strict_int,
     validate_hex_sha256,
@@ -418,9 +419,8 @@ class WorkflowQueueService:
         self._clock: Callable[[], int] = clock if clock is not None else (lambda: time.time_ns() // 1000)
 
     def _now_us(self, explicit_now_us: int | None = None) -> int:
-        if explicit_now_us is None:
-            return require_strict_int(self._clock(), label="now_us", min_value=0)
-        return require_strict_int(explicit_now_us, label="now_us", min_value=0)
+        raw = self._clock() if explicit_now_us is None else explicit_now_us
+        return require_host_time_us(raw, label="now_us", min_value=0)
 
     def _require_not_degraded(self) -> None:
         if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):

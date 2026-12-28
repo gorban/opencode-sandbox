@@ -206,7 +206,7 @@ function rowDefOf(leaf) {
 function addWorkspace(F, st, okS) {
   const approvals = st.approvals ?? [], inbox = st.inbox ?? [], sb = st.sandboxes ?? [];
   F['query.workspace.header'] = okS({
-    approval_inbox_pending: approvals.filter((a) => a.status === 'pending').length, human_inbox_open: inbox.filter((i) => i.status === 'pending').length,
+    approval_inbox_pending: approvals.filter((a) => a.status === 'pending').length, human_inbox_open: inbox.filter((i) => !['resolved', 'auto_resolved', 'superseded', 'expired'].includes(i.status)).length, // open unless closed: an anomaly row has no status
     health_ribbon: [], quota: [], paid_fallback: { locked: true }, orchestrator: st.orchestrator ?? ORCH_OFF
   });
   F['query.workspace.tree'] = okS(st.noProject ? { projects: [] } : V.treeData(sb));

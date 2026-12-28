@@ -520,10 +520,15 @@ def verify_responder_pid(
         real_home = _verify_trusted_script(owner_home, cfg.owner_uid, owner_home / "opencode-sandbox")
         expected_script = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
         cmdline = read_proc_cmdline(pdir / "cmdline")
-        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"]:
+        if len(cmdline) != 3 or cmdline[0] != PYTHON_BIN or cmdline[1] not in ("-IB", "-I"):
             raise UpstreamAuthError(f"responder cmdline mismatch: {cmdline!r}")
         if _resolve_root_owned_path(Path(cmdline[2])) != expected_script:
             raise UpstreamAuthError(f"responder cmdline mismatch: {cmdline!r}")
+        if cmdline[1] == "-I":
+            raise UpstreamAuthError(
+                "responder is running with outdated -I flags; "
+                "run 'systemctl --user restart oc-dns.service' and retry"
+            )
         if not _pidfd_is_alive(pidfd):
             raise UpstreamAuthError("responder exited during verification")
     except BaseException:

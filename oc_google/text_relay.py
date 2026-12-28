@@ -10,8 +10,11 @@ import re
 import stat
 
 from oc_openai import session_broker as relay_mod
+from oc_openai.session_relay import RELAY_MEMORY_LIMIT
 from oc_openai.shell_cleanup_owner import _open_owned_dir_pin
 from oc_providers.contracts import MAX_PROVIDER_SLOTS, RELAY_PORT_MAX, RELAY_PORT_MIN, is_valid_instance_label
+
+from .native_artifacts import _listdir_fresh
 
 
 SCHEMA = "google-relay-ready/v1"
@@ -41,6 +44,18 @@ class GoogleRelayConstructionError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class _DirIdentity:
+    dev: int
+    ino: int
+    uid: int
+    mode: int
+
+    @classmethod
+    def from_stat(cls, info):
+        return cls(info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode))
+
+
+@dataclass(frozen=True)
 class _Identity:
     dev: int
     ino: int
@@ -58,8 +73,8 @@ class _Pin:
     path: Path
     parent_fd: int
     root_fd: int
-    parent_identity: _Identity
-    identity: _Identity
+    parent_identity: _DirIdentity
+    identity: _Identity | _DirIdentity
 
     def close(self):
         descriptors = tuple(
@@ -69,14 +84,15 @@ class _Pin:
         _close_all(descriptors)
 
     def verify(self, *, private=False):
-        if _Identity.from_stat(os.fstat(self.parent_fd)) != self.parent_identity:
+        if _DirIdentity.from_stat(os.fstat(self.parent_fd)) != self.parent_identity:
             raise GoogleRelayConstructionError("pinned parent changed")
         current = os.fstat(self.root_fd)
         relative = os.stat(self.path.name, dir_fd=self.parent_fd, follow_symlinks=False)
         absolute = os.lstat(self.path)
         expected = self.identity
+        identity_cls = type(expected)
         for info in (current, relative, absolute):
-            if (not stat.S_ISDIR(info.st_mode) or _Identity.from_stat(info) != expected):
+            if not stat.S_ISDIR(info.st_mode) or identity_cls.from_stat(info) != expected:
                 raise GoogleRelayConstructionError("pinned directory changed")
         if current.st_uid != os.geteuid() or (private and stat.S_IMODE(current.st_mode) != 0o700):
             raise GoogleRelayConstructionError("pinned directory is not private")
@@ -91,7 +107,7 @@ class _File:
     identity: _Identity
     size: int
     digest: str
-    parents: tuple[tuple[str, _Identity], ...] = ()
+    parents: tuple[tuple[str, _DirIdentity], ...] = ()
 
 
 class _Custody:
@@ -107,7 +123,7 @@ class _Custody:
 
     def verify(self):
         for descriptor, identity in self._held:
-            if _Identity.from_stat(os.fstat(descriptor)) != identity:
+            if type(identity).from_stat(os.fstat(descriptor)) != identity:
                 raise GoogleRelayConstructionError("retained source changed")
 
     def close(self):
@@ -244,9 +260,10 @@ def _pin(path, *, private):
     parent_fd, root_fd, dev, ino = pinned
     result = None
     try:
+        identity_cls = _Identity if private else _DirIdentity
         result = _Pin(
-            path, parent_fd, root_fd, _Identity.from_stat(os.fstat(parent_fd)),
-            _Identity.from_stat(os.fstat(root_fd)),
+            path, parent_fd, root_fd, _DirIdentity.from_stat(os.fstat(parent_fd)),
+            identity_cls.from_stat(os.fstat(root_fd)),
         )
         if (result.identity.dev, result.identity.ino) != (dev, ino):
             raise GoogleRelayConstructionError("pin identity changed")
@@ -330,7 +347,7 @@ def _source_path(checkout, relative, *, custody=None):
         parts = relative.split("/")
         walked = []
         for part in parts[:-1]:
-            following, identity = _open_dir(current, part, mode=None)
+            following, identity = _open_dir(current, part, mode=None, track_nlink=False)
             following_primary = None
             try:
                 info = os.fstat(following)
@@ -355,7 +372,7 @@ def _source_path(checkout, relative, *, custody=None):
                     descriptor, following = following, None
                     _close_all((descriptor,), primary=following_primary)
         source = _read_file(current, parts[-1], custody=custody)
-        if _Identity.from_stat(os.fstat(current)) != parents[-1][1]:
+        if _DirIdentity.from_stat(os.fstat(current)) != parents[-1][1]:
             raise GoogleRelayConstructionError("source parent changed")
         return _File(source.name, source.data, source.identity, source.size, source.digest, tuple(parents))
     except BaseException as exc:
@@ -366,7 +383,7 @@ def _source_path(checkout, relative, *, custody=None):
         _close_all((descriptor,), primary=primary)
 
 
-def _open_dir(parent_fd, name, *, mode=0o700, nlink=None):
+def _open_dir(parent_fd, name, *, mode=0o700, nlink=None, track_nlink=True):
     fd = os.open(name, _OPEN_DIR, dir_fd=parent_fd)
     try:
         info = os.fstat(fd)
@@ -376,7 +393,8 @@ def _open_dir(parent_fd, name, *, mode=0o700, nlink=None):
                 or (info.st_dev, info.st_ino) != (entry.st_dev, entry.st_ino)
                 or (nlink is not None and info.st_nlink != nlink)):
             raise GoogleRelayConstructionError(f"invalid directory: {name}")
-        return fd, _Identity.from_stat(info)
+        identity_cls = _Identity if track_nlink else _DirIdentity
+        return fd, identity_cls.from_stat(info)
     except BaseException as exc:
         descriptor, fd = fd, None
         _close_all((descriptor,), primary=exc)
@@ -394,7 +412,7 @@ def _manifest(members):
 
 
 def _verify_source_artifact(source_fd, control_fd, trusted, staged, ready_marker):
-    if set(os.listdir(source_fd)) != set(_SOURCE_NAMES) or set(os.listdir(control_fd)) != {_READY_RECORD}:
+    if set(_listdir_fresh(source_fd)) != set(_SOURCE_NAMES) or set(_listdir_fresh(control_fd)) != {_READY_RECORD}:
         raise GoogleRelayConstructionError("artifact set changed")
     for name in _SOURCE_NAMES:
         current = _read_file(source_fd, name, mode=0o444, expected=trusted[name].data)
@@ -420,8 +438,10 @@ def _verify_checkout_sources(checkout, trusted):
 
 
 def _record_identity(identity):
-    return {"dev": identity.dev, "ino": identity.ino, "uid": identity.uid,
-            "mode": identity.mode, "nlink": identity.nlink}
+    record = {"dev": identity.dev, "ino": identity.ino, "uid": identity.uid, "mode": identity.mode}
+    if isinstance(identity, _Identity):
+        record["nlink"] = identity.nlink
+    return record
 
 
 def _verify_absolute_child(root, name, identity):
@@ -547,7 +567,8 @@ def _validate_builder_args(args, normalized, job, slot_index, port, provider_lab
             or set(categories) == agent_categories):
         raise GoogleRelayConstructionError("relay MCS projection changed")
     suffix = [
-        "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
+        "--read-only", "--pids-limit=64",
+        f"--memory={RELAY_MEMORY_LIMIT}", f"--memory-swap={RELAY_MEMORY_LIMIT}",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.grant}:/grant:ro,Z,nosuid,nodev,noexec",
@@ -555,7 +576,7 @@ def _validate_builder_args(args, normalized, job, slot_index, port, provider_lab
         normalized["relay_image"], "python3", "-B", _SESSION_ENTRY, job.incarnation,
         str(job.generation), str(job.lease.deadline_ns), str(port),
     ]
-    if args != [*prefix, *mcs, *suffix]:
+    if args != [*prefix, *mcs, *relay_mod._hardening_args(normalized), *suffix]:
         raise GoogleRelayConstructionError("relay argv projection changed")
 
 
@@ -638,7 +659,7 @@ def _create_control_directory(job_pin, root_path, before_root, control):
             raise GoogleRelayConstructionError("control directory link accounting failed")
         job_pin.identity = changed_root
         _verify_absolute_child(root_path, "google-relay-control", control_id)
-        if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL or os.listdir(control_fd):
+        if set(_listdir_fresh(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL or _listdir_fresh(control_fd):
             raise GoogleRelayConstructionError("control directory is not empty")
         descriptor, path_fd = path_fd, None
         _close_all((descriptor,))
@@ -677,7 +698,7 @@ def _stage_google_entry(source_fd, trusted, existing, custody):
         source_fd, _GOOGLE_ENTRY_SOURCE, mode=0o444,
         expected=trusted[_GOOGLE_ENTRY_SOURCE].data, custody=custody,
     )]
-    if set(os.listdir(source_fd)) != set(_SOURCE_NAMES):
+    if set(_listdir_fresh(source_fd)) != set(_SOURCE_NAMES):
         raise GoogleRelayConstructionError("staged source is not closed")
     return members
 
@@ -708,7 +729,7 @@ def _verify_construction(job_pin, checkout, root_path, directories, source_fd, c
     custody.verify()
     for pin in (job_pin, checkout):
         pin.verify(private=pin is job_pin)
-    if set(os.listdir(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL:
+    if set(_listdir_fresh(job_pin.root_fd)) != _JOB_NAMES_WITH_CONTROL:
         raise GoogleRelayConstructionError("job root changed")
     _verify_job_directories(job_pin, root_path, directories)
     _verify_source_artifact(source_fd, control_fd, trusted, staged, marker)
@@ -778,7 +799,7 @@ def _construct_from_layout(spec, normalized, job, root_path, job_pin, checkout, 
         marker = _read_file(
             control.descriptor, _READY_RECORD, mode=0o400, custody=custody, max_size=_MAX_RECORD,
         )
-        if marker.data != ready or set(os.listdir(control.descriptor)) != {_READY_RECORD}:
+        if marker.data != ready or set(_listdir_fresh(control.descriptor)) != {_READY_RECORD}:
             raise GoogleRelayConstructionError("ready record changed")
         staged = {item.name: item for item in members}
         _verify_construction(job_pin, checkout, root_path, directories, source_fd, control.descriptor,

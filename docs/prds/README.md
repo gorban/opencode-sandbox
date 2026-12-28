@@ -13,7 +13,7 @@ reservation explicitly in this index.
   ([I4](prd_i4.md), [I3](prd_i3.md)) — **Outside-in integrations**.
   - [*] OpenAI sign-in and the ChatGPT orchestrator and sandbox path ([I4](prd_i4.md#gateway)) —
     **AGY**.
-  - [ ] Claude subscription route and native sign-in qualification ([I4b](prd_i4b.md)) — **Codex**.
+  - [ ] Claude subscription: sign-in evidence and first real runs ([I4b](prd_i4b.md)) — **Codex**.
   - [ ] Antigravity subscription route and native sign-in qualification ([I4c](prd_i4c.md)) — **Codex**.
   - [ ] Shared provider settings, model selection and staged live acceptance
     ([I4d](prd_i4d.md), [I4f](prd_i4f.md)) — **Codex**, coordinated with **AGY** on shared
@@ -289,15 +289,15 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 
 | PRD | Grouping | Status |
 |---|---|---|
-| [prd_a](prd_a.md) | Postgres reachable from the host (`-P 5432`, `-P 5433:5432`) | implemented; reopened for a host Python isolation fix (external and human review pending) |
+| [prd_a](prd_a.md) | Postgres reachable from the host (`-P 5432`, `-P 5433:5432`) | implemented; reopened for a host Python isolation fix (external and human review pending) and the move to Postgres 19 |
 | [prd_b](prd_b.md) | OpenCode upgrades ready before launch; no drop to the host shell | pre-launch slice human-approved; in-app restart and final review open |
 | [prd_c](prd_c.md) | Worktree defaults: current repo, `wt/<repo>/NAME`, relaunch | implemented; external static review complete; human review passed |
 | [prd_d](prd_d.md) | Per-instance address and DNS name (no port mapping needed) | forwarding feasibility measured; implementation open |
 | [prd_e](prd_e.md) | Local HTTPS / TLS per instance (same URL in pod and on host) | CA feasibility measured, including host-browser subset; implementation open; depends on prd_d |
 | [prd_f](prd_f.md) | Host tool dependencies, pinned and organised (mise) | dependency feasibility measured; implementation open |
 | [prd_g](prd_g.md) | Carry-over from the parallel-instances plan | backlog |
-| [prd_h](prd_h.md) | Warm start: shared setup (images, OpenCode install) done once under a lock | implemented; real acceptance passed; external static review complete; human review passed |
-| [prd_i](prd_i.md) | OpenCode orchestrator and sandbox fleet | proposed; host-only Claude routing spike open |
+| [prd_h](prd_h.md) | Warm start: shared setup (images, OpenCode install) done once under a lock | implemented; real acceptance passed; reopened for the messages of the first launch, human review open again |
+| [prd_i](prd_i.md) | OpenCode orchestrator and sandbox fleet | proposed; Claude runs through the host holder; its first real runs are open |
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |

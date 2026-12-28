@@ -342,6 +342,10 @@ and install `oc_chromium.cil` once. Preflight diagnostics should detect the remo
 (`/etc/os-release`), `getenforce`, Podman rootless/SELinux status, missing tools, and missing
 policy modules, and print the exact commands needed to bring the target up to spec.
 
+Remote workspace transfers (`--push-workspace`, `pull-patch`, `pull-files`) follow the bounded
+`O_NOFOLLOW` + `dir_fd`, throwaway `:ro` container (no `:Z`), `.git`-excluding, and fail-closed
+sanitization rules documented in [docs/operations.md](../operations.md#remote-sandbox-workspace-transfer-and-threat-model-limits).
+
 ## Later runtime layout
 
 - [ ] Qualify separate moves to `runtime/host/` for deployed host helpers,

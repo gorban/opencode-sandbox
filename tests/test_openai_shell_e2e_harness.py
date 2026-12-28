@@ -25,6 +25,9 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_openai.connection import ConnectionError
@@ -458,6 +461,81 @@ class TestLiveConftestDirectCliParsing(unittest.TestCase):
                 snap_runner.cleanup_snapshot(snapshot)
 
 
+
+class TestDriverSeccompProfile(unittest.TestCase):
+    """The live driver derives the profile from the host file with the host's Python, as the launcher does."""
+
+    def derive(self, devbox, *, linked=False):
+        import hashlib
+        from unittest.mock import patch
+        body = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        info = subprocess.CompletedProcess([], 0, b"/usr/share/containers/seccomp.json\n", b"")
+        derived = subprocess.CompletedProcess([], 0, body, b"")
+        fsynced_fds: list[int] = []
+        real_fsync = os.fsync
+
+        def _spy_fsync(fd):
+            fsynced_fds.append(fd)
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            real_state = root / "real-state"
+            real_state.mkdir(mode=0o700)
+            if linked:
+                state_dir = root / "linked-state"
+                state_dir.symlink_to(real_state)
+            else:
+                state_dir = real_state
+            expected_dir = Path(os.path.realpath(real_state))
+
+            def _fake_host(*args, **kwargs):
+                del kwargs
+                if args[:3] == ("python3", "-I", "-c") and "os.path.realpath" in args[3]:
+                    return subprocess.CompletedProcess(args, 0, f"{expected_dir}\n".encode("utf-8"), b"")
+                return derived
+
+            with patch.object(shell_driver, "_run_podman", return_value=info), \
+                    patch.object(shell_driver, "_is_devbox", return_value=devbox), \
+                    patch.object(shell_driver, "host_command", side_effect=_fake_host) as host, \
+                    patch.object(shell_driver.subprocess, "run", return_value=derived) as local, \
+                    patch.object(shell_driver.os, "fsync", side_effect=_spy_fsync):
+                result = shell_driver.derive_driver_hardening(REPO_ROOT, state_dir)
+                stored = Path(result["seccomp"]).read_bytes()
+                mode = Path(result["seccomp"]).stat().st_mode & 0o777
+        digest = hashlib.sha256(body).hexdigest()
+        self.assertEqual(result, {"seccomp": str(expected_dir / f"seccomp-{digest[:32]}.json"),
+                                  "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0"})
+        self.assertEqual((stored, mode), (body, 0o644))
+        self.assertGreaterEqual(len(fsynced_fds), 2, "expected fsync on both temp file and state directory")
+        return host, local
+
+    def test_the_devbox_reads_the_host_profile_with_host_python(self):
+        host, local = self.derive(devbox=True)
+        self.assertEqual(host.call_count, 2)
+        self.assertEqual(host.call_args_list[0].args[:3], ("python3", "-I", "-c"))
+        self.assertIn("os.path.realpath", host.call_args_list[0].args[3])
+        args = host.call_args_list[1].args
+        self.assertEqual(args[:3], ("python3", "-I", "-c"))
+        self.assertEqual(args[4:], ("/usr/share/containers/seccomp.json",))
+        local.assert_not_called()
+
+    def test_the_host_uses_its_own_python(self):
+        host, local = self.derive(devbox=False)
+        host.assert_not_called()
+        self.assertEqual(local.call_args.args[0][:3], ["/usr/bin/python3", "-I", "-c"])
+
+    def test_linked_state_directory_is_canonicalized_in_devbox_and_on_host(self):
+        for devbox in (True, False):
+            with self.subTest(devbox=devbox):
+                host, local = self.derive(devbox=devbox, linked=True)
+                if devbox:
+                    self.assertEqual(host.call_count, 2)
+                    local.assert_not_called()
+                else:
+                    host.assert_not_called()
+                    local.assert_called_once()
+
 class TestReadOnlySnapshotProvenance(unittest.TestCase):
     def test_mutable_checkout_refused_and_readonly_snapshot_verified(self) -> None:
         digest, _ = snap_runner.capture_manifest(REPO_ROOT)
@@ -548,6 +626,7 @@ class TestAmbientFdImmunity(unittest.TestCase):
                     "dind_run": "",
                     "provider_filter": "",
                     "cli_ui_mode": "mini",
+                    **hardening_spec(),
                 }),
                 encoding="utf-8",
             )
@@ -584,6 +663,10 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
+            (launcher_dir / "oc_remote").mkdir(mode=0o700)
+            tpl_dst = launcher_dir / "oc_remote" / "templates.py"
+            tpl_dst.write_bytes((REPO_ROOT / "oc_remote" / "templates.py").read_bytes())
+            os.chmod(tpl_dst, 0o644)
             (launcher_dir / "tools").mkdir(mode=0o700)
             (launcher_dir / "tools" / "oc_net.py").write_text(
                 "import os, pathlib, sys\n"
@@ -616,7 +699,7 @@ from pathlib import Path
 import sys
 import time
 
-assert sys.argv[1:] == ["--admission"]
+assert len(sys.argv[1:]) == 2 and sys.argv[1] == "--admission" and sys.argv[2] in ("local", "distrobox")
 with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
     intent = json.loads(requests.readline())
     replies.write(b"ADMITTED\\n")
@@ -776,10 +859,19 @@ esac
                     level=TEST_LEVEL,
                     agent_image_id=TEST_HEX_A,
                 )
+                seccomp_info = subprocess.CompletedProcess(
+                    [], 0, f"{stub_bin / 'seccomp-default.json'}\n".encode("utf-8"), b"",
+                )
+                with patch.object(shell_driver, "_is_devbox", return_value=False), \
+                        patch.object(shell_driver, "_run_podman", return_value=seccomp_info):
+                    driver_hardening = shell_driver.derive_driver_hardening(
+                        launcher_dir, home / ".local/share/oc-sandbox",
+                    )
                 expected_driver_spec = shell_driver.build_driver_session_spec(
                     jspec,
                     relay_image_id=TEST_HEX_B,
                     ui_mode=driver_mode,
+                    hardening=driver_hardening,
                     agent_mem=emitted["agent_mem"],
                 )
                 self.assertEqual(emitted["cli_ui_mode"], want_ui)
@@ -1348,7 +1440,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
             )
             spec_stub = {
                 "pod": TEST_POD, "instance": TEST_INSTANCE, "relay": f"{TEST_POD}-relay",
-                "relay_image": TEST_HEX_B,
+                "relay_image": TEST_HEX_B, **hardening_spec(),
             }
             ord_argv = session_broker._build_relay_args(spec_stub, ord_job, slot_index=0, port=ord_port)
             self.assertNotIn("--defer-bind", ord_argv)
@@ -1846,7 +1938,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import SlotHandle
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-lease-p2-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as slot_a_raw,
@@ -2104,7 +2196,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-g2-fence-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as slot_raw,
@@ -2226,7 +2318,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-g2-cutover-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as disc_raw,
@@ -3383,7 +3475,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 proof_gate=gate_sess, preconfirmed_plan=plan_sess,
                 on_session_root_created=_on_sess_root,
             )
-            spec_sess = shell_driver.build_driver_session_spec(jspec, relay_image_id=TEST_HEX_B, ui_mode="mini")
+            spec_sess = shell_driver.build_driver_session_spec(
+                jspec, relay_image_id=TEST_HEX_B, ui_mode="mini", hardening=hardening_spec(),
+            )
             lock_d = td / "locks_r4"
             lock_d.mkdir(mode=0o700)
             os.chmod(lock_d, 0o700)
@@ -4484,7 +4578,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                             shell_driver, "verify_reviewed_role_image", side_effect=lambda **kw: kw["image_id"],
                         ))
                         stack.enter_context(patch.object(
-                            shell_driver, "load_provider_config_with_digest", return_value=(object(), TEST_HEX_A),
+                            shell_driver, "load_managed_provider_config_with_digest", return_value=(object(), TEST_HEX_A),
                         ))
                         stack.enter_context(patch.object(
                             shell_driver, "make_backend", return_value=SimpleNamespace(_state=exp),
@@ -4500,6 +4594,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                             shell_driver.StreamTerminal, "attended", return_value=True,
                         ))
                         stack.enter_context(patch.object(shell_driver, "_verify_live_binding_intact"))
+                        stack.enter_context(patch.object(
+                            shell_driver, "derive_driver_hardening", return_value=hardening_spec(),
+                        ))
                         stack.enter_context(patch.object(
                             shell_driver, "ProofGate",
                             side_effect=lambda *a, **kw: ProofGate(
@@ -4525,6 +4622,60 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                     else:
                         self.assertTrue(res.ok)
                         self.assertEqual(res.unexpected_refusals, 0)
+
+    def test_preflight_plan_forwards_non_default_launch_limits_for_broker_validation(self):
+        from oc_openai.session_broker import _validate_preconfirmed_plan
+        from oc_providers.config import load_managed_provider_config_with_digest
+        from oc_providers.contracts import InstancePreflight, ReadinessState
+
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            cfg_dir = td / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            os.chmod(cfg_dir, 0o700)
+            (cfg_dir / "providers.toml").write_text(
+                '[providers.openai.personal]\nenabled = true\nauth_mode = "subscription"\n'
+                "[launch]\nmini = true\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "providers.toml").chmod(0o600)
+            provider_config, digest = load_managed_provider_config_with_digest(
+                config_dir=cfg_dir, sandbox_dir=td / "sb",
+            )
+            self.assertIsNotNone(provider_config)
+            self.assertTrue(provider_config.launch.mini)
+            spec = provider_config.instances[0]
+            admitted = InstancePreflight(
+                spec=spec,
+                readiness=ReadinessState.READY,
+                models=("gpt-5.4",),
+            )
+            cfg = shell_driver.ShellLiveConfig(
+                ui_mode="mini",
+                model="gpt-5.4",
+                instance_label="personal",
+                source_sha256=TEST_HEX_A,
+                snapshot_root=td,
+                agent_image_id=TEST_HEX_A,
+                relay_image_id=TEST_HEX_B,
+            )
+            with patch.object(
+                shell_driver, "_preflight_default_catalog", return_value=([admitted], []),
+            ):
+                plan, selected, _holds = shell_driver._build_preflight_plan(
+                    provider_config, object(), "openai--personal", cfg,
+                )
+            self.assertEqual(selected.spec.scoped_id, "openai--personal")
+            self.assertEqual(plan.launch, provider_config.launch)
+            approval = SimpleNamespace(
+                ui_mode="mini",
+                scoped_provider_id="openai--personal",
+                approved_model="gpt-5.4",
+                auth_mode=spec.auth_mode,
+                providers_config_digest=digest,
+            )
+            _validate_preconfirmed_plan(plan, SimpleNamespace(approval=approval), provider_config, digest)
 
 
 if __name__ == "__main__":

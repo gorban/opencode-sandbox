@@ -20,12 +20,13 @@ import threading
 import time
 
 from oc_providers.config import ProviderConfigError, _account_home, _check_dir_stat, _inside_sandbox
-from oc_providers.contracts import is_valid_instance_label
+from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldStore
 
 from .account_binding import AccountBindingError, SubjectProof, bind_subject, derive_shared_account_hold_key, rebind_subject
+from .cold_catalog import CatalogModelSpec
 from .metadata_destination import MetadataRoute
-from .oauth_exchange import validate_refresh_form
+from .oauth_exchange import OAuthExchangeError, RefreshTokenBuffer, _credential_fields, validate_refresh_form
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -37,16 +38,24 @@ _LOCK_HOLD = b"!"
 _LOCK_READY = b"R"
 _CUSTODY = "cold-custody.json"
 _INVOCATION = "cold-invocation.json"
-_LIMIT = 4096
+_REFRESH_CUSTODY = "refresh-custody.json"
+_REFRESH_INVOCATION = "refresh-invocation.json"
+_UNSET = object()
+_LIMIT = 16384
 _CREDENTIAL_LIMIT = 65536
 _LOCK_TIME = .5
 _RUNTIME_PARENT = Path("/run/user")
 _CATALOG_MODEL = "gemini-2.5-flash"
 _CATALOG_FIELD = "historical_catalog_models"
+_CATALOG_META_FIELD = "historical_catalog_meta"
 _HOLD_KEY_FIELD = "account_hold_key"
+_MAX_PICKER_MODELS = 64
+_MAX_OUTPUT_TOKENS = 65_535
+_SESSIONS_DIR = "sessions"
 
 
 _STORAGE_UNAVAILABLE = "Google registration storage is unavailable"
+_RUNTIME_PARENT_NOT_PRIVATE = "Google runtime parent directory is not private"
 _HISTORICAL_CATALOG_UNAVAILABLE = "Google historical catalog is unavailable"
 _TEMP_CLEANUP_INSPECTION = "Google registration temporary cleanup requires inspection"
 _COLD_STAGE_CLEANUP_INSPECTION = "Google cold replica staging cleanup requires inspection"
@@ -58,6 +67,10 @@ class RegistrationUnavailable(RuntimeError):
 
 class RegistrationBusy(RegistrationUnavailable):
     """The registration lock is currently held by another operation."""
+
+
+class AccountSessionBusy(RegistrationUnavailable):
+    """The per-account Google session lock is currently held by an active session or refresh."""
 
 
 def _retain_cleanup_uncertainty(primary, cleanup, message):
@@ -122,6 +135,8 @@ class ColdCheck:
     enrollment: Enrollment
     nonce: str
     credential_identity: FileIdentity
+    is_refresh: bool = False
+    prior_refresh_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -142,6 +157,7 @@ class RegistrationStatus:
     phase: Phase
     build_digest: str = field(default="", compare=False)
     account_hold_key: str | None = field(default=None, compare=False)
+    record_mtime_ns: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -179,6 +195,7 @@ class DisconnectSummary:
     runtime_targets: tuple[RuntimeTarget, ...]
     is_empty_begin_stub: bool
     resuming_moved_label: bool
+    account_hold_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +203,17 @@ class HistoricalGoogleCatalog:
     """Model projection at native cold retirement for one published registration."""
 
     models: tuple[str, ...]
+    model_specs: tuple[CatalogModelSpec, ...] = ()
+    version: int = 2
+    truncated: bool = False
+    acp_intersected: bool = False
+    observed_at_unix: int | None = None
+    refresh_count: int = 0
+
+    def resolved_specs(self) -> tuple[CatalogModelSpec, ...]:
+        if self.model_specs:
+            return self.model_specs
+        return tuple(CatalogModelSpec(id=m) for m in self.models)
 
 
 @dataclass(frozen=True)
@@ -220,6 +248,7 @@ class _Record:
     cold_metadata_spent: int = 0
     metadata_pending: bool = False
     historical_catalog_models: tuple[str, ...] | None = None
+    historical_catalog_meta: dict[str, object] | None = None
     account_hold_key: str | None = None
 
     def status(self):
@@ -405,14 +434,16 @@ def _record_version(values):
     version = values["version"]
     fields = _Record.__dataclass_fields__.keys() - {_HOLD_KEY_FIELD}
     keys = values.keys() - {_HOLD_KEY_FIELD}
-    if version == 1 and keys == fields - {_CATALOG_FIELD}:
+    if version == 1 and keys == fields - {_CATALOG_FIELD, _CATALOG_META_FIELD}:
         return version
-    if version == 2 and keys == fields:
+    if version == 2 and keys == fields - {_CATALOG_META_FIELD}:
+        return version
+    if version == 3 and keys == fields and _HOLD_KEY_FIELD in values:
         return version
     raise ValueError
 
 
-def _terminal_catalog(values, phase, enroll_spent, cold_spent, pending):
+def _terminal_catalog_v2(values, phase, enroll_spent, cold_spent, pending):
     models = values[_CATALOG_FIELD]
     if (phase is not Phase.COLD_RETIREMENT_OBSERVED or enroll_spent != len(_ENROLLMENT_ROUTES)
             or cold_spent != len(_COLD_ROUTES) or pending
@@ -421,10 +452,71 @@ def _terminal_catalog(values, phase, enroll_spent, cold_spent, pending):
     return tuple(models)
 
 
+def _validate_catalog_meta_entry(entry) -> dict[str, object]:
+    if (
+        type(entry) is not dict
+        or set(entry) != {"id", "tools", "context_limit", "output_limit"}
+        or type(entry["id"]) is not str
+        or not is_valid_model_slug(entry["id"])
+        or type(entry["tools"]) is not bool
+        or type(entry["context_limit"]) is not int
+        or not 1 <= entry["context_limit"] < (1 << 31)
+        or type(entry["output_limit"]) is not int
+        or not 1 <= entry["output_limit"] <= _MAX_OUTPUT_TOKENS
+    ):
+        raise ValueError
+    return {
+        "context_limit": entry["context_limit"],
+        "id": entry["id"],
+        "output_limit": entry["output_limit"],
+        "tools": entry["tools"],
+    }
+
+
+def _terminal_catalog_v3(values, phase, enroll_spent, cold_spent, pending, hold_key):
+    models = values[_CATALOG_FIELD]
+    meta = values[_CATALOG_META_FIELD]
+    if (
+        phase is not Phase.COLD_RETIREMENT_OBSERVED
+        or enroll_spent != len(_ENROLLMENT_ROUTES)
+        or cold_spent != len(_COLD_ROUTES)
+        or pending
+        or not _hex(hold_key, 64)
+        or type(models) is not list
+        or len(models) > _MAX_PICKER_MODELS
+        or any(type(m) is not str or not is_valid_model_slug(m) for m in models)
+        or len(set(models)) != len(models)
+        or type(meta) is not dict
+        or set(meta) != {"models", "truncated", "acp_intersected", "observed_at_unix", "refresh_count"}
+        or type(meta["models"]) is not list
+        or type(meta["truncated"]) is not bool
+        or type(meta["acp_intersected"]) is not bool
+        or type(meta["observed_at_unix"]) is not int
+        or meta["observed_at_unix"] < 0
+        or type(meta["refresh_count"]) is not int
+        or not 0 <= meta["refresh_count"] < (1 << 31)
+    ):
+        raise ValueError
+    cleaned_entries = [_validate_catalog_meta_entry(entry) for entry in meta["models"]]
+    if [entry["id"] for entry in cleaned_entries] != models:
+        raise ValueError
+    cleaned_meta: dict[str, object] = {
+        "acp_intersected": meta["acp_intersected"],
+        "models": cleaned_entries,
+        "observed_at_unix": meta["observed_at_unix"],
+        "refresh_count": meta["refresh_count"],
+        "truncated": meta["truncated"],
+    }
+    return tuple(models), cleaned_meta
+
+
 def _encode(record):
     values = asdict(record)
     if record.version == 1:
         del values[_CATALOG_FIELD]
+        del values[_CATALOG_META_FIELD]
+    elif record.version == 2:
+        del values[_CATALOG_META_FIELD]
     if record.account_hold_key is None:
         del values[_HOLD_KEY_FIELD]
     return values
@@ -448,13 +540,18 @@ def _decode(raw):
         digest, observed, hold_key = _validate_stored_credential(values, phase, nonce, credential)
         enroll_spent, cold_spent, pending = _validate_stored_admission(values, phase)
         models = None
+        meta = None
         if version == 2:
             if not raw.isascii() or b"\0" in raw:
                 raise ValueError
-            models = _terminal_catalog(values, phase, enroll_spent, cold_spent, pending)
+            models = _terminal_catalog_v2(values, phase, enroll_spent, cold_spent, pending)
+        elif version == 3:
+            if not raw.isascii() or b"\0" in raw:
+                raise ValueError
+            models, meta = _terminal_catalog_v3(values, phase, enroll_spent, cold_spent, pending, hold_key)
         return _Record(version, enrollment, _file_identity(values["lock_identity"]), phase, nonce,
                        None if credential is None else _file_identity(credential), digest, observed,
-                       enroll_spent, cold_spent, pending, models, hold_key)
+                       enroll_spent, cold_spent, pending, models, meta, hold_key)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise RegistrationUnavailable("invalid Google registration receipt") from None
 
@@ -511,12 +608,14 @@ def _child(pins, parent, name, *, create=False, private=False, owned=False, excl
     return _Directory(path, fd, parent, private, owned), created
 
 
-def _state_root(pins, create):
+def _open_anchor_dir(pins, anchor: Path, *, create: bool, owned_ancestor: Path | None, create_under: Path | None = None):
     if not os.geteuid() or os.getuid() != os.geteuid():
         raise RegistrationUnavailable("Google registration requires the workstation account")
+    if not anchor.is_absolute():
+        raise RegistrationUnavailable(_STORAGE_UNAVAILABLE)
     home = _account_home()
-    anchor = home / ".local" / "state" / "oc-sandbox" / "google"
     sandbox = (home / "opencode-sandbox").resolve()
+    create_root = create_under if create_under is not None else owned_ancestor
     fd = os.open("/", _DIRECTORY)
     pins.callback(os.close, fd)
     directory = _Directory(Path("/"), fd)
@@ -524,10 +623,21 @@ def _state_root(pins, create):
         component = directory.path / name
         if _inside_sandbox(component, sandbox, check_contains=component == anchor):
             raise RegistrationUnavailable("Google registration state overlaps the sandbox")
-        directory, _ = _child(pins, directory, name, create=create and directory.path.is_relative_to(home),
-                              private=component == anchor, owned=component == home)
+        may_create = create and (create_root is None or directory.path.is_relative_to(create_root))
+        directory, _ = _child(pins, directory, name, create=may_create,
+                              private=component == anchor, owned=component == owned_ancestor)
     directory.verify()
     return directory
+
+
+def _state_root(pins, create, *, state_dir: Path | None = None):
+    home = _account_home()
+    if state_dir is not None:
+        if not state_dir.is_absolute():
+            raise RegistrationUnavailable("Google registration state path must be absolute")
+        return _open_anchor_dir(pins, state_dir, create=create, owned_ancestor=home, create_under=state_dir.parent)
+    anchor = home / ".local" / "state" / "oc-sandbox" / "google"
+    return _open_anchor_dir(pins, anchor, create=create, owned_ancestor=home)
 
 
 @dataclass(frozen=True)
@@ -584,6 +694,8 @@ class _Slot:
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
         if os.pread(self.lock, 2, 0) != _LOCK_READY or not _same_private_sample(lock_before, self.verify()):
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        if record.phase is Phase.COLD_RETIREMENT_OBSERVED:
+            _assert_no_lingering_cold_custody(self, version=record.version)
         return record
 
     def latch(self):
@@ -791,13 +903,88 @@ def _historical_catalog_models(models):
     if (type(models) is not tuple or len(models) > 128 or not all(map(_valid_identifier, models))
             or len(set(models)) != len(models)):
         raise RegistrationUnavailable("invalid Google cold catalog observation")
-    return (_CATALOG_MODEL,) if _CATALOG_MODEL in models else ()
+    return tuple(m for m in models if is_valid_model_slug(m))[:_MAX_PICKER_MODELS]
+
+
+def _build_v3_catalog_meta(observed, acp, *, refresh_count: int) -> tuple[tuple[str, ...], dict[str, object]]:
+    from .enrollment import _valid_identifier
+
+    raw_models = observed.gemini_models
+    if (
+        type(raw_models) is not tuple
+        or len(raw_models) > 128
+        or not all(map(_valid_identifier, raw_models))
+        or len(set(raw_models)) != len(raw_models)
+    ):
+        raise RegistrationUnavailable("invalid Google cold catalog observation")
+    raw_specs = getattr(observed, "model_specs", ())
+    if raw_specs:
+        if (
+            type(raw_specs) is not tuple
+            or any(type(spec) is not CatalogModelSpec for spec in raw_specs)
+            or tuple(spec.id for spec in raw_specs) != raw_models
+        ):
+            raise RegistrationUnavailable("invalid Google cold catalog model specs")
+        specs = tuple(spec for spec in raw_specs if is_valid_model_slug(spec.id))
+    else:
+        specs = tuple(CatalogModelSpec(id=m) for m in raw_models if is_valid_model_slug(m))
+    acp_selectable = getattr(acp, "acp_selectable_models", None)
+    acp_intersected = False
+    if type(acp_selectable) is tuple:
+        allowed = set(acp_selectable)
+        specs = tuple(spec for spec in specs if spec.id in allowed)
+        acp_intersected = True
+    truncated = bool(getattr(observed, "truncated", False)) or len(specs) > _MAX_PICKER_MODELS
+    specs = specs[:_MAX_PICKER_MODELS]
+    models = tuple(spec.id for spec in specs)
+    meta: dict[str, object] = {
+        "acp_intersected": acp_intersected,
+        "models": [spec.to_record_dict() for spec in specs],
+        "observed_at_unix": max(0, int(time.time())),
+        "refresh_count": refresh_count,
+        "truncated": truncated,
+    }
+    return models, meta
+
+
+def _assert_no_lingering_cold_custody(slot, *, version: int) -> None:
+    label = slot.directory.path.name
+    if not (
+        _absent(_REFRESH_CUSTODY, directory=slot.directory.fd)
+        and _absent(_REFRESH_INVOCATION, directory=slot.directory.fd)
+    ):
+        raise RegistrationUnavailable(
+            f"Google catalog refresh did not finish cleanly for '{label}'; "
+            f"inspect custody receipts or run `oc-sandbox google disconnect {label}`."
+        )
+    if version >= 3 and not (
+        _absent(_CUSTODY, directory=slot.directory.fd)
+        and _absent(_INVOCATION, directory=slot.directory.fd)
+    ):
+        raise RegistrationUnavailable(
+            f"Google cold custody receipts require inspection for '{label}'; "
+            f"run `oc-sandbox google disconnect {label}`."
+        )
+
+
+def _unlink_cold_custody_receipts(slot, *, include_enrollment: bool = True) -> None:
+    names = (
+        (_REFRESH_INVOCATION, _REFRESH_CUSTODY, _INVOCATION, _CUSTODY)
+        if include_enrollment
+        else (_REFRESH_INVOCATION, _REFRESH_CUSTODY)
+    )
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=slot.directory.fd)
+        except FileNotFoundError:
+            pass
+    os.fsync(slot.directory.fd)
 
 
 class _HeldProfile:
     """Serialize metadata spending and subject binding under the held registration lock."""
 
-    def __init__(self, slot, record, profile, key_fd):
+    def __init__(self, slot, record, profile, key_fd, *, refresh_nonce: str | None = None, prior_refresh_count: int = 0):
         self._slot = slot
         self._record = record
         self._profile = profile
@@ -811,17 +998,59 @@ class _HeldProfile:
         self._invocation = None
         self._phase_scope = object()
         self._spawn_consumed = False
-        self._cold_digest = (sha256(_credential_bytes(profile, record)).digest()
-                             if record.phase is Phase.COLD_CHECKING else None)
+        self._refresh_nonce = refresh_nonce
+        self._prior_refresh_count = prior_refresh_count
+        self._refresh_cold_spent = 0
+        self._refresh_subject_observed = False
+        self._refresh_committed = False
+        self._last_custody_event: str | None = None
+        self._cold_digest = (
+            sha256(_credential_bytes(profile, record)).digest()
+            if (record.phase is Phase.COLD_CHECKING or refresh_nonce is not None)
+            else None
+        )
+
+    @property
+    def _is_cold_like(self) -> bool:
+        return self._record.phase is Phase.COLD_CHECKING or self._refresh_nonce is not None
+
+    @property
+    def _effective_check_nonce(self) -> str | None:
+        return self._refresh_nonce if self._refresh_nonce is not None else self._record.check_nonce
+
+    @property
+    def _custody_name(self) -> str:
+        return _REFRESH_CUSTODY if self._refresh_nonce is not None else _CUSTODY
+
+    @property
+    def _invocation_name(self) -> str:
+        return _REFRESH_INVOCATION if self._refresh_nonce is not None else _INVOCATION
 
     def close(self):
         with self._lock:
             self._active = False
-            if self._replica is not None:
-                try:
+            try:
+                if self._replica is not None:
                     self.abandon_cold_replica(self._replica)
-                finally:
+                if self._refresh_nonce is not None and not self._refresh_committed:
+                    self._cleanup_aborted_refresh_custody()
+            finally:
+                if self._replica is not None:
                     self._replica.close()
+
+    def _cleanup_aborted_refresh_custody(self) -> None:
+        replica_clear = self._replica is None or self._replica.removed()
+        if self._last_custody_event in ("launch", "attested"):
+            native_clear = False
+        elif self._last_custody_event == "retired":
+            native_clear = self._native is not None and self._native.retired == self._invocation
+        else:
+            native_clear = (
+                not self._spawn_consumed
+                or (self._replica is not None and self._replica._confirmed_no_spawn())
+            )
+        if replica_clear and native_clear:
+            _unlink_cold_custody_receipts(self._slot, include_enrollment=False)
 
     def _verify(self):
         _verify_binding(self._slot, self._record, self._profile, self._key_fd)
@@ -870,9 +1099,9 @@ class _HeldProfile:
                     raise RegistrationUnavailable("Google cold replica root is not private and fresh")
                 enrolled = self._record.enrollment
                 custody = {"registration": enrolled.registration_id, "generation": enrolled.generation,
-                           "check": self._record.check_nonce, "root": str(root), "device": info.st_dev,
+                           "check": self._effective_check_nonce, "root": str(root), "device": info.st_dev,
                            "inode": info.st_ino, "uid": info.st_uid, "unit": unit}
-                _write_private(self._slot.directory.fd, _CUSTODY,
+                _write_private(self._slot.directory.fd, self._custody_name,
                                json.dumps(custody, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
                 self._check_current()
                 self._check_authority(authorized)
@@ -909,7 +1138,11 @@ class _HeldProfile:
     def _reserve_spawn(self, phase, authorized):
         self._check_authority(authorized)
         self._check_current()
-        if self._spawn_consumed or self._record.phase is not phase:
+        phase_ok = (self._record.phase is phase) or (
+            phase is Phase.COLD_CHECKING and self._refresh_nonce is not None
+            and self._record.phase is Phase.COLD_RETIREMENT_OBSERVED
+        )
+        if self._spawn_consumed or not phase_ok:
             raise RegistrationUnavailable("Google native launch authority is spent or unavailable")
         self._spawn_consumed = True
 
@@ -944,12 +1177,17 @@ class _HeldProfile:
             identity = service.attested
             if identity is None or service.invocation() != identity:
                 raise RegistrationUnavailable("Google native invocation does not match the original attestation")
-            if self._record.phase is Phase.COLD_CHECKING:
-                custody = _custody_record(self._slot, self._record)
+            if self._is_cold_like:
+                custody = _custody_record(
+                    self._slot,
+                    self._record,
+                    expected_check=self._effective_check_nonce,
+                    custody_name=self._custody_name,
+                )
                 if self._replica is None or custody["unit"] != identity.unit or self._replica.unit != identity.unit:
                     raise RegistrationUnavailable("Google cold replica belongs to another unit")
                 self._replica.mount_path()
-                _write_private(self._slot.directory.fd, _INVOCATION, json.dumps({
+                _write_private(self._slot.directory.fd, self._invocation_name, json.dumps({
                     "unit": identity.unit, "invocation": identity.invocation_id,
                 }, sort_keys=True).encode("ascii") + b"\n")
                 self._replica._bind(service, identity)
@@ -963,11 +1201,20 @@ class _HeldProfile:
     def _native_current(self):
         if self._native is None or self._native.invocation() != self._invocation:
             raise RegistrationUnavailable("Google native metadata invocation is unavailable")
-        if self._record.phase is Phase.COLD_CHECKING:
+        if self._is_cold_like:
             if self._replica is None:
                 raise RegistrationUnavailable("Google cold metadata requires its exact staged replica")
             self._replica.mount_path()
-            invocation = _custody_invocation(self._slot, _custody_record(self._slot, self._record))
+            invocation = _custody_invocation(
+                self._slot,
+                _custody_record(
+                    self._slot,
+                    self._record,
+                    expected_check=self._effective_check_nonce,
+                    custody_name=self._custody_name,
+                ),
+                invocation_name=self._invocation_name,
+            )
             if invocation["invocation"] != self._invocation.invocation_id:
                 raise RegistrationUnavailable("Google cold invocation receipt changed")
 
@@ -977,14 +1224,27 @@ class _HeldProfile:
             self._verify()
             if event not in ("launch", "attested", "no-spawn", "retired"):
                 raise RegistrationUnavailable("Google native custody event is invalid")
-            if self._record.phase not in (Phase.ENROLLING, Phase.COLD_CHECKING):
+            if self._record.phase not in (Phase.ENROLLING, Phase.COLD_CHECKING) and self._refresh_nonce is None:
                 raise RegistrationUnavailable("Google native custody phase is unavailable")
             label = "enrollment" if self._record.phase is Phase.ENROLLING else "cold"
             enrollment = self._record.enrollment
             data = {**receipt, "label": enrollment.label, "registration": enrollment.registration_id,
                     "generation": enrollment.generation}
-            _write_private(self._slot.directory.fd, f"{label}-native-{event}.json",
-                           json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+            if self._refresh_nonce is not None:
+                # Refresh custody uses atomic replace so repeated refreshes overwrite cleanly.
+                name = f"{label}-native-{event}.json"
+                tmp = f".{name}.{secrets.token_hex(8)}"
+                _write_private(
+                    self._slot.directory.fd,
+                    tmp,
+                    json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n",
+                )
+                os.replace(tmp, name, src_dir_fd=self._slot.directory.fd, dst_dir_fd=self._slot.directory.fd)
+                os.fsync(self._slot.directory.fd)
+            else:
+                _write_private(self._slot.directory.fd, f"{label}-native-{event}.json",
+                               json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+            self._last_custody_event = event
 
     def verify_native_invocation(self, *, authorized):
         with self._lock, _metadata_storage_errors():
@@ -1028,21 +1288,54 @@ class _HeldProfile:
         with self._lock, _metadata_storage_errors():
             self.verify_cold_source()
             self._check_authority(authorized)
-            _require_cold_observation(self._record, observation)
+            is_refresh = self._refresh_nonce is not None
+            expected_check = (
+                ColdCheck(
+                    self._record.enrollment,
+                    self._refresh_nonce,
+                    self._record.credential_identity,
+                    is_refresh=True,
+                    prior_refresh_count=self._prior_refresh_count,
+                )
+                if is_refresh
+                else self._record.check()
+            )
+            subject_ok = self._refresh_subject_observed if is_refresh else self._record.cold_subject_observed
+            _require_cold_observation(self._record, observation, expected_check=expected_check, subject_ok=subject_ok)
             retired = self._phase_retirement(completion, service, acp, cold=True)
             if type(observed) is not ColdMetadataObservation or observed.completion is not completion:
                 raise RegistrationUnavailable("Google cold catalog completion changed")
-            models = _historical_catalog_models(observed.gemini_models)
-            custody = _custody_record(self._slot, self._record)
-            invocation = _custody_invocation(self._slot, custody)
+            next_refresh_count = self._prior_refresh_count + 1 if is_refresh else 0
+            models, meta = _build_v3_catalog_meta(observed, acp, refresh_count=next_refresh_count)
+            custody = _custody_record(
+                self._slot,
+                self._record,
+                expected_check=self._effective_check_nonce,
+                custody_name=self._custody_name,
+            )
+            invocation = _custody_invocation(self._slot, custody, invocation_name=self._invocation_name)
+            cold_spent = self._refresh_cold_spent if is_refresh else self._record.cold_metadata_spent
             if (retired.unit != invocation["unit"] or retired.invocation_id != invocation["invocation"]
                     or self._replica is None or str(self._replica.root) != custody["root"] or not self._replica.removed()
                     or self._record.enrollment_metadata_spent != len(_ENROLLMENT_ROUTES)
-                    or self._record.cold_metadata_spent != len(_COLD_ROUTES)):
+                    or cold_spent != len(_COLD_ROUTES)):
                 raise RegistrationUnavailable("Google cold custody retirement is incomplete")
-            record = replace(self._record, version=2, phase=Phase.COLD_RETIREMENT_OBSERVED,
-                             check_nonce=None, cold_subject_observed=False, historical_catalog_models=models)
+            record = replace(
+                self._record,
+                version=3,
+                phase=Phase.COLD_RETIREMENT_OBSERVED,
+                check_nonce=None,
+                cold_subject_observed=False,
+                cold_metadata_spent=len(_COLD_ROUTES),
+                historical_catalog_models=models,
+                historical_catalog_meta=meta,
+            )
             self._save(record, authorized=authorized)
+            _unlink_cold_custody_receipts(self._slot, include_enrollment=True)
+            if is_refresh:
+                self._refresh_committed = True
+            else:
+                mark_generation_fresh(record.account_hold_key, record.enrollment.generation)
             return record.status()
 
     def _check_current(self, *, pending=False):
@@ -1095,6 +1388,9 @@ class _HeldProfile:
                         self._record.account_hold_key, hold_key
                     ):
                         raise AccountBindingError("Google shared account hold key does not match enrollment")
+                    if self._refresh_nonce is not None:
+                        self._refresh_subject_observed = True
+                        return proof
                     updated = replace(
                         self._record,
                         cold_subject_observed=True,
@@ -1116,8 +1412,8 @@ class _HeldProfile:
     def refresh(self, form):
         """Match refresh fields against the exact registered credential of a cold check."""
         with self._lock:
-            if (not self._active or self._spending or self._record.phase is not Phase.COLD_CHECKING
-                    or self._record.cold_metadata_spent):
+            cold_spent = self._refresh_cold_spent if self._refresh_nonce is not None else self._record.cold_metadata_spent
+            if not self._active or self._spending or not self._is_cold_like or cold_spent:
                 raise RegistrationUnavailable("the exact Google cold refresh is unavailable")
             try:
                 self._check_current()
@@ -1130,6 +1426,25 @@ class _HeldProfile:
             except (OSError, ProviderConfigError) as error:
                 raise _storage_refusal(error, "Google cold refresh credential is unavailable") from None
 
+    def _invoke_metadata_send(self, send: Callable[[], None]) -> None:
+        unsettled = "Google metadata write is unsettled"
+        try:
+            result = send()
+        except Exception:
+            raise RegistrationUnavailable(unsettled) from None
+        if result is not None:
+            raise RegistrationUnavailable(unsettled)
+
+    def _spend_refresh_locked(self, route: MetadataRoute, send: Callable[[], None], authorized: Callable[[], bool]) -> None:
+        index = self._refresh_cold_spent
+        if index == len(_COLD_ROUTES) or route is not _COLD_ROUTES[index]:
+            raise RegistrationUnavailable("Google metadata route is unavailable in this phase")
+        self._check_authority(authorized)
+        self._native_current()
+        self._refresh_cold_spent = index + 1
+        self._invoke_metadata_send(send)
+        self._check_current()
+
     def spend(self, route: MetadataRoute, send: Callable[[], None], *, authorized: Callable[[], bool]) -> None:
         """Persist an ordered spend for the controller's write, with no reply settlement."""
         if type(route) is not MetadataRoute or not callable(send) or not callable(authorized):
@@ -1140,6 +1455,9 @@ class _HeldProfile:
             self._spending = True
             try:
                 self._check_current()
+                if self._refresh_nonce is not None:
+                    self._spend_refresh_locked(route, send, authorized)
+                    return
                 if self._record.phase == Phase.ENROLLING:
                     routes, counter = _ENROLLMENT_ROUTES, "enrollment_metadata_spent"
                 else:
@@ -1154,12 +1472,7 @@ class _HeldProfile:
                 self._check_authority(authorized)
                 self._native_current()
                 self._check_authority(authorized)
-                try:
-                    result = send()
-                except Exception:
-                    raise RegistrationUnavailable("Google metadata write is unsettled") from None
-                if result is not None:
-                    raise RegistrationUnavailable("Google metadata write is unsettled")
+                self._invoke_metadata_send(send)
                 self._check_current(pending=True)
                 self._save(replace(self._record, metadata_pending=False), authorized=authorized)
             except (OSError, ProviderConfigError) as error:
@@ -1168,8 +1481,10 @@ class _HeldProfile:
                 self._spending = False
 
 
-def _pinned_profile(pins, slot, record, profile, key_fd):
-    held = _HeldProfile(slot, record, profile, key_fd)
+def _pinned_profile(pins, slot, record, profile, key_fd, *, refresh_nonce: str | None = None, prior_refresh_count: int = 0):
+    held = _HeldProfile(
+        slot, record, profile, key_fd, refresh_nonce=refresh_nonce, prior_refresh_count=prior_refresh_count
+    )
     pins.enter_context(_held_profile_lifetime(held))
     launch = held.reserve_enrollment_spawn if record.phase is Phase.ENROLLING else None
     return PinnedProfile(profile.path, profile.fd, launch, held.bind, held.spend, held.refresh,
@@ -1227,13 +1542,14 @@ def _read_private_record(directory, leaf):
     raise RegistrationUnavailable("Google custody receipt is unavailable")
 
 
-def _custody_record(slot, current):
-    record = _read_private_record(slot.directory.fd, _CUSTODY)
+def _custody_record(slot, current, *, expected_check: str | None = None, custody_name: str = _CUSTODY):
+    record = _read_private_record(slot.directory.fd, custody_name)
     expected = current.enrollment
+    nonce = current.check_nonce if expected_check is None else expected_check
     expected_root = _RUNTIME_PARENT / str(os.geteuid()) / "oc-g-"
     if (set(record) != {"registration", "generation", "check", "root", "device", "inode", "uid", "unit"}
             or record["registration"] != expected.registration_id or record["generation"] != expected.generation
-            or record["check"] != current.check_nonce or record["uid"] != os.geteuid()
+            or record["check"] != nonce or record["uid"] != os.geteuid()
             or type(record["root"]) is not str or re.fullmatch(re.escape(str(expected_root)) + r"[0-9a-f]{24}", record["root"]) is None
             or type(record["unit"]) is not str or re.fullmatch(r"oc-google-acp-[a-f0-9]{24}\.service", record["unit"]) is None
             or type(record["device"]) is not int or record["device"] < 0 or type(record["inode"]) is not int or record["inode"] <= 0):
@@ -1241,19 +1557,23 @@ def _custody_record(slot, current):
     return record
 
 
-def _custody_invocation(slot, custody):
-    invocation = _read_private_record(slot.directory.fd, _INVOCATION)
+def _custody_invocation(slot, custody, *, invocation_name: str = _INVOCATION):
+    invocation = _read_private_record(slot.directory.fd, invocation_name)
     if (set(invocation) != {"unit", "invocation"} or invocation["unit"] != custody["unit"]
             or not _hex(invocation["invocation"], 32)):
         raise RegistrationUnavailable("Google cold invocation receipt is unavailable")
     return invocation
 
 
-def _require_cold_observation(current, observation):
-    if (type(observation) is not ColdObservation or observation.check != current.check()
+def _require_cold_observation(current, observation, *, expected_check=None, subject_ok: bool | None = None):
+    if type(current) is not _Record:
+        raise RegistrationUnavailable("Google cold observation is incomplete")
+    target_check = current.check() if expected_check is None else expected_check
+    observed_subject = current.cold_subject_observed if subject_ok is None else subject_ok
+    if (type(observation) is not ColdObservation or observation.check != target_check
             or observation.authenticated_metadata is not True or observation.native_retired is not True
             or type(observation.prompt_count) is not int or observation.prompt_count != 0
-            or not current.cold_subject_observed):
+            or not observed_subject):
         raise RegistrationUnavailable("Google cold observation is incomplete")
 
 
@@ -1369,12 +1689,15 @@ class RegistrationJournal:
             if slot is None:
                 return None
             record = slot.fetch()
+            if record.phase is Phase.COLD_RETIREMENT_OBSERVED:
+                _assert_no_lingering_cold_custody(slot, version=record.version)
             with ExitStack() as pins:
                 profile = self._exact_profile(pins, slot, record)
                 _open_subject_key(pins, slot, record.enrollment)
                 if record.credential_identity is not None:
                     _check_credential(pins, profile, record)
-            return record.status()
+            record_mtime = os.stat(_RECORD, dir_fd=slot.directory.fd, follow_symlinks=False).st_mtime_ns
+            return replace(record.status(), record_mtime_ns=record_mtime)
 
     def read_historical_catalog(self, *, expected_build_digest: str, deadline: float) -> HistoricalGoogleCatalog:
         """Sample the historical receipt under the journal lock using read-only descriptors."""
@@ -1390,7 +1713,7 @@ class RegistrationJournal:
         if (record.historical_catalog_models is None or record.enrollment.build_digest != expected_build_digest
                 or time.monotonic() >= deadline):
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
-        return HistoricalGoogleCatalog(record.historical_catalog_models)
+        return _catalog_from_record(record)
 
     def _sample_historical_record(self, label, deadline):
         with _HistoricalPins() as pins:
@@ -1476,6 +1799,74 @@ class RegistrationJournal:
             slot.store(checking, recheck=lambda: _verify_binding(slot, checking, profile, key_fd))
             yield view
 
+    def begin_catalog_refresh(
+        self,
+        expected_build_digest: str,
+        *,
+        expected_account_hold_key: str | None = None,
+        expected_generation: str | None = None,
+        expected_registration_id: str | None = None,
+    ) -> ColdCheck:
+        """Verify an existing terminal registration is eligible for metadata-only catalog refresh."""
+        if not _hex(expected_build_digest, 64):
+            raise RegistrationUnavailable("invalid Google build digest")
+        with self._locked() as slot, ExitStack() as pins:
+            if slot is None:
+                raise RegistrationUnavailable(f"Google registration '{self.label}' is not connected")
+            record = slot.fetch()
+            if record.phase is not Phase.COLD_RETIREMENT_OBSERVED:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' is not ready for refresh (phase: {record.phase.value})"
+                )
+            _assert_no_lingering_cold_custody(slot, version=record.version)
+            if record.enrollment.build_digest != expected_build_digest:
+                raise RegistrationUnavailable("Google registration build digest does not match pinned artifacts")
+            if not _hex(record.account_hold_key, 64) or record.subject_digest is None or record.credential_identity is None:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' requires reconnect (disconnect and connect again)"
+                )
+            _verify_refresh_identity_binding(
+                record,
+                expected_account_hold_key=expected_account_hold_key,
+                expected_generation=expected_generation,
+                expected_registration_id=expected_registration_id,
+            )
+            profile = self._exact_profile(pins, slot, record)
+            _open_subject_key(pins, slot, record.enrollment)
+            _check_credential(pins, profile, record)
+            prior_count = (
+                int(record.historical_catalog_meta["refresh_count"])
+                if record.historical_catalog_meta is not None
+                else 0
+            )
+            return ColdCheck(
+                record.enrollment,
+                secrets.token_hex(16),
+                record.credential_identity,
+                is_refresh=True,
+                prior_refresh_count=prior_count,
+            )
+
+    @contextmanager
+    def refresh_profile(self, check: ColdCheck):
+        """Pin an existing terminal profile for catalog refresh without mutating registration.json early."""
+        if type(check) is not ColdCheck or not check.is_refresh or not _hex(check.nonce, 32):
+            raise RegistrationUnavailable("invalid Google refresh check")
+        with self._exact(check.enrollment, Phase.COLD_RETIREMENT_OBSERVED) as (slot, record, profile, pins, key_fd):
+            _assert_no_lingering_cold_custody(slot, version=record.version)
+            if record.credential_identity != check.credential_identity:
+                raise RegistrationUnavailable("the exact Google credential changed")
+            _check_credential(pins, profile, record)
+            yield _pinned_profile(
+                pins,
+                slot,
+                record,
+                profile,
+                key_fd,
+                refresh_nonce=check.nonce,
+                prior_refresh_count=check.prior_refresh_count,
+            )
+
     @classmethod
     def list_labels(cls) -> LabelInventory:
         """Enumerate valid registration labels and unsafe sorted positions without echoing raw names."""
@@ -1494,8 +1885,31 @@ class RegistrationJournal:
                 return OrphanProfileReport((), ())
             return _scan_profiles_dir(profiles.fd, referenced_generations)
 
+    def peek_disconnect_hold_key(self) -> str | None:
+        """Read account_hold_key under the slot lock without tripping on lingering custody receipts."""
+        with ExitStack() as pins:
+            registrations = _open_state_subdir(pins, "registrations")
+            if registrations is None:
+                return None
+            moved_name = f"{_DISCONNECT_PREFIX}{self.label}"
+            if _absent(self.label, directory=registrations.fd) and _absent(moved_name, directory=registrations.fd):
+                return None
+            directory, resuming_moved = _open_disconnect_label_dir(pins, registrations, self.label)
+            entries = sorted(os.listdir(directory.fd))
+            lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, resuming_moved)
+            record, _ = _read_disconnect_record(directory, lock_fd, lock_state, self.label)
+            if record is not None and _hex(record.account_hold_key, 64):
+                return record.account_hold_key
+            return None
+
     @contextmanager
-    def prepare_disconnect(self, *, check_unit_inactive, runtime_parent: Path | None = None):
+    def prepare_disconnect(
+        self,
+        *,
+        check_unit_inactive,
+        runtime_parent: Path | None = None,
+        expected_account_hold_key=_UNSET,
+    ):
         """Acquire lock, verify receipts/units/profile identity, and yield a crash-safe DisconnectPlan."""
         with ExitStack() as pins:
             root, registrations = _open_disconnect_roots(pins, self.label)
@@ -1503,6 +1917,10 @@ class RegistrationJournal:
             entries = sorted(os.listdir(directory.fd))
             lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, resuming_moved)
             resolved = _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, self.label, resuming_moved)
+            if expected_account_hold_key is not _UNSET and resolved.account_hold_key != expected_account_hold_key:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' changed before disconnect; retry disconnect."
+                )
             profiles_dir = _open_optional_private_dir(pins, root, "profiles")
             profile_path, profile_present, profile_has_token = _inspect_disconnect_profile(
                 root, profiles_dir, resolved.generation, resolved.profile_identity
@@ -1523,6 +1941,7 @@ class RegistrationJournal:
                 runtime_targets=runtime_targets,
                 is_empty_begin_stub=resolved.is_empty_stub,
                 resuming_moved_label=resuming_moved,
+                account_hold_key=resolved.account_hold_key,
             )
             yield _DisconnectPlan(
                 label=self.label,
@@ -1545,6 +1964,8 @@ _RUNTIME_LEAF_RE = re.compile(r"oc-g-[0-9a-f]{24}\Z")
 _ALL_CUSTODY_RECEIPTS = (
     _CUSTODY,
     _INVOCATION,
+    _REFRESH_CUSTODY,
+    _REFRESH_INVOCATION,
     "enrollment-native-launch.json",
     "enrollment-native-attested.json",
     "enrollment-native-no-spawn.json",
@@ -1563,6 +1984,20 @@ class _ResolvedDisconnect:
     from_subject_key: bool
     is_empty_stub: bool
     phase_label: str
+    account_hold_key: str | None = None
+def _verify_refresh_identity_binding(
+    record: _Record,
+    *,
+    expected_account_hold_key: str | None,
+    expected_generation: str | None,
+    expected_registration_id: str | None,
+) -> None:
+    if (
+        (expected_account_hold_key is not None and record.account_hold_key != expected_account_hold_key)
+        or (expected_generation is not None and record.enrollment.generation != expected_generation)
+        or (expected_registration_id is not None and record.enrollment.registration_id != expected_registration_id)
+    ):
+        raise RegistrationUnavailable("Google registration changed during refresh; retry refresh.")
 
 
 def _open_state_subdir(pins, name: str) -> _Directory | None:
@@ -1779,8 +2214,9 @@ def _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, label,
     record, record_error = _read_disconnect_record(directory, lock_fd, lock_state, label)
     if record is not None:
         phase = record.phase.value if lock_state == "ready" else f"{record.phase.value} ({lock_state})"
+        hold_key = record.account_hold_key if _hex(record.account_hold_key, 64) else None
         return _ResolvedDisconnect(
-            record.enrollment.generation, record.enrollment.profile_identity, False, False, phase
+            record.enrollment.generation, record.enrollment.profile_identity, False, False, phase, hold_key
         )
     if record_error == "missing" and _is_empty_begin_stub(entries, lock_fd, resuming_moved):
         phase = "resuming interrupted disconnect" if resuming_moved else "uninitialized stub"
@@ -1800,8 +2236,9 @@ def _verify_owned_dir_fd(parent_fd: int, name: str, *, repair_mode: bool = False
         entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or not os.path.samestat(info, entry):
             raise RegistrationUnavailable("Unsafe Google private directory; deleting nothing.")
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            if not repair_mode:
+        mode = stat.S_IMODE(info.st_mode)
+        if mode != 0o700:
+            if not repair_mode or (mode & 0o077):
                 raise RegistrationUnavailable("Unsafe Google private directory; deleting nothing.")
             os.fchmod(fd, 0o700)
             info = os.fstat(fd)
@@ -1932,6 +2369,7 @@ def _unlink_profile_token(profile_fd: int) -> None:
 
 def _unlink_runtime_secrets(rt_fd: int) -> None:
     _unlink_if_present(rt_fd, "metadata-key.pem")
+    _unlink_if_present(rt_fd, _ACP_TOKEN)
     try:
         prof_fd, _ = _verify_private_dir_fd(rt_fd, "profile")
     except FileNotFoundError:
@@ -1942,25 +2380,35 @@ def _unlink_runtime_secrets(rt_fd: int) -> None:
         os.close(prof_fd)
 
 
+def _drain_dir_fd(fd: int) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid():
+        raise RegistrationUnavailable("Refusing to remove non-owned directory")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.fchmod(fd, 0o700)
+    for entry in sorted(os.listdir(fd)):
+        child_info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(child_info.st_mode):
+            _rmtree_dir_fd(fd, entry)
+        else:
+            os.unlink(entry, dir_fd=fd)
+    os.fsync(fd)
+
+
 def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
     fd = os.open(name, _DIRECTORY, dir_fd=parent_fd)
     try:
-        info = os.fstat(fd)
-        if info.st_uid != os.geteuid():
-            raise RegistrationUnavailable("Refusing to remove non-owned directory")
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            os.fchmod(fd, 0o700)
-        for entry in sorted(os.listdir(fd)):
-            child_info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(child_info.st_mode):
-                _rmtree_dir_fd(fd, entry)
-            else:
-                os.unlink(entry, dir_fd=fd)
-        os.fsync(fd)
+        _drain_dir_fd(fd)
     finally:
         os.close(fd)
     os.rmdir(name, dir_fd=parent_fd)
     os.fsync(parent_fd)
+
+
+def _open_runtime_parent(pins, runtime_parent: Path) -> _Directory:
+    if any(part in (".", "..") for part in runtime_parent.parts[1:]):
+        raise RegistrationUnavailable(_STORAGE_UNAVAILABLE)
+    return _open_anchor_dir(pins, runtime_parent, create=False, owned_ancestor=None)
 
 
 def _drain_moved_runtime(parent_fd: int, moved_name: str) -> None:
@@ -2013,14 +2461,14 @@ def _remove_quarantined_runtime(parent_fd: int, target: RuntimeTarget, quarantin
 
 
 def _remove_runtime_target(target: RuntimeTarget, hook) -> None:
-    try:
-        parent_fd = os.open(target.parent, _DIRECTORY)
-    except FileNotFoundError:
-        return
-    try:
-        pinfo = os.fstat(parent_fd)
-        if pinfo.st_uid != os.geteuid() or stat.S_IMODE(pinfo.st_mode) != 0o700:
-            raise RegistrationUnavailable("Google runtime parent directory is not private")
+    with ExitStack() as pins:
+        try:
+            parent = _open_runtime_parent(pins, target.parent)
+        except FileNotFoundError:
+            return
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_RUNTIME_PARENT_NOT_PRIVATE) from None
+        parent_fd = parent.fd
         moved_name = f"{_DISCONNECT_RUNTIME_PREFIX}{target.leaf.removeprefix('oc-g-')}"
         quarantine_name = f".{target.leaf}-retire"
         _drain_moved_runtime(parent_fd, moved_name)
@@ -2033,8 +2481,6 @@ def _remove_runtime_target(target: RuntimeTarget, hook) -> None:
         )
         if not absent_all:
             raise RegistrationUnavailable("Could not confirm removal of Google runtime directory.")
-    finally:
-        os.close(parent_fd)
 
 
 def _drain_moved_profile(pdir: int, moved_name: str) -> None:
@@ -2107,6 +2553,22 @@ class _DisconnectPlan:
         self._expected_profile_id = expected_profile_id
         self._runtime_targets = runtime_targets
 
+    def read_pinned_refresh_token(self) -> RefreshTokenBuffer | None:
+        """Read and validate the pinned acp_token.json under held locks without path re-resolution."""
+        if self._generation is not None and self._profiles is not None:
+            token = _read_profile_dir_token(self._profiles.fd, self._generation, self._expected_profile_id)
+            if token is not None:
+                return token
+            moved_name = f"{_DISCONNECT_PROFILE_PREFIX}{self._generation}"
+            token = _read_profile_dir_token(self._profiles.fd, moved_name, None)
+            if token is not None:
+                return token
+        for target in self._runtime_targets:
+            token = _read_runtime_target_token(target)
+            if token is not None:
+                return token
+        return None
+
     def execute(self, *, _hook=None) -> bool:
         completed: list[str] = []
         token_removed: list[bool] = []
@@ -2132,3 +2594,1362 @@ class _DisconnectPlan:
                 f"Google disconnect stopped during {stage} (already removed: {done_text}{token_note}). "
                 f"Repeat `oc-sandbox google disconnect {self.label}` after resolving filesystem permissions."
             ) from None
+
+
+def _catalog_from_record(record: _Record) -> HistoricalGoogleCatalog:
+    models = record.historical_catalog_models or ()
+    if record.version == 3 and record.historical_catalog_meta is not None:
+        meta = record.historical_catalog_meta
+        specs = tuple(
+            CatalogModelSpec(
+                id=str(entry["id"]),
+                tools=bool(entry["tools"]),
+                context_limit=int(entry["context_limit"]),
+                output_limit=int(entry["output_limit"]),
+            )
+            for entry in meta["models"]
+        )
+        return HistoricalGoogleCatalog(
+            models=models,
+            model_specs=specs,
+            version=3,
+            truncated=bool(meta["truncated"]),
+            acp_intersected=bool(meta["acp_intersected"]),
+            observed_at_unix=int(meta["observed_at_unix"]),
+            refresh_count=int(meta["refresh_count"]),
+        )
+    return HistoricalGoogleCatalog(
+        models=models,
+        model_specs=tuple(CatalogModelSpec(id=m) for m in models),
+        version=record.version,
+    )
+
+
+def _verify_session_lock_inode(sessions_fd: int, lock_name: str, lock_fd: int) -> None:
+    fd_st = os.fstat(lock_fd)
+    path_st = os.stat(lock_name, dir_fd=sessions_fd, follow_symlinks=False)
+    if not _private_file(fd_st) or not os.path.samestat(fd_st, path_st):
+        raise RegistrationUnavailable("Google account session lock failed custody check")
+
+
+@contextmanager
+def google_account_session_lock(account_hold_key: str, *, shared: bool, state_dir: Path | None = None):
+    """Acquire non-blocking shared (live slot) or exclusive (refresh/disconnect) per-account lock."""
+    if not _hex(account_hold_key, 64):
+        raise RegistrationUnavailable("invalid Google account session lock key")
+    lock_name = f"{account_hold_key}.lock"
+    with ExitStack() as pins:
+        try:
+            root = _state_root(pins, True, state_dir=state_dir)
+            sessions, _ = _child(pins, root, _SESSIONS_DIR, create=True, private=True)
+            fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | _FILE, 0o600, dir_fd=sessions.fd)
+            pins.callback(os.close, fd)
+            os.fchmod(fd, 0o600)
+            op = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+            try:
+                fcntl.flock(fd, op)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise AccountSessionBusy(
+                        "Google account is currently in use by an active session or refresh; "
+                        "close active sessions before refreshing or disconnecting."
+                    ) from None
+                raise
+            pins.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+            _verify_session_lock_inode(sessions.fd, lock_name, fd)
+        except AccountSessionBusy:
+            raise
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable("Google account session lock is unavailable") from None
+        yield
+
+
+_REVOKED_DIR = "revoked-accounts"
+_REVOKED_LIMIT = 8192
+_MAX_TRACKED_GENERATIONS = 64
+SESSION_LOCK_NAME = "session.lock"
+_SESSION_LOCK_LIMIT = 1024
+_SESSION_IN_USE_MSG = "in use by a running oc-sandbox"
+_SESSION_UNVERIFIABLE_MSG = "cannot confirm that it is unused"
+_CLEANUP_TARGET_CHANGED_MSG = "Google cleanup target changed during confirmation; aborting."
+_REVOKED_KEYS = frozenset({
+    "version", "state", "trigger_label", "revoked_at_ns", "revoked_generations", "cleared_generations",
+})
+_TOKEN_UNSAFE_MSG = (
+    "Google token file is unsafe or corrupt; revoke access in your Google account settings "
+    "and re-run with --local-only."
+)
+_RUNTIME_RETIRE_LEAF_RE = re.compile(r"\.oc-g-[0-9a-f]{24}-retire\Z")
+_DISCONNECT_RUNTIME_LEAF_RE = re.compile(r"\.disconnect-runtime-[0-9a-f]{24}\Z")
+
+
+def _private_token_file(info, *, allow_readonly: bool = False) -> bool:
+    allowed_modes = (0o400, 0o600) if allow_readonly else (0o600,)
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and stat.S_IMODE(info.st_mode) in allowed_modes
+        and info.st_nlink == 1
+    )
+
+
+def _read_pinned_token_from_profile_fd(profile_fd: int) -> RefreshTokenBuffer | None:
+    try:
+        acp_fd, _ = _verify_private_dir_fd(profile_fd, "antigravity-acp")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+    try:
+        return _read_pinned_token_from_acp_fd(acp_fd)
+    finally:
+        os.close(acp_fd)
+
+
+def _read_pinned_token_from_acp_fd(acp_fd: int, *, allow_readonly: bool = False) -> RefreshTokenBuffer | None:
+    try:
+        fd = os.open(_ACP_TOKEN, os.O_RDONLY | _FILE, dir_fd=acp_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            entry = os.stat(_ACP_TOKEN, dir_fd=acp_fd, follow_symlinks=False)
+            if not _private_token_file(info, allow_readonly=allow_readonly) or not os.path.samestat(info, entry):
+                raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG)
+            raw = stream.read(_CREDENTIAL_LIMIT + 1)
+    except OSError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+    if len(raw) > _CREDENTIAL_LIMIT:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG)
+    try:
+        _secret, refresh = _credential_fields(raw)
+        return RefreshTokenBuffer(refresh.encode("ascii"))
+    except OAuthExchangeError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+
+
+def _read_profile_dir_token(parent_fd: int, name: str, expected_id: FileIdentity | None) -> RefreshTokenBuffer | None:
+    if _absent(name, directory=parent_fd):
+        return None
+    try:
+        fd, info = _verify_private_dir_fd(parent_fd, name)
+    except OSError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+    try:
+        if expected_id is not None and FileIdentity.of(info) != expected_id:
+            raise RegistrationUnavailable("Google profile identity mismatch; deleting nothing.")
+        return _read_pinned_token_from_profile_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_runtime_dir_token(rt_fd: int) -> RefreshTokenBuffer | None:
+    direct = _read_pinned_token_from_acp_fd(rt_fd, allow_readonly=True)
+    if direct is not None:
+        return direct
+    try:
+        prof_fd, _ = _verify_private_dir_fd(rt_fd, "profile")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RegistrationUnavailable(_TOKEN_UNSAFE_MSG) from None
+    try:
+        return _read_pinned_token_from_profile_fd(prof_fd)
+    finally:
+        os.close(prof_fd)
+
+
+def _read_runtime_target_token(target: RuntimeTarget) -> RefreshTokenBuffer | None:
+    with ExitStack() as pins:
+        try:
+            parent = _open_runtime_parent(pins, target.parent)
+        except FileNotFoundError:
+            return None
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_RUNTIME_PARENT_NOT_PRIVATE) from None
+        return _probe_runtime_target_variants(parent.fd, target)
+
+
+def _probe_runtime_target_variants(parent_fd: int, target: RuntimeTarget) -> RefreshTokenBuffer | None:
+    expected = (target.device, target.inode)
+    if not _absent(target.leaf, directory=parent_fd):
+        fd, info = _verify_private_dir_fd(parent_fd, target.leaf)
+        try:
+            if (info.st_dev, info.st_ino) != expected:
+                raise RegistrationUnavailable("Google runtime directory identity mismatch; aborting.")
+            token = _read_runtime_dir_token(fd)
+            if token is not None:
+                return token
+        finally:
+            os.close(fd)
+    quarantine_name = f".{target.leaf}-retire"
+    if not _absent(quarantine_name, directory=parent_fd):
+        token = _read_quarantined_runtime_token(parent_fd, quarantine_name, expected)
+        if token is not None:
+            return token
+    moved_name = f"{_DISCONNECT_RUNTIME_PREFIX}{target.leaf.removeprefix('oc-g-')}"
+    if not _absent(moved_name, directory=parent_fd):
+        fd, _ = _verify_private_dir_fd(parent_fd, moved_name)
+        try:
+            return _read_runtime_dir_token(fd)
+        finally:
+            os.close(fd)
+    return None
+
+
+def _read_quarantined_runtime_token(
+    parent_fd: int, quarantine_name: str, expected: tuple[int, int] | None,
+) -> RefreshTokenBuffer | None:
+    q_fd, _ = _verify_private_dir_fd(parent_fd, quarantine_name)
+    try:
+        try:
+            child_fd, child_info = _verify_private_dir_fd(q_fd, "runtime")
+        except FileNotFoundError:
+            return None
+        try:
+            if expected is not None and (child_info.st_dev, child_info.st_ino) != expected:
+                raise RegistrationUnavailable("Google quarantined runtime identity mismatch; aborting.")
+            return _read_runtime_dir_token(child_fd)
+        finally:
+            os.close(child_fd)
+    finally:
+        os.close(q_fd)
+
+
+def label_has_token_on_disk(label: str) -> bool:
+    """Best-effort fd-pinned check for whether label's profile currently has acp_token.json on disk."""
+    if not is_valid_instance_label(label):
+        return False
+    try:
+        with ExitStack() as pins:
+            root = _state_root(pins, False)
+            registrations, _ = _child(pins, root, "registrations", create=False, private=True)
+            directory, _ = _child(pins, registrations, label, create=False, private=True)
+            entries = sorted(os.listdir(directory.fd))
+            record, _ = _read_disconnect_record(directory, None, "no-lock", label)
+            generation = record.enrollment.generation if record is not None else None
+            if generation is None:
+                keys = _find_subject_keys(directory, entries)
+                generation = keys[0] if len(keys) == 1 else None
+            if generation is None:
+                return False
+            profiles = _open_optional_private_dir(pins, root, "profiles")
+            if profiles is None or _absent(generation, directory=profiles.fd):
+                return False
+            prof_fd, _ = _verify_owned_dir_fd(profiles.fd, generation, repair_mode=False)
+            try:
+                return _profile_has_token(prof_fd, repair_mode=False)
+            finally:
+                os.close(prof_fd)
+    except (OSError, ProviderConfigError, RegistrationUnavailable):
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRevocationState:
+    """Non-secret local record that an account's OAuth access was attempted or revoked."""
+
+    state: str
+    trigger_label: str
+    revoked_at_ns: int
+    revoked_generations: tuple[str, ...]
+    cleared_generations: tuple[str, ...] = ()
+
+
+def _validate_gen_list(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or type(value) is not list or len(value) > _MAX_TRACKED_GENERATIONS:
+        raise ValueError
+    if any(not _hex(item, 32) for item in value) or len(set(value)) != len(value):
+        raise ValueError
+    return tuple(value)
+
+
+def _decode_revocation_state(raw: bytes) -> AccountRevocationState:
+    try:
+        if len(raw) > _REVOKED_LIMIT or not raw.isascii() or b"\0" in raw:
+            raise ValueError
+        data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_json_constant)
+        if type(data) is not dict or data.keys() != _REVOKED_KEYS:
+            raise ValueError
+        if (data["version"] != 1 or data["state"] not in ("attempted", "revoked")
+                or not is_valid_instance_label(data["trigger_label"])
+                or type(data["revoked_at_ns"]) is not int or data["revoked_at_ns"] <= 0):
+            raise ValueError
+        revoked_gens = _validate_gen_list(data["revoked_generations"])
+        cleared_gens = _validate_gen_list(data["cleared_generations"])
+        return AccountRevocationState(
+            state=data["state"],
+            trigger_label=data["trigger_label"],
+            revoked_at_ns=data["revoked_at_ns"],
+            revoked_generations=revoked_gens,
+            cleared_generations=cleared_gens,
+        )
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise RegistrationUnavailable("Invalid Google account revocation state") from None
+
+
+def _open_revoked_root(pins, *, create: bool, state_root: Path | None) -> _Directory:
+    if state_root is None:
+        return _state_root(pins, create)
+    return _open_anchor_dir(pins, state_root, create=create, owned_ancestor=None)
+
+
+def _open_revocation_lock_fd(dir_fd: int, lock_name: str) -> int:
+    try:
+        try:
+            fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _FILE, 0o600, dir_fd=dir_fd)
+            os.fchmod(fd, 0o600)
+        except FileExistsError:
+            fd = os.open(lock_name, os.O_RDWR | _FILE, dir_fd=dir_fd)
+    except OSError:
+        raise RegistrationUnavailable("Google account revocation lock is unsafe or unavailable") from None
+    try:
+        info = os.fstat(fd)
+        entry = os.stat(lock_name, dir_fd=dir_fd, follow_symlinks=False)
+        if not _private_file(info) or not os.path.samestat(info, entry):
+            raise RegistrationUnavailable("Google account revocation lock is unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise RegistrationUnavailable("Google account revocation lock is unavailable") from None
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _account_revocation_lock(account_hold_key: str, *, create: bool, state_root: Path | None):
+    with ExitStack() as pins:
+        try:
+            root = _open_revoked_root(pins, create=create, state_root=state_root)
+            if create:
+                revoked_dir, _ = _child(pins, root, _REVOKED_DIR, create=True, private=True)
+            else:
+                revoked_dir = _open_optional_private_dir(pins, root, _REVOKED_DIR)
+        except FileNotFoundError:
+            yield None
+            return
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+        if revoked_dir is None:
+            yield None
+            return
+        lock_fd = _open_revocation_lock_fd(revoked_dir.fd, f"{account_hold_key}.lock")
+        pins.callback(os.close, lock_fd)
+        yield revoked_dir
+
+
+def _read_account_revocation_in_dir(revoked_dir: _Directory, account_hold_key: str) -> AccountRevocationState | None:
+    filename = f"{account_hold_key}.json"
+    try:
+        fd = os.open(filename, os.O_RDONLY | _FILE, dir_fd=revoked_dir.fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RegistrationUnavailable("Google account revocation state is unsafe or unavailable") from None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            entry = os.stat(filename, dir_fd=revoked_dir.fd, follow_symlinks=False)
+            if not _private_file(info) or not os.path.samestat(info, entry):
+                raise RegistrationUnavailable("Google account revocation state is unsafe")
+            raw = stream.read(_REVOKED_LIMIT + 1)
+    except OSError:
+        raise RegistrationUnavailable("Google account revocation state is unavailable") from None
+    return _decode_revocation_state(raw)
+
+
+def _write_account_revocation_in_dir(
+    revoked_dir: _Directory, account_hold_key: str, state: AccountRevocationState,
+) -> None:
+    if not _hex(account_hold_key, 64) or not is_valid_instance_label(state.trigger_label):
+        raise RegistrationUnavailable("Invalid Google account revocation metadata")
+    payload = json.dumps({
+        "version": 1,
+        "state": state.state,
+        "trigger_label": state.trigger_label,
+        "revoked_at_ns": state.revoked_at_ns,
+        "revoked_generations": list(state.revoked_generations[-_MAX_TRACKED_GENERATIONS:]),
+        "cleared_generations": list(state.cleared_generations[-_MAX_TRACKED_GENERATIONS:]),
+    }, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+    target = f"{account_hold_key}.json"
+    temp_name = f".{account_hold_key}.{secrets.token_hex(8)}.tmp"
+    try:
+        _write_private(revoked_dir.fd, temp_name, payload)
+        try:
+            os.replace(temp_name, target, src_dir_fd=revoked_dir.fd, dst_dir_fd=revoked_dir.fd)
+            os.fsync(revoked_dir.fd)
+        except OSError:
+            try:
+                os.unlink(temp_name, dir_fd=revoked_dir.fd)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+
+
+def read_account_revocation(
+    account_hold_key: str, *, state_root: Path | None = None,
+) -> AccountRevocationState | None:
+    """Read fd-pinned non-secret revocation metadata for one account_hold_key, failing closed on tampering."""
+    if not _hex(account_hold_key, 64):
+        raise RegistrationUnavailable("Invalid Google account hold key")
+    with ExitStack() as pins:
+        try:
+            root = _open_revoked_root(pins, create=False, state_root=state_root)
+        except FileNotFoundError:
+            return None
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+        revoked_dir = _open_optional_private_dir(pins, root, _REVOKED_DIR)
+        if revoked_dir is None:
+            return None
+        return _read_account_revocation_in_dir(revoked_dir, account_hold_key)
+
+
+def _snapshot_account_generations(account_hold_key: str, *, exclude_label: str | None = None) -> tuple[str, ...]:
+    found: list[str] = []
+    try:
+        inventory = RegistrationJournal.list_labels()
+    except (RegistrationUnavailable, OSError):
+        return ()
+    for label in inventory.valid:
+        if label == exclude_label:
+            continue
+        try:
+            st = RegistrationJournal(label).status()
+        except (RegistrationUnavailable, OSError):
+            continue
+        if st is not None and st.account_hold_key == account_hold_key:
+            found.append(st.generation)
+    return tuple(found)
+
+
+def _record_account_revocation_with_prior(
+    account_hold_key: str,
+    *,
+    state: str,
+    trigger_label: str,
+    extra_generations: tuple[str, ...] = (),
+    state_root: Path | None = None,
+) -> tuple[AccountRevocationState | None, AccountRevocationState]:
+    if state not in ("attempted", "revoked"):
+        raise RegistrationUnavailable("Invalid Google account revocation state")
+    if not _hex(account_hold_key, 64) or not is_valid_instance_label(trigger_label):
+        raise RegistrationUnavailable("Invalid Google account revocation metadata")
+    live_gens = (
+        _snapshot_account_generations(account_hold_key, exclude_label=trigger_label)
+        if state_root is None
+        else ()
+    )
+    valid_extra = tuple(g for g in extra_generations if _hex(g, 32))
+    with _account_revocation_lock(account_hold_key, create=True, state_root=state_root) as revoked_dir:
+        existing = _read_account_revocation_in_dir(revoked_dir, account_hold_key)
+        prior_revoked = existing.revoked_generations if existing is not None else ()
+        revoked_gens = tuple(dict.fromkeys((*prior_revoked, *live_gens, *valid_extra)))[-_MAX_TRACKED_GENERATIONS:]
+        now_ns = time.time_ns()
+        if existing is not None and now_ns <= existing.revoked_at_ns:
+            now_ns = existing.revoked_at_ns + 1
+        updated = AccountRevocationState(
+            state=state,
+            trigger_label=trigger_label,
+            revoked_at_ns=now_ns,
+            revoked_generations=revoked_gens,
+            cleared_generations=(),
+        )
+        _write_account_revocation_in_dir(revoked_dir, account_hold_key, updated)
+        return existing, updated
+
+
+def begin_account_revocation_attempt(
+    account_hold_key: str,
+    *,
+    trigger_label: str,
+    extra_generations: tuple[str, ...] = (),
+    state_root: Path | None = None,
+) -> tuple[AccountRevocationState | None, AccountRevocationState]:
+    """Atomically read the prior marker and persist 'attempted' under the same per-account lock."""
+    return _record_account_revocation_with_prior(
+        account_hold_key,
+        state="attempted",
+        trigger_label=trigger_label,
+        extra_generations=extra_generations,
+        state_root=state_root,
+    )
+
+
+def record_account_revocation(
+    account_hold_key: str,
+    *,
+    state: str,
+    trigger_label: str,
+    extra_generations: tuple[str, ...] = (),
+    state_root: Path | None = None,
+) -> AccountRevocationState:
+    """Persist pre-request 'attempted' or post-request 'revoked' state atomically under per-account lock."""
+    return _record_account_revocation_with_prior(
+        account_hold_key,
+        state=state,
+        trigger_label=trigger_label,
+        extra_generations=extra_generations,
+        state_root=state_root,
+    )[1]
+
+
+def restore_account_revocation(
+    account_hold_key: str,
+    prior: AccountRevocationState | None,
+    *,
+    expected_attempt: AccountRevocationState,
+    state_root: Path | None = None,
+) -> bool:
+    """Restore pre-attempt revocation state under lock ONLY if the marker still matches expected_attempt."""
+    if not _hex(account_hold_key, 64) or expected_attempt.state != "attempted":
+        raise RegistrationUnavailable("Invalid Google account revocation restore request")
+    with _account_revocation_lock(account_hold_key, create=False, state_root=state_root) as revoked_dir:
+        if revoked_dir is None:
+            return False
+        current = _read_account_revocation_in_dir(revoked_dir, account_hold_key)
+        if current != expected_attempt:
+            return False
+        if prior is not None:
+            _write_account_revocation_in_dir(revoked_dir, account_hold_key, prior)
+            return True
+        try:
+            os.unlink(f"{account_hold_key}.json", dir_fd=revoked_dir.fd)
+            os.fsync(revoked_dir.fd)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+        return True
+
+
+def mark_generation_fresh(account_hold_key: str, generation: str, *, state_root: Path | None = None) -> None:
+    """Record a newly completed generation as fresh under per-account lock without clobbering revocations."""
+    if not _hex(account_hold_key, 64) or not _hex(generation, 32):
+        return
+    with _account_revocation_lock(account_hold_key, create=False, state_root=state_root) as revoked_dir:
+        if revoked_dir is None:
+            return
+        existing = _read_account_revocation_in_dir(revoked_dir, account_hold_key)
+        if existing is None or generation in existing.revoked_generations or generation in existing.cleared_generations:
+            return
+        cleared = (*existing.cleared_generations, generation)[-_MAX_TRACKED_GENERATIONS:]
+        updated = AccountRevocationState(
+            state=existing.state,
+            trigger_label=existing.trigger_label,
+            revoked_at_ns=existing.revoked_at_ns,
+            revoked_generations=existing.revoked_generations,
+            cleared_generations=cleared,
+        )
+        _write_account_revocation_in_dir(revoked_dir, account_hold_key, updated)
+
+
+def is_registration_revoked(
+    account_hold_key: str | None,
+    generation: str,
+    record_mtime_ns: int | None = None,
+    *,
+    state_root: Path | None = None,
+) -> AccountRevocationState | None:
+    """Return active revocation state if this registration predates or was snapshotted by revocation."""
+    if not account_hold_key:
+        return None
+    marker = read_account_revocation(account_hold_key, state_root=state_root)
+    if marker is None:
+        return None
+    if generation in marker.revoked_generations:
+        return marker
+    if generation in marker.cleared_generations:
+        return None
+    if record_mtime_ns is not None and record_mtime_ns <= marker.revoked_at_ns:
+        return marker
+    return None
+
+
+def acquire_session_runtime_lock(
+    runtime_root: Path,
+    *,
+    label: str,
+    generation: str,
+    account_hold_key: str | None,
+) -> int:
+    """Create and hold an exclusive flock on <runtime_root>/session.lock before staging secrets."""
+    payload = json.dumps({
+        "label": label,
+        "generation": generation,
+        "account_hold_key": account_hold_key,
+    }, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+    with ExitStack() as pins:
+        try:
+            root_dir = _open_runtime_parent(pins, runtime_root)
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_RUNTIME_PARENT_NOT_PRIVATE) from None
+        fd = os.open(SESSION_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_EXCL | _FILE, 0o600, dir_fd=root_dir.fd)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.pwrite(fd, payload, 0)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_session_lock_nb(rt_fd: int) -> tuple[int | None, str, dict | None]:
+    """Probe session.lock inside rt_fd without waiting.
+
+    Returns (locked_fd, state, metadata) where state is one of:
+    'missing', 'acquired', 'busy', or 'unsafe'. Caller must close locked_fd when not None.
+    """
+    try:
+        fd = os.open(SESSION_LOCK_NAME, os.O_RDWR | _FILE, dir_fd=rt_fd)
+    except FileNotFoundError:
+        return None, "missing", None
+    except OSError:
+        return None, "unsafe", None
+    try:
+        info = os.fstat(fd)
+        entry = os.stat(SESSION_LOCK_NAME, dir_fd=rt_fd, follow_symlinks=False)
+        if not _private_file(info) or not os.path.samestat(info, entry):
+            os.close(fd)
+            return None, "unsafe", None
+        meta = _read_session_lock_metadata(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None, "busy", meta
+        return fd, "acquired", meta
+    except OSError:
+        os.close(fd)
+        return None, "unsafe", None
+
+
+def _read_session_lock_metadata(fd: int) -> dict | None:
+    try:
+        raw = os.pread(fd, _SESSION_LOCK_LIMIT + 1, 0)
+        if not raw or len(raw) > _SESSION_LOCK_LIMIT:
+            return None
+        parsed = json.loads(raw.decode("ascii"), object_pairs_hook=_unique, parse_constant=_reject_json_constant)
+        return parsed if type(parsed) is dict else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def runtime_dir_lock_status(parent: Path, name: str) -> str:
+    """Return 'unused', 'in_use', or 'unverifiable' for <parent>/<name>."""
+    if not _RUNTIME_LEAF_RE.fullmatch(name):
+        return "unused"
+    with ExitStack() as pins:
+        try:
+            parent_dir = _open_runtime_parent(pins, parent)
+        except FileNotFoundError:
+            return "unused"
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            return "unverifiable"
+        try:
+            rt_fd, _ = _verify_private_dir_fd(parent_dir.fd, name)
+        except FileNotFoundError:
+            return "unused"
+        except (OSError, RegistrationUnavailable):
+            return "unverifiable"
+        try:
+            lock_fd, state, _meta = _open_session_lock_nb(rt_fd)
+            if lock_fd is not None:
+                os.close(lock_fd)
+            if state == "busy":
+                return "in_use"
+            if state == "unsafe":
+                return "unverifiable"
+            return "unused"
+        finally:
+            os.close(rt_fd)
+
+
+def is_runtime_dir_in_use(parent: Path, name: str) -> bool:
+    """Return True if <parent>/<name> is actively flock-held or cannot be confirmed unused."""
+    return runtime_dir_lock_status(parent, name) != "unused"
+
+
+def _session_lock_issue_for_disconnect(
+    parent_fd: int,
+    name: str,
+    generation: str | None,
+    account_hold_key: str | None,
+) -> str | None:
+    try:
+        rt_fd, _ = _verify_private_dir_fd(parent_fd, name)
+    except FileNotFoundError:
+        return None
+    except (OSError, RegistrationUnavailable):
+        return _SESSION_UNVERIFIABLE_MSG
+    try:
+        lock_fd, state, meta = _open_session_lock_nb(rt_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if state in ("missing", "acquired"):
+            return None
+        if state == "unsafe":
+            return _SESSION_UNVERIFIABLE_MSG
+        if meta is None or (generation is None and account_hold_key is None):
+            return _SESSION_IN_USE_MSG
+        if generation is not None and meta.get("generation") == generation:
+            return _SESSION_IN_USE_MSG
+        if account_hold_key is not None and meta.get("account_hold_key") == account_hold_key:
+            return _SESSION_IN_USE_MSG
+        return None
+    finally:
+        os.close(rt_fd)
+
+
+def active_session_for_disconnect(
+    runtime_parent: Path,
+    *,
+    generation: str | None,
+    account_hold_key: str | None,
+) -> str | None:
+    """Return refusal reason if a running session uses this profile/account or cannot be verified unused."""
+    with ExitStack() as pins:
+        try:
+            parent_dir = _open_runtime_parent(pins, runtime_parent)
+        except FileNotFoundError:
+            return None
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            return _SESSION_UNVERIFIABLE_MSG
+        unverifiable: str | None = None
+        for name in sorted(os.listdir(parent_dir.fd)):
+            if not _RUNTIME_LEAF_RE.fullmatch(name):
+                continue
+            issue = _session_lock_issue_for_disconnect(parent_dir.fd, name, generation, account_hold_key)
+            if issue == _SESSION_IN_USE_MSG:
+                return issue
+            if issue is not None:
+                unverifiable = issue
+        return unverifiable
+
+
+def _token_matches_any_registered_profile(candidate: RefreshTokenBuffer) -> tuple[str, tuple[str, ...]]:
+    """Compare candidate token in memory (constant time) against all active registered profiles.
+
+    Returns ('match', ()), ('no_match', ()), or ('unknown', unknown_sources).
+    """
+    with ExitStack() as pins:
+        try:
+            root = _state_root(pins, False)
+        except FileNotFoundError:
+            return "no_match", ()
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            return "unknown", ("google state root",)
+        try:
+            registrations = _open_optional_private_dir(pins, root, "registrations")
+            profiles = _open_optional_private_dir(pins, root, "profiles")
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            return "unknown", ("registrations or profiles",)
+        if registrations is None:
+            return "no_match", ()
+        inventory = _scan_registrations_dir(registrations.fd)
+        unknown = _describe_unsafe_registration_entries(registrations, inventory.unsafe_positions)
+        for label in inventory.valid:
+            result = _label_profile_matches_token(registrations, profiles, label, candidate)
+            if result == "match":
+                return "match", ()
+            if result == "unknown":
+                unknown.append(label)
+        if unknown:
+            return "unknown", tuple(dict.fromkeys(unknown))
+        return "no_match", ()
+
+
+def _profile_token_match(profiles: _Directory, generation: str, candidate: RefreshTokenBuffer) -> str:
+    stored = None
+    try:
+        stored = _read_profile_dir_token(profiles.fd, generation, None)
+        matched = stored is not None and candidate.matches(stored)
+    except (OSError, ProviderConfigError, RegistrationUnavailable):
+        return "unknown"
+    finally:
+        if stored is not None:
+            stored.clear()
+    return "match" if matched else "no_match"
+
+
+def _label_profile_matches_token(
+    registrations: _Directory, profiles: _Directory | None, label: str, candidate: RefreshTokenBuffer,
+) -> str:
+    with ExitStack() as pins:
+        try:
+            directory, _ = _child(pins, registrations, label, create=False, private=True)
+            entries = sorted(os.listdir(directory.fd))
+            record, _ = _read_disconnect_record(directory, None, "no-lock", label)
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            return "unknown"
+        generation = record.enrollment.generation if record is not None else None
+        if generation is None:
+            keys = [m[1] for name in entries if (m := _SUBJECT_KEY_RE.fullmatch(name)) is not None]
+            generation = keys[0] if len(keys) == 1 else None
+        if generation is None or profiles is None:
+            return "unknown"
+        return _profile_token_match(profiles, generation, candidate)
+
+
+@dataclass(frozen=True)
+class CleanupTarget:
+    kind: str
+    name: str
+    path: Path
+    age_seconds: float
+    identity: FileIdentity
+    has_token: bool
+    token_error: str | None
+    parent_path: Path
+    matches_registered_profile: bool = False
+
+
+@dataclass(frozen=True)
+class CleanupRefusal:
+    path: Path
+    reason: str
+
+
+@dataclass(frozen=True)
+class CleanupScan:
+    busy_labels: tuple[str, ...]
+    targets: tuple[CleanupTarget, ...]
+    refusals: tuple[CleanupRefusal, ...]
+    referenced_generations: frozenset[str]
+    referenced_runtimes: frozenset[str]
+    unknown_ref_sources: tuple[str, ...] = ()
+
+
+def _inspect_token_summary(
+    reader: Callable[[], RefreshTokenBuffer | None], *, check_registered: bool = False,
+) -> tuple[bool, str | None, bool]:
+    token = None
+    try:
+        token = reader()
+        if token is None:
+            return False, None, False
+        if not check_registered:
+            return True, None, False
+        match_state, unknown = _token_matches_any_registered_profile(token)
+        if match_state == "unknown":
+            return True, f"cannot verify against active registered profile(s): {', '.join(unknown)}", False
+        return True, None, match_state == "match"
+    except RegistrationUnavailable:
+        return True, "corrupt or unsafe acp_token.json", False
+    finally:
+        if token is not None:
+            token.clear()
+
+
+def _runtime_name_for_cleanup(name: str) -> str | None:
+    if _RUNTIME_LEAF_RE.fullmatch(name):
+        return name
+    if _RUNTIME_RETIRE_LEAF_RE.fullmatch(name):
+        return name[1:-len("-retire")]
+    if _DISCONNECT_RUNTIME_LEAF_RE.fullmatch(name):
+        return "oc-g-" + name.removeprefix(_DISCONNECT_RUNTIME_PREFIX)
+    return None
+
+
+def _describe_unsafe_registration_entries(registrations: _Directory, unsafe_positions: tuple[int, ...]) -> list[str]:
+    names = sorted(os.listdir(registrations.fd))
+    described: list[str] = []
+    for pos in unsafe_positions:
+        raw_name = names[pos - 1] if 1 <= pos <= len(names) else ""
+        if is_valid_instance_label(raw_name):
+            described.append(str(registrations.path / raw_name))
+        else:
+            described.append(f"{registrations.path} (entry at sorted position {pos})")
+    return described
+
+
+def _collect_cleanup_registration_refs(
+    registrations: _Directory,
+    inventory: LabelInventory,
+    rt_parent: Path,
+    check_unit_inactive,
+    targets: list[CleanupTarget],
+    refusals: list[CleanupRefusal],
+    unknown_refs: list[str],
+) -> tuple[list[str], set[str], set[str]]:
+    busy: list[str] = []
+    ref_gens: set[str] = set()
+    ref_rts: set[str] = set()
+    now = time.time()
+    for name in (*inventory.valid, *(f"{_DISCONNECT_PREFIX}{lbl}" for lbl in inventory.resumable_disconnects)):
+        is_moved = name.startswith(_DISCONNECT_PREFIX)
+        label = name.removeprefix(_DISCONNECT_PREFIX) if is_moved else name
+        _inspect_registration_for_cleanup(
+            registrations, name, label, is_moved, rt_parent, now, check_unit_inactive,
+            busy, ref_gens, ref_rts, targets, refusals, unknown_refs,
+        )
+    return busy, ref_gens, ref_rts
+
+
+def _record_refs_from_entries(
+    directory: _Directory,
+    entries: list[str],
+    rt_parent: Path,
+    ref_gens: set[str],
+    ref_rts: set[str],
+    unknown_refs: list[str],
+) -> int:
+    key_count = 0
+    for entry_name in entries:
+        match = _SUBJECT_KEY_RE.fullmatch(entry_name)
+        if match is not None:
+            ref_gens.add(match[1])
+            key_count += 1
+    try:
+        _units, targets = _collect_custody_receipts(directory, entries, rt_parent)
+    except RegistrationUnavailable:
+        unknown_refs.append(str(directory.path))
+        return key_count
+    ref_rts.update(target.leaf for target in targets)
+    return key_count
+
+
+def _check_ambiguous_dir_entries(directory: _Directory, entries: list[str]) -> str | None:
+    uid = os.geteuid()
+    for entry in entries:
+        try:
+            info = os.stat(entry, dir_fd=directory.fd, follow_symlinks=False)
+        except OSError:
+            return "unreadable entry inside ambiguous registration directory"
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) & 0o077:
+            return "unsafe or unexpected entry inside ambiguous registration directory"
+    return None
+
+
+def _inspect_registration_for_cleanup(
+    registrations: _Directory,
+    name: str,
+    label: str,
+    is_moved: bool,
+    rt_parent: Path,
+    now: float,
+    check_unit_inactive,
+    busy: list[str],
+    ref_gens: set[str],
+    ref_rts: set[str],
+    targets: list[CleanupTarget],
+    refusals: list[CleanupRefusal],
+    unknown_refs: list[str],
+) -> None:
+    reg_path = registrations.path / name
+    with ExitStack() as pins:
+        try:
+            directory, _ = _child(pins, registrations, name, create=False, private=True)
+            entries = sorted(os.listdir(directory.fd))
+            lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, is_moved)
+        except RegistrationBusy:
+            busy.append(label)
+            return
+        except (OSError, ProviderConfigError, RegistrationUnavailable):
+            refusals.append(CleanupRefusal(reg_path, "unsafe or unreadable registration directory"))
+            unknown_refs.append(str(reg_path))
+            return
+        key_count = _record_refs_from_entries(directory, entries, rt_parent, ref_gens, ref_rts, unknown_refs)
+        try:
+            resolved = _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, label, is_moved)
+        except RegistrationUnavailable:
+            if key_count == 0:
+                unknown_refs.append(str(reg_path))
+            _classify_ambiguous_registration(
+                directory, name, entries, rt_parent, now, check_unit_inactive, targets, refusals,
+            )
+            return
+        if resolved.generation is not None:
+            ref_gens.add(resolved.generation)
+
+
+def _classify_ambiguous_registration(
+    directory: _Directory,
+    name: str,
+    entries: list[str],
+    rt_parent: Path,
+    now: float,
+    check_unit_inactive,
+    targets: list[CleanupTarget],
+    refusals: list[CleanupRefusal],
+) -> None:
+    if name.startswith(_DISCONNECT_PREFIX):
+        refusals.append(CleanupRefusal(directory.path, "interrupted disconnect requires manual inspection"))
+        return
+    entry_problem = _check_ambiguous_dir_entries(directory, entries)
+    if entry_problem is not None:
+        refusals.append(CleanupRefusal(directory.path, entry_problem))
+        return
+    try:
+        units, _rt = _collect_custody_receipts(directory, entries, rt_parent)
+        for unit in units:
+            check_unit_inactive(unit)
+    except RegistrationUnavailable:
+        refusals.append(CleanupRefusal(directory.path, "active unit or invalid custody receipt"))
+        return
+    info = os.fstat(directory.fd)
+    targets.append(CleanupTarget(
+        kind="ambiguous_registration",
+        name=name,
+        path=directory.path,
+        age_seconds=max(0.0, now - info.st_mtime),
+        identity=FileIdentity.of(info),
+        has_token=False,
+        token_error=None,
+        parent_path=directory.parent.path,
+    ))
+
+
+def _scan_cleanup_profiles(
+    profiles: _Directory | None,
+    ref_gens: set[str],
+    now: float,
+    targets: list[CleanupTarget],
+    refusals: list[CleanupRefusal],
+) -> None:
+    if profiles is None:
+        return
+    uid = os.geteuid()
+    for name in sorted(os.listdir(profiles.fd)):
+        bare = name.removeprefix(_DISCONNECT_PROFILE_PREFIX)
+        if name in ref_gens or bare in ref_gens:
+            continue
+        path = profiles.path / name
+        info = _is_private_dir_entry(profiles.fd, name, uid)
+        if info is None or not _is_valid_profile_entry_name(name):
+            refusals.append(CleanupRefusal(path, "unsafe or unidentifiable profile entry"))
+            continue
+        has_token, token_error, _ = _inspect_token_summary(lambda n=name: _read_profile_dir_token(profiles.fd, n, None))
+        targets.append(CleanupTarget(
+            kind="orphan_profile",
+            name=name,
+            path=path,
+            age_seconds=max(0.0, now - info.st_mtime),
+            identity=FileIdentity.of(info),
+            has_token=has_token,
+            token_error=token_error,
+            parent_path=profiles.path,
+        ))
+
+
+def _read_cleanup_runtime_token(parent_fd: int, name: str) -> RefreshTokenBuffer | None:
+    if _RUNTIME_RETIRE_LEAF_RE.fullmatch(name):
+        return _read_quarantined_runtime_token(parent_fd, name, None)
+    fd, _ = _verify_private_dir_fd(parent_fd, name)
+    try:
+        return _read_runtime_dir_token(fd)
+    finally:
+        os.close(fd)
+
+
+def _runtime_entry_lock_refusal(parent_fd: int, name: str) -> str | None:
+    if _RUNTIME_RETIRE_LEAF_RE.fullmatch(name):
+        return None
+    try:
+        rt_fd, _ = _verify_private_dir_fd(parent_fd, name)
+    except (OSError, RegistrationUnavailable):
+        return _SESSION_UNVERIFIABLE_MSG
+    try:
+        lock_fd, state, _meta = _open_session_lock_nb(rt_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if state == "busy":
+            return _SESSION_IN_USE_MSG
+        if state == "unsafe":
+            return _SESSION_UNVERIFIABLE_MSG
+        return None
+    finally:
+        os.close(rt_fd)
+
+
+def _scan_cleanup_runtimes(
+    rt_parent: Path,
+    ref_rts: set[str],
+    now: float,
+    targets: list[CleanupTarget],
+    refusals: list[CleanupRefusal],
+) -> None:
+    with ExitStack() as pins:
+        try:
+            parent_dir = _open_runtime_parent(pins, rt_parent)
+        except FileNotFoundError:
+            return
+        except RegistrationUnavailable as exc:
+            refusals.append(CleanupRefusal(rt_parent, str(exc)))
+            return
+        except (OSError, ProviderConfigError):
+            refusals.append(CleanupRefusal(rt_parent, "runtime parent directory is unsafe or unavailable"))
+            return
+        parent_fd = parent_dir.fd
+        uid = os.geteuid()
+        for name in sorted(os.listdir(parent_fd)):
+            canonical = _runtime_name_for_cleanup(name)
+            if canonical is None or canonical in ref_rts:
+                continue
+            path = rt_parent / name
+            info = _is_private_dir_entry(parent_fd, name, uid)
+            if info is None:
+                refusals.append(CleanupRefusal(path, "unsafe leftover runtime entry"))
+                continue
+            lock_refusal = _runtime_entry_lock_refusal(parent_fd, name)
+            if lock_refusal is not None:
+                refusals.append(CleanupRefusal(path, lock_refusal))
+                continue
+            has_token, token_error, matches_reg = _inspect_token_summary(
+                lambda n=name: _read_cleanup_runtime_token(parent_fd, n),
+                check_registered=True,
+            )
+            targets.append(CleanupTarget(
+                kind="runtime_leftover",
+                name=name,
+                path=path,
+                age_seconds=max(0.0, now - info.st_mtime),
+                identity=FileIdentity.of(info),
+                has_token=has_token,
+                token_error=token_error,
+                parent_path=rt_parent,
+                matches_registered_profile=matches_reg,
+            ))
+
+
+def scan_cleanup_targets(*, check_unit_inactive, runtime_parent: Path | None = None) -> CleanupScan:
+    """Enumerate verified orphan profiles, leftover runtimes, and ambiguous registrations."""
+    rt_parent = runtime_parent if runtime_parent is not None else (_RUNTIME_PARENT / str(os.geteuid()))
+    targets: list[CleanupTarget] = []
+    refusals: list[CleanupRefusal] = []
+    unknown_refs: list[str] = []
+    busy: list[str] = []
+    ref_gens: set[str] = set()
+    ref_rts: set[str] = set()
+    now = time.time()
+    with ExitStack() as pins:
+        try:
+            root = _state_root(pins, False)
+        except FileNotFoundError:
+            _scan_cleanup_runtimes(rt_parent, ref_rts, now, targets, refusals)
+            return CleanupScan((), tuple(targets), tuple(refusals), frozenset(), frozenset(), ())
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_STORAGE_UNAVAILABLE) from None
+        registrations = _open_optional_private_dir(pins, root, "registrations")
+        if registrations is not None:
+            inventory = _scan_registrations_dir(registrations.fd)
+            for desc in _describe_unsafe_registration_entries(registrations, inventory.unsafe_positions):
+                refusals.append(CleanupRefusal(Path(desc), "unsafe registration entry; fix permissions or inspect first"))
+                unknown_refs.append(desc)
+            busy, ref_gens, ref_rts = _collect_cleanup_registration_refs(
+                registrations, inventory, rt_parent, check_unit_inactive, targets, refusals, unknown_refs,
+            )
+        unknown_dedup = tuple(dict.fromkeys(unknown_refs))
+        if unknown_dedup:
+            refusals.append(CleanupRefusal(
+                root.path,
+                "cannot safely remove profiles or runtimes while registration references are unknown "
+                f"({', '.join(unknown_dedup)}); fix those registrations first",
+            ))
+        else:
+            profiles = _open_optional_private_dir(pins, root, "profiles")
+            _scan_cleanup_profiles(profiles, ref_gens, now, targets, refusals)
+    if not unknown_dedup:
+        _scan_cleanup_runtimes(rt_parent, ref_rts, now, targets, refusals)
+    return CleanupScan(
+        busy_labels=tuple(sorted(busy)),
+        targets=tuple(targets),
+        refusals=tuple(refusals),
+        referenced_generations=frozenset(ref_gens),
+        referenced_runtimes=frozenset(ref_rts),
+        unknown_ref_sources=unknown_dedup,
+    )
+
+
+def _verify_cleanup_not_raced(target: CleanupTarget, *, check_unit_inactive, runtime_parent: Path) -> None:
+    fresh = scan_cleanup_targets(check_unit_inactive=check_unit_inactive, runtime_parent=runtime_parent)
+    if fresh.busy_labels:
+        raise RegistrationBusy(
+            f"Google sign-in is active ({', '.join(fresh.busy_labels)}); refusing cleanup."
+        )
+    if target.kind in ("orphan_profile", "runtime_leftover") and fresh.unknown_ref_sources:
+        raise RegistrationUnavailable(
+            "Cannot remove profiles or runtimes while registration references are unknown "
+            f"({', '.join(fresh.unknown_ref_sources)}); fix those registrations first."
+        )
+    if target.kind == "orphan_profile":
+        bare = target.name.removeprefix(_DISCONNECT_PROFILE_PREFIX)
+        if target.name in fresh.referenced_generations or bare in fresh.referenced_generations:
+            raise RegistrationUnavailable("Google profile became referenced during confirmation; aborting.")
+    elif target.kind == "runtime_leftover":
+        canonical = _runtime_name_for_cleanup(target.name)
+        if canonical is None or canonical in fresh.referenced_runtimes:
+            raise RegistrationUnavailable("Google runtime directory became referenced during confirmation; aborting.")
+
+
+def _verify_target_name_identity(parent_fd: int, name: str, expected: FileIdentity) -> None:
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        raise RegistrationUnavailable(_CLEANUP_TARGET_CHANGED_MSG) from None
+    if FileIdentity.of(current) != expected:
+        raise RegistrationUnavailable(_CLEANUP_TARGET_CHANGED_MSG)
+
+
+def _cleanup_remove_profile_or_runtime(
+    parent_fd: int, target: CleanupTarget, *, local_only: bool, revoke_fn,
+) -> str:
+    fd, info = _verify_private_dir_fd(parent_fd, target.name)
+    session_lock_fd: int | None = None
+    try:
+        if FileIdentity.of(info) != target.identity:
+            raise RegistrationUnavailable(_CLEANUP_TARGET_CHANGED_MSG)
+        if target.kind == "runtime_leftover" and not _RUNTIME_RETIRE_LEAF_RE.fullmatch(target.name):
+            session_lock_fd, lock_state, _meta = _open_session_lock_nb(fd)
+            if lock_state == "busy":
+                raise RegistrationBusy(f"Google runtime directory is {_SESSION_IN_USE_MSG}.")
+            if lock_state == "unsafe":
+                raise RegistrationUnavailable(f"Google runtime directory: {_SESSION_UNVERIFIABLE_MSG}.")
+        outcome = _revoke_cleanup_dir(fd, target, local_only=local_only, revoke_fn=revoke_fn)
+        _verify_target_name_identity(parent_fd, target.name, target.identity)
+        if target.kind == "orphan_profile":
+            _unlink_profile_token(fd)
+        elif _RUNTIME_RETIRE_LEAF_RE.fullmatch(target.name):
+            try:
+                child_fd, _ = _verify_private_dir_fd(fd, "runtime")
+            except FileNotFoundError:
+                child_fd = None
+            if child_fd is not None:
+                try:
+                    _unlink_runtime_secrets(child_fd)
+                finally:
+                    os.close(child_fd)
+        else:
+            _unlink_runtime_secrets(fd)
+        _drain_dir_fd(fd)
+        _verify_target_name_identity(parent_fd, target.name, target.identity)
+        os.rmdir(target.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return outcome
+    finally:
+        os.close(fd)
+        if session_lock_fd is not None:
+            os.close(session_lock_fd)
+
+
+def _check_runtime_match_promise(target: CleanupTarget, token: RefreshTokenBuffer) -> str | None:
+    match_state, unknown = _token_matches_any_registered_profile(token)
+    if match_state == "unknown":
+        raise RegistrationUnavailable(
+            f"Cannot verify runtime token against active registered profile(s) ({', '.join(unknown)}); "
+            "refusing revocation and removal (use --local-only to remove locally)."
+        )
+    if target.matches_registered_profile:
+        if match_state == "match":
+            return "skipped_registered_copy"
+        raise RegistrationUnavailable(
+            "Active registered profile changed during confirmation; "
+            "refusing to revoke a token promised not to be revoked."
+        )
+    if match_state == "match":
+        raise RegistrationUnavailable(
+            "Leftover runtime token now matches an active registered profile; "
+            "aborting revocation and removal so you can re-verify."
+        )
+    return None
+
+
+def _revoke_cleanup_dir(fd: int, target: CleanupTarget, *, local_only: bool, revoke_fn) -> str:
+    if local_only:
+        return "local_only"
+    if target.token_error is not None:
+        raise RegistrationUnavailable(
+            f"Google cleanup target could not be verified ({target.token_error}); "
+            "re-scan or use --local-only."
+        )
+    token = None
+    try:
+        if target.kind == "orphan_profile":
+            token = _read_pinned_token_from_profile_fd(fd)
+        elif _RUNTIME_RETIRE_LEAF_RE.fullmatch(target.name):
+            try:
+                child_fd, _ = _verify_private_dir_fd(fd, "runtime")
+            except FileNotFoundError:
+                child_fd = None
+            if child_fd is not None:
+                try:
+                    token = _read_runtime_dir_token(child_fd)
+                finally:
+                    os.close(child_fd)
+        else:
+            token = _read_runtime_dir_token(fd)
+        if token is None:
+            return "no_token"
+        if not target.has_token:
+            raise RegistrationUnavailable("Google cleanup target gained a token during confirmation; aborting.")
+        if target.kind == "runtime_leftover":
+            promised = _check_runtime_match_promise(target, token)
+            if promised is not None:
+                return promised
+        return revoke_fn(token)
+    finally:
+        if token is not None:
+            token.clear()
+
+
+def _cleanup_remove_ambiguous_reg(registrations: _Directory, target: CleanupTarget, rt_parent: Path, check_unit_inactive) -> str:
+    with ExitStack() as pins:
+        directory, _ = _child(pins, registrations, target.name, create=False, private=True)
+        if FileIdentity.of(os.fstat(directory.fd)) != target.identity:
+            raise RegistrationUnavailable("Google ambiguous registration changed during confirmation; aborting.")
+        entries = sorted(os.listdir(directory.fd))
+        lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, False)
+        try:
+            _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, target.name, False)
+        except RegistrationUnavailable:
+            pass
+        else:
+            raise RegistrationUnavailable("Google registration became valid during confirmation; aborting cleanup.")
+        entry_problem = _check_ambiguous_dir_entries(directory, entries)
+        if entry_problem is not None:
+            raise RegistrationUnavailable(entry_problem)
+        units, _rt = _collect_custody_receipts(directory, entries, rt_parent)
+        for unit in units:
+            check_unit_inactive(unit)
+        _remove_label_stage(registrations.fd, target.name, None)
+        return "no_token"
+
+
+def execute_cleanup_target(
+    target: CleanupTarget,
+    *,
+    local_only: bool,
+    revoke_fn,
+    check_unit_inactive,
+    runtime_parent: Path | None = None,
+) -> str:
+    """Re-verify non-busy/unreferenced/inode identity post-confirmation, revoke first, then remove."""
+    rt_parent = runtime_parent if runtime_parent is not None else (_RUNTIME_PARENT / str(os.geteuid()))
+    _verify_cleanup_not_raced(target, check_unit_inactive=check_unit_inactive, runtime_parent=rt_parent)
+    if target.kind == "runtime_leftover":
+        with ExitStack() as pins:
+            try:
+                parent_dir = _open_runtime_parent(pins, rt_parent)
+            except (OSError, ProviderConfigError):
+                raise RegistrationUnavailable(_RUNTIME_PARENT_NOT_PRIVATE) from None
+            return _cleanup_remove_profile_or_runtime(parent_dir.fd, target, local_only=local_only, revoke_fn=revoke_fn)
+    with ExitStack() as pins:
+        root = _state_root(pins, False)
+        if target.kind == "orphan_profile":
+            profiles = _open_optional_private_dir(pins, root, "profiles")
+            if profiles is None:
+                raise RegistrationUnavailable("Google profiles directory is unavailable")
+            return _cleanup_remove_profile_or_runtime(profiles.fd, target, local_only=local_only, revoke_fn=revoke_fn)
+        registrations = _open_optional_private_dir(pins, root, "registrations")
+        if registrations is None:
+            raise RegistrationUnavailable("Google registrations directory is unavailable")
+        return _cleanup_remove_ambiguous_reg(registrations, target, rt_parent, check_unit_inactive)

@@ -18,7 +18,7 @@ import sonar_js
 
 
 # About 42 bytes per measured statement: room for every package in PRD K1's plan, still bounded.
-REPORT_LIMIT = 4_000_000
+REPORT_LIMIT = 8_000_000
 REPORT_HEADER = b'OC-COVERAGE-XML\n'
 CONDITION = re.compile(r'\d{1,3}% \((\d{1,3})/(\d{1,3})\)', re.ASCII)
 LINE_NUMBER = re.compile(r'\d{1,8}', re.ASCII)
@@ -236,7 +236,7 @@ def canonical_generic(source, rows, *, line_limits=None):
         metrics[name] = generic_lines(lines, entry, limit)
     xml = XML.tostring(root, encoding='utf-8', xml_declaration=True)
     if len(xml) > REPORT_LIMIT:
-        raise PublishError('Generic coverage exceeds the report limit')
+        raise PublishError(f'Generic coverage exceeds the report limit, {len(xml)} of {REPORT_LIMIT} bytes')
     return Coverage(xml, metrics)
 
 
@@ -285,8 +285,10 @@ def generic_lines(lines, entry, limit):
 
 def parse_report(output):
     """The root element of one container's report, after the framing, size and declaration checks."""
-    if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
-        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+    if not output.startswith(REPORT_HEADER):
+        raise PublishError('Coverage output has missing framing')
+    if len(output) > REPORT_LIMIT:
+        raise PublishError(f'Coverage output exceeds the report limit, {len(output)} of {REPORT_LIMIT} bytes')
     raw = output[len(REPORT_HEADER):].decode('utf-8')
     if '<!DOCTYPE' in raw or '<!ENTITY' in raw:
         raise PublishError('Coverage XML contains a forbidden declaration')
@@ -330,7 +332,7 @@ def merge_reports(outputs, accepts):
     _strip_report_indentation(roots[0])
     merged = REPORT_HEADER + XML.tostring(roots[0], encoding='unicode').encode('utf-8')
     if len(merged) > REPORT_LIMIT:
-        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+        raise PublishError(f'Coverage output exceeds the report limit, {len(merged)} of {REPORT_LIMIT} bytes')
     return merged
 
 

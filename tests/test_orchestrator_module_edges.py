@@ -668,7 +668,11 @@ class FakeHost:
     """An in-memory host for runtime.capture: just enough Podman for the restricted placement."""
 
     VALUE_FLAGS = {"--network", "--name", "--label", "--memory", "--memory-swap", "--entrypoint", "--volume", "--env",
-                   "--tmpfs"}
+                   "--tmpfs", "--security-opt", "--ulimit"}
+    DEFAULT_SECCOMP = json.dumps({
+        "defaultAction": "SCMP_ACT_ERRNO",
+        "syscalls": [{"names": ["read", "add_key", "keyctl", "request_key"], "action": "SCMP_ACT_ALLOW"}],
+    }).encode("utf-8")
 
     def __init__(self, root):
         self.root = root
@@ -699,7 +703,16 @@ class FakeHost:
 
     def run_stat(self, args):
         info = os.lstat(args[-1])
+        fmt = args[1] if len(args) >= 2 and args[0] == "-c" else "%d:%i:%u:%f"
+        if "%h" in fmt:
+            return _done(f"{info.st_dev}:{info.st_ino}:{info.st_uid}:{info.st_mode:x}:{info.st_nlink}\n".encode())
         return _done(f"{info.st_dev}:{info.st_ino}:{info.st_uid}:{info.st_mode:x}\n".encode())
+
+    def run_realpath(self, args):
+        return _done((os.path.realpath(args[-1]) + "\n").encode())
+
+    def run_python3(self, args):
+        return _done(self.DEFAULT_SECCOMP)
 
     def run_readlink(self, args):
         return _done(b"host:[1]\n")
@@ -707,6 +720,8 @@ class FakeHost:
     def run_podman(self, args):
         sub = args[0]
         if sub == "info":
+            if any("SECCOMPProfilePath" in a for a in args):
+                return _done(b"/usr/share/containers/seccomp.json\n")
             return _done(b"true true v2\n")
         if sub == "image":
             image = args[2]
@@ -732,7 +747,7 @@ class FakeHost:
 
     def create(self, args):
         options, rest = {}, []
-        env, tmpfs = {}, []
+        env, tmpfs, labels, sec_opts, ulimits = {}, [], {}, [], []
         iterator = iter(args)
         for part in iterator:
             if part in self.VALUE_FLAGS:
@@ -742,8 +757,18 @@ class FakeHost:
                     env[key] = val
                 elif part == "--tmpfs":
                     tmpfs.append(value.split(":", 1)[0])
+                elif part == "--label":
+                    key, _, val = value.partition("=")
+                    labels[key] = val
+                elif part == "--security-opt":
+                    sec_opts.append(value)
+                elif part == "--ulimit":
+                    if value == "core=0":
+                        ulimits.append({"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0})
                 else:
                     options[part] = value
+            elif part.startswith("--security-opt="):
+                sec_opts.append(part.split("=", 1)[1])
             elif part.startswith("--"):
                 continue
             else:
@@ -751,18 +776,17 @@ class FakeHost:
         image = rest[0]
         source, target, _ = options["--volume"].split(":", 2)
         memory = 1024 ** 3 if image == runtime.OPEN_CODE else 128 * 1024 ** 2
-        label_key, _, label = options["--label"].partition("=")
         identifier = f"{len(self.containers) + 1:064x}"
         inherited = {k: "x" for k in runtime.ALLOWED_IMAGE_ENV[image]}
         category = f"c{len(self.containers) * 2 + 1},c{len(self.containers) * 2 + 2}"
         self.containers[identifier] = {
             "Id": identifier, "Name": "/" + options["--name"], "Image": "sha256:" + image,
-            "Config": {"Labels": {label_key: label}, "User": "0:0",
+            "Config": {"Labels": labels, "User": "0:0",
                        "Env": [f"{k}={v}" for k, v in {**inherited, **env, "container": "podman"}.items()]},
             "HostConfig": {"IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
                            "NetworkMode": options["--network"], "ReadonlyRootfs": True, "AutoRemove": True,
                            "PidsLimit": 192, "Memory": memory, "MemorySwap": memory,
-                           "SecurityOpt": ["no-new-privileges"], "Tmpfs": {path: "" for path in tmpfs}},
+                           "SecurityOpt": sec_opts, "Ulimits": ulimits, "Tmpfs": {path: "" for path in tmpfs}},
             "NetworkSettings": {"Networks": {"none": {}}},
             "Mounts": [{"Type": "bind", "RW": False, "Source": source, "Destination": target, "Mode": "Z",
                         "Propagation": "rprivate", "Options": ["nosuid", "nodev", "noexec"]}],
@@ -877,10 +901,45 @@ class RuntimeEdgeTests(unittest.TestCase):
         self.assertEqual(runtime.config()["providers"]["local"]["settings"]["apiKey"], "offline-fixture")
 
     def placement(self):
-        placement = runtime.Placement(self.root, self.lifeline)
+        profile = runtime.prepare_seccomp_profile(self.root)
+        placement = runtime.Placement(self.root, self.lifeline, seccomp_profile=profile)
         source = self.root / "opencode.json"
         source.write_text("{}")
         return placement, source
+
+    def test_seccomp_profile_preparation_and_enforcement_fail_closed(self):
+        # Local host mode reads directly via read_checked_source_file
+        local_src = self.root / "default-seccomp.json"
+        local_src.write_bytes(FakeHost.DEFAULT_SECCOMP)
+        local_src.chmod(0o644)
+        runtime.configure_host_mode("local")
+        try:
+            self.host.overrides[("podman", "info")] = _done((str(local_src) + "\n").encode())
+            prof = runtime.prepare_seccomp_profile(self.root)
+            self.assertTrue(prof.path.is_file())
+            self.assertEqual(prof.host_path, os.path.realpath(str(prof.path)))
+        finally:
+            runtime.configure_host_mode("distrobox")
+            self.host.overrides.pop(("podman", "info"), None)
+
+        # Bad UTF-8, relative path, or invalid JSON fails closed
+        self.host.overrides[("podman", "info")] = _done(b"\xff\xfe\n")
+        self.failure("invalid host default seccomp", runtime.prepare_seccomp_profile, self.root)
+        self.host.overrides[("podman", "info")] = _done(b"relative/seccomp.json\n")
+        self.failure("invalid host default seccomp", runtime.prepare_seccomp_profile, self.root)
+        self.host.overrides.pop(("podman", "info"), None)
+        self.host.overrides[("python3", "-IB")] = _done(b"{bad-json")
+        self.failure("unsafe seccomp profile", runtime.prepare_seccomp_profile, self.root)
+        self.host.overrides.pop(("python3", "-IB"), None)
+
+        # Missing or tampered profile refused at Placement.create
+        no_prof = runtime.Placement(self.root, self.lifeline)
+        self.failure("missing seccomp profile", no_prof.create, "open-code", runtime.OPEN_CODE, "none",
+                     self.root / "opencode.json", "/etc/x", {}, (), "/bin/sh")
+        placement, source = self.placement()
+        placement.seccomp_profile.path.write_bytes(b"{}")
+        self.failure("unsafe seccomp profile", placement.create, "open-code", runtime.OPEN_CODE, "none",
+                     source, "/etc/x", {}, (), "/bin/sh")
 
     def test_creation_refuses_drifted_images_and_unexpected_ids(self):
         placement, source = self.placement()
@@ -901,10 +960,13 @@ class RuntimeEdgeTests(unittest.TestCase):
         data = dict(self.host.containers[worker], Mounts=[{"Type": "volume"}])
         env = {k: "x" for k in runtime.ALLOWED_IMAGE_ENV[runtime.OPEN_CODE]} | {"container": "podman"}
         self.failure("unexpected container mount", runtime.Placement.verify, data, runtime.OPEN_CODE, "none",
-                     source, "/etc/x", env, ())
+                     source, "/etc/x", env, (), placement.seccomp_profile)
         privileged = dict(data, HostConfig={**data["HostConfig"], "Privileged": True})
         self.failure("did not match the restricted placement", runtime.Placement.verify, privileged,
-                     runtime.OPEN_CODE, "none", source, "/etc/x", env, ())
+                     runtime.OPEN_CODE, "none", source, "/etc/x", env, (), placement.seccomp_profile)
+        unconfined = dict(data, HostConfig={**data["HostConfig"], "SecurityOpt": ["no-new-privileges"]})
+        self.failure("did not match the restricted placement", runtime.Placement.verify, unconfined,
+                     runtime.OPEN_CODE, "none", source, "/etc/x", env, (), placement.seccomp_profile)
         self.failure("invalid container SELinux labels", runtime.container_categories, {"ProcessLabel": "unconfined"})
 
     def test_the_pair_needs_distinct_labels_and_shares_only_the_network(self):

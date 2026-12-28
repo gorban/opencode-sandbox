@@ -418,7 +418,12 @@ class GeneratorAdapterTest(unittest.TestCase):
         self.assets = {name: (REPO / name).read_bytes() for name, _ in js.ASSETS}
         paths = self.assets[str(js.PATH_LIST)].decode('ascii').splitlines()
         self.sources = {str(path): b'{}\n' for path in js.INPUTS}
-        self.sources.update({name: b'// test\n' * lines for name, (lines, _, _) in js.DENOMINATORS.items()})
+        self.totals = dict(js.DENOMINATORS)
+        self.sources.update({name: b'// test\n' * lines for name, (lines, _, _) in self.totals.items()})
+        for name, versions in js.REVIEWED_GENERATORS.items():
+            data = (REPO / name).read_bytes()
+            self.sources[name] = data
+            self.totals[name] = dict(versions)[sha256(data).hexdigest()]
         self.sources.update({str(js.FIXTURES / path): b'{}\n' for path in paths})
         self.sources[str(js.FIXTURES / 'manifest.json')] = json.dumps({
             'files': {name: {} for name in paths if name != 'manifest.json'},
@@ -447,24 +452,27 @@ class GeneratorAdapterTest(unittest.TestCase):
         ]}).encode('ascii')
         return {'name': f'coverage-{number}-1234567890123-0.json', 'data': self.encode(body)}
 
-    def report(self, change=None):
+    def report(self, change=None, *, target=None):
+        target = target or self.negative
         rows = ['TN:']
-        for name, (lines, branches, functions) in js.DENOMINATORS.items():
-            variant = change if name == self.negative else None
+        for name, (lines, branches, functions) in self.totals.items():
+            variant = change if name == target else None
             rows.append(f'SF:{name}')
             rows.extend(f'FN:{i},toy{i}' for i in range(1, functions + 1))
-            rows.extend(f'FNDA:1,toy{i}' for i in range(1, functions + 1))
-            rows.extend((f'FNF:{functions}', f'FNH:{functions}'))
-            branch_rows = [(52 if i < 2 and name == self.negative else i + 1, i)
+            missed_function = variant == 'missed-function'
+            rows.extend(f'FNDA:{int(not missed_function or i != 1)},toy{i}' for i in range(1, functions + 1))
+            rows.extend((f'FNF:{functions}', f'FNH:{functions - int(missed_function)}'))
+            branch_rows = [(52 if i < 2 and name == target else i + 1, i)
                            for i in range(branches)]
             if variant == 'shortened':
                 branch_rows.pop()
             rows.extend(f'BRDA:{line},0,{i},' + ('-' if variant == 'partial' and i == 1 else '1')
                         for line, i in branch_rows)
             rows.extend((f'BRF:{len(branch_rows)}', f'BRH:{len(branch_rows) - (variant == "partial")}'))
-            rows.extend(f'DA:{i},{int(variant != "contradiction" or i != 52)}'
+            missed = {'contradiction': 52, 'missed-line': lines}.get(variant)
+            rows.extend(f'DA:{i},{int(i != missed)}'
                         for i in range(1, lines + 1) if variant != 'orphan' or i != 52)
-            rows.extend((f'LH:{lines - (variant in ("orphan", "contradiction"))}',
+            rows.extend((f'LH:{lines - (variant in ("orphan", "contradiction", "missed-line"))}',
                          f'LF:{lines - (variant == "orphan")}', 'end_of_record'))
         urls = [js.FILE_PREFIX + str(path) for path in js.EXECUTABLES]
         return {'lcov': self.encode(('\n'.join(rows) + '\n').encode('ascii')),
@@ -478,13 +486,80 @@ class GeneratorAdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(PublishError, 'input custody'):
             js.prepare(self.read_source, lambda name: self.assets[name] + b'\n')
         full = js.parse_measurement(self.frame(self.report()), self.inputs)
-        partial = js.parse_measurement(self.frame(self.report('partial')), self.inputs)
+        unchanged = str(js.GENERATE / 'events.mjs')
+        partial = js.parse_measurement(self.frame(self.report('partial', target=unchanged)), self.inputs)
         self.assertEqual(set(full), set(js.PATHS))
-        self.assertEqual(sum(map(len, full.values())), 2386)
-        self.assertEqual(sum(row[2] for rows in full.values() for row in rows), 794)
+        self.assertEqual({name: (len(rows), sum(row[2] for row in rows)) for name, rows in full.items()},
+                         {name: totals[:2] for name, totals in self.totals.items()})
         self.assertEqual([row for rows in full.values() for row in rows if not row[1] or row[2] != row[3]], [])
         self.assertEqual([(name, row) for name, rows in partial.items() for row in rows if row[2] != row[3]],
-                         [(self.negative, (52, True, 2, 1))])
+                         [(unchanged, (52, True, 2, 1))])
+
+    def test_generator_ledger_has_two_versions_only_for_the_reviewed_paths(self):
+        reviewed = {'common.mjs', 'crew-parts.mjs', 'crew.mjs', 'design.mjs', 'negative.mjs'}
+        self.assertEqual(set(js.REVIEWED_GENERATORS), {str(js.GENERATE / name) for name in reviewed})
+        self.assertTrue(js.DENOMINATORS.keys().isdisjoint(js.REVIEWED_GENERATORS))
+        self.assertEqual(set(self.totals), set(js.PATHS))
+        for versions in js.REVIEWED_GENERATORS.values():
+            self.assertEqual(len(versions), 2)
+            self.assertEqual(len(dict(versions)), 2)
+            for digest, counts in versions:
+                self.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
+                self.assertEqual(len(counts), 3)
+                self.assertTrue(all(type(n) is int and n >= 0 for n in counts))
+
+    def test_same_length_edit_cannot_reuse_generator_counts(self):
+        before = self.sources[self.negative]
+        self.sources[self.negative] = b'!' + before[1:]
+        inputs = js.prepare(self.read_source, self.asset)
+        with self.assertRaisesRegex(PublishError, 'native receipt') as failure:
+            js.parse_measurement(self.frame(self.report()), inputs)
+        self.assertIn('generator source', str(failure.exception.__cause__))
+
+    def test_source_selects_one_row_even_when_both_have_the_same_line_count(self):
+        name = self.negative
+        first = self.sources[name]
+        second = b'!' + first[1:]
+        lines, branches, functions = self.totals[name]
+        old = sha256(first).hexdigest(), (lines, branches, functions)
+        new = sha256(second).hexdigest(), (lines, branches + 1, functions + 1)
+        pins = {name: (old, new)}
+        # Keep the other four paths in the same column for the two acceptance cases.
+        for column, (content, accepted, other) in enumerate(((first, old, new), (second, new, old))):
+            self.sources[name] = content
+            inputs = js.prepare(self.read_source, self.asset)
+            for path in js.REVIEWED_GENERATORS.keys() - {name}:
+                actual = sha256(self.sources[path]).hexdigest(), self.totals[path]
+                slots = [('0' * 64, self.totals[path])] * 2
+                slots[column] = actual
+                pins[path] = tuple(slots)
+            with patch.object(js, 'REVIEWED_GENERATORS', pins):
+                self.totals[name] = accepted[1]
+                self.assertIn(name, js.parse_measurement(self.frame(self.report()), inputs))
+                for wrong in (other[1], (lines, other[1][1], accepted[1][2]),
+                              (lines, accepted[1][1], other[1][2])):
+                    self.totals[name] = wrong
+                    with self.assertRaisesRegex(PublishError, 'native receipt') as failure:
+                        js.parse_measurement(self.frame(self.report()), inputs)
+                    self.assertIn('denominator', str(failure.exception.__cause__))
+                mixed = dict(self.sources)
+                mixed[name] = second if column == 0 else first
+                with self.assertRaisesRegex(ValueError, 'Mixed'):
+                    js.generator_totals(mixed)
+        with patch.object(js, 'REVIEWED_GENERATORS', {name: (old, old)}):
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                js.generator_totals({name: first})
+
+    def test_full_role_refuses_a_missed_branch_or_line_in_a_reviewed_generator(self):
+        for variant in ('partial', 'missed-line'):
+            with self.subTest(variant=variant), self.assertRaisesRegex(PublishError, 'native receipt') as failure:
+                self.measure(change=variant)
+            self.assertIn('uncovered lines, branches or functions', str(failure.exception.__cause__))
+
+    def test_full_role_refuses_a_missed_function_with_full_lines_and_branches(self):
+        with self.assertRaisesRegex(PublishError, 'native receipt') as failure:
+            self.measure(change='missed-function')
+        self.assertIn('uncovered lines, branches or functions', str(failure.exception.__cause__))
 
     def test_native_numeric_fields_only_accept_ascii_digits(self):
         self.assertIsNotNone(js.INTEGER.fullmatch('12'))
@@ -510,7 +585,7 @@ class GeneratorAdapterTest(unittest.TestCase):
                 js.parse_measurement(frame, self.inputs)
             self.assertIn(reason, str(failure.exception.__cause__))
 
-    def measure(self, *, identity=None, golden=None, stage_failure=False):
+    def measure(self, *, identity=None, golden=None, stage_failure=False, change=None):
         store = Mock(root=Path('/held/js-store'))
 
         def require(*command, **limits):
@@ -536,7 +611,7 @@ class GeneratorAdapterTest(unittest.TestCase):
             includes = tuple('--test-coverage-include=' + path for path in js.PATHS)
             specs = (str(js.REGEN_SPEC), str(js.EDGE_SPEC)) if mode == 'full' else (str(js.REGEN_SPEC),)
             self.assertEqual(entry, ('-ec', js.RUN, 'js-coverage', mode, *includes, *specs))
-            output = (self.golden if golden is None else golden) if mode == 'golden' else self.frame(self.report())
+            output = (self.golden if golden is None else golden) if mode == 'golden' else self.frame(self.report(change))
             return 0, output, b''
 
         @contextmanager
@@ -1477,37 +1552,45 @@ class GenericReportTest(unittest.TestCase):
     def test_live_404_is_relaxed_only_for_unchanged_pr_files(self):
         expected = {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS}
 
-        def missing(*_args, **_kwargs):
-            raise HTTPError('https://sonarcloud.io', 404, 'Fixture path not indexed', None, None)
+        def tree(items):
+            return {
+                'baseComponent': {'key': cloud.PROJECT},
+                'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': len(items)},
+                'components': items,
+            }
 
-        with patch.object(checkout, 'git', return_value=b''), patch.object(cloud, 'sonar', side_effect=missing):
+        empty = tree([])
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(checkout, 'git', return_value=b''), \
+                patch.object(cloud, 'sonar', return_value=empty):
             required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
             self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, required), {})
         for changed in expected:
-            good = {'path': changed, 'measures': [{'metric': key, 'value': str(value)}
-                                                  for key, value in CORE_COUNTS.items()]}
-            bad = {'path': changed, 'measures': [{'metric': 'lines_to_cover', 'value': '1'}]}
-            with self.subTest(changed=changed), patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
+            good = {
+                'key': f'{cloud.PROJECT}:{changed}', 'qualifier': 'FIL', 'path': changed,
+                'measures': [{'metric': key, 'value': str(value)} for key, value in CORE_COUNTS.items()],
+            }
+            bad = {
+                'key': f'{cloud.PROJECT}:{changed}', 'qualifier': 'FIL', 'path': changed,
+                'measures': [{'metric': 'lines_to_cover', 'value': '1'}, {'metric': 'uncovered_lines', 'value': '0'}],
+            }
+            with self.subTest(changed=changed), patch.object(cloud, 'METRIC_LAG_WAIT', 0), \
+                    patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
                 pr_required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
                 self.assertEqual(pr_required, {changed})
                 main_required = checkout.changed_cores(None, None, MAIN, MAIN_REVISION, expected)
 
-                def measures(_endpoint, *, component, **_scope):
-                    if component.endswith(':' + changed):
-                        return {'component': good}
-                    return missing()
-
-                with patch.object(cloud, 'sonar', side_effect=measures):
+                with patch.object(cloud, 'sonar', return_value=tree([good])):
                     self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, pr_required),
                                      {changed: CORE_COUNTS})
-                    with self.assertRaises(HTTPError):
+                    with self.assertRaisesRegex(PublishError, 'did not index required file'):
                         cloud.verify_metrics(MAIN_REVISION, expected, main_required)
                 for revision, required in ((PR_REVISION, pr_required), (MAIN_REVISION, main_required)):
-                    with patch.object(cloud, 'sonar', side_effect=missing), self.assertRaises(HTTPError):
+                    with patch.object(cloud, 'sonar', return_value=empty), \
+                            self.assertRaisesRegex(PublishError, 'did not index required file'):
                         cloud.verify_metrics(revision, expected, required)
-                    with patch.object(cloud, 'sonar', return_value={'component': bad}), \
+                    with patch.object(cloud, 'sonar', return_value=tree([bad])), \
                             self.assertRaisesRegex(PublishError, 'did not import'):
-                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, required)
+                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, {changed})
 
 
 class GenericAssetsTest(unittest.TestCase):
@@ -2024,7 +2107,12 @@ class BaselineTest(unittest.TestCase):
                 self.verify(record, latest)
 
     def test_imported_coverage_must_match_the_receipt(self):
-        with patch.object(cloud, 'sonar', return_value={'component': {'path': 'x', 'measures': []}}):
+        wrong = {
+            'baseComponent': {'key': cloud.PROJECT},
+            'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': 1},
+            'components': [{'key': f'{cloud.PROJECT}:x', 'qualifier': 'FIL', 'path': 'x', 'measures': []}],
+        }
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(cloud, 'sonar', return_value=wrong):
             with self.assertRaises(PublishError):
                 cloud.verify_metrics(MAIN_REVISION, {'oc_controller.py': CORE_COUNTS}, {'oc_controller.py'})
 

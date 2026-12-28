@@ -72,7 +72,7 @@ def environment(distro, desktop=False):
         assert 'runroot="'+str(runtime_base/'runroot')+'"' in (base/'storage.conf').read_text()
         assert 'DISPLAY' not in env and 'DBUS_SESSION_BUS_ADDRESS' not in env
         assert env['OC_DNS_MODE'] == 'isolated'
-        for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py'):
+        for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py', 'oc_remote/templates.py'):
             assert (base/'source'/rel).is_file(), 'missing copied helper: ' + rel
         sc_probe = subprocess.run([str(base/'bin/systemctl'), 'is-active', '-q', 'oc-sandbox-dns-route.service'],
                                   env=env, capture_output=True, timeout=5)
@@ -120,11 +120,16 @@ def headless_preflight():
 def child_mode(marker, result):
     m = load()
     code = '''import os,time,sys
-open(sys.argv[1]+'.parent',"w").write(str(os.getpid()))
+def publish(path, text):
+ tmp = path + '.tmp'
+ with open(tmp, "w") as fh:
+  fh.write(text)
+ os.replace(tmp, path)
+publish(sys.argv[1]+'.parent', str(os.getpid()))
 p=os.fork()
 if p==0:
  os.setsid()
- open(sys.argv[1],"w").write(str(os.getpid()))
+ publish(sys.argv[1], str(os.getpid()))
  while True: time.sleep(1)
 while True: time.sleep(1)
 '''
@@ -159,7 +164,7 @@ def interrupted(sig, distro):
         pid = None; worker_fd = None; parent_fd = None
         try:
             for _ in range(100):
-                if marker.exists() and marker.read_text():
+                if marker.exists():
                     pid = int(marker.read_text()); break
                 if proc.poll() is not None: break
                 time.sleep(.05)
@@ -455,6 +460,61 @@ def interruption_cleanup(distro, *, smoke_timeout=False):
             else: os.environ['CONTAINER_ID']=old_container
 
 
+def descendants_proc_races():
+    m = load()
+    mypid = os.getpid()
+    child_pid = mypid + 100001
+    grand_pid = mypid + 100002
+    gone_esrch = mypid + 100003
+    gone_enoent = mypid + 100004
+    fake_entries = []
+
+    class FakeStat:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def read_text(self):
+            if self.pid == gone_esrch:
+                raise ProcessLookupError(3, 'No such process')
+            if self.pid == gone_enoent:
+                raise FileNotFoundError(2, 'No such file or directory')
+            if self.pid == child_pid:
+                fields = ['S', str(mypid)] + ['0'] * 17 + ['12345']
+                return f'{self.pid} (child) ' + ' '.join(fields) + '\n'
+            if self.pid == grand_pid:
+                fields = ['S', str(child_pid)] + ['0'] * 17 + ['67890']
+                return f'{self.pid} (grand) ' + ' '.join(fields) + '\n'
+            return f'{self.pid} (other) S 1 ' + ' '.join(['0'] * 18) + '\n'
+
+    class FakeProcEntry:
+        def __init__(self, name):
+            self.name = name
+
+        def __truediv__(self, leaf):
+            assert leaf == 'stat'
+            return FakeStat(int(self.name))
+
+    class FakeProcRoot:
+        def __init__(self, path):
+            assert path == '/proc'
+
+        def iterdir(self):
+            return iter(fake_entries)
+
+    fake_entries.extend(
+        FakeProcEntry(name)
+        for name in ('self', 'uptime', str(gone_esrch), str(gone_enoent), str(child_pid), str(grand_pid))
+    )
+    old_path = m.Path
+    try:
+        m.Path = FakeProcRoot
+        found = m.descendants()
+    finally:
+        m.Path = old_path
+    assert found == {child_pid: 12345, grand_pid: 67890}, found
+    print('descendants skips ProcessLookupError and FileNotFoundError cleanly')
+
+
 if '--child' in sys.argv:
     i=sys.argv.index('--child'); child_mode(sys.argv[i+1],sys.argv[i+2]); sys.exit(0)
 case = sys.argv[2] if len(sys.argv) > 2 else 'all'
@@ -477,3 +537,4 @@ if case in ('all', 'retention'):
     for route in (False, True): interruption_cleanup(route)
 if case in ('all', 'wayland_timeout'):
     for route in (False, True): interruption_cleanup(route, smoke_timeout=True)
+if case in ('all', 'descendants'): descendants_proc_races()

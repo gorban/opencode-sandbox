@@ -4,8 +4,27 @@
 import importlib.util
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
+
+
+class UnverifiedCacheError(ValueError):
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
+        super().__init__(f"unverified cache directory in package: {cache_dir}")
+
+
+def _google_cache_refusal(cache_dir: Path) -> str | None:
+    path_text = str(cache_dir)
+    if (cache_dir.name != "__pycache__" or not cache_dir.is_absolute() or ".." in cache_dir.parts
+            or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in path_text)):
+        return None
+    return (
+        f"oc-sandbox google: refusing to start because an unverified Python bytecode cache exists: {path_text}\n"
+        "oc-sandbox google: cached .pyc files are not verified against source and could run stale or modified code.\n"
+        f"oc-sandbox google: remove only that cache directory and retry: rm -r -- {shlex.quote(path_text)}"
+    )
 
 
 def trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -22,11 +41,11 @@ def trusted_node(path: Path, *, directory: bool = False) -> None:
 
 def verify_package(directory: Path) -> None:
     trusted_node(directory, directory=True)
-    for entry in directory.iterdir():
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
         info = entry.lstat()
         if stat.S_ISDIR(info.st_mode):
             if entry.name == "__pycache__":
-                raise ValueError("unverified cache directory in package")
+                raise UnverifiedCacheError(entry)
             verify_package(entry)
         else:
             if entry.suffix != ".py":
@@ -70,8 +89,25 @@ def load_cli():
 
 
 def _usage(stderr) -> int:
-    print("usage: oc-sandbox google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", file=stderr)
+    print(
+        "usage: oc-sandbox google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}",
+        file=stderr,
+    )
     return 2
+
+
+def _dispatch_signout(connect, subcommand: str, rest: list[str], stderr) -> int:
+    if subcommand == "disconnect":
+        if len(rest) == 1:
+            return connect.disconnect_for(rest[0])
+        if len(rest) == 2 and rest[1] == "--local-only":
+            return connect.disconnect_for(rest[0], local_only=True)
+    if subcommand == "cleanup":
+        if not rest:
+            return connect.cleanup_for()
+        if rest == ["--local-only"]:
+            return connect.cleanup_for(local_only=True)
+    return _usage(stderr)
 
 
 def _dispatch(connect, subcommand: str, rest: list[str], stdout, stderr) -> int:
@@ -79,16 +115,20 @@ def _dispatch(connect, subcommand: str, rest: list[str], stdout, stderr) -> int:
         return connect.status_report(stream=stdout)
     if subcommand == "connect" and len(rest) == 1:
         return connect.connect_for(rest[0])
+    if subcommand == "refresh" and len(rest) == 1:
+        return connect.refresh_for(rest[0])
     if subcommand == "recover-hold" and len(rest) == 1:
         return connect.recover_hold_for(rest[0], stream=stdout, err_stream=stderr)
-    if subcommand == "disconnect" and len(rest) == 1:
-        return connect.disconnect_for(rest[0])
-    return _usage(stderr)
+    return _dispatch_signout(connect, subcommand, rest, stderr)
 
 
 def run(argv, *, stdout=sys.stdout, stderr=sys.stderr) -> int:
     try:
         connect, native_artifacts, registration, runtime, config = load_cli()
+    except UnverifiedCacheError as exc:
+        notice = _google_cache_refusal(exc.cache_dir)
+        print(notice or "oc-sandbox google: trusted workstation command unavailable.", file=stderr)
+        return 1
     except (ImportError, OSError, ValueError):
         print("oc-sandbox google: trusted workstation command unavailable.", file=stderr)
         return 1

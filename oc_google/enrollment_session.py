@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 import time
 
-from .cold_catalog import verify_cold_catalog
+from .cold_catalog import CatalogModelSpec, verify_cold_catalog
 from .enrollment import LoadObservation, verify_cold_refresh, verify_initial_exchange
 from .metadata_destination import MetadataRoute, _remaining
 from .metadata_ingress import MetadataIngressError, read_cold_metadata_request, read_cold_refresh_request, read_enrollment_request
@@ -41,7 +41,7 @@ class InitialMetadataObservation:
 
 def serve_initial_metadata(
     *, offer, callback_gate, profile, deadline, accept, fence, authorized, destination, diagnostic=None,
-    post_diagnostic=None,
+    post_diagnostic=None, on_grant_issued=None,
 ):
     """Serve the ordered native token and load requests and return a redacted observation.
 
@@ -52,7 +52,7 @@ def serve_initial_metadata(
     return _serve_metadata(
         offer=offer, callback_gate=callback_gate, profile=profile, deadline=deadline, accept=accept,
         fence=fence, authorized=authorized, destination=destination, cold=False, diagnostic=diagnostic,
-        post_diagnostic=post_diagnostic,
+        post_diagnostic=post_diagnostic, on_grant_issued=on_grant_issued,
     )
 
 
@@ -61,6 +61,8 @@ class ColdMetadataObservation:
     load: LoadObservation
     gemini_models: tuple[str, ...]
     completion: MetadataCompletion
+    model_specs: tuple[CatalogModelSpec, ...] = ()
+    truncated: bool = False
 
 
 def serve_cold_metadata(*, profile, deadline, accept, fence, authorized, destination, post_diagnostic=None):
@@ -113,7 +115,7 @@ def _check_owner(profile, deadline, cold, active_authority):
 
 
 def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, authorized, destination, cold,
-                    diagnostic=None, post_diagnostic=None):
+                    diagnostic=None, post_diagnostic=None, on_grant_issued=None):
     channel_in_use = None
     live_diagnostic = None
 
@@ -164,7 +166,7 @@ def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, a
         return verify_initial_exchange(
             offer=offer, callback_gate=callback_gate, authorization=token.authorization,
             form=token.body, bind_subject=bind_subject, deadline=deadline, spend=spend, destination=dispatch,
-            diagnostic=diagnostic,
+            diagnostic=diagnostic, on_grant_issued=on_grant_issued,
         )
 
     def native_round_trip(route, handle):
@@ -214,5 +216,7 @@ def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, a
         check_owner()
         completion = _completed_phase(profile, cold)
         if cold:
-            return ColdMetadataObservation(observation, catalog.gemini_models, completion)
+            return ColdMetadataObservation(
+                observation, catalog.gemini_models, completion, catalog.model_specs, catalog.truncated
+            )
         return InitialMetadataObservation(observation, completion)

@@ -35,8 +35,7 @@ The worker reads a known job file. The worker and both relays must lack the
 known-present host credential sentinel, OpenCode auth store, and Claude credential file. The runner checks
 that the host source and sentinel are outside their mounts. The worker must
 disable native Claude integration and have no Anthropic or OpenAI credentials in
-its environment. There is no native Claude child in the composition. The
-production Claude registry stays unqualified.
+its environment. There is no native Claude child in the composition.
 
 ## Portable checks
 

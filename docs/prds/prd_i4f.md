@@ -18,8 +18,8 @@ tools inside its sandbox.
   placements. Plan [Bedrock](prd_i4e.md) when ChatGPT review leaves capacity. Qualify live
   Bedrock after ChatGPT text in both placements.
 - [ ] **Codex** — [Antigravity](prd_i4c.md) rootless sign-in and first text. Qualify native
-  Claude Code sign-in and pursue the exact [Claude subscription authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
-  in parallel. A Claude API-key route has separate policy and billing.
+  Claude Code sign-in and implement the [host-only Claude subscription route](prd_i4.md#host-only-claude-subscription-routing)
+  per [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md).
   See the [Claude live-route Gate 1 walkthrough](spikes/i4f/claude-live-route/GATE1_WALKTHROUGH.md)
   for the proposed workstation holder, staged acceptance, and launch gates.
 - [ ] **Codex with AGY** — model discovery, selection and broker handoff on one shared integration
@@ -178,9 +178,8 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/claude-native-holder`, reviewed core tree `bbf01c30`). The
   [implementation evidence](spikes/i4f/claude-native-text/IMPLEMENTATION.md) records one-use
   dispatch, keyring and descendant denial, cancellation, nonzero-exit refusal, eight enforcing
-  guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
-  crash-collector containment, public routing, worker tool calls, and final human review remain
-  open.
+  guest cases, and 460 passing real-Podman security checks. Tests with a real Claude sign-in,
+  crash-collector containment, worker tool calls, and final human review remain open.
 
 - [x] Verify the frozen named-Claude picker source archive offline
   (`codex/claude-picker-source-archive`). The [source verification fixture](spikes/i4f/claude-picker/source-archive/README.md)
@@ -448,9 +447,8 @@ calls, and verified container/scratch cleanup.
   `oc-sandbox --mini`) spec-value parity and ambient-FD immunity checks run in CI. The I4fa
   public-launch live milestone and live qualification/human review remain open.
 - [ ] **Claude live e2e** (`tests/e2e/live/test_claude_shell_e2e.py`, `--run-claude-shell-live`) —
-  opt-in automated test replacing ad-hoc `/var/tmp/...` probe commands once the exact host-isolated
-  Claude launch topology clears qualification and security review (remains open while PR #72's
-  project launcher is synthetic), verifying exact `ok` delivery, `0` unintended tool calls, intact
+  opt-in automated test of the normal Claude launch that replaces ad-hoc `/var/tmp/...` probe
+  commands, verifying exact `ok` delivery, `0` unintended tool calls, intact
   fail-closed checks, and clean teardown.
   - [x] Exercise the bounded Claude text protocol and synthetic subprocess in CI. The
     fixture pins the workspace, passes one request to the inert child, verifies exact
@@ -472,9 +470,9 @@ calls, and verified container/scratch cleanup.
   - [x] Exercise the offline admission fixture with a real holder pipe and durable journal,
     one-use fake peer inference, and fault checks for stop, expiry, route drift and private
     evidence redaction (`codex/claude-offline-upstream-fixture`).
-  - [ ] Verify credential and process custody through the stock public launcher, then
-    qualify the real subscription route and its usage evidence.
-- [ ] **Combined multi-provider default + `--mini` e2e** — once OpenAI and Claude qualify in the
+  - [ ] Verify credential and process custody through the stock public launcher with a
+    real account, and record its usage evidence.
+- [ ] **Combined multi-provider default + `--mini` e2e** — with OpenAI and Claude in the
   sandbox, test both `oc-sandbox` and `oc-sandbox --mini` using the same trusted provider
   configuration. Use the fixed live proof's attended authorization for each route, select its
   model through the stock picker, and send
