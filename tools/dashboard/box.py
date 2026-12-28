@@ -56,7 +56,7 @@ CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
 EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
-GENERATOR_FETCH_SHA256 = 'c622ccb63cb8c812cc8b34112544503292f72647c29a95f7e0b98bbdf0685587'
+GENERATOR_FETCH_SHA256 = 'ce89e3ceef9602dd6328e7a5b82ec069ae3e4d5359e1754718d1b7f645e051d5'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
@@ -4166,7 +4166,7 @@ def kill_group(proc, number=signal.SIGKILL):
     """Signal the whole process group of a child started with start_new_session: the wrapper script runs host-spawn as
     a child, not by exec, so a signal to the shell alone would leave host-spawn and Podman running."""
     try:
-        os.killpg(proc.pid, number)
+        signal_group(proc, number)
     except OSError:
         with contextlib.suppress(OSError):
             proc.send_signal(number)
@@ -4218,11 +4218,37 @@ def last_read(proc):
         return exc.output or b'', exc.stderr or b''
 
 
+PIDFD_GROUP = 1 << 2                                     # PIDFD_SIGNAL_PROCESS_GROUP, which the signal module does not name
+
+
+def open_group(proc):
+    """A descriptor that stands for the process group of `proc`, just started and not collected yet: a number can be given to another group, this
+    cannot. None where the kernel cannot signal a group through one (before Linux 6.9); signal_group then goes by the number."""
+    fd = -1
+    try:
+        fd = os.pidfd_open(proc.pid, 0)
+        signal.pidfd_send_signal(fd, 0, None, PIDFD_GROUP)
+        return fd
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        return None
+
+
+def signal_group(proc, number):
+    """Send `number` (0: only ask) to the group of `proc`; ProcessLookupError when nothing of it is left."""
+    fd = getattr(proc, 'group_fd', None)
+    if fd is None:
+        os.killpg(proc.pid, number)
+    else:
+        signal.pidfd_send_signal(fd, number, None, PIDFD_GROUP)
+
+
 def _communicate(proc, stdin, timeout, scope):
-    """`proc.communicate`, for run_command and run_program. With a `scope` (an image build or git, which get no stdin) a signal goes on to the child."""
+    """`proc.communicate`, for run_command and run_program. With a `scope` (an image build, the tree hasher or git, which get no stdin) a signal goes on to the child."""
     if scope is None:
         return proc.communicate(stdin, timeout=timeout)
-    scope.child = proc
+    scope.take(proc)
     if scope.stop.is_set():                              # it came before there was a child to pass it on to
         scope.pass_on(proc)
     return scope.wait(proc.communicate, timeout)
@@ -4351,7 +4377,7 @@ class HostRunner:
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
         receipt = []
-        scope = SignalScope.current if conf == 'build' else None          # the one long call; the calls that clean up after a signal must run to their end
+        scope = SignalScope.current if conf == 'build' else None          # the other calls are short, and those that clean up after a signal must run to their end
         try:
             status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt, scope=scope)
         finally:
@@ -4380,6 +4406,9 @@ class HostRunner:
         return HostResult(status, out, err)
 
     def tree_hash(self, mode, mount, *extra, timeout):
+        """Read a mounted image; it takes minutes for a large one, so after a signal it does not start, and a signal ends it. The caller unmounts."""
+        refuse_when_stopped()
+        scope = SignalScope.current
         words = []
         if mode:
             words = mode.split(' ', 1)
@@ -4390,7 +4419,11 @@ class HostRunner:
         # the verified bytes of treehash.py are the `-c` argument (their sha256 is a constant the guard compares); nothing is
         # read from stdin and no path is run
         argv = [PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', treehash_source().decode('utf-8'), *words, mount, *extra]
-        status, out, err = run_command(host_command(argv), timeout=timeout)
+        try:
+            status, out, err = run_command(host_command(argv), timeout=timeout, scope=scope)
+        finally:
+            if scope is not None:
+                scope.settle()
         return HostResult(status, out, err)
 
 
@@ -6086,6 +6119,7 @@ class SignalScope:
         self.first_at = None
         self.stop = threading.Event()
         self.child = None
+        self.retiring = threading.RLock()                # held to end the child's part, and by a thread that kills it (kill_child_of)
         self.previous = {}
 
     def handler(self, number, _frame):
@@ -6116,13 +6150,20 @@ class SignalScope:
             left = end - time.monotonic()
             try:
                 return ended(timeout=max(0.0, min(left, self.WAIT_TURN)))
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 if left <= self.WAIT_TURN:
+                    exc.timeout = timeout if end == deadline else grace          # its text names the limit, not the last turn
                     raise
+
+    def take(self, proc):
+        """`proc` was just started in a group of its own: signals go to it until settle()."""
+        proc.group_fd = open_group(proc)
+        self.child = proc
 
     def settle(self, seconds=FORCE_AFTER_DIRECT):
         """The child was waited for: end its part in this scope. What a wrapper left running in its group stays reachable for a signal until it has
-        ended, or is killed after `seconds`. Once the group is gone its number can go to another process, so nothing may signal it any more."""
+        ended, or is killed after `seconds`. Once the group is gone its number can go to another process: the descriptor of take() never means that
+        one. On an older kernel, without it, the number is used."""
         proc = self.child
         if proc is not None:
             deadline = time.monotonic() + seconds
@@ -6130,8 +6171,13 @@ class SignalScope:
                 if time.monotonic() >= deadline:
                     kill_group(proc)
                     break
+                proc.poll()                              # a child nobody collected counts as alive: one that was killed on an error
                 time.sleep(0.02)
-        self.child = None
+            with self.retiring:
+                self.child = None                        # before the close: the handler may run in between
+                fd, proc.group_fd = getattr(proc, 'group_fd', None), None
+                if fd is not None:
+                    os.close(fd)
 
     def __enter__(self):
         for number in self.NUMBERS:
@@ -6140,6 +6186,7 @@ class SignalScope:
         return self
 
     def __exit__(self, *exc):
+        self.settle()                                    # done already unless an error came first; after the scope nothing signals its child
         SignalScope.current = self.outer
         for number, old in self.previous.items():
             signal.signal(number, old)
@@ -7100,7 +7147,7 @@ def _prepare_relayed_spec(spec, relay):
 def _wait_for_box(proc, timeout, scope, spec):
     """Wait for the started box of `spec` while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
     relayed = spec.step in STEPS and STEPS[spec.step].egress_step
-    scope.child = proc
+    scope.take(proc)
     try:
         if scope.stop.is_set():                          # it came before there was a child to pass it on to
             scope.pass_on(proc)
@@ -7208,12 +7255,8 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
     out_cap, err_cap = caps or (CLI_STDOUT_CAP, CLI_STDERR_CAP)
     proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
                  start_new_session=True, bufsize=0)
-    scope.child = proc
-
-    def on_cap():
-        if scope.child is proc:                          # not after settle(): its number may be another process's by then
-            kill_group(proc)
-
+    scope.take(proc)
+    on_cap = kill_child_of(proc, scope)
     readers = [CappedStream(proc.stdout, stdout, out_cap, on_cap), CappedStream(proc.stderr, stderr, err_cap, on_cap)]
     for reader in readers:
         reader.start()
@@ -7245,9 +7288,12 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
 # --------------------------------------------------------------------------------------------------- mcp
 
 
-def kill_child_of(child):
+def kill_child_of(child, scope):
+    """The kill for a thread that reads the child's output. The thread may outlive the command; after settle() this does nothing."""
     def kill():
-        kill_group(child)
+        with scope.retiring:
+            if scope.child is child:
+                kill_group(child)
     return kill
 
 
@@ -7276,7 +7322,7 @@ def cmd_mcp(argv, *, client_in=None, client_out=None):
             command = start_command(spec)
             child = spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, close_fds=True,
                           start_new_session=True)
-            scope.child = child
+            scope.take(child)
             return relay_session(child, client_in, client_out, scope)
         finally:
             if child is not None:
@@ -7292,6 +7338,17 @@ def filter_log(text):
         sys.stderr.flush()
 
 
+def ended_status(child):
+    """The status of `child` when it has ended, else None, without collecting it: a process nobody collected keeps its number, so a kill that
+    follows cannot reach another process."""
+    if child.returncode is not None:
+        return child.returncode
+    end = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if end is None:
+        return None
+    return end.si_status if end.si_code == os.CLD_EXITED else -end.si_status
+
+
 def relay_session(child, client_in, client_out, scope):
     mcp_filter = import_lane('mcp_filter')
     outcome = []
@@ -7299,7 +7356,7 @@ def relay_session(child, client_in, client_out, scope):
     def work():
         try:
             outcome.append(mcp_filter.relay(client_in, client_out, child.stdin, child.stdout,
-                                            on_kill=kill_child_of(child), log=filter_log))
+                                            on_kill=kill_child_of(child, scope), log=filter_log))
         except Exception:                                    # the filter promises not to raise; fail closed anyway
             outcome.append(1)
         except BaseException:                                # an exit of the thread: the outcome is still recorded (fail closed), then it goes on
@@ -7311,7 +7368,7 @@ def relay_session(child, client_in, client_out, scope):
     exited_at = None
     while worker.is_alive() and not scope.stop.is_set():
         worker.join(0.2)
-        if child.poll() is not None:
+        if ended_status(child) is not None:              # terminate() collects it, after its signal to the group
             exited_at = exited_at or time.monotonic()
             if time.monotonic() - exited_at > 2.0:
                 break
@@ -7319,13 +7376,13 @@ def relay_session(child, client_in, client_out, scope):
         return scope.status()
     if outcome:
         return int(outcome[0])
-    return child.poll() if child.poll() not in (None, 0) else 1
+    return ended_status(child) or 1
 
 
 def group_alive(proc):
     """True while any process of the child's group (the wrapper shell, host-spawn, Podman) is still running."""
     try:
-        os.killpg(proc.pid, 0)
+        signal_group(proc, 0)
     except ProcessLookupError:
         return False
     except OSError:
@@ -7352,6 +7409,7 @@ def terminate(child, grace=2.0):
         kill_group(child)
         deadline = time.monotonic() + grace
         while group_alive(child) and time.monotonic() < deadline:
+            child.poll()                                 # until it is collected, the killed child itself counts as alive
             time.sleep(0.02)
     with contextlib.suppress(subprocess.TimeoutExpired):
         child.wait(grace)

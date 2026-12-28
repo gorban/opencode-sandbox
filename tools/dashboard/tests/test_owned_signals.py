@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from tools.dashboard import box, egress, generate as gen, svelte_docs as sd
+from tools.dashboard import box, egress, generate as gen, images, svelte_docs as sd
 from tools.dashboard.tests import svelte_docs_support as docs_support, test_generate
 from tools.dashboard.tests.box_support import IMAGE, BoundedTestCase, Scratch
 from tools.dashboard.tests.test_box import refused
@@ -287,7 +287,7 @@ class DocsRefresh(SignalCase):
         with box.owned_signals():
             sd.git_run(bare.parent, 'init', '--quiet', '--bare')
             begun = time.monotonic()
-            with self.assertRaisesRegex(sd.CannotCheck, 'timed out'):
+            with self.assertRaisesRegex(sd.CannotCheck, r'timed out after 1\.0 seconds'):
                 sd.git_run(bare.parent, 'fetch', '--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules', sd.remote_url(repo, remote_base),
                            'a' * 40, timeout=1.0, network=True, file_remote=True)
             self.assertLess(time.monotonic() - begun, 8)
@@ -326,6 +326,39 @@ class ImageBuild(SignalCase):
                     self.assertEqual(box.HostRunner().podman(['image', 'exists', 'a' * 64], timeout=20).status, 0)
                 self.assertEqual(stopped.exception.status, 128 + number)
                 self.assertTrue(wait_dead(int(pidfile.read_text())))
+
+    def examine(self, mount_hook):
+        """images.examine of a built image over the real host runner's tree hasher; returns (what Podman was asked, the stop)."""
+        asked = []
+
+        def podman(args, **_kwargs):
+            asked.append(args[3])
+            if args[3] == 'mount':
+                mount_hook()
+            return box.HostResult(0, b'/mnt/i\n', b'')
+        host = mock.Mock(podman=podman, tree_hash=box.HostRunner().tree_hash)
+        with self.assertRaises(box.Stopped) as stopped, box.owned_signals():
+            images.examine('userspace', host, 'a' * 64, {})
+        return asked, stopped.exception
+
+    def test_a_signal_ends_the_listing_of_a_built_image_and_unmounts_it(self):
+        pidfile = self.s.root / 'pid-listing'
+        self.s.podman.write_text(SLEEPING_PODMAN.replace('@PID@', str(pidfile)))
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        self.addCleanup(timer.cancel)
+        begun = time.monotonic()
+        with mock.patch.object(images, 'cat_mounted', return_value=b''), mock.patch.object(images, 'check_build_record', return_value={'package_set_sha256': 'x'}), \
+                mock.patch.object(images, 'package_set_hash', return_value='x'), mock.patch.object(images, '_unowned_check'):
+            asked, stop = self.examine(timer.start)
+        self.assertLess(time.monotonic() - begun, 8)                      # the listing would take 30 seconds
+        self.assertEqual((asked, stop.status), (['mount', 'unmount'], 128 + signal.SIGTERM))
+        self.assertIn('tree listing failed', str(stop))
+        self.assertTrue(wait_dead(int(pidfile.read_text())))
+
+    def test_a_signal_during_the_mount_starts_no_reading_and_unmounts(self):
+        asked, stop = self.examine(lambda: signal.raise_signal(signal.SIGTERM))
+        self.assertEqual((asked, stop.status), (['mount', 'unmount'], 128 + signal.SIGTERM))
+        self.assertEqual(self.s.calls(), [])
 
     def test_the_command_removes_the_relay_and_the_session_and_ends_with_the_status(self):
         seen = []

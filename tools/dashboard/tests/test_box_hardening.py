@@ -2,6 +2,7 @@
 real interfaces of the other streams' modules (no stand-ins)."""
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from unittest import mock
 from tools.dashboard import box
 from tools.dashboard.tests import box_support as support
 from tools.dashboard.tests.box_support import BoundedTestCase
-from tools.dashboard.tests.box_support import IMAGE, Scratch, mcp_spec
+from tools.dashboard.tests.box_support import FAKE_WRAPPER, IMAGE, Scratch, mcp_spec
 from tools.dashboard.tests.test_box import refused
 from tools.dashboard.tests.test_box_launch import mcp_run, start_mcp_cli
 
@@ -77,9 +78,108 @@ class ProcessGroups(BoundedTestCase):
     def test_the_filters_on_kill_kills_the_group(self):
         with tempfile.TemporaryDirectory() as d:
             proc, grandchild = self.spawn(d)
-            box.kill_child_of(proc)()
+            scope = box.SignalScope()
+            scope.child = proc
+            box.kill_child_of(proc, scope)()
             self.assertTrue(wait_dead(grandchild))
             proc.wait(5)
+
+    def taken(self, directory, kernel=True):
+        """(scope, child, grandchild) of a child a scope has taken; without `kernel` as on a kernel that knows no signal to a group by descriptor."""
+        proc, grandchild = self.spawn(directory)
+        scope = box.SignalScope()
+        with contextlib.nullcontext() if kernel else mock.patch.object(signal, 'pidfd_send_signal', side_effect=OSError(errno.EINVAL, 'flags')):
+            scope.take(proc)
+        if kernel and proc.group_fd is None:
+            self.skipTest('this kernel signals no group by descriptor (Linux 6.9)')
+        self.assertEqual(proc.group_fd is None, not kernel)
+        return scope, proc, grandchild
+
+    def test_a_leftover_is_reached_after_the_child_was_collected_and_an_empty_group_is_gone(self):
+        for kernel in (True, False):
+            with self.subTest(descriptor=kernel), tempfile.TemporaryDirectory() as d:
+                scope, proc, grandchild = self.taken(d, kernel)
+                os.kill(proc.pid, signal.SIGKILL)                                  # the leader alone
+                self.assertEqual(proc.wait(5), -signal.SIGKILL)
+                self.assertTrue(alive(grandchild) and box.group_alive(proc))
+                box.signal_group(proc, signal.SIGTERM)
+                self.assertTrue(wait_dead(grandchild))
+                deadline = time.monotonic() + 5
+                while box.group_alive(proc) and time.monotonic() < deadline:       # until init has collected it
+                    time.sleep(0.02)
+                self.assertRaises(ProcessLookupError, box.signal_group, proc, 0)
+                self.assertRaises(ProcessLookupError, box.signal_group, proc, signal.SIGKILL)
+                scope.settle()
+
+    def test_a_number_that_belongs_to_another_group_by_now_is_not_signalled(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
+            scope, proc, _grandchild = self.taken(d)
+            other, _other_grandchild = self.spawn(e)
+            self.addCleanup(other.wait, 5)
+            self.addCleanup(box.kill_group, other)
+            box.kill_group(proc)
+            proc.wait(5)
+            proc.pid = other.pid                                                   # as if the system had given the number out again
+            deadline = time.monotonic() + 5
+            while box.group_alive(proc) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(box.group_alive(proc))
+            box.kill_group(proc)
+            scope.settle()
+            self.assertIsNone(other.poll())
+
+    def test_the_descriptor_ends_with_the_childs_part_in_the_scope(self):
+        with tempfile.TemporaryDirectory() as d:
+            scope, proc, grandchild = self.taken(d)
+            fd = proc.group_fd
+            box.kill_group(proc)
+            proc.wait(5)
+            scope.settle()
+            self.assertIsNone(proc.group_fd)
+            self.assertRaises(OSError, os.fstat, fd)
+            self.assertTrue(wait_dead(grandchild))
+
+    def test_a_thread_that_outlives_the_scope_kills_nothing(self):
+        """The scope is left by an error before anybody settled the child: the end of the scope does it."""
+        with tempfile.TemporaryDirectory() as d:
+            proc, grandchild = self.spawn(d)
+            scope = box.SignalScope()
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'), scope:
+                scope.take(proc)
+                kill = box.kill_child_of(proc, scope)
+                raise RuntimeError('interrupted')
+            self.assertIsNone(scope.child)
+            self.assertTrue(wait_dead(grandchild))
+            with mock.patch.object(box, 'signal_group') as send:
+                kill()
+            send.assert_not_called()
+            proc.wait(5)
+
+    def test_with_a_descriptor_every_signal_goes_through_it_on_any_kernel(self):
+        """The kernel's part is replaced, so this does not depend on its version; the tests above ask the real one."""
+        fd, proc, scope, sent = os.open('/dev/null', os.O_RDONLY), types.SimpleNamespace(pid=1), box.SignalScope(), []
+
+        def send(*args):
+            sent.append(args)
+            if len(sent) > 2:                                                      # the group has ended
+                raise ProcessLookupError
+        with mock.patch.object(os, 'pidfd_open', return_value=fd), mock.patch.object(signal, 'pidfd_send_signal', send), \
+                mock.patch.object(os, 'killpg') as killpg:
+            scope.take(proc)
+            box.kill_group(proc, signal.SIGTERM)
+            scope.settle()
+        self.assertEqual(sent, [(fd, number, None, box.PIDFD_GROUP) for number in (0, signal.SIGTERM, 0)])
+        killpg.assert_not_called()
+        self.assertEqual((scope.child, proc.group_fd), (None, None))
+        self.assertRaises(OSError, os.fstat, fd)
+
+    def test_without_a_descriptor_the_number_is_used(self):
+        proc = types.SimpleNamespace(pid=1)
+        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.ENOSYS, 'no call')):
+            self.assertIsNone(box.open_group(proc))
+        with mock.patch.object(os, 'killpg') as killpg:
+            box.signal_group(proc, 0)
+        killpg.assert_called_once_with(1, 0)
 
     def test_a_timed_out_host_command_is_killed_with_its_children(self):
         with box.isolated_registry():
@@ -249,19 +349,88 @@ class Signals(BoundedTestCase):
 
             def join(self, timeout=None):
                 super().join(timeout)
-                with mock.patch.object(box.os, 'killpg') as killpg:
+                with mock.patch.object(box, 'signal_group') as send:
                     self.on_cap()
-                kills.append(killpg.call_count)
+                kills.append(send.call_count)
         with mock.patch.object(box, 'CappedStream', Late):
             start_mcp_cli(self.s, ['list-sections'])
         self.assertEqual(kills, [0, 0])
 
+    def test_the_filter_of_mcp_kills_nothing_once_the_child_was_waited_for(self):
+        late = []
+
+        def relay(_client_in, _client_out, _server_in, _server_out, on_kill=None, log=None):
+            late.append(on_kill)
+            return 0
+        self.s.mcp_filter.relay = relay
+        self.assertEqual(box.cmd_mcp([], client_in=io.BytesIO(), client_out=io.BytesIO()), 0)
+        with mock.patch.object(box, 'signal_group') as send:
+            late[0]()
+        send.assert_not_called()
+
+    def test_mcp_collects_its_child_only_after_the_last_signal_to_the_group(self):
+        """A child that ended is watched for two seconds, while the filter still runs: uncollected, it keeps its number."""
+        seen, real = [], box.terminate
+
+        def terminate(child):
+            seen.append((child.returncode, box.ended_status(child)))
+            real(child)
+            seen.append(child.returncode)
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end, 'rb') as client_in, mock.patch.object(box, 'terminate', terminate):
+            try:
+                status, _ = mcp_run(self.s, client_in, conf={'run_fail': 3})
+            finally:
+                os.close(write_end)
+        self.assertEqual((status, seen), (3, [(None, 3), 3]))
+
+    def test_the_end_of_mcp_does_not_wait_for_a_child_that_has_ended(self):
+        """An ended child that nobody collected counts as alive for group_alive: no end may wait its two seconds for that."""
+        for name, conf, limit in (('the client closes', {}, 1.0), ('the server ends first', {'run_fail': 3}, 1.0),
+                                  ('the server must be killed', {'hang': True, 'ignore_term': True}, 3.0)):          # two seconds of grace, then at once
+            with self.subTest(name):
+                self.s.wrapper.write_text(FAKE_WRAPPER)          # it runs Podman by exec: the child itself ignores SIGTERM, not a process below it
+                marks, real_terminate, real_remove = [], box.terminate, box.remove_session_containers
+
+                def terminate(child):
+                    marks.append(time.monotonic())
+                    real_terminate(child)
+
+                def remove(session_id, *, deadline):
+                    marks.append(time.monotonic())
+                    return real_remove(session_id, deadline=deadline)
+                with mock.patch.object(box, 'terminate', terminate), mock.patch.object(box, 'remove_session_containers', remove):
+                    mcp_run(self.s, io.BytesIO(b''), conf=conf)
+                self.assertLess(marks[1] - marks[0], limit)
+
+    def test_the_status_of_a_child_is_read_without_collecting_it(self):
+        child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        self.assertIsNone(box.ended_status(child))
+        box.kill_group(child)
+        deadline = time.monotonic() + 5
+        while box.ended_status(child) is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual((box.ended_status(child), child.returncode), (-signal.SIGKILL, None))
+        self.assertEqual((child.wait(5), box.ended_status(child)), (-signal.SIGKILL, -signal.SIGKILL))
+
+    def test_a_wait_that_ran_out_names_its_limit_not_the_last_turn(self):
+        def never(timeout):
+            time.sleep(timeout)
+            raise box.TimeoutExpired('x', timeout)
+        for signalled, limit in ((False, 0.5), (True, 0.3)):
+            with self.subTest(signalled=signalled):
+                scope = box.SignalScope()
+                scope.first_at = time.monotonic() if signalled else None
+                with self.assertRaises(box.TimeoutExpired) as caught:
+                    scope.wait(never, 0.5, 0.3)
+                self.assertEqual(caught.exception.timeout, limit)
+
     def test_a_scope_without_a_child_has_nothing_to_settle(self):
         scope = box.SignalScope()
-        with mock.patch.object(box.os, 'killpg') as killpg:
+        with mock.patch.object(box, 'signal_group') as send:
             scope.settle()
         self.assertIsNone(scope.child)
-        killpg.assert_not_called()
+        send.assert_not_called()
 
     def test_what_a_wrapper_left_running_stays_reachable_until_it_ends_or_is_killed(self):
         with tempfile.TemporaryDirectory() as d:

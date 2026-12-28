@@ -48,7 +48,7 @@ const PROXY_RE = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/;
 
 export function parseProxyPort(proxyUrl) {
   if (typeof proxyUrl !== 'string') {
-    throw new Error('HTTPS_PROXY is missing');
+    throw new TypeError('HTTPS_PROXY is missing');
   }
   const match = PROXY_RE.exec(proxyUrl);
   if (!match) {

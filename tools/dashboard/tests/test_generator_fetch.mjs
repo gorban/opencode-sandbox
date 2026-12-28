@@ -127,7 +127,8 @@ function startFakeConnectAndTls(handler, tlsCreds, { connectStatus = 200 } = {})
 
 test('parseProxyPort accepts only http://127.0.0.1:<1..65535>', { timeout: TEST_TIMEOUT_MS }, () => {
   assert.equal(parseProxyPort('http://127.0.0.1:8080'), 8080);
-  for (const bad of [undefined, '', 'http://127.0.0.1:0', 'http://127.0.0.1:65536',
+  assert.throws(() => parseProxyPort(undefined), { name: 'TypeError', message: 'HTTPS_PROXY is missing' });
+  for (const bad of ['', 'http://127.0.0.1:0', 'http://127.0.0.1:65536',
     'https://127.0.0.1:8080', 'http://localhost:8080', 'http://127.0.0.1:8080/']) {
     assert.throws(() => parseProxyPort(bad));
   }
