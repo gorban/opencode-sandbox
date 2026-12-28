@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_preflight, t2c_profiles, t2c_protocol, t2c_relay, t2c_session_adapter, t2c_shim
+from oc_claude import t2c_accounting, t2c_egress, t2c_egress_bridge, t2c_holder, t2c_launch, t2c_pin, t2c_preflight, t2c_profiles, t2c_protocol, t2c_relay, t2c_session_adapter, t2c_shim
 from oc_openai import session_broker
 from oc_providers.catalog import (
     ResolvedLaunchPlan,
@@ -2697,15 +2697,16 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
     def _run_broker_client_frames(
         self, sock_path: Path, proof: bytes, tok: str, oid: str, *, send_user: bool = True,
+        text: str = "hello", session_id: str | None = None, timeout_s: float = 5.0,
     ) -> list[dict]:
         cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        cli.settimeout(5.0)
+        cli.settimeout(timeout_s)
         cli.connect(str(sock_path))
         frames: list[dict] = []
         try:
             open_p = json.dumps({
                 "worker_token": tok,
-                "argv": ["shim", f"--model={oid}"],
+                "argv": ["shim", f"--model={oid}", *([f"--session-id={session_id}"] if session_id is not None else [])],
                 "cwd": "/sandbox/app",
                 "env": {
                     **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
@@ -2736,7 +2737,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     user_line = json.dumps({
                         "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
                         "parent_tool_use_id": None, "client_composed": True,
-                        "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+                        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
                     }).encode("utf-8") + b"\n"
                     cli.sendall(struct.pack("!I", len(user_line)) + user_line)
         finally:
@@ -5110,6 +5111,125 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertEqual(adapter._derived_cwd, "/sandbox/proj")
             self.assertTrue(bool(adapter._foreign_labels))
 
+    def test_new_message_after_the_second_silence_is_answered_in_the_same_launch(self):
+        """Claude stays silent twice: the turn ends with an error, and the next message still gets its answer."""
+        import io
+
+        version = t2c_launch.CLAUDE_WIRE_COUNT_VERSION
+        first = "first question"
+        # After a stopped answer OpenCode opens a new process and sends the conversation so far with the new message.
+        following = f"{first}\n\nsecond question"
+        claude_script = (
+            "import json, sys\n"
+            "sid = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--session-id='))\n"
+            f"version, silent_prompt = {version!r}, {first!r}\n"
+            "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    m = json.loads(raw)\n"
+            "    if m.get('type') == 'control_request':\n"
+            "        send({'type':'control_response','response':{'subtype':'success','request_id':m['request_id'],'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':version,'remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
+            "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox/app','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':version})\n"
+            "    elif m.get('type') == 'user':\n"
+            "        text = m['message']['content'][0]['text']\n"
+            "        if text == silent_prompt: continue\n"
+            "        usage = {'input_tokens':4,'output_tokens':2}\n"
+            "        send({'type':'assistant','session_id':sid,'message':{'id':'m1','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'reply:' + text}],'usage':usage}})\n"
+            "        send({'type':'result','subtype':'success','is_error':False,'result':'reply:' + text,'session_id':sid,'stop_reason':'end_turn','usage':usage})\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="oc-silence-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg_root = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state_dir = home / ".local" / "state" / "oc-sandbox" / "claude"
+            src_inst = base / "src-inst"
+            slot_root = base / "slot0"
+            for d in (home, cfg_root, sbox / "app", state_dir, src_inst, slot_root):
+                d.mkdir(parents=True, mode=0o700)
+            (src_inst / "claude").write_text(f"#!/bin/sh\necho {version}\n", encoding="ascii")
+            (src_inst / "claude").chmod(0o700)
+            t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
+            ).connect(
+                "work", install_root=src_inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult(version, "claude", "acct-silence-001"),
+                stream=io.StringIO(), billing_prompt_fn=lambda _p: "y",
+            )
+
+            children: list[subprocess.Popen] = []
+            silences: list[int] = []
+
+            def _runner_factory(*, holder_argv, **_kw):
+                proc = subprocess.Popen(
+                    [sys.executable, "-IB", "-c", claude_script, *holder_argv[1:]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                children.append(proc)
+                goes_silent = len(children) == 1
+
+                def _snapshot(revoke: bool):
+                    # The first request goes silent, Claude repeats it, and the repeated request goes silent too.
+                    if goes_silent and not revoke:
+                        silences.append(len(silences) + 1)
+                    return t2c_egress_bridge.EgressActivitySnapshot(
+                        0, 0, 0, 0, 0, 0, workers_drained=revoke, message_connections=len(silences) if goes_silent else 1,
+                        message_connection_stalled=goes_silent and not revoke,
+                    )
+
+                def _kill():
+                    proc.kill()
+                    proc.wait(timeout=60.0)
+                    return _snapshot(True)
+
+                return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=_kill, query_egress_snapshot=_snapshot)
+
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox, state_root=state_dir, home_dir=home,
+                mounted_homes=(sbox,), runner_factory=_runner_factory,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                feature_flags_fn=lambda _c: {},
+            )
+            adapter.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=1)
+            pf = adapter.preflight_instance(ProviderInstanceSpec("claude", "work", True, "subscription"))
+            self.assertEqual(pf.readiness, ReadinessState.READY)
+            tok = "tok-silence"
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            revoked: list[int] = []
+            with (
+                patch.object(t2c_holder, "CLAUDE_MESSAGE_SILENCE_S", 0.0),
+                patch.object(t2c_holder, "_WIRE_WATCHDOG_INTERVAL_S", 0.0),
+                adapter.open_slot(
+                    pf, slot_index=0, slot_root=slot_root, port=8401, worker_token=tok,
+                    acknowledged_exposure_digest=None, on_revoke=revoked.append, request_budget=budget,
+                ) as handle,
+            ):
+                assert handle.activate_route is not None
+                handle.activate_route()
+
+                def _send_message(text: str, session_id: str) -> dict:
+                    return self._run_broker_client_frames(
+                        handle.relay_paths.provider_socket, handle.relay_paths.proof_file.read_bytes(), tok, opaque,
+                        text=text, session_id=session_id, timeout_s=60.0,
+                    )[-1]
+
+                stopped = _send_message(first, "11111111-1111-4111-8111-111111111111")
+                self.assertTrue(stopped["is_error"], stopped)
+                self.assertEqual(stopped["result"], "Claude did not answer for several minutes. Send your message again.")
+                self.assertEqual(silences, [1, 2], "only the second silence may end the turn")
+                self.assertIsNotNone(children[0].poll())
+                self.assertEqual(budget._used, 2)
+
+                answer = _send_message(following, "22222222-2222-4222-8222-222222222222")
+                self.assertFalse(answer["is_error"], answer)
+                self.assertEqual(answer["result"], f"reply:{following}")
+                self.assertEqual(len(children), 2)
+                self.assertEqual(budget._used, 3)
+                self.assertFalse(handle.broker._revoked.is_set())
+                self.assertEqual(revoked, [])
+
     def test_one_slot_exit_after_normal_result_title_race_interrupt_and_subagent_refusal(self):
         """Decision 1 & 2: 1-slot holder exits after normal answer, title+main 12ms both orders, interrupt keeps process, subagent refused."""
         import io
@@ -5122,7 +5242,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         # Fake claude that stays alive on stdin after normal result (just like real Claude Code 5m idle)
         # AND supports interrupt + follow-up turn on the same process, or holds a turn open when prompt=="HOLD_OPEN".
         claude_script = (
-            "import json, sys, time\n"
+            "import json, os, sys, time\n"
+            "release_parent = sys.argv.pop(1)\n"
             "sid = next(a.split('=',1)[1] for a in sys.argv[1:] if a.startswith('--session-id='))\n"
             "for raw in sys.stdin:\n"
             "    msg = json.loads(raw)\n"
@@ -5143,7 +5264,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             "        elif txt == 'HOLD_OPEN':\n"
             "            sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'mh','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'working'}],'usage':{'input_tokens':2,'output_tokens':1}}}) + '\\n')\n"
             "            sys.stdout.flush()\n"
-            "            time.sleep(0.8)\n"
+            "            while not os.path.exists(release_parent): time.sleep(0.01)\n"
             "            sys.stdout.write(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'done','session_id':sid,'usage':{'input_tokens':2,'output_tokens':1}}) + '\\n')\n"
             "            sys.stdout.flush()\n"
             "        else:\n"
@@ -5178,7 +5299,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             sock_path: Path, proof: bytes, token: str, model: str, session_id: str, *, effort: str | None = None,
         ) -> socket.socket:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(5.0)
+            s.settimeout(60.0)
             s.connect(str(sock_path))
             raw_proof = bytes.fromhex(proof.decode("ascii").strip()) if len(proof.strip()) == 64 else proof
             s.sendall(t2c_session_adapter.PROOF_PREFIX + raw_proof)
@@ -5256,10 +5377,19 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             )
 
             spawned_pids: list[int] = []
+            release_parent = base / "release-parent"
+            # Why each finished holder ended, by its client's session ID.
+            endings: dict[str, str] = {}
+            run_session = t2c_session_adapter.ClaudeT2cHolder.run_subprocess_session
+
+            def _record_ending(holder, *args, **kwargs):
+                outcome = run_session(holder, *args, **kwargs)
+                endings[holder._cfg.session_alias] = outcome.exit_reason
+                return outcome
 
             def _runner_factory(*, holder_argv, **_kw):
                 proc = subprocess.Popen(
-                    [sys.executable, "-IB", "-c", claude_script, *holder_argv[1:]],
+                    [sys.executable, "-IB", "-c", claude_script, str(release_parent), *holder_argv[1:]],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 spawned_pids.append(proc.pid)
@@ -5280,14 +5410,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             slot_root = base / "slot0"
             slot_root.mkdir(mode=0o700)
 
-            orig_opts = t2c_session_adapter.ClaudeBrokerOptions
-            with (
-                patch.object(
-                    t2c_session_adapter,
-                    "ClaudeBrokerOptions",
-                    side_effect=lambda *a, **kw: orig_opts(*a, **{**kw, "refresh_lock_timeout_s": 0.35}),
-                ),
-            ):
+            # Requests that must succeed wait as long as the product lets them; only the refusal below uses a short limit.
+            with patch.object(t2c_session_adapter.ClaudeT2cHolder, "run_subprocess_session", _record_ending):
                 pf = adapter.preflight_instance(spec)
                 self.assertEqual(pf.readiness, ReadinessState.READY)
                 with adapter.open_slot(
@@ -5321,17 +5445,19 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         self.assertNotIn("fresh", failure["result"].lower())
                     self.assertEqual(spawned_pids, [])
 
-                    # 1. Single slot: turn 1 finishes normally (client keeps socket open like OpenCode 5m idle),
-                    #    yet holder exits immediately so turn 2 with a new session_id starts WITHOUT waiting!
+                    # 1. Single slot: turn 1 finishes normally (client keeps socket open like OpenCode 5m idle).
+                    #    Its holder is already gone when the answer arrives, so turn 2 with a new session_id has
+                    #    no idle holder to wait for. This holds at any machine speed, unlike a time limit.
                     s1, r1 = _run_turn_keep_open(sock_path, proof, tok, opaque, "11111111-1111-4111-8111-111111111111", "first")
                     try:
                         self.assertEqual(r1.get("result"), "reply:first")
-                        t0 = time.monotonic()
+                        self.assertEqual(
+                            endings, {"11111111-1111-4111-8111-111111111111": "e0_normal_result_exit"},
+                            "turn 2 would wait on the idle turn 1 holder",
+                        )
                         s2, r2 = _run_turn_keep_open(sock_path, proof, tok, opaque, "22222222-2222-4222-8222-222222222222", "second")
-                        elapsed = time.monotonic() - t0
                         try:
                             self.assertEqual(r2.get("result"), "reply:second")
-                            self.assertLess(elapsed, 0.30, f"turn 2 waited on idle turn 1 holder ({elapsed:.2f}s)")
                         finally:
                             s2.close()
                     finally:
@@ -5358,8 +5484,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         t_b = threading.Thread(target=_worker, args=("b", second_prompt, 0.012, sid_b), daemon=True)
                         t_a.start()
                         t_b.start()
-                        t_a.join(timeout=5.0)
-                        t_b.join(timeout=5.0)
+                        t_a.join(timeout=60.0)
+                        t_b.join(timeout=60.0)
                         for sc in socks:
                             sc.close()
                         self.assertEqual(results.get("a", {}).get("result"), f"reply:{first_prompt}", (order_name, results))
@@ -5382,6 +5508,10 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                                 got_int_result = True
                                 break
                         self.assertTrue(got_int_result)
+                        self.assertEqual(
+                            endings.get("55555555-5555-4555-8555-555555555555"), "e0_normal_result_exit",
+                            "the follow-up would wait on the interrupted holder",
+                        )
                     finally:
                         s_int.close()
                     # Follow-up turn starts a fresh holder process immediately with zero 300s wait!
@@ -5422,13 +5552,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
                     t_par = threading.Thread(target=_run_parent, daemon=True)
                     t_par.start()
-                    self.assertTrue(parent_started.wait(timeout=3.0))
-                    s_sub = _open_conn(sock_path, proof, tok, opaque, "77777777-7777-4777-8777-777777777777")
-                    try:
-                        sub_done["res"] = _read_frame(s_sub)
-                    finally:
-                        s_sub.close()
-                    t_par.join(timeout=5.0)
+                    self.assertTrue(parent_started.wait(timeout=60.0))
+                    # The parent answer stays open until the refusal has arrived, so a short limit is enough here.
+                    with (
+                        patch.object(handle.broker, "_refresh_lock_timeout_s", 0.35),
+                        _open_conn(sock_path, proof, tok, opaque, "77777777-7777-4777-8777-777777777777") as s_sub,
+                    ):
+                        try:
+                            sub_done["res"] = _read_frame(s_sub)
+                        finally:
+                            release_parent.touch()
+                    t_par.join(timeout=60.0)
+                    self.assertEqual(parent_done.get("res", {}).get("result"), "done", parent_done)
                     sub_msg = str(sub_done.get("res", {}).get("result", ""))
                     self.assertTrue(sub_done.get("res", {}).get("is_error"), sub_done)
                     self.assertEqual(

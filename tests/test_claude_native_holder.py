@@ -3684,7 +3684,7 @@ for line in sys.stdin:
             (402, "Credit balance is too low ($0.00)", None, "out of credit"),
             (529, "", ["overloaded_error"], "still busy"),
             (403, "model_not_available", ["model_not_found"], "choose another model"),
-            (None, "internal opaque stack trace XYZ", ["api_error"], "refused"),
+            (None, "internal opaque stack trace XYZ", ["api_error"], "did not finish answering"),
         ):
             out_msg = t2c_holder.classify_claude_error_message({
                 "type": "result", "is_error": True, "api_error_status": status, "result": raw_msg, "errors": raw_errs,
@@ -5506,6 +5506,8 @@ for line in sys.stdin:
             ("holder:classify_overloaded", t2c_holder._ERR_MSG_OVERLOADED),
             ("holder:classify_model", t2c_holder._ERR_MSG_MODEL),
             ("holder:classify_other", t2c_holder._ERR_MSG_OTHER),
+            ("holder:classify_incomplete", "Claude did not finish answering. Send your message again."),
+            ("holder:classify_incomplete_after_tool", "Claude did not finish answering. Send a message to continue."),
             ("holder:classify_server", t2c_holder._ERR_MSG_SERVER),
             ("holder:output_cap_without_answer", t2c_holder._UNDISPLAYED_CAP_MESSAGE),
             ("holder:plan_limit", t2c_holder._format_plan_limit(None, now=0)),
@@ -5562,7 +5564,7 @@ for line in sys.stdin:
             (402, f"rate limit reached {raw_secret}", t2c_holder._ERR_MSG_LIMIT),
             (529, f"overloaded {raw_secret}", t2c_holder._ERR_MSG_OVERLOADED),
             (403, f"model_not_available {raw_secret}", t2c_holder._ERR_MSG_MODEL),
-            (None, f"unrecognized failure {raw_secret}", t2c_holder._ERR_MSG_OTHER),
+            (None, f"unrecognized failure {raw_secret}", "Claude did not finish answering. Send your message again."),
         ):
             for sub in ("error_during_execution", "success"):
                 written: list[bytes] = []
@@ -5818,6 +5820,197 @@ for line in sys.stdin:
             self.assertEqual(t2c_holder.classify_claude_error_message({
                 "api_error_status": 403, "result": text,
             }), expected)
+        for text, expected in (
+            ("Failed to authenticate: OAuth session expired and could not be refreshed", t2c_holder._ERR_MSG_SIGN_IN),
+            ("Access to this model requires an access grant.", t2c_holder._ERR_MSG_MODEL),
+        ):
+            self.assertEqual(t2c_holder.classify_claude_error_message({"result": text}), expected)
+
+    def test_final_errors_without_status_use_neutral_guidance(self):
+        native_texts = (
+            "API Error: Stream idle timeout - no chunks received",
+            "API Error: Stream ended without receiving any events",
+            "getaddrinfo EAI_AGAIN foo",
+            "getaddrinfo ENOTFOUND example.org",
+            "Stream idle timeout - partial response received",
+            "Connection error.",
+            "Connection closed before the response finished",
+            "Request timed out. Check your internet connection and proxy settings",
+            "Unable to connect to API. Check your internet connection",
+            "Overloaded",
+        )
+        for native_text in native_texts:
+            for finished_tool in (False, True):
+                with self.subTest(native_text=native_text, finished_tool=finished_tool):
+                    holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(
+                        tools_enabled=False, exit_after_normal_result=True, defer_closing_result=True,
+                    ))
+                    holder._init_done = True
+                    holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+                    holder._turn_claim_open = True
+                    holder._finished_tool_step = finished_tool
+                    frame = {
+                        "type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+                        "stop_reason": "stop_sequence", "session_id": _C2_HOLDER_SID, "result": native_text,
+                    }
+                    self.assertFalse(holder.process_child_line(
+                        t2c_protocol.encode_t2c_line(frame), write_child=self.fail, write_sandbox=self.fail,
+                    ))
+                    line = holder._outcome.closing_result
+                    expected = "Send a message to continue." if finished_tool else "Send your message again."
+                    self.assertEqual(json.loads(line)["result"], f"Claude did not finish answering. {expected}")
+                    self.assertNotIn(native_text.encode("ascii"), line)
+                    self.assertEqual(holder._outcome.exit_reason, "e0_normal_result_exit")
+
+    def test_final_account_errors_without_status_keep_account_guidance(self):
+        for native_text in (
+            "Not logged in - Please run /login",
+            "Not logged in",
+            "Please run /login",
+            "Credit balance is too low",
+            "This organization has been disabled",
+            "Your account is on hold",
+            "Usage limit reached",
+            "Authentication required · Sign in again to continue",
+            "OAuth access token could not be refreshed: the disk that holds the Claude Code config directory, "
+            "or the disk quota on it, is full; delete files you no longer need on that disk and try again",
+            "Invalid API key · Fix external API key",
+            "You've hit your monthly spend limit",
+            "Your org is out of usage · contact your admin",
+            "You're out of extra usage",
+            "You've reached your Fable limit for this week.",
+            "Claude Code isn't included in your plan · Upgrade to Pro to keep going: https://claude.ai/upgrade",
+            "OAuth access token has been revoked",
+            "Failed to refresh OAuth token: another Claude Code process is refreshing",
+            "Could not refresh access token.",
+            "You've hit your session limit",
+            "Spend limit reached · resets tomorrow",
+            "Extra usage is required for long context",
+            "Not signed in",
+            "invalid x-api-key",
+            "Couldn't load credentials",
+            "Claude's safeguards flagged this message and stopped the reply",
+            "This model's safeguards flagged this message. This sometimes happens with safe, normal conversations.",
+            "usage_policy",
+            "This request may violate the Usage Policy",
+        ):
+            for status_fields in ({}, {"api_error_status": None}):
+                with self.subTest(native_text=native_text, status_fields=status_fields):
+                    holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(
+                        tools_enabled=False, exit_after_normal_result=True, defer_closing_result=True,
+                    ))
+                    holder._init_done = True
+                    holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+                    holder._turn_claim_open = True
+                    frame = {
+                        "type": "result", "subtype": "success", "is_error": True,
+                        "session_id": _C2_HOLDER_SID, "result": native_text, **status_fields,
+                    }
+                    self.assertFalse(holder.process_child_line(
+                        t2c_protocol.encode_t2c_line(frame), write_child=self.fail, write_sandbox=self.fail,
+                    ))
+                    line = holder._outcome.closing_result
+                    self.assertEqual(json.loads(line)["result"], t2c_holder._ERR_MSG_OTHER)
+                    self.assertNotIn(native_text, json.dumps(json.loads(line), ensure_ascii=False))
+                    self.assertIsNone(holder._outcome.signed_out_trigger)
+
+    def _pre_init_error_texts(self, *, finished_tool=False, **fields):
+        """Send a final error before Claude's initialization and return the displayed text and the holder."""
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False, profile_label="work"))
+        written = []
+        for line, handle in (
+            (_c2_init_req("pre", with_mcp=False), holder.process_sandbox_line),
+            (_c2_init_resp("pre"), holder.process_child_line),
+            (_c2_user_line("start"), holder.process_sandbox_line),
+        ):
+            handle(line, write_child=lambda _line: None, write_sandbox=written.append)
+        holder._finished_tool_step = finished_tool
+        written.clear()
+        self.assertFalse(holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "error_during_execution", "is_error": True,
+                "session_id": _C2_HOLDER_SID, **fields,
+            }),
+            write_child=self.fail, write_sandbox=written.append,
+        ))
+        self.assertEqual(holder._outcome.exit_reason, "pre_init_error_result")
+        result = json.loads(written[-1])
+        self.assertEqual(result["errors"], [result["result"]])
+        return result["result"], holder
+
+    def test_error_list_without_status_keeps_its_guidance(self):
+        account, model = t2c_holder._ERR_MSG_OTHER, t2c_holder._ERR_MSG_MODEL
+        for errors, expected in (
+            (["authentication_error"], account),
+            (["permission_error"], account),
+            (["rate_limit_error"], account),
+            (["billing_error"], account),
+            (["api_error", "You've hit your weekly limit"], account),
+            ([None, 7, {"type": "x"}, "Credit balance is too low"], account),
+            (["model_not_available"], model),
+        ):
+            for status_fields in ({}, {"api_error_status": None}):
+                for finished_tool in (False, True):
+                    with self.subTest(errors=errors, status_fields=status_fields, finished_tool=finished_tool):
+                        text, holder = self._pre_init_error_texts(
+                            errors=errors, finished_tool=finished_tool, **status_fields,
+                        )
+                        self.assertEqual(text, expected)
+                        self.assertIsNone(holder._outcome.signed_out_trigger)
+
+        text, holder = self._pre_init_error_texts(errors=["OAuth token has been revoked"])
+        self.assertEqual(text, t2c_holder.format_signed_out_message("work"))
+        self.assertEqual(holder._outcome.signed_out_trigger, "auth_error_result")
+
+    def test_error_list_without_account_wording_stays_neutral(self):
+        for errors in (
+            [], ["api_error"], ["overloaded_error", "Stream idle timeout - no chunks received"],
+            [None, 7, True, ["authentication_error"], {"type": "authentication_error"}],
+            ["sign in", "again"], "authentication_error", {"type": "authentication_error"}, None,
+        ):
+            for finished_tool, expected in (
+                (False, t2c_holder._ERR_MSG_INCOMPLETE), (True, t2c_holder._ERR_MSG_INCOMPLETE_AFTER_TOOL),
+            ):
+                with self.subTest(errors=errors, finished_tool=finished_tool):
+                    text, holder = self._pre_init_error_texts(errors=errors, finished_tool=finished_tool)
+                    self.assertEqual(text, expected)
+                    self.assertIsNone(holder._outcome.signed_out_trigger)
+
+    def test_too_long_prompt_without_status_asks_to_shorten_the_message(self):
+        for native_text in (
+            "Prompt is too long",
+            "Prompt is too long · compacted, but",
+            "Prompt is too long · automatic compaction failed: Stream idle timeout - no chunks received",
+        ):
+            for fields in ({"result": native_text}, {"errors": [native_text]}):
+                for finished_tool in (False, True):
+                    with self.subTest(fields=fields, finished_tool=finished_tool):
+                        text, holder = self._pre_init_error_texts(finished_tool=finished_tool, **fields)
+                        self.assertEqual(text, t2c_holder.MESSAGE_TOO_LARGE)
+                        self.assertIsNone(holder._outcome.signed_out_trigger)
+
+        text, _holder = self._pre_init_error_texts(
+            result="Prompt is too long · automatic compaction failed: Credit balance is too low",
+        )
+        self.assertEqual(text, t2c_holder._ERR_MSG_OTHER)
+        for status in (400, 403, 404, "400"):
+            with self.subTest(status=status):
+                self.assertEqual(t2c_holder.classify_claude_error_message({
+                    "api_error_status": status, "result": "Prompt is too long",
+                }), t2c_holder._ERR_MSG_OTHER)
+
+    def test_error_list_does_not_change_an_error_with_a_status(self):
+        for status, expected in (
+            (400, t2c_holder._ERR_MSG_OTHER), (402, t2c_holder._ERR_MSG_LIMIT),
+            (403, t2c_holder._ERR_MSG_OTHER), (404, t2c_holder._ERR_MSG_OTHER),
+            (500, t2c_holder._ERR_MSG_SERVER), (529, t2c_holder._ERR_MSG_OVERLOADED),
+            ("403", t2c_holder._ERR_MSG_OTHER),
+        ):
+            for errors in (["OAuth token has been revoked"], ["model_not_available"], ["authentication_error"]):
+                with self.subTest(status=status, errors=errors):
+                    self.assertEqual(t2c_holder.classify_claude_error_message({
+                        "api_error_status": status, "errors": errors,
+                    }), expected)
 
     def test_error_with_cap_reason_keeps_the_signed_out_result(self):
         holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(
@@ -6222,7 +6415,7 @@ for line in sys.stdin:
                        + ("null" if reason is None else reason)],
         }
 
-    def _assert_stop_stayed_error(self, sandbox, *, message=t2c_holder._ERR_MSG_OTHER):
+    def _assert_stop_stayed_error(self, sandbox, *, message="Claude did not finish answering. Send your message again."):
         result = json.loads(sandbox[-1])
         self.assertIs(result["is_error"], True)
         self.assertEqual((result["result"], result["errors"]), (message, [message]))

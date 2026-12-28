@@ -3056,6 +3056,106 @@ time.sleep(10)
                     self.assertEqual(self.ledger.check_headroom(0), (self.two_calls // 2 + 30,) * 2)
                     self.assertFalse(self.store.inspect_account(self.key).held)
 
+    def test_lifetime_live_count_keeps_hold_after_an_unmeasured_renewal(self):
+        wire = [None]
+        self.start(_SHORT_MODEL, wire=wire)
+        self.send(self.user())
+        self.child(self.usage_line("msg_self_answered", 15, 0, started=True))
+        self.complete_stream("msg_self_answered", 15, 5, reason="tool_use")
+        self.child(self.usage_line("msg_final_answer", 20, 10))
+        self.assertEqual(self.holder._lifetime_usage.steps_without_wire_settlement, 1)
+        wire[0] = 3
+        self.holder._capture_egress_snapshot(revoke=False)
+
+        self.assertFalse(self.finish_wire(None, final_input=35))
+        self.assertEqual(self.store.inspect_account(self.key).reason, "ambiguous_send_hold")
+        self.assertEqual(self.budget._used, 3)
+        self.assertEqual(self.pending(), ())
+
+    def test_lifetime_live_count_subtracts_paid_attempts_in_an_earlier_reservation(self):
+        self.prepare_completed_wire_tool_wait(2)
+        old_claim, = self.pending()
+        wire = [2]
+        self.holder._query_egress_snapshot = lambda revoke: self.wire_snapshot(wire[0], drained=revoke)
+        self.send(t2c_protocol.encode_t2c_line({
+            "type": "control_response", "response": {"subtype": "success", "request_id": "associated-wire",
+                "response": {"mcp_response": {"jsonrpc": "2.0", "id": 3, "result": {
+                    "content": [{"type": "text", "text": "synthetic tool result"}], "isError": False,
+                }}},
+            },
+        }))
+        new_claim, = self.pending()
+        self.assertNotEqual(new_claim.operation_id, old_claim.operation_id)
+        counts = self.holder._lifetime_usage
+        self.assertEqual(counts.finished_before_claim, 1)
+        self.assertEqual(counts.booked_paid, 1)
+        wire[0] = 4
+        self.holder._capture_egress_snapshot(revoke=False)
+
+        self.assertTrue(self.finish_wire(None, result=False))
+        self.assertEqual(self.budget._used, 4)
+        self.assertEqual(self.ledger.check_headroom(0), (30 + 3 * (self.two_calls // 2),) * 2)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+        self.assertEqual(self.pending(), ())
+
+    def test_lifetime_missing_frozen_counter_keeps_live_usage_and_exact_hold_reason(self):
+        for paid in (2, 3):
+            for confirmed in (True, False):
+                with self.subTest(paid=paid, confirmed=confirmed):
+                    wire = [paid]
+                    self.start(_SHORT_MODEL, wire=wire)
+                    self.holder._cfg = replace(self.holder._cfg, defer_closing_result=True)
+                    self.send(self.user())
+                    self.assertFalse(self.holder._wire_retry_would_exceed_reservation(171.0))
+                    wire[0] = None
+                    settle = self.brk._settle_accountant_turn
+                    notices = []
+
+                    def record_notice(*args, **kwargs):
+                        notice = settle(*args, **kwargs)
+                        notices.append(notice)
+                        return notice
+
+                    with (patch.object(self.holder, "_drain_confirmed_child", return_value=confirmed),
+                          patch.object(self.brk, "_settle_accountant_turn", side_effect=record_notice)):
+                        self.assertIs(self.finish_wire(None, result=False), confirmed)
+
+                    self.assertEqual(self.budget._used, paid)
+                    self.assertEqual(self.ledger.check_headroom(0), (paid * (self.two_calls // 2),) * 2)
+                    self.assertEqual(self.pending(), ())
+                    account = self.store.inspect_account(self.key)
+                    self.assertIs(account.held, not confirmed or paid > 2)
+                    if account.held:
+                        reason = "overage_hold" if paid > 2 else "ambiguous_send_hold"
+                        self.assertEqual(account.reason, reason)
+                        expected = t2c_accounting.format_hold_message(self.holder._cfg.profile_label, reason)
+                        self.assertEqual(notices, [expected])
+                        with patch.object(session, "_send_framed_line") as send:
+                            self.brk._close_holder_stream(unittest.mock.Mock(), self.holder._outcome.closing_result,
+                                marker_removable=True, session_alias=self.holder._cfg.session_alias, post_run_hold=notices[0])
+                        send.assert_called_once()
+                        self.assertEqual(json.loads(send.call_args.args[1])["result"], expected)
+                    else:
+                        self.assertEqual(notices, [None])
+
+    def test_lifetime_live_count_that_went_down_is_not_used_as_a_lower_bound(self):
+        wire = [3]
+        self.start(_SHORT_MODEL, wire=wire)
+        self.send(self.user())
+        with self.assertLogs(t2c_holder.__name__, "WARNING") as logs:
+            for count in (3, 2):
+                wire[0] = count
+                self.holder._wire_unexplained(
+                    self.holder._capture_egress_snapshot(revoke=False).message_connections,
+                    self.holder._step_usage_records.snapshot(),
+                )
+            self.assertTrue(self.holder._lifetime_usage.counter_inconsistent)
+            self.assertTrue(self.finish_wire(None, result=False))
+        self.assertIn("counter disagrees with native call telemetry", logs.output[0])
+        self.assertEqual(self.budget._used, 1)
+        self.assertFalse(self.store.inspect_account(self.key).held)
+        self.assertEqual(self.pending(), ())
+
     def test_lifetime_wire_inconsistent_native_and_wire_counts_use_conservative_end(self):
         self.start(_SHORT_MODEL, wire=[1])
         self.send(self.user())
