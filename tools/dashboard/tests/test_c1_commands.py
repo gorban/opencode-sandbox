@@ -60,7 +60,7 @@ class CommandsWithAFakeHost(BoundedTestCase):
             with self.subTest(label), mock.patch.object(box.SignalScope, 'take', take), mock.patch.object(sys, 'stdin', streams[0]), \
                     mock.patch.object(sys, 'stdout', streams[1]), mock.patch.object(sys, 'stderr', streams[2]):
                 self.assertEqual(box.main(argv), 1)
-                self.assertRegex(streams[2].buffer.getvalue(), b'was ended again.*none free')
+                self.assertRegex(streams[2].buffer.getvalue(), b'was sent SIGKILL.*none free')
                 self.assertEqual(taken[-1].returncode, -signal.SIGKILL)
                 self.assertEqual(self.s.containers(), {})
                 self.assertEqual(os.listdir(self.s.base / 'sessions'), [])

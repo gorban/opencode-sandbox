@@ -4177,12 +4177,13 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=N
     whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
     targets recorded by confirm_plan are appended to it."""
     require_group_signals()
-    try:
-        proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
-    except OSError as exc:
-        return 127, b'', str(exc).encode('utf-8', 'replace')
-    try:
+    proc = None
+    try:                                                 # around the start too: Ctrl-C may come right after it, before the group is held
+        try:
+            proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
+        except OSError as exc:
+            return 127, b'', str(exc).encode('utf-8', 'replace')
         if scope is None:                                # a scope holds the group itself, until its settle()
             hold_group(proc)
         out, err = _communicate(proc, stdin, timeout, scope)
@@ -4194,6 +4195,9 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=N
             receipt.extend(targets)
         return 124, out or b'', err or b''
     except BaseException as exc:
+        if proc is None:
+            raise
+        kill_unheld_group(proc)
         kill_group(proc)
         last_read(proc)
         targets = _record_build_cleanup_custody(proc.guard_plan)
@@ -4243,22 +4247,33 @@ def require_group_signals():
                'call filter (seccomp) that blocks pidfd_open or pidfd_send_signal')
 
 
+def kill_unheld_group(proc):
+    """Send SIGKILL to the group of a started `proc` that has no descriptor, by its number: the one place that uses it. The number is certain
+    while nobody has collected `proc`; waitid asks the kernel, because an interrupted wait may have collected it without noting its status.
+    Only the thread that started `proc` collects it, so nothing comes between the question and the signal."""
+    if getattr(proc, 'group_fd', None) is None and proc.returncode is None:
+        with contextlib.suppress(OSError):                # ChildProcessError: it was collected
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
 def hold_group(proc):
     """Give `proc`, just started in a group of its own, the descriptor that stands for this group and no other, until release_group(). Without
-    one it does not run on: it is killed by its number, which is certain here because nobody has collected it yet."""
+    one its group is sent SIGKILL, and the wait for its end is limited: the refusal does not prove that it has ended."""
     try:
         proc.group_fd = os.pidfd_open(proc.pid, 0)
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_unheld_group(proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(LAST_READ_SECONDS)
-        refuse(f'refused: a started program was ended again, because no descriptor for its process group could be opened: {exc}')
+        refuse(f'refused: a started program was sent SIGKILL, because no descriptor for its process group could be opened: {exc}')
 
 
 def release_group(proc):
-    fd, proc.group_fd = getattr(proc, 'group_fd', None), None
+    """Close the descriptor of hold_group(), if there is one; `proc` is None when nothing was started."""
+    fd = getattr(proc, 'group_fd', None)
     if fd is not None:
+        proc.group_fd = None
         os.close(fd)
 
 

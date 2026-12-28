@@ -229,7 +229,7 @@ class ProcessGroups(BoundedTestCase):
                 with self.subTest(number):
                     proc, scope = box.start(['/usr/bin/sleep', '30'], start_new_session=True), box.SignalScope()
                     with contextlib.nullcontext() if number else mock.patch.object(os, 'killpg', side_effect=lambda *_a: proc.kill() or self.gone()):
-                        self.assertRaisesRegex(box.BoxError, 'was ended again.*none free', scope.take, proc)
+                        self.assertRaisesRegex(box.BoxError, 'was sent SIGKILL.*none free', scope.take, proc)
                     self.assertEqual(proc.returncode, -signal.SIGKILL)
                     self.assertIsNone(scope.child)
                     self.assertFalse(box.group_alive(proc))
@@ -239,9 +239,10 @@ class ProcessGroups(BoundedTestCase):
         raise ProcessLookupError
 
     def test_a_child_that_cannot_be_killed_does_not_hold_up_the_refusal(self):
-        proc = types.SimpleNamespace(pid=1, wait=mock.Mock(side_effect=box.TimeoutExpired('x', 5)))
-        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.EMFILE, 'none free')), mock.patch.object(os, 'killpg') as killpg:
-            self.assertRaisesRegex(box.BoxError, 'was ended again', box.hold_group, proc)
+        proc = types.SimpleNamespace(pid=1, returncode=None, wait=mock.Mock(side_effect=box.TimeoutExpired('x', 5)))
+        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.EMFILE, 'none free')), mock.patch.object(os, 'waitid'), \
+                mock.patch.object(os, 'killpg') as killpg:
+            self.assertRaisesRegex(box.BoxError, 'was sent SIGKILL', box.hold_group, proc)
         killpg.assert_called_once_with(1, signal.SIGKILL)
         proc.wait.assert_called_once_with(box.LAST_READ_SECONDS)
 
@@ -249,22 +250,68 @@ class ProcessGroups(BoundedTestCase):
         tree = ast.parse(pathlib.Path(box.__file__).read_text(encoding='utf-8'))
         users = [f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                  for n in ast.walk(f) if isinstance(n, ast.Attribute) and n.attr == 'killpg']
-        self.assertEqual(users, ['hold_group'])
+        self.assertEqual(users, ['kill_unheld_group'])
+
+    def test_the_number_is_not_used_for_a_child_that_was_collected_or_is_held(self):
+        noted, unnoted = (box.start(['/usr/bin/sleep', '0'], start_new_session=True) for _ in range(2))
+        noted.wait(5)
+        os.waitpid(unnoted.pid, 0)                                                 # as a wait that was interrupted before it noted the status
+        self.assertIsNone(unnoted.returncode)
+        held = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        self.addCleanup(held.wait, 5)
+        self.addCleanup(held.kill)
+        box.hold_group(held)
+        self.addCleanup(box.release_group, held)
+        with mock.patch.object(os, 'killpg') as killpg:
+            for proc in (noted, unnoted, held):
+                box.kill_unheld_group(proc)
+        killpg.assert_not_called()
+        self.assertEqual(unnoted.wait(5), 0)                                       # Popen finds nothing to collect and says 0
+
+    def test_ctrl_c_before_the_group_of_a_host_command_is_held_ends_the_whole_group(self):
+        """Nobody owns the signals here, so Ctrl-C raises: while the descriptor is opened, or right on the way there."""
+        for wrapper_text in ('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n', NOEXEC_WRAPPER):
+            for owner, name in ((os, 'pidfd_open'), (box, 'hold_group')):
+                with self.subTest(name, wrapper=wrapper_text), box.isolated_registry():
+                    program, wrapper, pidfile = self.sleeping_host(wrapper_text)
+
+                    def interrupt(*_args):
+                        deadline = time.monotonic() + 5
+                        while not os.path.exists(pidfile) or not open(pidfile).read().strip():
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.02)
+                        raise KeyboardInterrupt
+                    box.require_group_signals()                                    # asked before: only the child's descriptor is interrupted
+                    with box.fake_host(wrapper, program):
+                        command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
+                        patch = mock.patch.object(os, 'pidfd_open', interrupt) if owner is os else mock.patch.object(box, 'hold_group', interrupt)
+                        with patch, self.assertRaises(KeyboardInterrupt):
+                            box.run_command(command, timeout=20)
+                    grandchild = int(open(pidfile).read())
+                    self.addCleanup(lambda pid=grandchild: os.kill(pid, signal.SIGKILL) if alive(pid) else None)
+                    self.assertTrue(wait_dead(grandchild))
+
+    def test_ctrl_c_in_the_start_itself_passes_through(self):
+        class Folder:
+            def __fspath__(self):                                                  # asked for before anything runs
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            box.run_command(box.git_command('/', ['--version']), timeout=5, cwd=Folder())
+
+    def sleeping_host(self, wrapper_text):
+        """(program, wrapper, pid file) of a fake host whose Podman starts a child and waits."""
+        top = box.make_scratch_dir('oc-box-scratch-')
+        self.addCleanup(shutil.rmtree, top, True)
+        program, wrapper, pidfile = (os.path.join(top, name) for name in ('podman', 'distrobox-host-exec', 'pid'))
+        for name, text in ((program, SLEEPING_PODMAN.replace('@PID@', pidfile)), (wrapper, wrapper_text)):
+            with open(name, 'w') as stream:
+                stream.write(text)
+            os.chmod(name, 0o755)
+        return program, wrapper, pidfile
 
     def test_a_timed_out_host_command_is_killed_with_its_children(self):
         with box.isolated_registry():
-            top = box.make_scratch_dir('oc-box-scratch-')
-            self.addCleanup(shutil.rmtree, top, True)
-            pidfile = os.path.join(top, 'pid')
-            # the fake host (one fixture, scratch directories only): a wrapper that runs what follows its env words, and a
-            # script standing in for Podman that starts a child and waits
-            program, wrapper = os.path.join(top, 'podman'), os.path.join(top, 'distrobox-host-exec')
-            with open(program, 'w') as stream:
-                stream.write(SLEEPING_PODMAN.replace('@PID@', pidfile))
-            with open(wrapper, 'w') as stream:
-                stream.write('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n')
-            os.chmod(program, 0o755)
-            os.chmod(wrapper, 0o755)
+            program, wrapper, pidfile = self.sleeping_host('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n')
             with box.fake_host(wrapper, program), mock.patch.object(box, 'hold_group', wraps=box.hold_group) as hold:
                 command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
                 status, _, _ = box.run_command(command, timeout=1.0)
