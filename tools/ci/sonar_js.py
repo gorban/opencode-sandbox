@@ -106,11 +106,7 @@ node /trusted/pack.mjs "$mode"
 # The independently qualified ledger derives from native LF/BRF/FNF, never from an admitted report.
 DENOMINATORS = MappingProxyType({
     str(GENERATE / 'commands.mjs'): (192, 69, 33),
-    str(GENERATE / 'common.mjs'): (35, 8, 7),
-    str(GENERATE / 'crew-parts.mjs'): (186, 54, 20),
     str(GENERATE / 'crew-views.mjs'): (132, 79, 32),
-    str(GENERATE / 'crew.mjs'): (308, 125, 58),
-    str(GENERATE / 'design.mjs'): (276, 84, 37),
     str(GENERATE / 'events.mjs'): (56, 10, 6),
     str(GENERATE / 'gaps.mjs'): (41, 1, 0),
     str(GENERATE / 'host.mjs'): (167, 26, 19),
@@ -120,8 +116,31 @@ DENOMINATORS = MappingProxyType({
     str(GENERATE / 'mergemap.mjs'): (236, 109, 46),
     str(GENERATE / 'meta.mjs'): (95, 45, 18),
     str(GENERATE / 'mini.mjs'): (64, 18, 8),
-    str(GENERATE / 'negative.mjs'): (204, 43, 20),
     str(GENERATE / 'policy.mjs'): (27, 17, 8),
+})
+# Temporary transition for the approval fixtures. Each digest binds the exact
+# source bytes to an independently measured (LF, BRF, FNF) triple for this path.
+REVIEWED_GENERATORS = MappingProxyType({
+    str(GENERATE / 'common.mjs'): (
+        ('b8a4d918a78728ee9f0881ea09fc17422736dfcac9bd787418bfbd18ab2cead5', (35, 8, 7)),
+        ('e6aac7237bd9e87efa7709e849357953bfad5c2a82096cfd65ef655e676fc388', (43, 9, 8)),
+    ),
+    str(GENERATE / 'crew-parts.mjs'): (
+        ('8b527bc0050a1b5bd86a575cfb7f2ec26da43a35376718eb8437f39c6513bba3', (186, 54, 20)),
+        ('8f21c55d38c472a062c7af545f5191723f6773b9e69b17c4bf5fbbc3b6890885', (208, 64, 21)),
+    ),
+    str(GENERATE / 'crew.mjs'): (
+        ('380e9366cb9e9a61996da784075e85697a7dac6f3acfe9edc970015326d217d8', (308, 125, 58)),
+        ('d1ccc1fcc23318984b6c9e740741b97212548021870b92a1bba86a84dc5b5dca', (309, 124, 57)),
+    ),
+    str(GENERATE / 'design.mjs'): (
+        ('2d7b09bee0880e2151d358b6e387c5f17599c3489419ec7a0585939f7c37399b', (276, 84, 37)),
+        ('5259bf4c667980db4f44a8050a8a8a8e5b1efd3320f7e1b77d4fe238f292343d', (275, 83, 36)),
+    ),
+    str(GENERATE / 'negative.mjs'): (
+        ('1fb1d95281dca37d5d03a3dbbd07a3c7a37f881c93ccfb88ef55f99ef908cc87', (204, 43, 20)),
+        ('0c8364a0349c38e27c25ba7bd5a1c8df9e272e4b2a8143e4df1194d0406c44eb', (204, 43, 20)),
+    ),
 })
 PATHS = tuple(str(path) for path in GENERATORS)
 ASSETS = (
@@ -263,7 +282,22 @@ def line_counters(rows, last_line):
     return hits_by_line, total, hits
 
 
-def read_file_record(rows, name, last_line):
+def generator_totals(sources):
+    """Choose a single measured column using the captured bytes, never LCOV values."""
+    selected = dict(DENOMINATORS)
+    slots = set()
+    for name, versions in REVIEWED_GENERATORS.items():
+        digest = sha256(sources[name]).hexdigest()
+        matches = [i for i, (pin, _) in enumerate(versions) if pin == digest]
+        require(len(matches) == 1, 'Unreviewed or ambiguous generator source')
+        slot = matches[0]
+        slots.add(slot)
+        selected[name] = versions[slot][1]
+    require(len(slots) == 1, 'Mixed generator versions')
+    return selected
+
+
+def read_file_record(rows, name, last_line, expected):
     functions, fnf, fnh = function_counters(rows, last_line)
     branches, brf, brh = branch_counters(rows, last_line)
     hits, lf, lh = line_counters(rows, last_line)
@@ -271,7 +305,10 @@ def read_file_record(rows, name, last_line):
             'LCOV line and branch hits disagree')
     require(next(rows, '') == 'end_of_record', 'Missing LCOV record boundary')
     totals = lf, brf, fnf
-    require(lf == last_line and totals == DENOMINATORS[name], 'Unexpected independent generator denominator')
+    require(lf == last_line and totals == expected, 'Unexpected independent generator denominator')
+    if name in REVIEWED_GENERATORS:
+        require(lh == lf and brh == brf and fnh == fnf,
+                'Reviewed generator has uncovered lines, branches or functions')
     line_branches = Counter(key[0] for key in branches)
     covered_branches = Counter(key[0] for key, hit in branches.items() if hit > 0)
     report_rows = tuple((line, hits[line] > 0, line_branches[line], covered_branches[line])
@@ -282,6 +319,7 @@ def read_file_record(rows, name, last_line):
 def parse_lcov(data, sources):
     require(set(sources) == set(PATHS), 'LCOV source roster differs from the generator cohort')
     require(type(data) is bytes and 0 < len(data) <= LCOV_LIMIT and data.endswith(b'\n'), 'Invalid LCOV size/framing')
+    expected = generator_totals(sources)
     lines = data.decode('ascii').split('\n')[:-1]
     require(0 < len(lines) <= 5000 and lines.pop(0) == 'TN:', 'Invalid LCOV header')
     require(all(0 < len(row) <= 256 for row in lines), 'Invalid LCOV row size')
@@ -290,7 +328,7 @@ def parse_lcov(data, sources):
     for row in rows:
         name = lcov_fields(row, 'SF', 1)[0]
         require(name in sources and name not in result, 'Duplicate or unknown LCOV source')
-        result[name] = read_file_record(rows, name, len(sources[name].splitlines()))
+        result[name] = read_file_record(rows, name, len(sources[name].splitlines()), expected[name])
     require(result.keys() == sources.keys(), 'Incomplete LCOV source set')
     return result
 
@@ -461,7 +499,7 @@ def prepare_inputs(read_source, read_asset):
 
 
 def parse_measurement(frame, inputs):
-    """Keep valid native misses and reject malformed results before generic canonicalization."""
+    """Check the native receipt and the reviewed transition before generic canonicalization."""
     try:
         envelope = parse_frame(frame, ('coverage', 'lcov'))
         executable = {str(path): inputs.staged[str(path)] for path in EXECUTABLES}
