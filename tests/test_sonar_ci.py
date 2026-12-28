@@ -1552,37 +1552,45 @@ class GenericReportTest(unittest.TestCase):
     def test_live_404_is_relaxed_only_for_unchanged_pr_files(self):
         expected = {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS}
 
-        def missing(*_args, **_kwargs):
-            raise HTTPError('https://sonarcloud.io', 404, 'Fixture path not indexed', None, None)
+        def tree(items):
+            return {
+                'baseComponent': {'key': cloud.PROJECT},
+                'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': len(items)},
+                'components': items,
+            }
 
-        with patch.object(checkout, 'git', return_value=b''), patch.object(cloud, 'sonar', side_effect=missing):
+        empty = tree([])
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(checkout, 'git', return_value=b''), \
+                patch.object(cloud, 'sonar', return_value=empty):
             required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
             self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, required), {})
         for changed in expected:
-            good = {'path': changed, 'measures': [{'metric': key, 'value': str(value)}
-                                                  for key, value in CORE_COUNTS.items()]}
-            bad = {'path': changed, 'measures': [{'metric': 'lines_to_cover', 'value': '1'}]}
-            with self.subTest(changed=changed), patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
+            good = {
+                'key': f'{cloud.PROJECT}:{changed}', 'qualifier': 'FIL', 'path': changed,
+                'measures': [{'metric': key, 'value': str(value)} for key, value in CORE_COUNTS.items()],
+            }
+            bad = {
+                'key': f'{cloud.PROJECT}:{changed}', 'qualifier': 'FIL', 'path': changed,
+                'measures': [{'metric': 'lines_to_cover', 'value': '1'}, {'metric': 'uncovered_lines', 'value': '0'}],
+            }
+            with self.subTest(changed=changed), patch.object(cloud, 'METRIC_LAG_WAIT', 0), \
+                    patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
                 pr_required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
                 self.assertEqual(pr_required, {changed})
                 main_required = checkout.changed_cores(None, None, MAIN, MAIN_REVISION, expected)
 
-                def measures(_endpoint, *, component, **_scope):
-                    if component.endswith(':' + changed):
-                        return {'component': good}
-                    return missing()
-
-                with patch.object(cloud, 'sonar', side_effect=measures):
+                with patch.object(cloud, 'sonar', return_value=tree([good])):
                     self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, pr_required),
                                      {changed: CORE_COUNTS})
-                    with self.assertRaises(HTTPError):
+                    with self.assertRaisesRegex(PublishError, 'did not index required file'):
                         cloud.verify_metrics(MAIN_REVISION, expected, main_required)
                 for revision, required in ((PR_REVISION, pr_required), (MAIN_REVISION, main_required)):
-                    with patch.object(cloud, 'sonar', side_effect=missing), self.assertRaises(HTTPError):
+                    with patch.object(cloud, 'sonar', return_value=empty), \
+                            self.assertRaisesRegex(PublishError, 'did not index required file'):
                         cloud.verify_metrics(revision, expected, required)
-                    with patch.object(cloud, 'sonar', return_value={'component': bad}), \
+                    with patch.object(cloud, 'sonar', return_value=tree([bad])), \
                             self.assertRaisesRegex(PublishError, 'did not import'):
-                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, required)
+                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, {changed})
 
 
 class GenericAssetsTest(unittest.TestCase):
@@ -2099,7 +2107,12 @@ class BaselineTest(unittest.TestCase):
                 self.verify(record, latest)
 
     def test_imported_coverage_must_match_the_receipt(self):
-        with patch.object(cloud, 'sonar', return_value={'component': {'path': 'x', 'measures': []}}):
+        wrong = {
+            'baseComponent': {'key': cloud.PROJECT},
+            'paging': {'pageIndex': 1, 'pageSize': cloud.METRIC_PAGE_SIZE, 'total': 1},
+            'components': [{'key': f'{cloud.PROJECT}:x', 'qualifier': 'FIL', 'path': 'x', 'measures': []}],
+        }
+        with patch.object(cloud, 'METRIC_LAG_WAIT', 0), patch.object(cloud, 'sonar', return_value=wrong):
             with self.assertRaises(PublishError):
                 cloud.verify_metrics(MAIN_REVISION, {'oc_controller.py': CORE_COUNTS}, {'oc_controller.py'})
 

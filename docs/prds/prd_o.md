@@ -173,6 +173,7 @@ item below and that slice passes Gate 1 walkthrough review:
     timings) ([prd_o1](prd_o1.md#option-o1-b-eliminate-mise-403-rate-limit-failures),
     [prd_o3](prd_o3.md#cache-scoping-and-seeding-options)).
 - **Phase O-B (Expanded offline PR test scope + package caching — 1–2 days):**
+  - [ ] Cut 2C (`.github/workflows/dashboard.yml` area gating): **held** (2026-12-25) because 29/35 (83%) recent PRs save < 2 min today (median 0.00 min, mean 1.55 min); restarts when `apps/dashboard/package.json` or the first `apps/dashboard/src-tauri/` files are about to land.
   - [ ] `(decision needed)` Choose how the 30 offline Python spike test modules and the
     `docs/prds/spikes/m/web-ui/` SvelteKit suite enter Tier 0 CI (always-on vs path-filtered vs
     promoted-only) ([prd_o2](prd_o2.md#tier-0b-offline-spike-suites-and-sveltekit-web-ui)).
