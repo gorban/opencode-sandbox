@@ -66,6 +66,7 @@ _CANCELLED = "Cancelled."
 _ERR_INVALID_ENTRY = "invalid_provider_entry"
 _KEY_SCHEMA = "$schema"
 _OPENCODE_SCHEMA = "https://opencode.ai/config.json"
+DIALOG_REPAIR_MOUNT = "/etc/opencode/claude-dialog-repair"
 _PKG_OPENAI_RESPONSES = "@opencode/ai/providers/openai-compatible/responses"
 _PKG_OPENAI_CHAT = "@opencode/ai/providers/openai-compatible/chat"
 _INCLUDE_SLUG_RE = re.compile(r"[a-z0-9._-]{1,64}\Z", re.ASCII)
@@ -1049,6 +1050,11 @@ def _validate_config_providers_block(
         )
 
 
+def claude_dialog_repair_eligible(plan: ResolvedLaunchPlan, *, claude_agent_provider: bool) -> bool:
+    """The dialog repair applies to the built-in Claude route in Full mode."""
+    return plan.ui_mode == "full" and claude_agent_provider and any(item.spec.kind == "claude" for item in plan.admitted)
+
+
 def validate_opencode_config(
     config_payload: object,
     *,
@@ -1058,11 +1064,17 @@ def validate_opencode_config(
     proof_hardened: bool = False,
     expected_model: str | None = None,
     claude_agent_provider: bool = False,
+    claude_dialog_repair: bool = False,
 ) -> None:
     """Validate the full worker opencode.json payload before and after proof hardening."""
     if not isinstance(config_payload, dict) or type(config_payload) is not dict:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config payload must be a dict.")
     expected_keys = _HARDENED_TOP_KEYS if proof_hardened else _NORMAL_TOP_KEYS
+    if claude_dialog_repair:
+        if (proof_hardened or not claude_dialog_repair_eligible(plan, claude_agent_provider=claude_agent_provider)
+                or config_payload.get("plugins") != [DIALOG_REPAIR_MOUNT]):
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid Claude dialog repair config.")
+        expected_keys = expected_keys | {"plugins"}
     if set(config_payload) != expected_keys:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config top-level keys do not match contract.")
     if config_payload[_KEY_SCHEMA] != _OPENCODE_SCHEMA or config_payload["update"] != "disable":
@@ -1178,6 +1190,7 @@ def build_multi_provider_opencode_config(
     adapters: Mapping[str, ProviderSessionAdapter],
     slot_ports: Mapping[str, int],
     slot_tokens: Mapping[str, str],
+    claude_dialog_repair: bool = False,
 ) -> dict:
     """Build and strictly validate one read-only /etc/opencode/opencode.json for all admitted slots."""
     display_labels = compute_display_labels(plan.admitted)
@@ -1223,6 +1236,8 @@ def build_multi_provider_opencode_config(
         "providers": providers_block,
         "policies": _expected_policies(plan, claude_agent_provider=use_claude_agent),
     }
+    if claude_dialog_repair:
+        payload["plugins"] = [DIALOG_REPAIR_MOUNT]
     validate_opencode_config(
         payload,
         plan=plan,
@@ -1230,6 +1245,7 @@ def build_multi_provider_opencode_config(
         slot_tokens=slot_tokens,
         proof_hardened=False,
         claude_agent_provider=use_claude_agent,
+        claude_dialog_repair=claude_dialog_repair,
     )
     return payload
 

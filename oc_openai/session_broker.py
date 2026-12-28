@@ -27,8 +27,10 @@ import time
 from oc_orchestrator.runtime import get_host_mode
 from oc_providers.catalog import (
     CHROME_DEVTOOLS_MCP_COMMAND,
+    DIALOG_REPAIR_MOUNT,
     LaunchRefusedError,
     build_multi_provider_opencode_config,
+    claude_dialog_repair_eligible,
     parse_provider_filter,
     plan_interactive_launch,
     validate_opencode_config,
@@ -2878,6 +2880,8 @@ def _build_relay_args(
 
 
 _OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_CONFIG_MOUNT = "/etc/opencode/opencode.json"
+_STAGED_OPENCODE_CONFIG = Path(_OPENCODE_CONFIG_MOUNT).relative_to("/etc")
 _OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
 _OPENCODE_XDG_RESTORE_SCRIPT = (
     f'if [ "${{XDG_CONFIG_HOME:-}}" = "{_OPENCODE_XDG_MOUNT}" ]; then unset XDG_CONFIG_HOME; fi\n'
@@ -3034,6 +3038,17 @@ _CLAUDE_STAGED_ROUTES = "routes.json"
 _CLAUDE_STAGED_EMPTY = "empty-config"
 
 
+def _validate_claude_dialog_repair_path(path: object, root: Path) -> None:
+    if path is None:
+        return
+    from oc_claude.t2c_session_adapter import validate_staged_dialog_repair
+
+    repair = _validate_claude_mount_path(path, "dialog repair")
+    if repair.parent != root:
+        raise ValueError("Claude dialog repair must be staged in the session root")
+    validate_staged_dialog_repair(repair)
+
+
 def _validate_claude_agent_mounts(claude_mounts):
     shim_path = _validate_claude_mount_path(getattr(claude_mounts, "shim_path", None), _CLAUDE_STAGED_SHIM)
     routes_path = _validate_claude_mount_path(getattr(claude_mounts, "routes_path", None), "routes")
@@ -3065,6 +3080,7 @@ def _validate_claude_agent_mounts(claude_mounts):
         _validate_claude_staged_dir(_CLAUDE_STAGED_EMPTY, 0o500, uid, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
+    _validate_claude_dialog_repair_path(getattr(claude_mounts, "dialog_repair_dir", None), parent.parent)
     return claude_mounts
 
 
@@ -3118,6 +3134,10 @@ def _build_agent_args(
             "-e", "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
             "-e", "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
         ])
+        repair = getattr(validated_claude, "dialog_repair_dir", None)
+        if repair is not None:
+            _validate_dialog_repair_entry(config_path, repair, ui_mode=ui_mode)
+            args.extend(["-v", f"{repair}:{DIALOG_REPAIR_MOUNT}:ro,Z,nosuid,nodev,noexec"])
     if spec["pg_secret"]:
         args.extend([
             "--secret", f"{spec['pg_secret']},type=mount,target=/run/secrets/oc-pgpass,mode=0600",
@@ -4402,14 +4422,17 @@ def _open_single_admitted_slot(
         )
 
 
-def _prepare_claude_session_mounts(root: Path, spec: dict, plan, adapters: dict, slot_ports: dict, slot_tokens: dict):
+def _prepare_claude_session_mounts(root: Path, spec: dict, plan, adapters: dict, slot_ports: dict, slot_tokens: dict,
+                                  *, enable_dialog_repair: bool = False):
     claude_items = [item for item in plan.admitted if item.spec.kind == "claude"]
     if not claude_items:
         return None
     from oc_claude.t2c_launch import derive_host_workspace_path
     from oc_claude.t2c_session_adapter import claude_opaque_model_id, prepare_claude_agent_mounts
 
-    mounts = prepare_claude_agent_mounts(root, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+    mounts = prepare_claude_agent_mounts(
+        root, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens, enable_dialog_repair=enable_dialog_repair,
+    )
     adapter = adapters.get("claude")
     configure = getattr(adapter, "configure_launch_context", None)
     if callable(configure):
@@ -4433,7 +4456,7 @@ def _claude_mount_kwargs(claude_mounts) -> dict[str, object]:
 _AGENT_BASE_MOUNTS = frozenset({
     "/sandbox",
     "/root",
-    "/etc/opencode/opencode.json",
+    _OPENCODE_CONFIG_MOUNT,
     _OPENCODE_XDG_MOUNT,
 })
 _CLAUDE_AGENT_RO_MOUNTS = frozenset({
@@ -4455,6 +4478,8 @@ def _allowed_agent_mounts(spec: dict, *, claude_mounts=None) -> frozenset[str]:
         allowed.add("/run/dind")
     if claude_mounts is not None:
         allowed.update(_CLAUDE_AGENT_RO_MOUNTS)
+    if getattr(claude_mounts, "dialog_repair_dir", None) is not None:
+        allowed.add(DIALOG_REPAIR_MOUNT)
     return frozenset(allowed)
 
 
@@ -4481,6 +4506,15 @@ def _valid_claude_agent_confinement(mounts: list[dict], env: list[str], claude_m
         "/etc/oc-claude/routes.json": claude_mounts.routes_path,
         "/run/oc-claude/empty-config": claude_mounts.empty_config_dir,
     }
+    repair = getattr(claude_mounts, "dialog_repair_dir", None)
+    if repair is not None:
+        from oc_claude.t2c_session_adapter import validate_staged_dialog_repair
+
+        config_path = repair.parent / _STAGED_OPENCODE_CONFIG
+        _validate_dialog_repair_entry(config_path, repair, ui_mode="full")
+        validate_staged_dialog_repair(repair)
+        expected_sources[DIALOG_REPAIR_MOUNT] = repair
+        expected_sources[_OPENCODE_CONFIG_MOUNT] = config_path
     claude_bindings = [
         m for m in mounts if m["Destination"] in expected_sources
     ]
@@ -4501,6 +4535,29 @@ def _valid_claude_agent_confinement(mounts: list[dict], env: list[str], claude_m
     )
 
 
+def _validate_dialog_repair_entry(config_path: Path, repair: Path | None, *, ui_mode: str) -> None:
+    config = json.loads(config_path.read_bytes())
+    if not isinstance(config, dict):
+        raise ValueError("Invalid staged OpenCode config")
+    if repair is not None:
+        if (ui_mode != "full" or config_path != repair.parent / _STAGED_OPENCODE_CONFIG
+                or config.get("plugins") != [DIALOG_REPAIR_MOUNT]):
+            raise ValueError("Claude dialog repair mount requires its exact Full config entry")
+    elif config.get("plugins", ["-opencode.tool.*"]) != ["-opencode.tool.*"]:
+        raise ValueError("OpenCode plugin entry does not match the staged mounts")
+
+
+def _validate_agent_claude_config(plan, config_path: Path, claude_mounts, proof_options) -> None:
+    has_claude = any(item.spec.kind == "claude" for item in plan.admitted)
+    if (claude_mounts is not None) != has_claude:
+        raise ValueError("Claude agent mounts must match admitted Claude slots")
+    repair = getattr(claude_mounts, "dialog_repair_dir", None)
+    if repair is not None and proof_options is not None:
+        raise ValueError("Claude dialog repair is outside hardened proof")
+    if has_claude and repair is None:
+        _validate_dialog_repair_entry(config_path, repair, ui_mode=plan.ui_mode)
+
+
 def _start_session_agent(
     spec: dict,
     plan,
@@ -4511,9 +4568,7 @@ def _start_session_agent(
     *,
     claude_mounts=None,
 ) -> str:
-    has_claude = any(item.spec.kind == "claude" for item in plan.admitted)
-    if (claude_mounts is not None) != has_claude:
-        raise ValueError("Claude agent mounts must match admitted Claude slots")
+    _validate_agent_claude_config(plan, config_path, claude_mounts, proof_options)
     provider_label = (
         plan.admitted[0].spec.kind
         if len({item.spec.kind for item in plan.admitted}) == 1
@@ -4725,8 +4780,12 @@ def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, 
     if projection is not None:
         config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
     else:
+        use_claude_agent = getattr(adapters.get("claude"), "uses_claude_agent_provider", False) is True
         config_payload = build_multi_provider_opencode_config(
             plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+            claude_dialog_repair=proof_options is None and claude_dialog_repair_eligible(
+                plan, claude_agent_provider=use_claude_agent,
+            ),
         )
     if proof_options is not None:
         config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
@@ -4783,8 +4842,11 @@ def _run_multi_slot_session(
         config_payload = _session_worker_config(
             plan, adapters, slot_ports, slot_tokens, projection, proof_options,
         )
+        claude_mounts = _prepare_claude_session_mounts(
+            root, spec, plan, adapters, slot_ports, slot_tokens,
+            enable_dialog_repair=config_payload.get("plugins") == [DIALOG_REPAIR_MOUNT],
+        )
         config_path = _write_session_opencode_config(root, config_payload)
-        claude_mounts = _prepare_claude_session_mounts(root, spec, plan, adapters, slot_ports, slot_tokens)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
         checkpoint()

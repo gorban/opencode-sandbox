@@ -249,6 +249,8 @@ class RemoteBundleTests(unittest.TestCase):
         self.assertIn("oc_claude/t2c_relay.py", b1.manifest_sha256)
         self.assertIn("oc_claude/t2c_shim.py", b1.manifest_sha256)
         self.assertNotIn("oc_providers/claude_effort.py", b1.manifest_sha256)
+        self.assertNotIn("oc_claude/t2c_session_adapter.py", b1.manifest_sha256)
+        self.assertNotIn("oc_providers/catalog.py", b1.manifest_sha256)
         self.assertEqual(set(b1.build_context_hashes), {"agent", "relay"})
         # Verify both Claude T2c standalone modules use stdlib-only imports
         stdlib_names = set(sys.stdlib_module_names)

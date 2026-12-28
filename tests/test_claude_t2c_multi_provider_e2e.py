@@ -11,6 +11,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import struct
@@ -19,11 +20,19 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_preflight, t2c_profiles, t2c_protocol, t2c_relay, t2c_session_adapter, t2c_shim
-from oc_providers.catalog import build_multi_provider_opencode_config, expected_provider_display_name, plan_interactive_launch
+from oc_openai import session_broker
+from oc_providers.catalog import (
+    ResolvedLaunchPlan,
+    build_multi_provider_opencode_config,
+    expected_provider_display_name,
+    plan_interactive_launch,
+    validate_opencode_config,
+)
 from oc_providers.config import LaunchDefaults, ProviderConfig
 from oc_providers.contracts import (
     InstancePreflight,
@@ -4969,7 +4978,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 "instance": "default", "cwd": "proj", "workspace_mode": "explicit",
                 "caller_cwd": str(sbox), "lifecycle_dir": str(state_dir),
                 "sandbox": str(sbox), "worktree_repo": "", "worktree_branch": "",
-                "provider_filter": "claude/work", "cli_ui_mode": "default",
+                "provider_filter": "claude/work", "cli_ui_mode": "full",
             }
             pod = "oc"
             placement = {
@@ -4981,7 +4990,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     "relay_image": "a" * 64, "agent_image": "b" * 64, "agent_mem": "1g",
                     "sandbox": str(sbox), "cwd": "proj", "seccomp": str(seccomp_path),
                     "seccomp_digest": seccomp_sha, "hardening": f"seccomp-{seccomp_sha[:32]}-core0",
-                    "provider_filter": "claude/work", "cli_ui_mode": "default",
+                    "provider_filter": "claude/work", "cli_ui_mode": "full",
                 },
                 "pod_id": "c" * 64, "lifecycle_pid": os.getpid(), "fresh_pod": False,
             }
@@ -5000,6 +5009,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     return True
 
             created_agent_args: list[list[str]] = []
+            created_agent_configs: list[dict] = []
             fake_agent_id = "d" * 64
 
             def _fake_podman(*args, **_kw):
@@ -5008,6 +5018,9 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 1, b"", b"")
                 if argv and argv[0] == "create":
                     created_agent_args.append(argv)
+                    config_bind, = (arg for arg in argv if ":/etc/opencode/opencode.json:" in arg)
+                    cfg_path = Path(config_bind.split(":/etc/opencode/opencode.json:", 1)[0])
+                    created_agent_configs.append(json.loads(cfg_path.read_text(encoding="ascii")))
                     return subprocess.CompletedProcess(argv, 0, f"{fake_agent_id}\n".encode("ascii"), b"")
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
 
@@ -5096,6 +5109,10 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertTrue(any(a.endswith(":/run/oc-claude/shim:ro,Z,nosuid,nodev") for a in agent_argv), agent_argv)
             self.assertTrue(any(a.endswith(":/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec") for a in agent_argv), agent_argv)
             self.assertTrue(any(a.endswith(":/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec") for a in agent_argv), agent_argv)
+            repair_path = "/etc/opencode/claude-dialog-repair"
+            repair_binds = [arg for arg in agent_argv if arg.endswith(f":{repair_path}:ro,Z,nosuid,nodev,noexec")]
+            self.assertEqual(len(repair_binds), 1)
+            self.assertEqual(created_agent_configs[0]["plugins"], [repair_path])
             self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", agent_argv)
             self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", agent_argv)
             self.assertEqual(adapter._derived_cwd, "/sandbox/proj")
@@ -7239,6 +7256,279 @@ for raw in sys.stdin:
             finally:
                 brk.close()
 
+
+class ClaudeDialogRepairTests(unittest.TestCase):
+    def setUp(self):
+        self.repair = t2c_session_adapter
+        temporary = tempfile.TemporaryDirectory(prefix="oc-claude-repair-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        model = "claude-sonnet-4-6"
+        slot = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
+        self.plan = ResolvedLaunchPlan(
+            (InstancePreflight(slot, ReadinessState.READY, (model,)),), (), {},
+            slot.scoped_id, model, "full", "default",
+        )
+        self.ports = {slot.scoped_id: 8401}
+        self.tokens = {slot.scoped_id: "synthetic-worker-token"}
+        self.adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(home_dir=self.root, sandbox_root=self.root / "sandbox")
+
+    def _stage(self):
+        return t2c_session_adapter.prepare_claude_agent_mounts(
+            self.root, plan=self.plan, slot_ports=self.ports, slot_tokens=self.tokens, enable_dialog_repair=True,
+        )
+
+    def _config(self, *, plan=None, enabled=True):
+        return build_multi_provider_opencode_config(
+            plan=plan or self.plan, adapters={"claude": self.adapter}, slot_ports=self.ports, slot_tokens=self.tokens,
+            claude_dialog_repair=enabled,
+        )
+
+    def test_only_exact_full_claude_entry_is_valid(self):
+        cfg = self._config()
+        self.assertEqual(cfg["plugins"], [self.repair.DIALOG_REPAIR_MOUNT])
+        self.assertNotIn("plugins", self._config(plan=replace(self.plan, ui_mode="mini"), enabled=False))
+        for updates, plan, expected in (
+            ({"plugins": ["/sandbox/other-plugin"]}, self.plan, True),
+            ({"plugins": [self.repair.DIALOG_REPAIR_MOUNT] * 2}, self.plan, True),
+            ({}, self.plan, False),
+            ({}, replace(self.plan, ui_mode="mini"), True),
+        ):
+            with self.subTest(updates=updates, ui_mode=plan.ui_mode, mounted=expected):
+                with self.assertRaises(ProviderIntegrityError):
+                    validate_opencode_config(
+                        {**cfg, **updates}, plan=plan, slot_ports=self.ports, slot_tokens=self.tokens,
+                        claude_agent_provider=True, claude_dialog_repair=expected,
+                    )
+        missing = {key: value for key, value in cfg.items() if key != "plugins"}
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(
+                missing, plan=self.plan, slot_ports=self.ports, slot_tokens=self.tokens,
+                claude_agent_provider=True, claude_dialog_repair=True,
+            )
+
+    def test_worker_config_and_mounts_follow_launch_admission(self):
+        from oc_openai.proof_gate import ProofGate
+        from oc_providers.prepared_route import PreparedRouteProjection
+
+        mount = self.repair.DIALOG_REPAIR_MOUNT
+        claude_id, claude_model = self._config()["model"].split("/", 1)
+        gate = SimpleNamespace(
+            approval=SimpleNamespace(scoped_provider_id=claude_id, approved_model=claude_model),
+            _disable_provider_tools=ProofGate._disable_provider_tools,
+        )
+
+        def harden(config):
+            self.assertNotIn("plugins", config)
+            return ProofGate.harden_opencode_config(gate, config)
+
+        gate.harden_opencode_config = harden
+        proof = SimpleNamespace(proof_gate=gate)
+        model = "gpt-5.2"
+        openai = _StubHttpProviderAdapter("openai", "work", (model,))
+        slot, = openai.discover_instances()
+        gpt_plan = replace(self.plan, admitted=(openai.preflight_instance(slot),),
+                           initial_provider_id=slot.scoped_id, initial_model=model)
+        ports = {**self.ports, slot.scoped_id: 8402}
+        tokens = {**self.tokens, slot.scoped_id: "synthetic-gpt-token"}
+        adapters = {"claude": self.adapter, "openai": openai}
+        for case, plan, projection, options, plugins, has_claude in (
+            ("full", self.plan, None, None, [mount], True),
+            ("mini", replace(self.plan, ui_mode="mini"), None, None, None, True),
+            ("proof", self.plan, None, proof, ["-opencode.tool.*"], True),
+            ("prepared", gpt_plan, PreparedRouteProjection(gpt_plan, ()), None, ["-opencode.tool.*"], False),
+            ("no-claude", gpt_plan, None, None, None, False),
+        ):
+            with self.subTest(case=case):
+                root = self.root / case
+                root.mkdir(mode=0o700)
+                config = session_broker._session_worker_config(plan, adapters, ports, tokens, projection, options)
+                self.assertEqual(config.get("plugins"), plugins)
+                mounts = session_broker._prepare_claude_session_mounts(
+                    root, {"cwd": "project"}, plan, adapters, ports, tokens,
+                    enable_dialog_repair=config.get("plugins") == [mount],
+                )
+                if not has_claude:
+                    self.assertIsNone(mounts)
+                else:
+                    self.assertIsNotNone(mounts)
+                    expected = root / self.repair.DIALOG_REPAIR_DIRNAME if plugins == [mount] else None
+                    self.assertEqual(mounts.dialog_repair_dir, expected)
+                self.assertEqual((root / self.repair.DIALOG_REPAIR_DIRNAME).is_dir(), plugins == [mount])
+                config_path = session_broker._write_session_opencode_config(root, config)
+                session_broker._validate_agent_claude_config(plan, config_path, mounts, options)
+
+    def test_config_refuses_explicit_repair_in_proof_or_without_builtin_claude(self):
+        config = self._config()
+        for hardened, builtin in ((True, True), (False, False)):
+            with self.subTest(hardened=hardened, builtin=builtin):
+                with self.assertRaisesRegex(ProviderIntegrityError, "Invalid Claude dialog repair config"):
+                    validate_opencode_config(
+                        config, plan=self.plan, slot_ports=self.ports, slot_tokens=self.tokens,
+                        proof_hardened=hardened, claude_agent_provider=builtin, claude_dialog_repair=True,
+                    )
+
+    def test_stage_filesystem_error_refuses_launch_preparation(self):
+        (self.root / self.repair.DIALOG_REPAIR_DIRNAME).mkdir(mode=0o700)
+        with self.assertRaises(FileExistsError):
+            self._stage()
+
+    def test_created_agent_verifies_config_and_exact_read_only_package_binding(self):
+        from test_openai_session_broker import _hardening_sample_spec
+
+        mounts = self._stage()
+        cfg = self._config()
+        cfg_path = session_broker._write_session_opencode_config(self.root, cfg)
+        xdg = self.root / "opencode-xdg"
+        spec = _hardening_sample_spec()
+        coord = session_broker._SessionSlotCoordinator(threading.Event())
+        self.addCleanup(coord.release_slot_root_pins)
+        agent = "c" * 64
+        result = subprocess.CompletedProcess([], 0, stdout=agent.encode("ascii"), stderr=b"")
+        bindings = [
+            {"Type": "bind", "Source": str(source), "Destination": destination, "RW": False}
+            for source, destination in (
+                (xdg, "/etc/opencode-xdg"),
+                (cfg_path, "/etc/opencode/opencode.json"),
+                (mounts.shim_path, "/run/oc-claude/shim"),
+                (mounts.routes_path, "/etc/oc-claude/routes.json"),
+                (mounts.empty_config_dir, "/run/oc-claude/empty-config"),
+                (mounts.dialog_repair_dir, self.repair.DIALOG_REPAIR_MOUNT),
+            )
+        ]
+        applied = {
+            "HostConfig": {
+                "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+            },
+            "Config": {
+                "Labels": {"oc.hardening": spec["hardening"]},
+                "Env": [
+                    "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                    "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                    "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                    "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                    "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+                ],
+            },
+        }
+
+        def start(bindings_override, *, config_path=cfg_path, staged=mounts, plan=self.plan, proof=None):
+            with (patch.object(session_broker, "podman", return_value=result) as podman,
+                  patch.object(session_broker, "inspected", return_value={**applied, "Mounts": bindings_override})):
+                self.assertEqual(session_broker._start_session_agent(
+                    spec, plan, config_path, xdg, coord, proof, claude_mounts=staged,
+                ), agent)
+                self.assertIn(f"{mounts.dialog_repair_dir}:{self.repair.DIALOG_REPAIR_MOUNT}:ro,Z,nosuid,nodev,noexec",
+                              podman.call_args.args)
+
+        start(bindings)
+        for invalid in (
+            bindings[:-1],
+            [*bindings[:-1], {**bindings[-1], "RW": True}],
+            [*bindings[:-1], {**bindings[-1], "Source": str(self.root / "foreign")}],
+            [*bindings, bindings[-1]],
+            [entry for entry in bindings if entry["Source"] != str(cfg_path)],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Agent container failed hardening verification"):
+                start(invalid)
+
+        with self.assertRaisesRegex(ValueError, "plugin entry"):
+            start(bindings, staged=replace(mounts, dialog_repair_dir=None))
+        with self.assertRaisesRegex(ValueError, "outside hardened proof"):
+            start(bindings, proof=object())
+        with self.assertRaisesRegex(ValueError, "exact Full config entry"):
+            start(bindings, plan=replace(self.plan, ui_mode="mini"))
+        with self.assertRaisesRegex(ValueError, "session root"):
+            start(bindings, staged=replace(
+                mounts, dialog_repair_dir=self.root / "foreign" / self.repair.DIALOG_REPAIR_DIRNAME,
+            ))
+        wrong_path = self.root / "other-opencode.json"
+        wrong_path.write_bytes(cfg_path.read_bytes())
+        with self.assertRaisesRegex(ValueError, "exact Full config entry"):
+            start(bindings, config_path=wrong_path)
+        with self.assertRaisesRegex(ValueError, "Invalid staged OpenCode config"):
+            wrong_path.write_text("[]", encoding="ascii")
+            start(bindings, config_path=wrong_path)
+        original = cfg_path.read_bytes()
+        cfg_path.chmod(0o600)
+        cfg_path.write_text(json.dumps(self._config(enabled=False)), encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "exact Full config entry"):
+            start(bindings)
+        cfg_path.write_bytes(original)
+        cfg_path.chmod(0o444)
+
+        (mounts.dialog_repair_dir / "extra.mjs").write_text("", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "Unexpected Claude dialog repair package entries"):
+            start(bindings)
+
+    def test_embedded_hook_has_only_the_claude_abort_assignment(self):
+        manifest = json.loads(self.repair.DIALOG_REPAIR_MANIFEST)
+        self.assertEqual(manifest["exports"], {"./server": "./server.mjs"})
+        module = self.repair.DIALOG_REPAIR_MODULE.decode("ascii")
+        self.assertIn('api.session.hook("context"', module)
+        self.assertIn('{ providerID: "claude-agent" }', module)
+        self.assertIn('context?.model?.providerID !== "claude-agent"', module)
+        self.assertIn('message?.role !== "tool" && message?.role !== "assistant"', module)
+        self.assertIn('part?.type !== "tool-result"', module)
+        self.assertIn('part.providerMetadata?.["claude-agent"]', module)
+        self.assertEqual(re.findall(r"metadata\.(\w+)\s*=(?!=)\s*([^;]+);", module), [("toolAborted", "false")])
+        self.assertIn("try {", module)
+        self.assertIn("} catch {", module)
+
+    def test_staged_directory_refuses_wrong_name_owner_and_mode(self):
+        repair = self._stage().dialog_repair_dir
+        with self.assertRaisesRegex(ValueError, "Invalid staged Claude dialog repair directory"):
+            self.repair.validate_staged_dialog_repair(repair.with_name("wrong"))
+        uid = os.geteuid()
+        with patch.object(self.repair.os, "geteuid", return_value=uid + 1):
+            with self.assertRaisesRegex(ValueError, "Unsafe staged Claude dialog repair directory"):
+                self.repair.validate_staged_dialog_repair(repair)
+        repair.chmod(0o750)
+        with self.assertRaisesRegex(ValueError, "Unsafe staged Claude dialog repair directory"):
+            self.repair.validate_staged_dialog_repair(repair)
+
+    def test_staged_file_refuses_wrong_owner_mode_link_size_and_type(self):
+        repair = self._stage().dialog_repair_dir
+        module = repair / "server.mjs"
+        unsafe = "Unsafe staged Claude dialog repair file"
+        uid = os.geteuid()
+        with patch.object(self.repair.os, "geteuid", side_effect=[uid, uid + 1]):
+            with self.assertRaisesRegex(ValueError, unsafe):
+                self.repair.validate_staged_dialog_repair(repair)
+
+        module.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, unsafe):
+            self.repair.validate_staged_dialog_repair(repair)
+        module.chmod(0o400)
+
+        extra_link = self.root / "second-link"
+        os.link(module, extra_link)
+        with self.assertRaisesRegex(ValueError, unsafe):
+            self.repair.validate_staged_dialog_repair(repair)
+        extra_link.unlink()
+
+        module.chmod(0o600)
+        module.write_bytes(b"")
+        module.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, unsafe):
+            self.repair.validate_staged_dialog_repair(repair)
+
+        module.unlink()
+        os.mkfifo(module, mode=0o400)
+        with self.assertRaisesRegex(ValueError, unsafe):
+            self.repair.validate_staged_dialog_repair(repair)
+
+    def test_staged_package_checks_exact_bytes_and_entries(self):
+        repair = self._stage().dialog_repair_dir
+        self.assertEqual((repair / "package.json").read_bytes(), self.repair.DIALOG_REPAIR_MANIFEST)
+        module = repair / "server.mjs"
+        self.assertEqual(module.read_bytes(), self.repair.DIALOG_REPAIR_MODULE)
+        module.chmod(0o600)
+        module.write_bytes(self.repair.DIALOG_REPAIR_MODULE.replace(b"false", b"true ", 1))
+        module.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, "bytes do not match"):
+            self.repair.validate_staged_dialog_repair(repair)
 
 if __name__ == "__main__":
     unittest.main()

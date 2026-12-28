@@ -22,7 +22,7 @@ import uuid
 
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
 from oc_openai.session_broker import _SessionJob, _build_relay_args
-from oc_providers.catalog import CLAUDE_MODEL_REQUIRED, claude_opaque_model_id
+from oc_providers.catalog import CLAUDE_MODEL_REQUIRED, DIALOG_REPAIR_MOUNT, claude_opaque_model_id
 from oc_providers.claude_effort import CLAUDE_MODEL_EFFORTS, format_effort_refusal
 from oc_providers.contracts import (
     InstancePreflight,
@@ -313,6 +313,7 @@ class ClaudeAgentMounts:
     shim_path: Path
     routes_path: Path
     empty_config_dir: Path
+    dialog_repair_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,6 +456,85 @@ def build_claude_routes_payload(
     return {"models": models_map, "default_route": default_route}
 
 
+# The dialog repair package for OpenCode. The native OpenCode and Claude dialog cases qualify the JavaScript.
+DIALOG_REPAIR_DIRNAME = Path(DIALOG_REPAIR_MOUNT).name
+DIALOG_REPAIR_MANIFEST = b"""{
+  "name": "oc-sandbox-claude-dialog-repair",
+  "exports": { "./server": "./server.mjs" }
+}
+"""
+DIALOG_REPAIR_MODULE = b"""export default {
+  id: "oc-sandbox.claude-dialog-repair",
+  async setup(api) {
+    await api.session.hook("context", async (context) => {
+      try {
+        if (context?.model?.providerID !== "claude-agent") return;
+        for (const message of context.messages) {
+          if (message?.role !== "tool" && message?.role !== "assistant") continue;
+          if (!Array.isArray(message.content)) continue;
+          for (const part of message.content) {
+            if (part?.type !== "tool-result") continue;
+            const metadata = part.providerMetadata?.["claude-agent"];
+            if (metadata?.toolAborted === true) metadata.toolAborted = false;
+          }
+        }
+      } catch {
+        // Leave the provider's existing behavior available on an unsupported payload.
+      }
+    }, { providerID: "claude-agent" });
+  },
+};
+"""
+_DIALOG_REPAIR_FILES = {"package.json": DIALOG_REPAIR_MANIFEST, "server.mjs": DIALOG_REPAIR_MODULE}
+_DIALOG_REPAIR_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def stage_dialog_repair(root: Path, *, root_fd: int) -> Path:
+    """Stage both files in a new private session directory."""
+    os.mkdir(DIALOG_REPAIR_DIRNAME, mode=0o700, dir_fd=root_fd)
+    directory = os.open(DIALOG_REPAIR_DIRNAME, _DIALOG_REPAIR_DIR_FLAGS, dir_fd=root_fd)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        for name, data in _DIALOG_REPAIR_FILES.items():
+            fd = os.open(name, flags, mode=0o400, dir_fd=directory)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+    finally:
+        os.close(directory)
+    path = root / DIALOG_REPAIR_DIRNAME
+    validate_staged_dialog_repair(path)
+    return path
+
+
+def _validate_dialog_repair_file(directory: int, name: str, expected: bytes) -> None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(name, flags, dir_fd=directory)
+    with os.fdopen(fd, "rb") as staged:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o400 or info.st_size != len(expected)):
+            raise ValueError("Unsafe staged Claude dialog repair file")
+        if staged.read(len(expected) + 1) != expected:
+            raise ValueError("Claude dialog repair package bytes do not match")
+
+
+def validate_staged_dialog_repair(path: Path) -> None:
+    """Refuse modified files and additional package entries before launch."""
+    if path.name != DIALOG_REPAIR_DIRNAME:
+        raise ValueError("Invalid staged Claude dialog repair directory")
+    directory = os.open(path, _DIALOG_REPAIR_DIR_FLAGS)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Unsafe staged Claude dialog repair directory")
+        if set(os.listdir(directory)) != _DIALOG_REPAIR_FILES.keys():
+            raise ValueError("Unexpected Claude dialog repair package entries")
+        for name, expected in _DIALOG_REPAIR_FILES.items():
+            _validate_dialog_repair_file(directory, name, expected)
+    finally:
+        os.close(directory)
+
+
 def prepare_claude_agent_mounts(
     root: Path,
     *,
@@ -462,6 +542,7 @@ def prepare_claude_agent_mounts(
     slot_ports: Mapping[str, int],
     slot_tokens: Mapping[str, str],
     shim_source: Path = _SHIM_SOURCE_PATH,
+    enable_dialog_repair: bool = False,
 ) -> ClaudeAgentMounts:
     """Stage RO executable shim (0500), routes.json (0400 in 0700 dir), and empty-config (0500)."""
     root_parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -486,6 +567,7 @@ def prepare_claude_agent_mounts(
             os.close(empty_fd)
         finally:
             os.close(claude_fd)
+        dialog_repair_dir = stage_dialog_repair(root, root_fd=root_fd) if enable_dialog_repair else None
     finally:
         os.close(root_fd)
     claude_dir = root / "claude"
@@ -493,6 +575,7 @@ def prepare_claude_agent_mounts(
         shim_path=claude_dir / "shim",
         routes_path=claude_dir / "routes.json",
         empty_config_dir=claude_dir / "empty-config",
+        dialog_repair_dir=dialog_repair_dir,
     )
 
 
