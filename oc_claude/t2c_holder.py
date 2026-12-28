@@ -175,8 +175,10 @@ _MODEL_REFUSAL_PHRASES = (
 _ACCOUNT_ERROR_WORDS = re.compile(
     r"\b(?:not (?:logged|signed) in|(?:sign|log) in again|authenticat\w*|oauth|(?:access|refresh) token|api[ -]key"
     r"|credentials?|accounts?|organizations?|your (?:org|plan)|subscriptions?|billing|credits?|(?:out of|extra) usage"
-    r"|(?:usage|spend|session|weekly) limits?|(?:hit|reached) your|(?:permission|rate_limit|billing)_error)\b|/login\b"
+    r"|(?:usage|spend|session|weekly) limits?|(?:hit|reached) your|(?:permission|rate_limit|billing)_error"
+    r"|safeguards?|usage[ _]policy)\b|/login\b"
 )
+_PROMPT_TOO_LONG_PHRASE = "prompt is too long"
 _DNS_FAILURE_TOKENS: tuple[str, ...] = (
     "eai_again", "eai_noname", "enotfound", "getaddrinfo",
     "name or service not known", "temporary failure in name resolution", "could not resolve host",
@@ -410,9 +412,11 @@ def classify_claude_error_message(frame: Mapping[str, object], *, finished_tool_
         return _ERR_MSG_SIGN_IN
     if any(phrase in text for phrase in _MODEL_REFUSAL_PHRASES):
         return _ERR_MSG_MODEL
-    if status is None and not _ACCOUNT_ERROR_WORDS.search(text):
-        return _ERR_MSG_INCOMPLETE_AFTER_TOOL if finished_tool_step else _ERR_MSG_INCOMPLETE
-    return _ERR_MSG_OTHER
+    if status is not None or _ACCOUNT_ERROR_WORDS.search(text):
+        return _ERR_MSG_OTHER
+    if _PROMPT_TOO_LONG_PHRASE in text:
+        return MESSAGE_TOO_LARGE
+    return _ERR_MSG_INCOMPLETE_AFTER_TOOL if finished_tool_step else _ERR_MSG_INCOMPLETE
 
 
 def _format_plan_limit(reset: int | None, *, now: float) -> str:

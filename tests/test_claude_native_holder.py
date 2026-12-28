@@ -5889,6 +5889,10 @@ for line in sys.stdin:
             "Not signed in",
             "invalid x-api-key",
             "Couldn't load credentials",
+            "Claude's safeguards flagged this message and stopped the reply",
+            "This model's safeguards flagged this message. This sometimes happens with safe, normal conversations.",
+            "usage_policy",
+            "This request may violate the Usage Policy",
         ):
             for status_fields in ({}, {"api_error_status": None}):
                 with self.subTest(native_text=native_text, status_fields=status_fields):
@@ -5971,6 +5975,29 @@ for line in sys.stdin:
                     text, holder = self._pre_init_error_texts(errors=errors, finished_tool=finished_tool)
                     self.assertEqual(text, expected)
                     self.assertIsNone(holder._outcome.signed_out_trigger)
+
+    def test_too_long_prompt_without_status_asks_to_shorten_the_message(self):
+        for native_text in (
+            "Prompt is too long",
+            "Prompt is too long · compacted, but",
+            "Prompt is too long · automatic compaction failed: Stream idle timeout - no chunks received",
+        ):
+            for fields in ({"result": native_text}, {"errors": [native_text]}):
+                for finished_tool in (False, True):
+                    with self.subTest(fields=fields, finished_tool=finished_tool):
+                        text, holder = self._pre_init_error_texts(finished_tool=finished_tool, **fields)
+                        self.assertEqual(text, t2c_holder.MESSAGE_TOO_LARGE)
+                        self.assertIsNone(holder._outcome.signed_out_trigger)
+
+        text, _holder = self._pre_init_error_texts(
+            result="Prompt is too long · automatic compaction failed: Credit balance is too low",
+        )
+        self.assertEqual(text, t2c_holder._ERR_MSG_OTHER)
+        for status in (400, 403, 404, "400"):
+            with self.subTest(status=status):
+                self.assertEqual(t2c_holder.classify_claude_error_message({
+                    "api_error_status": status, "result": "Prompt is too long",
+                }), t2c_holder._ERR_MSG_OTHER)
 
     def test_error_list_does_not_change_an_error_with_a_status(self):
         for status, expected in (
