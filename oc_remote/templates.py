@@ -112,7 +112,7 @@ RUN mkdir -p /etc/chromium/policies/managed \\
  && printf '{"CommandLineFlagSecurityWarningsEnabled": false}\\n' > /etc/chromium/policies/managed/oc.json
 """
 
-CONTAINERFILE_RELAY = "FROM docker.io/library/python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89\n"
+CONTAINERFILE_RELAY = "FROM docker.io/library/python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc\n"
 
 ZSHRC = """\
 export ZSH=/opt/oh-my-zsh
