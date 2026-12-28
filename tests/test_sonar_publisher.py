@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import traceback
 from types import SimpleNamespace
@@ -2335,7 +2336,8 @@ class StoreBindingTest(unittest.TestCase):
     def test_every_store_leaf_including_dangling_or_unreadable_preserves_scratch(self):
         self.assertFalse(sandbox.retained_store(self.root))
         self.assertEqual(sandbox.STORE_LEAVES,
-                         ('measure-store', 'measure-go-store', 'measure-js-store', 'scan-store', 'python-copy'))
+                         ('measure-store', 'measure-own-store', 'measure-go-store', 'measure-js-store',
+                          'scan-store', 'python-copy', 'python-copy-own', 'tooling-own'))
         for name in sandbox.STORE_LEAVES:
             with self.subTest(name=name):
                 path = self.root / name
@@ -3862,7 +3864,11 @@ class TimeoutLabelTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             sandbox.Store.require(store, 'ps', payload=b'x')
         with self.assertRaises(TypeError):
+            sandbox.Store.invoke(store, 'ps', unexpected=1)
+        monitored = []
+        with patch.object(sandbox, 'capture', side_effect=lambda command, **kwargs: monitored.append(kwargs) or (0, b'', b'')):
             sandbox.Store.invoke(store, 'ps', monitor=print)
+        self.assertIn('monitor', monitored[0])
 
     def test_python_measurement_roles_come_from_the_fixed_image_map(self):
         self.assertEqual(sandbox.PYTHON_LABELS, {sandbox.PYTHON: ('pull_py_root', 'run_py_root'),
@@ -3923,7 +3929,9 @@ class StoreRetirementRoleTest(unittest.TestCase):
 
     def test_the_role_tables_are_closed_and_agree(self):
         self.assertEqual(sorted(sandbox.RETIRE_ROLES.values()), sorted(sonar_exec.RETIRE_ROLES))
-        self.assertEqual(set(sandbox.RETIRE_ROLES), set(sandbox.STORE_LEAVES) - {sandbox.PYTHON_COPY})
+        self.assertEqual(set(sandbox.RETIRE_ROLES),
+                         set(sandbox.STORE_LEAVES) - {sandbox.PYTHON_COPY, sandbox.PYTHON_COPY_OWN,
+                                                      sandbox.TOOLING_OWN})
         every = {label for leaf in (*sandbox.RETIRE_ROLES, 'store') for label in sandbox.retire_labels(leaf).values()}
         self.assertEqual(len(every), len(sonar_exec.RETIRE_STEPS) * (len(sonar_exec.RETIRE_ROLES) + 1))
         self.assertLessEqual(every, sonar_exec.LABELS)
@@ -3974,18 +3982,18 @@ class StoreImageRetirementTest(unittest.TestCase):
         return [(entry.args, entry.kwargs) for entry in store.require.call_args_list]
 
     def test_each_distinct_image_is_removed_once_by_its_full_id(self):
-        store = self.store(f'{self.B}\n{self.A}\n{self.A}\nsha256:{self.B}\n'.encode())
+        store = self.store(f'{self.B}\n{self.A}\n{self.A}\nsha256:{self.B}\n'.encode(), leaf='sonar-store')
         error, rmtree = self.cleanup(store)
         self.assertIsNone(error)
         self.assertEqual(self.calls(store), [
-            (('rm', '--force', '--all'), {'timeout': 45, 'label': 'retire_rm_measure'}),
-            (('ps', '--all', '--quiet'), {'label': 'retire_ps_measure'}),
-            (('images', '--quiet', '--no-trunc'), {'limit': 4096, 'label': 'retire_inventory_measure'}),
-            (('rmi', '--force', self.A), {'timeout': 45, 'label': 'retire_rmi_measure'}),
-            (('rmi', '--force', self.B), {'timeout': 45, 'label': 'retire_rmi_measure'}),
-            (('images', '--quiet'), {'label': 'retire_images_measure'}),
-            (('unshare', '/usr/bin/rm', '-rf', '--', '/unused-test-path/measure-store/graph'),
-             {'timeout': 45, 'label': 'retire_unshare_measure'})])
+            (('rm', '--force', '--all'), {'timeout': 45, 'label': 'retire_rm'}),
+            (('ps', '--all', '--quiet'), {'label': 'retire_ps'}),
+            (('images', '--quiet', '--no-trunc'), {'limit': 4096, 'label': 'retire_inventory'}),
+            (('rmi', '--force', self.A), {'timeout': 45, 'label': 'retire_rmi'}),
+            (('rmi', '--force', self.B), {'timeout': 45, 'label': 'retire_rmi'}),
+            (('images', '--quiet'), {'label': 'retire_images'}),
+            (('unshare', '/usr/bin/rm', '-rf', '--', '/unused-test-path/sonar-store/graph'),
+             {'timeout': 45, 'label': 'retire_unshare'})])
         self.assertTrue(store.retired)
         self.assertEqual(rmtree.call_count, 2)
         store.release.assert_called_once_with()
@@ -4000,7 +4008,7 @@ class StoreImageRetirementTest(unittest.TestCase):
         inventory = f'{self.A}\n{self.B}\n'.encode()
         for failing, removed in ((('rmi', '--force', self.A), [self.A]), (('rmi', '--force', self.B), [self.A, self.B])):
             with self.subTest(failing=failing[2][:12]):
-                store = self.store(inventory, failing=failing)
+                store = self.store(inventory, failing=failing, leaf='sonar-store')
                 error, rmtree = self.cleanup(store)
                 self.assertIs(error, store.error)
                 self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], removed)
@@ -4038,9 +4046,18 @@ class StoreImageRetirementTest(unittest.TestCase):
         # Duplicates of two images stay within the bound however often they are listed.
         self.assertEqual(sandbox.image_inventory(long + f'{self.B}\n'.encode(), 2), [self.A, self.B])
 
+    def test_only_the_serial_python_pair_retires_two_images_from_the_measurement_store(self):
+        inventory = (self.A + '\n' + self.B + '\n').encode()
+        store = self.store(inventory)
+        store.serial_pair = True
+        self.assertIsNone(self.cleanup(store)[0])
+        extra = self.store(inventory, leaf='measure-own-store')
+        extra.serial_pair = True
+        self.assertRegex(str(self.cleanup(extra)[0]), 'more images than expected')
+
     def test_each_fixed_store_refuses_more_images_than_its_role_pulls(self):
         two = f'{self.A}\n{self.B}\n'.encode()
-        for leaf in ('measure-go-store', 'measure-js-store', 'scan-store'):
+        for leaf in ('measure-store', 'measure-own-store', 'measure-go-store', 'measure-js-store', 'scan-store'):
             with self.subTest(leaf=leaf):
                 store = self.store(two, leaf=leaf)
                 error, rmtree = self.cleanup(store)
@@ -4060,7 +4077,7 @@ class StoreImageRetirementTest(unittest.TestCase):
                 store = self.store(two + f'{"c" * 64}\n'.encode(), leaf=leaf)
                 self.assertRegex(str(self.cleanup(store)[0]), 'more images than expected')
                 self.assertNotIn('rmi', [args[0] for args, _ in self.calls(store)])
-        self.assertEqual(sandbox.RETIRE_IMAGES, {'measure-store': 2, 'measure-go-store': 1,
+        self.assertEqual(sandbox.RETIRE_IMAGES, {'measure-store': 1, 'measure-own-store': 1, 'measure-go-store': 1,
                                                  'measure-js-store': 1, 'scan-store': 1})
 
     def test_an_inventory_failure_or_timeout_stops_before_any_removal(self):
@@ -4104,7 +4121,8 @@ class StoreImageRetirementTest(unittest.TestCase):
         # Worst case: every command uses its whole cap and the store holds its most distinct images.
         # The previous single bulk removal was rm 45, ps 30, rmi --all 45, images 30, unshare 45 = 195.
         two = f'{self.A}\n{self.B}\n'.encode()
-        for leaf, caps in (('measure-store', [45, 30, 30, 45, 45, 30, 45]),
+        for leaf, caps in (('measure-store', [45, 30, 30, 45, 30, 45]),
+                           ('measure-own-store', [45, 30, 30, 45, 30, 45]),
                            ('measure-go-store', [45, 30, 30, 45, 30, 45]),
                            ('measure-js-store', [45, 30, 30, 45, 30, 45]),
                            ('scan-store', [45, 30, 30, 45, 30, 45]),
@@ -4411,6 +4429,842 @@ class DisjointFiveLabelTest(unittest.TestCase):
                 entry.kwargs,
                 {'timeout': 45, 'limit': js.RESULT_LIMIT, 'user': '111:112', 'label': 'run_js'},
             )
+
+
+class CoverageLauncherTest(unittest.TestCase):
+    """Exercise every host path with fixture wheel bytes and replies from an offline engine."""
+
+    def setUp(self):
+        if __package__:
+            from . import test_sonar_ci as fixtures
+        else:
+            import test_sonar_ci as fixtures
+        self.generator = fixtures.GeneratorAdapterTest()
+        self.generator.setUp()
+        self.repo = Path(__file__).resolve().parents[1]
+        self.required, self.empty = wheel.measured_files(self.repo)
+
+    def checkout(self):
+        files = {name: b'value = 1\n' for name in self.required}
+        files.update(dict.fromkeys(self.empty, b''))
+        files['tools/dashboard/tests/test_example.py'] = b'pass\n'
+        files[native_c.SOURCE] = b'example\n'
+        files[go.SOURCE] = GoAdapterTest.SOURCE
+        files.update(self.generator.sources)
+        files.update({name: (self.repo / name).read_bytes() for name in coverage.generic_asset_digests()})
+        for name, data in files.items():
+            target = self.source / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        self.assertEqual(wheel.measured_files(self.source), (self.required, self.empty))
+
+    def python_report(self, role, omit):
+        paths = sorted(name for name in self.required if wheel.reported_by(role, name))
+        if omit:
+            paths.pop()
+        rows = ''.join(f'<class filename="{name}"><lines><line number="1" hits="1" '
+                       'branch="true" condition-coverage="100% (2/2)"/></lines></class>' for name in paths)
+        return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>' + rows.encode()
+                + b'</classes></package></packages></coverage>')
+
+    def engine(self, command, *, cwd, env, label, monitor=None, **kwargs):
+        if monitor:
+            monitor()
+        self.calls.append(label)
+        if label == 'store_info':
+            runtime = Path(env['XDG_RUNTIME_DIR']).parent
+            return 0, f'{cwd}/graph|{runtime}/run|vfs|true'.encode(), b''
+        if label.startswith('run_py_'):
+            fault = self.fault if label == self.target else None
+            if fault == 'engine':
+                return 17, b'', b''
+            if fault == 'change':
+                (self.source / go.SOURCE).write_bytes(b'changed\n')
+            return 0, self.python_report(label.removeprefix('run_py_'), fault == 'missing'), b''
+        return 0, next(self.replies[label]) if label in self.replies else b'', b''
+
+    def launch(self, root, mode, fault):
+        import coverage_check as check
+
+        self.source = root / 'source'
+        self.checkout()
+        self.calls = []
+        self.fault = fault
+        self.target = 'run_py_own' if mode == 'dashboard' else 'run_py_root'
+        self.replies = {
+            'inspect_c': iter([f'{native_c.CONFIG}|{native_c.INDEX}|amd64|linux|'
+                               f'{json.dumps([native_c.REPOSITORY + "@" + native_c.INDEX])}'.encode()]),
+            'inspect_go': iter([(go.IMAGE_INSPECT + '\n').encode()]),
+            'inspect_js': iter([js.IMAGE_INSPECT.encode()]),
+            'run_c': iter([NativeCoverageTest.frame([[1, True, 2, 2]])]),
+            'run_go': iter([GoAdapterTest.profile((value,) * 3) for value in (b'0', b'1')]),
+            'run_js': iter([self.generator.golden, self.generator.frame(self.generator.report())]),
+        }
+        runtime = root / 'runtime'
+        runtime.mkdir(mode=0o700)
+        fixture = b'offline wheel fixture'
+        digest = sha256(fixture).hexdigest()
+
+        def private_path(path):
+            return runtime if str(path) == f'/run/user/{os.getuid()}' else Path(path)
+
+        with patch.dict(os.environ, RUNNER_TEMP=str(root)), patch.object(check, 'ROOT', self.source), \
+                patch.object(sandbox, 'Path', private_path), patch.object(sandbox, 'capture', self.engine), \
+                patch.object(cloud, 'download', return_value=fixture), patch.object(wheel, 'WHEEL_HASH', digest), \
+                patch.object(sandbox, 'WHEEL_ROOT_X86_64_HASH', digest), redirect_stdout(StringIO()) as out:
+            result = check.main([] if mode == 'serial' else [mode])
+        self.assertEqual(list(runtime.iterdir()), [], out.getvalue())
+        scratch = root / 'coverage-check'
+        self.assertEqual(sorted(p.name for p in scratch.iterdir()), ['tooling'], out.getvalue())
+        return result, out.getvalue()
+
+    def test_complete_and_refused_modes(self):
+        dashboard = {name for name in self.required if wheel.reported_by('own', name)}
+        all_files = self.required | coverage.generic_paths()
+        expected = {'dashboard': dashboard, 'core': all_files - dashboard, 'shared': all_files, 'serial': all_files}
+        failures = {'missing': 'exactly the measured files', 'change': 'original differs from capture', 'engine': 'container exit 17'}
+        for mode, paths in expected.items():
+            for fault in (None, *failures):
+                with self.subTest(mode=mode, fault=fault), TemporaryDirectory() as directory:
+                    status, output = self.launch(Path(directory), mode, fault)
+                    rows = [line.split(':', 1)[0] for line in output.splitlines() if line.endswith(' branches')]
+                    self.assertEqual(status, int(bool(fault)), output)
+                    self.assertEqual(rows, [] if fault else sorted(paths), output)
+                    if fault:
+                        self.assertIn(failures[fault], output)
+                    else:
+                        self.assertEqual(self.calls.count('run_py_own'), int(mode != 'core'))
+                        self.assertEqual(self.calls.count('run_py_root'), int(mode != 'dashboard'))
+                        for label, count in (('run_c', 1), ('run_go', 2), ('run_js', 2)):
+                            self.assertEqual(self.calls.count(label), 0 if mode == 'dashboard' else count)
+
+
+class ConcurrentPythonMeasurementTest(unittest.TestCase):
+    def test_timing_modes_execute_only_the_requested_groups(self):
+        wheel = self._wheel()
+        core = self._xml('oc_controller.py', 1)
+        own = self._xml('tools/dashboard/app.py', 1)
+        for mode, expected in [('serial', [core, own]), ('core', [core]), ('dashboard', [own])]:
+            store = Mock()
+            store.run.side_effect = [(0, report, b'') for report in expected]
+            with self.subTest(mode=mode), redirect_stdout(StringIO()) as output:
+                report = sandbox.measure(store, Path('/tree'), Path('/tooling'), wheel, trial=mode)
+                self.assertEqual(store.run.call_count, len(expected))
+                self.assertEqual(b'oc_controller.py' in report, core in expected)
+                self.assertEqual(b'tools/dashboard/app.py' in report, own in expected)
+                self.assertEqual(store.serial_pair is True, mode == 'serial')
+                roles = ['python_root' if item == core else 'python_own' for item in expected]
+                self.assertEqual([call.kwargs['label'] for call in store.run.call_args_list],
+                                 ['run_py_root' if item == core else 'run_py_own' for item in expected])
+                lines = output.getvalue().splitlines()
+                self.assertEqual(len(lines), 2 * len(roles))
+                for role, pair in zip(roles, zip(lines[::2], lines[1::2])):
+                    for phase, line in zip(('pull', 'run'), pair):
+                        self.assertRegex(line, rf'^Coverage timing role={role} phase={phase} '
+                                               r'start_ns=[0-9]+ elapsed_ns=[0-9]+$')
+
+    def test_dashboard_trial_binds_native_inputs_without_publishing_native_rows(self):
+        from contextlib import contextmanager
+        import sonar_r5_roles as roles
+
+        owners = coverage.generic_paths()
+        settings = Path(sandbox.__file__).with_name('sonar-project.properties').read_bytes()
+        with TemporaryDirectory() as root:
+            source = Path(root) / 'source'
+            scratch = Path(root) / 'scratch'
+            scratch.mkdir(mode=0o700)
+            for path in owners:
+                leaf = source / path
+                leaf.parent.mkdir(parents=True, exist_ok=True)
+                leaf.write_bytes(b'input\n')
+            target = source / go.SOURCE
+            store = Mock(retired=True)
+
+            @contextmanager
+            def engine(*args, **kwargs):
+                yield store
+
+            with patch.object(coverage, 'bound_generic_assets'), \
+                    patch.object(sandbox, 'prepare_tooling'), \
+                    patch.object(sandbox, 'private_store', engine), \
+                    patch.object(sandbox, 'measure', return_value=b'raw') as measure, \
+                    patch.object(coverage, 'canonical_report', return_value='own') as canonical, \
+                    patch.object(roles, 'collect_roles', side_effect=AssertionError), \
+                    patch.object(roles.c, 'measure', side_effect=AssertionError), \
+                    redirect_stdout(StringIO()):
+                def run():
+                    return sandbox.measure_with_native(
+                        source, scratch / 'tooling', scratch, (set(), set()), owners, None, settings,
+                        (), False, trial='dashboard',
+                    )
+
+                self.assertEqual(run(), 'own')
+                self.assertEqual(measure.call_args.kwargs['trial'], 'dashboard')
+                self.assertEqual(canonical.call_args.args[2:], ((set(), set()), ()))
+                self.assertEqual(list(scratch.iterdir()), [])
+                target.write_bytes(b'x' * (go.SOURCE_LIMIT + 1))
+                with self.assertRaises(PublishError):
+                    run()
+                target.write_bytes(b'')
+                with self.assertRaises(PublishError):
+                    run()
+                self.assertEqual(measure.call_count, 1)
+
+                target.write_bytes(b'input\n')
+                measure.side_effect = PublishError('dashboard command failed')
+                with self.assertRaisesRegex(PublishError, 'dashboard command failed'):
+                    run()
+                self.assertEqual(list(scratch.iterdir()), [])
+                measure.side_effect = None
+
+                @contextmanager
+                def late_change(*args, **kwargs):
+                    yield store
+                    target.write_bytes(b'changed\n')
+
+                with patch.object(sandbox, 'private_store', late_change), self.assertRaises(PublishError):
+                    run()
+                self.assertEqual(measure.call_count, 3)
+                self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_split_modes_require_their_own_inventory_and_source_recheck(self):
+        from contextlib import nullcontext
+        import sonar_r5_roles as roles
+
+        core, own = 'oc_controller.py', 'tools/dashboard/app.py'
+        for mode in ('dashboard', 'core'):
+            held, copy, store = Mock(), Mock(), Mock()
+            copy.present.return_value = False
+            with self.subTest(mode=mode), \
+                    patch.object(sandbox.coverage, 'bound_generic_assets'), \
+                    patch.object(roles, 'coverage_scope', return_value=nullcontext(held)), \
+                    patch.object(sandbox, 'prepare_tooling'), \
+                    patch('sonar_r5_python_copy.python_copy_slot', return_value=nullcontext(copy)), \
+                    patch.object(sandbox, 'private_store', return_value=nullcontext(store)), \
+                    patch.object(sandbox, 'measure', return_value=b'raw'), \
+                    patch.object(sandbox.coverage, 'canonical_report', return_value='report') as canonical, \
+                    patch.object(roles.c, 'measure', side_effect=PublishError('C collector reached')) as native:
+                def run():
+                    inventory = ({core, own}, {'tools/ci/blank.py', 'tools/dashboard/blank.py'})
+                    return sandbox.measure_with_native(Path('/src'), Path('/tooling'), Path('/scratch'),
+                                                       inventory, set(), None, b'', (), False, trial=mode)
+                if mode == 'dashboard':
+                    self.assertEqual(run(), 'report')
+                    native.assert_not_called()
+                    held.recheck.assert_called_once_with()
+                    self.assertEqual(canonical.call_args.args[3], ())
+                    path = own
+                else:
+                    with self.assertRaisesRegex(PublishError, 'C collector reached'):
+                        run()
+                    path = core
+                self.assertEqual(canonical.call_args.args[2], ({path}, {'tools/dashboard/blank.py' if path == own else 'tools/ci/blank.py'}))
+                copy.recheck.assert_called_once_with()
+                copy.retire.assert_called_once()
+
+    def _xml(self, filename, hits):
+        return (
+            'OC-COVERAGE-XML\n'
+            '<?xml version="1.0" ?>'
+            '<coverage><packages><package name="."><classes>'
+            f'<class filename="{filename}" name="{filename}"><lines>'
+            f'<line number="1" hits="{hits}"/>'
+            '</lines></class></classes></package></packages></coverage>'
+        ).encode('ascii')
+
+    def _wheel(self, *, has_own=True):
+        jobs = [('tests', 'tests', 'test_root.py')]
+        if has_own:
+            jobs.append(('tools/dashboard/tests', '.', 'test_own.py'))
+
+        def reported_by(role, name):
+            return name.startswith('tools/dashboard/') if role == 'own' else not name.startswith('tools/dashboard/')
+
+        return SimpleNamespace(
+            suite_jobs=lambda _source: list(jobs),
+            reported_by=reported_by,
+            WHEEL=sandbox.coverage_wheel.WHEEL,
+            WHEEL_HASH=sandbox.coverage_wheel.WHEEL_HASH,
+            COVERAGE_ENTRY=sandbox.coverage_wheel.COVERAGE_ENTRY,
+            coverage_config=sandbox.coverage_wheel.coverage_config,
+            CORES=sandbox.coverage_wheel.CORES,
+        )
+
+    def _disjoint_dirs(self):
+        base = Path(self.enterContext(TemporaryDirectory()))
+        dirs = {}
+        for name in ('root_copy', 'own_copy', 'tooling', 'tooling_own'):
+            path = base / name
+            path.mkdir(mode=0o700)
+            dirs[name] = path
+        return base, dirs
+
+    def test_capture_wait_loop_polls_monitor_and_preserves_wait_timeout_record(self):
+        class FakeProcess:
+            def __init__(self, wait_effects):
+                self.pid = 999999
+                self.stdout = object()
+                self.stderr = object()
+                self.stdin = None
+                self.returncode = None
+                self._effects = iter(wait_effects)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    self.returncode = -9
+                    return -9
+                effect = next(self._effects)
+                if isinstance(effect, BaseException):
+                    raise effect
+                self.returncode = effect
+                return effect
+
+        # 1. Monitor aborts during wait loop after one slice TimeoutExpired -> no TimeoutRecord.
+        proc = FakeProcess([subprocess.TimeoutExpired(['x'], 0.25)])
+        calls = 0
+
+        def abort_on_second():
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                raise sandbox._SiblingAborted('python_own')
+
+        with patch.object(sonar_exec.subprocess, 'Popen', return_value=proc), \
+                patch.object(sonar_exec, 'drain_output', return_value=(b'', b'')), \
+                patch.object(sonar_exec.os, 'killpg') as killpg, \
+                self.assertRaises(sandbox._SiblingAborted) as raised:
+            sonar_exec.capture(['true'], cwd='/', env={}, timeout=5, monitor=abort_on_second, label='run_py_own')
+        self.assertIsNone(sonar_exec.timeout_notice(raised.exception))
+        killpg.assert_called_once_with(proc.pid, sonar_exec.signal.SIGKILL)
+
+        # 2. Deadline expires during wait loop (with monitor active) -> exact expiry='wait' TimeoutRecord.
+        proc2 = FakeProcess([subprocess.TimeoutExpired(['x'], 0.25)])
+        clocks = iter([10.0, 10.1, 10.2, 11.5, 11.6])
+        with patch.object(sonar_exec.subprocess, 'Popen', return_value=proc2), \
+                patch.object(sonar_exec, 'drain_output', return_value=(b'', b'')), \
+                patch.object(sonar_exec.time, 'monotonic', side_effect=lambda: next(clocks)), \
+                patch.object(sonar_exec.os, 'killpg') as killpg2, \
+                self.assertRaises(PublishError) as timed:
+            sonar_exec.capture(['true'], cwd='/', env={}, timeout=1, monitor=lambda: None, label='run_py_root')
+        notice = sonar_exec.timeout_notice(timed.exception)
+        self.assertIsNotNone(notice)
+        self.assertIn('label=run_py_root expiry=wait ', notice)
+        killpg2.assert_called_once_with(proc2.pid, sonar_exec.signal.SIGKILL)
+
+        # 3. Monitored wait succeeds cleanly on normal exit -> returns exit code.
+        proc3 = FakeProcess([0])
+        with patch.object(sonar_exec.subprocess, 'Popen', return_value=proc3), \
+                patch.object(sonar_exec, 'drain_output', return_value=(b'ok', b'')):
+            code, out, err = sonar_exec.capture(['true'], cwd='/', env={}, timeout=5, monitor=lambda: None,
+                                                label='run_py_root')
+        self.assertEqual((code, out, err), (0, b'ok', b''))
+
+    def test_store_monitor_propagates_to_pull_and_run_only_never_teardown(self):
+        store = bound_store(real=('invoke', 'require', 'run', 'remove_container', 'cleanup'))
+        store.root = Path('/unused-test-path/measure-own-store')
+        store.runtime = Path('/unused-test-path/runtime')
+        store.flags = ['/usr/bin/podman']
+        store.env = {}
+        store.retired = False
+        seen = []
+
+        def fake_capture(command, **kwargs):
+            seen.append((command, kwargs))
+            if 'monitor' in kwargs:
+                kwargs['monitor']()
+            return 0, b'', b''
+
+        marker = Mock()
+        with patch.object(sandbox, 'capture', side_effect=fake_capture):
+            store.require('pull', '--quiet', sandbox.PYTHON_OWN, timeout=600, label='pull_py_own', monitor=marker)
+            store.run(sandbox.PYTHON_OWN, [], ['-ec', 'true'], limit=1024, timeout=1200, label='run_py_own',
+                      monitor=marker)
+            with patch.object(sandbox.shutil, 'rmtree'), patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+                store.cleanup()
+
+        # Pull and run passed monitor (wrapped with check_pins); remove_container and cleanup passed NO monitor.
+        self.assertEqual(marker.call_count, 2)
+        pull_entry = [kw for cmd, kw in seen if 'pull' in cmd]
+        run_entry = [kw for cmd, kw in seen if 'run' in cmd]
+        teardown_entries = [kw for cmd, kw in seen if 'pull' not in cmd and 'run' not in cmd]
+        self.assertEqual(len(pull_entry), 1)
+        self.assertIn('monitor', pull_entry[0])
+        self.assertEqual(len(run_entry), 1)
+        self.assertIn('monitor', run_entry[0])
+        self.assertGreater(len(teardown_entries), 0)
+        for kw in teardown_entries:
+            self.assertNotIn('monitor', kw)
+
+    def test_concurrent_measure_out_of_order_parity_and_disjoint_ro_z_mounts(self):
+        _, dirs = self._disjoint_dirs()
+        root_xml = self._xml('oc_controller.py', 1)
+        own_xml = self._xml('tools/dashboard/app.py', 1)
+        wheel = self._wheel(has_own=True)
+
+        results = {}
+        for first_to_finish in ('own', 'root'):
+            gate = threading.Event()
+            root_store = Mock()
+            own_store = Mock()
+            recorded_mounts = {}
+
+            def run_root(_image, args, _entry, **kwargs):
+                recorded_mounts['root'] = args
+                kwargs['monitor']()
+                if first_to_finish == 'own':
+                    gate.wait(timeout=5)
+                else:
+                    gate.set()
+                return 0, root_xml, b''
+
+            def run_own(_image, args, _entry, **kwargs):
+                recorded_mounts['own'] = args
+                if first_to_finish == 'root':
+                    gate.wait(timeout=5)
+                else:
+                    gate.set()
+                return 0, own_xml, b''
+
+            root_store.run.side_effect = run_root
+            own_store.run.side_effect = run_own
+            out = sandbox.measure(
+                root_store, dirs['root_copy'], dirs['tooling'], wheel,
+                mount_source=dirs['root_copy'], own_store=own_store,
+                own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'],
+            )
+            results[first_to_finish] = out
+            self.assertIn(f"{dirs['root_copy']}:/work:ro,Z", recorded_mounts['root'])
+            self.assertIn(f"{dirs['tooling']}:/inputs:ro,Z", recorded_mounts['root'])
+            self.assertIn(f"{dirs['own_copy']}:/work:ro,Z", recorded_mounts['own'])
+            self.assertIn(f"{dirs['tooling_own']}:/inputs:ro,Z", recorded_mounts['own'])
+            self.assertIn('monitor', root_store.require.call_args.kwargs)
+            self.assertIn('monitor', own_store.require.call_args.kwargs)
+            self.assertIn('monitor', root_store.run.call_args.kwargs)
+            self.assertIn('monitor', own_store.run.call_args.kwargs)
+
+        self.assertEqual(results['own'], results['root'])
+        self.assertIn(b'oc_controller.py', results['own'])
+        self.assertIn(b'tools/dashboard/app.py', results['own'])
+
+    def test_concurrent_measure_rejects_partial_missing_same_store_or_overlapping_mounts(self):
+        base, dirs = self._disjoint_dirs()
+        wheel = self._wheel(has_own=True)
+        s1, s2 = Mock(), Mock()
+
+        with self.assertRaisesRegex(PublishError, 'distinct store, source and tooling'):
+            sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel, own_store=s2,
+                            own_mount_source=dirs['own_copy'])
+        with self.assertRaisesRegex(PublishError, 'distinct store, source and tooling'):
+            sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel, own_store=s2,
+                            own_tooling=dirs['tooling_own'])
+        with self.assertRaisesRegex(PublishError, 'distinct store, source and tooling'):
+            sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel,
+                            own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'])
+        with self.assertRaisesRegex(PublishError, 'distinct Podman stores'):
+            sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel, mount_source=dirs['root_copy'],
+                            own_store=s1, own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'])
+        with self.assertRaisesRegex(PublishError, 'mounts must exist'):
+            sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel, mount_source=dirs['root_copy'],
+                            own_store=s2, own_mount_source=base / 'missing', own_tooling=dirs['tooling_own'])
+        # Equal paths and parent/child containment (recursive :ro,Z) must both fail closed.
+        nested = dirs['root_copy'] / 'nested'
+        nested.mkdir(mode=0o700)
+        for bad_own_mount, bad_own_tool in (
+            (dirs['root_copy'], dirs['tooling_own']),
+            (dirs['own_copy'], dirs['tooling']),
+            (nested, dirs['tooling_own']),
+            (base, dirs['tooling_own']),
+        ):
+            with self.subTest(bad_own_mount=bad_own_mount, bad_own_tool=bad_own_tool), \
+                    self.assertRaisesRegex(PublishError, 'mounts must be disjoint'):
+                sandbox.measure(s1, dirs['root_copy'], dirs['tooling'], wheel, mount_source=dirs['root_copy'],
+                                own_store=s2, own_mount_source=bad_own_mount, own_tooling=bad_own_tool)
+
+    def test_concurrent_measure_fail_fast_cancels_sibling_during_pull_and_preserves_teardown_notes(self):
+        _, dirs = self._disjoint_dirs()
+        wheel = self._wheel(has_own=True)
+        root_store, own_store = Mock(), Mock()
+        sibling_aborted = threading.Event()
+
+        def own_pull(*_args, **kwargs):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    kwargs['monitor']()
+                except sandbox._SiblingAborted as aborted:
+                    aborted.add_note('Private container removal failed (PublishError)')
+                    sibling_aborted.set()
+                    raise
+                time.sleep(0.01)
+            return b''
+
+        own_store.require.side_effect = own_pull
+        root_store.run.return_value = (7, b'', b'')
+
+        with self.assertRaisesRegex(PublishError, r'Coverage measurement failed in python_root \(container exit 7\)') as raised:
+            sandbox.measure(
+                root_store, dirs['root_copy'], dirs['tooling'], wheel,
+                mount_source=dirs['root_copy'], own_store=own_store,
+                own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'],
+            )
+        self.assertTrue(sibling_aborted.is_set())
+        self.assertIn('[python_own] Private container removal failed (PublishError)', raised.exception.__notes__)
+
+    def test_concurrent_measure_dual_failure_and_dual_timeout_and_both_aborted_notes(self):
+        _, dirs = self._disjoint_dirs()
+        wheel = self._wheel(has_own=True)
+        barrier = threading.Barrier(2, timeout=5)
+        root_store, own_store = Mock(), Mock()
+
+        root_err = PublishError('Command timed out')
+        root_err.timeout_record = sonar_exec._Timing('run_py_root', 0.0, 10.0, None).record('wait', 10.1, 0, None)
+        own_err = PublishError('Command timed out')
+        own_err.timeout_record = sonar_exec._Timing('run_py_own', 0.0, 10.0, None).record('drain', 10.1, 1, None)
+        own_err.add_note('own diagnostic')
+
+        def fail_root(*_a, **_kw):
+            barrier.wait()
+            raise root_err
+
+        def fail_own(*_a, **_kw):
+            barrier.wait()
+            raise own_err
+
+        root_store.run.side_effect = fail_root
+        own_store.run.side_effect = fail_own
+
+        with self.assertRaises(PublishError) as raised:
+            sandbox.measure(
+                root_store, dirs['root_copy'], dirs['tooling'], wheel,
+                mount_source=dirs['root_copy'], own_store=own_store,
+                own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'],
+            )
+        self.assertIs(raised.exception, root_err)
+        self.assertIn('label=run_py_root expiry=wait', sonar_exec.timeout_notice(raised.exception))
+        notes = '\n'.join(raised.exception.__notes__)
+        self.assertIn('[python_own] PublishError: Command timed out', notes)
+        self.assertIn('[python_own] ::notice::measure-timeout v1 label=run_py_own expiry=drain', notes)
+        self.assertIn('[python_own] own diagnostic', notes)
+
+        # Both workers raising _SiblingAborted -> Coverage measurement aborted.
+        e1 = sandbox._SiblingAborted('python_root')
+        e2 = sandbox._SiblingAborted('python_own')
+        e2.add_note('orphan note')
+        with self.assertRaisesRegex(PublishError, 'Coverage measurement aborted') as aborted_err:
+            sandbox._raise_concurrent_failure([('python_root', e1), ('python_own', e2)])
+        self.assertIn('[python_own] orphan note', aborted_err.exception.__notes__)
+
+        # Dual real failure where secondary has no timeout_record -> no timeout_notice note added.
+        s_root, s_own = PublishError('root err'), PublishError('own err')
+        with self.assertRaises(PublishError) as dual_no_timeout:
+            sandbox._raise_concurrent_failure([('python_root', s_root), ('python_own', s_own)])
+        self.assertEqual(dual_no_timeout.exception.__notes__, ['[python_own] PublishError: own err'])
+
+    def test_main_thread_keyboard_interrupt_sets_abort_before_executor_join(self):
+        _, dirs = self._disjoint_dirs()
+        wheel = self._wheel(has_own=True)
+        root_store, own_store = Mock(), Mock()
+        started = threading.Barrier(3, timeout=5)
+        aborted = []
+
+        def wait_for_abort(role):
+            def run(*_args, **kwargs):
+                started.wait()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        kwargs['monitor']()
+                    except sandbox._SiblingAborted:
+                        aborted.append(role)
+                        raise
+                    time.sleep(0.01)
+                return 0, b'', b''
+            return run
+
+        root_store.run.side_effect = wait_for_abort('python_root')
+        own_store.run.side_effect = wait_for_abort('python_own')
+
+        def interrupt_wait(_futures):
+            started.wait()
+            raise KeyboardInterrupt('user interrupt')
+
+        with patch.object(sandbox, 'wait_futures', side_effect=interrupt_wait), \
+                self.assertRaises(KeyboardInterrupt):
+            sandbox.measure(
+                root_store, dirs['root_copy'], dirs['tooling'], wheel,
+                mount_source=dirs['root_copy'], own_store=own_store,
+                own_mount_source=dirs['own_copy'], own_tooling=dirs['tooling_own'],
+            )
+        self.assertEqual(sorted(aborted), ['python_own', 'python_root'])
+
+    def test_prepare_tooling_own_and_remove_own_tooling_guards(self):
+        base = Path(self.enterContext(TemporaryDirectory()))
+        tooling = base / 'tooling'
+        own_tooling = base / 'tooling-own'
+        wheel_bytes = b'wheel-bytes'
+        root_bytes = b'root-wheel-bytes'
+        wheel_hash = sha256(wheel_bytes).hexdigest()
+        root_hash = sha256(root_bytes).hexdigest()
+        with patch.object(sandbox.cloud, 'download', side_effect=[wheel_bytes, root_bytes]) as download, \
+                patch.object(sandbox, 'root_wheel', return_value=('https://example/root.whl', root_hash, 'CTracer')), \
+                patch.object(sandbox.coverage_wheel, 'WHEEL_HASH', wheel_hash), \
+                patch.object(sandbox, 'WHEEL_ROOT_X86_64_HASH', root_hash):
+            sandbox.prepare_tooling(tooling, own_tooling=own_tooling)
+        self.assertEqual(download.call_count, 2)
+        self.assertTrue((own_tooling / 'own.ini').is_file())
+        self.assertTrue((own_tooling / 'requirements.txt').is_file())
+        self.assertFalse((own_tooling / 'requirements-root.txt').exists())
+
+        # Safe removal + idempotent when absent + fail closed if path survives rmtree.
+        sandbox.remove_own_tooling(own_tooling)
+        self.assertFalse(own_tooling.exists())
+        sandbox.remove_own_tooling(own_tooling)
+
+        surviving = base / 'surviving'
+        surviving.mkdir(mode=0o700)
+        with patch.object(sandbox.shutil, 'rmtree'), \
+                self.assertRaisesRegex(PublishError, 'own tooling directory remains'):
+            sandbox.remove_own_tooling(surviving)
+
+    def test_python_copy_slot_supports_python_copy_own_and_rejects_unknown_envelope(self):
+        import sonar_r5_python_copy as py_copy
+        import sonar_r5_source as r5_source
+
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        src = base / 'repo'
+        scratch = base / 'scratch'
+        src.mkdir(mode=0o700)
+        scratch.mkdir(mode=0o700)
+        (src / 'a.py').write_text('x = 1\n', encoding='ascii')
+        for rel in r5_source.OWNERS:
+            target = src / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('x\n', encoding='ascii')
+
+        with r5_source.materialized_source(
+            src, r5_source.OWNERS, source_exclusions=r5_source.SOURCE_EXCLUSIONS,
+            coverage_exclusions=r5_source.COVERAGE_EXCLUSIONS,
+        ) as held:
+            with self.assertRaisesRegex(PublishError, 'Unsupported Python copy envelope'):
+                with py_copy.python_copy_slot(held, scratch, scanner_inputs=(), sandbox_home=base / 'sb',
+                                              envelope='bad-envelope'):
+                    pass
+            with py_copy.python_copy_slot(held, scratch, scanner_inputs=(), sandbox_home=base / 'sb',
+                                          envelope=py_copy.ENVELOPE_OWN) as slot:
+                staged = slot.stage()
+                self.assertEqual(staged, scratch / 'python-copy-own' / 'source')
+                self.assertTrue(slot.present())
+                slot.recheck()
+                slot.retire()
+                self.assertFalse(slot.present())
+
+    def test_measure_checkout_non_generic_and_measure_with_native_prelaunch_and_roles(self):
+        import sonar_r5_roles as roles
+
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        src = base / 'repo'
+        src.mkdir(mode=0o700)
+
+        # 1. Legacy non-generic measure_checkout opens generic_child_store('own') iff has_own.
+        for has_own in (True, False):
+            with self.subTest(non_generic_has_own=has_own):
+                scratch = base / f'ng-{has_own}'
+                scratch.mkdir(mode=0o700)
+                child_calls = []
+
+                @contextmanager
+                def fake_private(_path, **_kw):
+                    yield 'parent'
+
+                @contextmanager
+                def fake_child(_root, role):
+                    child_calls.append(role)
+                    yield 'own'
+
+                jobs = [('tests', 'tests', 't.py')] + ([('tools/dashboard/tests', '.', 'o.py')] if has_own else [])
+                with patch.object(sandbox.coverage, 'GENERIC_COHORTS', ()), \
+                        patch.object(sandbox.coverage_wheel, 'suite_jobs', return_value=jobs), \
+                        patch.object(sandbox, 'prepare_tooling'), \
+                        patch.object(sandbox, 'private_store', fake_private), \
+                        patch.object(sandbox, 'generic_child_store', fake_child), \
+                        patch.object(sandbox, 'measure', return_value=b'raw') as measure_mock, \
+                        patch.object(sandbox.coverage, 'canonical_report', return_value='canon'):
+                    out = sandbox.measure_checkout(src, scratch / 'tooling', scratch / 'measure-store', (set(), set()))
+                self.assertEqual(out, 'canon')
+                self.assertEqual(child_calls, ['own'] if has_own else [])
+                self.assertEqual(measure_mock.call_args.kwargs.get('own_store'), 'own' if has_own else None)
+
+        # 2. measure_with_native pre-launch failure cleans tooling-own; zero-own bypasses own_slot/own_tooling.
+        scratch_pre = base / 'prelaunch'
+        scratch_pre.mkdir(mode=0o700)
+        own_tool_dir = scratch_pre / sandbox.TOOLING_OWN
+
+        def make_both(tooling, *, own_tooling=None):
+            tooling.mkdir(mode=0o700)
+            if own_tooling is not None:
+                own_tooling.mkdir(mode=0o700)
+
+        @contextmanager
+        def fake_scope(*_a):
+            yield Mock()
+
+        with patch.object(sandbox.coverage, 'bound_generic_assets', return_value=Mock()), \
+                patch.object(sandbox.coverage, 'generic_asset_digests', return_value={}), \
+                patch.object(roles, 'coverage_scope', fake_scope), \
+                patch.object(sandbox.coverage_wheel, 'suite_jobs', return_value=[('tools/dashboard/tests', '.', 'o.py')]), \
+                patch.object(sandbox, 'prepare_tooling', side_effect=make_both), \
+                patch('sonar_r5_python_copy.python_copy_slot', side_effect=PublishError('slot fail')), \
+                self.assertRaisesRegex(PublishError, 'slot fail'):
+            sandbox.measure_with_native(src, scratch_pre / 'tooling', scratch_pre, (set(), set()), set(), None,
+                                        b'', (), False, trial='shared')
+        self.assertFalse(own_tool_dir.exists())
+
+        # Zero-own-jobs and with-own-jobs paths in measure_with_native.
+        for has_own in (False, True):
+            with self.subTest(native_has_own=has_own):
+                scratch_nat = base / f'native-{has_own}'
+                scratch_nat.mkdir(mode=0o700)
+                captured_roles = {}
+
+                def fake_collect(_held, _scratch, py_fn, _assets, slot, *, own_copy_slot=None, own_tooling=None):
+                    captured_roles['own_copy_slot'] = own_copy_slot
+                    captured_roles['own_tooling'] = own_tooling
+                    if has_own:
+                        return py_fn('parent', src, own_store='own', own_mount_source=src)
+                    return py_fn('parent', src)
+
+                jobs = [('tests', 'tests', 't.py')] + ([('tools/dashboard/tests', '.', 'o.py')] if has_own else [])
+                with patch.object(sandbox.coverage, 'bound_generic_assets', return_value=Mock()), \
+                        patch.object(sandbox.coverage, 'generic_asset_digests', return_value={}), \
+                        patch.object(roles, 'coverage_scope', fake_scope), \
+                        patch.object(sandbox.coverage_wheel, 'suite_jobs', return_value=jobs), \
+                        patch.object(sandbox, 'prepare_tooling', side_effect=make_both), \
+                        patch('sonar_r5_python_copy.python_copy_slot', side_effect=['root-slot', 'own-slot']) as slot_mock, \
+                        patch.object(roles, 'collect_roles', side_effect=fake_collect), \
+                        patch.object(sandbox, 'measure', return_value=b'raw') as measure_mock, \
+                        patch.object(sandbox.coverage, 'canonical_report', return_value='canon-nat'):
+                    self.assertEqual(
+                        sandbox.measure_with_native(src, scratch_nat / 'tooling', scratch_nat, (set(), set()), set(), None,
+                                                    b'', (), False, trial='shared'),
+                        'canon-nat',
+                    )
+                self.assertEqual(slot_mock.call_count, 2 if has_own else 1)
+                if has_own:
+                    self.assertEqual(captured_roles['own_copy_slot'], 'own-slot')
+                    self.assertEqual(captured_roles['own_tooling'], scratch_nat / sandbox.TOOLING_OWN)
+                    self.assertEqual(measure_mock.call_args.kwargs['own_store'], 'own')
+                    self.assertEqual(measure_mock.call_args.kwargs['own_tooling'], scratch_nat / sandbox.TOOLING_OWN)
+                else:
+                    self.assertIsNone(captured_roles['own_copy_slot'])
+                    self.assertIsNone(captured_roles['own_tooling'])
+                    self.assertNotIn('own_store', measure_mock.call_args.kwargs)
+
+        # 3. measure_python_and_c concurrent ordering & retention when own_store fails retirement.
+        for own_retired in (True, False):
+            with self.subTest(roles_own_retired=own_retired):
+                events = []
+                root_copy = Mock(stage=Mock(return_value=Path('/r')), present=Mock(return_value=True))
+                own_copy = Mock(stage=Mock(return_value=Path('/o')), present=Mock(return_value=True))
+                own_dir = base / f'own-tool-{own_retired}'
+                own_dir.mkdir(mode=0o700)
+                parent_obj = SimpleNamespace(retired=False, check_pins=Mock())
+                own_obj = SimpleNamespace(retired=False)
+
+                @contextmanager
+                def fake_parent(_path, **_kw):
+                    try:
+                        yield parent_obj
+                    finally:
+                        parent_obj.retired = True
+
+                @contextmanager
+                def fake_own(_root, _role):
+                    try:
+                        yield own_obj
+                    finally:
+                        own_obj.retired = own_retired
+                        events.append(('own_exit', own_retired))
+
+                @contextmanager
+                def slot_cm(obj):
+                    yield obj
+
+                def fail_py(_p, _ri, **_kw):
+                    raise KeyboardInterrupt('boom')
+
+                with patch.object(roles.sandbox, 'private_store', fake_parent), \
+                        patch.object(roles.sandbox, 'generic_child_store', fake_own), \
+                        self.assertRaises(KeyboardInterrupt) as exc_info:
+                    roles.measure_python_and_c(None, base, fail_py, None, slot_cm(root_copy),
+                                               own_copy_slot=slot_cm(own_copy), own_tooling=own_dir)
+                self.assertEqual(own_copy.retire.call_count, int(own_retired))
+                self.assertEqual(own_dir.exists(), not own_retired)
+                if not own_retired:
+                    notes = '\n'.join(exc_info.exception.__notes__)
+                    self.assertIn('Private Python own source copy retained', notes)
+                    self.assertIn('Private own tooling retained', notes)
+
+        # Happy path of measure_python_and_c with own_copy_slot + own_tooling + own_tooling=None.
+        for with_own_tooling in (True, False):
+            with self.subTest(roles_happy_own_tooling=with_own_tooling):
+                order = []
+                root_copy = Mock(stage=Mock(return_value=Path('/r')),
+                                 recheck=Mock(side_effect=lambda: order.append('root_recheck')),
+                                 retire=Mock(side_effect=lambda **_kw: order.append('root_retire')),
+                                 present=Mock(return_value=False))
+                own_copy = Mock(stage=Mock(return_value=Path('/o')),
+                                recheck=Mock(side_effect=lambda: order.append('own_recheck')),
+                                retire=Mock(side_effect=lambda: order.append('own_retire')),
+                                present=Mock(return_value=False))
+                own_dir = None
+                if with_own_tooling:
+                    own_dir = base / 'happy-own-tool'
+                    own_dir.mkdir(mode=0o700)
+                parent_obj = SimpleNamespace(retired=False, check_pins=Mock())
+                own_obj = SimpleNamespace(retired=False)
+
+                @contextmanager
+                def fake_parent(_path, **_kw):
+                    try:
+                        yield parent_obj
+                    finally:
+                        parent_obj.retired = True
+
+                @contextmanager
+                def fake_own(_root, _role):
+                    try:
+                        yield own_obj
+                    finally:
+                        own_obj.retired = True
+                        order.append('own_store_retired')
+
+                @contextmanager
+                def slot_cm(obj):
+                    yield obj
+
+                def ok_py(p, ri, *, own_store=None, own_mount_source=None):
+                    order.append(('measure', p is parent_obj, own_store is own_obj, ri, own_mount_source))
+                    return 'py-report'
+
+                with patch.object(roles.sandbox, 'private_store', fake_parent), \
+                        patch.object(roles.sandbox, 'generic_child_store', fake_own), \
+                        patch.object(roles.c, 'measure', side_effect=lambda *_a: (order.append('c_measure'), {roles.c.SOURCE: []})[1]):
+                    rep, rows = roles.measure_python_and_c(
+                        Mock(reader=Mock(), operation=Mock()), base, ok_py, Mock(reader=Mock()),
+                        slot_cm(root_copy), own_copy_slot=slot_cm(own_copy), own_tooling=own_dir,
+                    )
+                self.assertEqual(rep, 'py-report')
+                self.assertIn(roles.c.SOURCE, rows)
+                self.assertEqual(order[1:5], ['own_store_retired', 'own_recheck', 'own_retire', 'root_recheck'])
+                self.assertEqual(order[5:7], ['root_retire', 'c_measure'])
+                if own_dir is not None:
+                    self.assertFalse(own_dir.exists())
 
 
 if __name__ == '__main__':

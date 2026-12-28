@@ -219,30 +219,39 @@ class CoverageTests(unittest.TestCase):
     def test_the_measurement_and_its_hosted_jobs_allow_the_longest_suite_run(self):
         from tools.ci import sonar_coverage, sonar_sandbox
 
-        containers = 1 + len(core_coverage.OWN_SUITES)
         # Store retirement: rm 45, ps 30, one image inventory 30, one 45-second removal per distinct
         # image the store may hold, the final image check 30 and unshare 45.
         retire = {leaf: 45 + 30 + 30 + 45 * images + 30 + 45 for leaf, images in sonar_sandbox.RETIRE_IMAGES.items()}
-        self.assertEqual(retire, {'measure-store': 270, 'measure-go-store': 225, 'measure-js-store': 225,
-                                  'scan-store': 225})
-        # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 75 more.
+        self.assertEqual(retire, {'measure-store': 225, 'measure-own-store': 225, 'measure-go-store': 225,
+                                  'measure-js-store': 225, 'scan-store': 225})
+        # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 30 more.
         # On x86_64, prepare_tooling downloads a second pinned wheel (12 s worst-case child timeout).
+        # The root and own Python containers run concurrently in separate stores with fail-fast
+        # cancellation, so their combined pull+run wall budget is one container plus one 75-second
+        # sibling container removal (rm 45 + ps 30).
         root_wheel_download = 12 * int(sonar_sandbox.WHEEL_ROOT_X86_64 != core_coverage.WHEEL)
-        python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
+        python = (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 75 + 600
         python += retire[sonar_sandbox.MEASURE_STORE] - 195 + root_wheel_download
-        self.assertEqual(python, 4287)
-        # C uses the Python store. Each of Go and JavaScript needs a new store with separate
+        self.assertEqual(python, 2517)
+        # C uses the Python store. Each of own, Go and JavaScript needs a child store with separate
         # verification, one deadline for both empty inventories, and bounded verified cleanup.
         child_stores = sum(30 + 30 + retire[leaf] for leaf in sonar_sandbox.CHILD_STORES.values())
         c = 20 + 75 + 45 + 30
         go = 360 + 30 + 2 * (130 + 75)
         javascript = 750  # Includes the shared 120-second source custody budget.
         joint = python + c + go + javascript + child_stores
-        self.assertEqual(joint, 6577)
-        self.assertEqual(115 * 60 - joint, 323)
+        self.assertEqual(joint, 5092)
+        self.assertEqual(115 * 60 - joint, 1808)
+
+        # The control still uses a single store with two images, and runs the suites in sequence.
+        serial = 2 * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
+        serial += retire[sonar_sandbox.MEASURE_STORE] + 45 - 195 + root_wheel_download
+        serial += c + go + javascript + child_stores - 60 - retire['measure-own-store']
+        self.assertEqual(serial, 6577)
+        self.assertEqual(115 * 60 - serial, 323)
 
         active = bool(sonar_coverage.generic_paths())
-        expected, worst = (115, joint) if active else (75, python)
+        expected, worst = (115, max(serial, joint)) if active else (75, python)
         for workflow, job in (('sonar-analysis.yml', 'validate'), ('ci-baselines.yml', 'coverage')):
             text = (ci.ROOT / '.github/workflows' / workflow).read_text()
             with self.subTest(workflow=workflow, job=job):
@@ -922,7 +931,8 @@ class CoverageTests(unittest.TestCase):
                     redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(check.main(), status)
                 self.assertIn(message, out.getvalue())
-                root, scratch = measure.call_args.args
+                root, scratch, mode = measure.call_args.args
+                self.assertEqual(mode, 'serial')
                 self.assertEqual((root, scratch), (ci.ROOT, Path(directory) / 'coverage-check'))
                 self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
         with patch.object(check.coverage, 'REPORT_LIMIT', 100):
@@ -990,6 +1000,31 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(canonical.call_args.args,
                              (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
 
+    def test_coverage_trial_modes_are_explicit(self):
+        from tools.ci import coverage_check as check
+
+        for args in (['shared'], ['core'], ['dashboard'], ['unknown'], ['core', 'dashboard']):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'RUNNER_TEMP': directory}), \
+                    patch.object(check, 'measure', return_value=check.coverage.Coverage(b'', {})) as measure, \
+                    redirect_stdout(io.StringIO()) as out:
+                if len(args) > 1 or args[0] == 'unknown':
+                    with self.assertRaises(SystemExit):
+                        check.main(args)
+                    measure.assert_not_called()
+                else:
+                    self.assertEqual(check.main(args), 0)
+                    self.assertEqual(measure.call_args.args[-1], args[0])
+                    self.assertIn('phase=measure', out.getvalue())
+
+        with patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
+                patch.object(check.wheel, 'measured_files', return_value=(set(), set())), \
+                patch.object(check.sandbox, 'measure_checkout') as launch:
+            for mode in ('core', 'shared', 'dashboard'):
+                with self.assertRaisesRegex(check.PublishError, 'reviewed native source scope'):
+                    check.measure(ci.ROOT, ci.ROOT, mode)
+            launch.assert_not_called()
+
     def test_coverage_check_binds_the_active_local_checkout_inputs(self):
         from tools.ci import coverage_check as check
 
@@ -1003,7 +1038,7 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
             assets.assert_called_once_with(ci.ROOT)
             measure.assert_called_once_with(ci.ROOT, scratch / 'tooling', scratch / 'store', measured,
-                                            assets=snapshot, allow_git_worktree=True,
+                                            assets=snapshot, allow_git_worktree=True, trial='serial',
                                             trusted_settings=(check.TOOLS / 'sonar-project.properties').read_bytes())
 
 
@@ -1062,10 +1097,23 @@ class BaselineWorkflowTests(unittest.TestCase):
             'group: ci-baselines-${{ github.event.pull_request.number || github.run_id }}',
             'cancel-in-progress: true',
         ])
-        self.assertEqual(set(self.jobs), {'coverage', 'codeql', 'dependency-review'})
+        self.assertEqual(set(self.jobs), {'coverage', 'codeql', 'dependency-review',
+                                         'trial-shared', 'trial-core', 'trial-dashboard'})
         for name in ('coverage', 'dependency-review'):
             with self.subTest(job=name):
                 self.assertIn(self.PR_ONLY, stripped(self.jobs[name]))
+
+    def test_timing_jobs_are_draft_only_and_select_exactly_their_mode(self):
+        for mode in ('shared', 'core', 'dashboard'):
+            body = stripped(self.jobs['trial-' + mode])
+            self.assertIn("if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}", body)
+            self.assertIn('ref: ${{ github.sha }}', body)
+            self.assertIn('persist-credentials: false', body)
+            self.assertIn('timeout-minutes: 115', body)
+            self.assertEqual([line for line in body if line.startswith('- run:')],
+                             [f'- run: python3 -IB tools/ci/coverage_check.py {mode}'])
+            self.assertNotIn('secrets', ' '.join(body).lower())
+            self.assertNotIn('token', ' '.join(body).lower())
 
     def test_least_privilege_and_pinned_actions(self):
         self.assertEqual(self.top['permissions'], ['{}'])
@@ -1073,6 +1121,9 @@ class BaselineWorkflowTests(unittest.TestCase):
             {name: stripped(workflow_blocks(body, 4)['permissions']) for name, body in self.jobs.items()},
             {
                 'coverage': ['contents: read'],
+                'trial-shared': ['contents: read'],
+                'trial-core': ['contents: read'],
+                'trial-dashboard': ['contents: read'],
                 'codeql': ['contents: read', 'security-events: write'],
                 'dependency-review': ['contents: read'],
             },

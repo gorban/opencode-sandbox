@@ -14,6 +14,8 @@ from sonar_r5_source import LEAF_FLAGS, named_state, regular_leaf, require, stam
 
 
 ENVELOPE = 'python-copy'
+ENVELOPE_OWN = 'python-copy-own'
+ENVELOPES = (ENVELOPE, ENVELOPE_OWN)
 INNER = 'source'
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -88,13 +90,15 @@ def restore(fd, info):
 
 
 class PythonCopy:
-    def __init__(self, capture, scratch, scratch_fd, held, allow_git_worktree):
+    def __init__(self, capture, scratch, scratch_fd, held, allow_git_worktree, envelope=ENVELOPE):
+        require(envelope in ENVELOPES, 'Unsupported Python copy envelope')
         self.capture = capture
         self.scratch = scratch
         self.scratch_fd = scratch_fd
         self.scratch_initial = os.fstat(scratch_fd)
         self.held = held
         self.allow_git_worktree = allow_git_worktree
+        self.envelope_name = envelope
         self.uid = os.geteuid()
         self.created = {}
         self.envelope = self.inner = self.sealed = self.original = None
@@ -110,7 +114,7 @@ class PythonCopy:
     def present(self):
         self.check_scratch()
         try:
-            named_state(self.scratch_fd, ENVELOPE)
+            named_state(self.scratch_fd, self.envelope_name)
         except FileNotFoundError:
             return False
         return True
@@ -153,7 +157,7 @@ class PythonCopy:
 
     def check_envelope(self):
         self.check_scratch()
-        self.check_created(self.scratch_fd, ENVELOPE, (), self.envelope)
+        self.check_created(self.scratch_fd, self.envelope_name, (), self.envelope)
         require(stat.S_IMODE(os.fstat(self.envelope).st_mode) == 0o700,
                 'Python copy envelope is not private')
         self.check_created(self.envelope, INNER, (INNER,), self.inner)
@@ -255,7 +259,7 @@ class PythonCopy:
         with self.capture.operation():
             self.check_scratch()
             self.capture.check_root()
-            self.envelope = self.create_directory(self.scratch_fd, ENVELOPE, ())
+            self.envelope = self.create_directory(self.scratch_fd, self.envelope_name, ())
             self.held.callback(os.close, self.envelope)
             self.inner = self.create_directory(self.envelope, INNER, (INNER,))
             self.held.callback(os.close, self.inner)
@@ -271,7 +275,7 @@ class PythonCopy:
             self.capture.check_root()
             self.sealed = copied
             self.original = source
-            return self.scratch / ENVELOPE / INNER
+            return self.scratch / self.envelope_name / INNER
 
     def recheck(self):
         require(self.sealed is not None and not self.retired, 'Python copy was not sealed')
@@ -338,7 +342,7 @@ class PythonCopy:
                 check()
                 if path:
                     expected.setdefault(path[:-1], set()).add(path[-1])
-            self.remove_directory(self.scratch_fd, ENVELOPE, (), expected, check)
+            self.remove_directory(self.scratch_fd, self.envelope_name, (), expected, check)
             require(not self.present(), 'Python copy envelope remains after retirement')
         check()
         self.retired = True
@@ -351,9 +355,10 @@ def protected_boundary(path):
 
 
 @contextmanager
-def python_copy_slot(capture, scratch, *, scanner_inputs, sandbox_home, allow_git_worktree=False):
+def python_copy_slot(capture, scratch, *, scanner_inputs, sandbox_home, allow_git_worktree=False, envelope=ENVELOPE):
     """Hold a private scratch parent without creating or automatically removing the copy."""
     require(type(allow_git_worktree) is bool, 'Python copy Git mode must be explicit')
+    require(envelope in ENVELOPES, 'Unsupported Python copy envelope')
     location = Path(scratch)
     require(location.is_absolute() and '..' not in location.parts and location.resolve(strict=True) == location,
             'Python copy scratch is not an absolute physical directory')
@@ -364,6 +369,6 @@ def python_copy_slot(capture, scratch, *, scanner_inputs, sandbox_home, allow_gi
     with ExitStack() as held:
         fd = open_directory(location, None, 'Python copy scratch')
         held.callback(os.close, fd)
-        slot = PythonCopy(capture, location, fd, held, allow_git_worktree)
+        slot = PythonCopy(capture, location, fd, held, allow_git_worktree, envelope=envelope)
         slot.check_scratch()
         yield slot

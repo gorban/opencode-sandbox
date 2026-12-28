@@ -35,6 +35,48 @@ jobs:
       # package is below 100%, or when the consumer could not measure this pull request.
       - run: python3 -IB tools/ci/coverage_check.py
 
+  trial-shared:
+    name: Coverage timing / Both suites on one runner
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -IB tools/ci/coverage_check.py shared
+
+  trial-core:
+    name: Coverage timing / Core and native collectors
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -IB tools/ci/coverage_check.py core
+
+  trial-dashboard:
+    name: Coverage timing / Dashboard tools only
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -IB tools/ci/coverage_check.py dashboard
+
   # Keep this job in this file with these categories. Code scanning matches a pull request's
   # results to main's by workflow path, job and category.
   codeql:
