@@ -875,7 +875,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             self.assertIn(t2c_holder.UNKNOWN_SERVICE_ERROR_MESSAGE.encode("ascii"), bytes(io_d.to_sandbox))
             self.assertEqual(
                 t2c_holder.classify_claude_error_message({"result": "getaddrinfo EAI_AGAIN foo"}),
-                t2c_holder._ERR_MSG_OTHER,
+                "Claude did not finish answering. Send your message again.",
             )
             h_ref = t2c_holder.ClaudeT2cHolder(
                 cfg_h, consume_egress_refusal=lambda: ("claude.ai", "sni_mismatch"),

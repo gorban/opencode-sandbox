@@ -811,9 +811,12 @@ credits are consumed on the user's account.
   drains its native frames and settles using the frozen count. An unproven retry can continue
   if the live count shows no unexplained attempt. The host stops a still-open message connection
   after 170 seconds with no bytes in either direction when another attempt would exceed the
-  reservation. If the end count is unavailable, the host charges an extra attempt after a
-  measured step or before the first automatic renewal. An automatic renewal that left unknown
-  liabilities since the last usable settlement leads to a hold.
+  reservation. If the final count is unavailable, the highest consistent live count bounds the
+  charge from below after earlier settled calls and proven free refusals are subtracted. A bound
+  above the reservation results in an overage hold. The host also holds after an automatic renewal
+  that left unknown liabilities since the last usable settlement. A final error with no HTTP
+  status uses neutral retry guidance unless it has recognized sign-in, model, or account wording.
+  The neutral guidance tells the user to continue if a tool step already finished.
 - **Accounting window.** Per job, and per rolling five-hour window and seven-day window per
   instance, with the caps set by the operator at enablement. At a cap the holder holds the route
   with a typed reason and needs foreground action to resume. It does not retry.
@@ -822,9 +825,10 @@ credits are consumed on the user's account.
   with an error. At the first valid length-stop frame, revoke egress, stop and confirm the unit,
   drain and count buffered usage, settle, and complete the post-run checks. The holder reconciles
   observed calls and free refusals with the frozen provider message connection count. If that
-  count is unavailable before any claim has renewed, the holder charges one additional possible
-  request. After renewal, an unavailable count triggers a hold. An overshoot or unconfirmed stop
-  also holds the account until `recover-hold`.
+  count is unavailable, the holder uses the live lower bound and accounts for one additional
+  possible request beyond started incomplete calls if that fallback is larger. A renewal whose
+  earlier settlement lacked a wire count, an overshoot, or an unconfirmed stop holds the account
+  until `recover-hold`.
 
   The stop is reactive. In the fallback without a usable message connection count, a request can
   leave before the holder sees its native evidence. The two-call reservation is a spending

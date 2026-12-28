@@ -139,6 +139,8 @@ _ERR_MSG_LIMIT = "Claude ran out of credit. Check your Claude account before try
 _ERR_MSG_OVERLOADED = "Claude is still busy. Try again in a few minutes."
 _ERR_MSG_MODEL = "This account cannot use the selected Claude model. Choose another model."
 _ERR_MSG_OTHER = "Claude refused this request. Check your Claude account, then try again."
+_ERR_MSG_INCOMPLETE = "Claude did not finish answering. Send your message again."
+_ERR_MSG_INCOMPLETE_AFTER_TOOL = "Claude did not finish answering. Send a message to continue."
 _ERR_MSG_SERVER = "Claude had a problem and stopped answering."
 _STOP_DIAGNOSTICS = {
     None: "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null",
@@ -169,6 +171,7 @@ _SIGN_IN_PHRASES = (
 _MODEL_REFUSAL_PHRASES = (
     "there's an issue with the selected model", "access to this model requires an access grant", "model_not_available",
 )
+_ACCOUNT_ERROR_WORDS = re.compile(r"\b(?:not logged in|accounts?|organizations?|credits?|usage limits?)\b|/login\b")
 _DNS_FAILURE_TOKENS: tuple[str, ...] = (
     "eai_again", "eai_noname", "enotfound", "getaddrinfo",
     "name or service not known", "temporary failure in name resolution", "could not resolve host",
@@ -377,7 +380,7 @@ class _TurnOutputBufferFull(Exception):
     """The bounded turn output buffer has reached its limit."""
 
 
-def classify_claude_error_message(frame: Mapping[str, object]) -> str:
+def classify_claude_error_message(frame: Mapping[str, object], *, finished_tool_step: bool = False) -> str:
     """Classify numeric statuses and the closed phrases on a final result."""
     status = frame.get("api_error_status")
     if type(status) is int:
@@ -394,6 +397,8 @@ def classify_claude_error_message(frame: Mapping[str, object]) -> str:
         return _ERR_MSG_SIGN_IN
     if any(phrase in text for phrase in _MODEL_REFUSAL_PHRASES):
         return _ERR_MSG_MODEL
+    if status is None and not _ACCOUNT_ERROR_WORDS.search(text):
+        return _ERR_MSG_INCOMPLETE_AFTER_TOOL if finished_tool_step else _ERR_MSG_INCOMPLETE
     return _ERR_MSG_OTHER
 
 
@@ -643,6 +648,7 @@ class ClaudeT2cHolder:
         self._wire_stop_reconciled = False
         self._tool_request_messages: dict[str, str] = {}
         self._next_wire_watchdog_poll = 0.0
+        self._highest_live_message_connections = 0
         self._drained_terminal_refusal = False
 
         self._active_opaque_model = config.initial_opaque_model
@@ -848,6 +854,8 @@ class ClaudeT2cHolder:
             snap = self._query_egress_snapshot(revoke)
         except Exception:
             return None
+        if not revoke and self._lifetime_usage is not None and snap is not None and snap.message_connections is not None:
+            self._highest_live_message_connections = max(self._highest_live_message_connections, snap.message_connections)
         if revoke and snap is not None and snap.workers_drained:
             self._post_stop_egress = snap
         return snap
@@ -1924,7 +1932,7 @@ class ClaudeT2cHolder:
     def _classify_error_result_message(self, frame: Mapping[str, object]) -> str:
         if self._plan_limited and type(status := frame.get("api_error_status")) is int and status == 429:
             return _format_plan_limit(self._plan_reset, now=time.time())
-        err_msg = classify_claude_error_message(frame)
+        err_msg = classify_claude_error_message(frame, finished_tool_step=self._finished_tool_step)
         if err_msg == _ERR_MSG_SIGN_IN:
             self._outcome.signed_out_trigger = "auth_error_result"
             return format_signed_out_message(self._cfg.profile_label)
@@ -3018,10 +3026,19 @@ class ClaudeT2cHolder:
             assert counts is not None
             observed = self._step_usage_records.snapshot()
             snap = self._post_stop_egress
-            paid = self._wire_unexplained(None if snap is None else snap.message_connections, observed)
+            wire = None if snap is None else snap.message_connections
+            paid = self._wire_unexplained(wire, observed)
+            if paid is None:
+                paid = self._live_paid_floor(wire, counts, observed) or None
             self._settle_failed_stop(None if paid is None else counts.settlement(observed, paid=paid))
             return False
         return self._settle_frozen_wire_claim(terminal, force_hold=fault or self._drained_telemetry_fault)
+
+    def _live_paid_floor(self, wire: int | None, counts: ClaudeLifetimeUsage, observed: ClaudeStepUsage) -> int:
+        if wire is not None or counts.counter_inconsistent:
+            return 0
+        accounted = counts.finished_before_claim + len(observed.completed) + counts.refused + counts.booked_paid
+        return max(0, self._highest_live_message_connections - accounted)
 
     def _settle_frozen_wire_claim(
         self, terminal: _NativeTerminalAccounting | None, *, force_hold: bool = False,
@@ -3038,10 +3055,12 @@ class ClaudeT2cHolder:
         paid = self._wire_unexplained(wire, observed)
         if paid is None:
             _LOG.warning("Claude message connection counter unavailable at confirmed holder stop.")
-            if counts.steps_without_wire_settlement:
+            live_paid = self._live_paid_floor(wire, counts, observed)
+            if counts.steps_without_wire_settlement and not live_paid:
                 self._settle_failed_stop()
                 return False
-            paid = len(observed.incomplete_inputs) + 1
+            paid = max(live_paid, len(observed.incomplete_inputs) + 1)
+            force_hold |= bool(counts.steps_without_wire_settlement)
         interrupted = self._interrupt_in_flight or (terminal is not None and terminal.frame.get("_user_interrupted") is True)
         settlement = counts.settlement(
             observed, paid=paid, interrupted_id=self._interrupted_message_id if interrupted else None,
