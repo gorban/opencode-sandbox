@@ -1825,7 +1825,7 @@ class RelayedStepsAndCanaryTests(StepCase):
                 'linux.seccomp': VALID_EGRESS_OCI_SECCOMP,
             },
         })
-        with mock.patch.object(egress, 'RelaySession', StubRelay):
+        with mock.patch.object(egress, 'RelaySession', StubRelay), box.owned_signals():
             status, out, _ = box.run_box(bare_spec, timeout=30, session=self.session,
                                          repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
         self.assertEqual((status, out, entered), (0, b'ok\n', ['resolve']))
@@ -1835,7 +1835,7 @@ class RelayedStepsAndCanaryTests(StepCase):
             'resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
             (self.node(), box.Mount(work, '/work', 'rw,Z'), *mounts),
         )
-        with mock.patch.object(egress, 'RelaySession', StubRelay):
+        with mock.patch.object(egress, 'RelaySession', StubRelay), box.owned_signals():
             status2, _, _ = box.run_box(prewrapped, timeout=30, session=self.session,
                                         repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
         self.assertEqual(status2, 0)
@@ -3320,7 +3320,7 @@ class GeneratorCacheProducerTests(unittest.TestCase):
                 conf = {'sleep': 60} if place in ('read back', 'start') else {}
                 out, err = self._signalled(number, signal_at=place, box_conf=conf)
                 self.assertEqual(out, '')
-                self.assertIn('stopped by a signal before publication', err)
+                self.assertIn('stopped by a signal', err)
                 self._assert_no_cache()
                 self._assert_nothing_left_running()
                 self.assertEqual(self._created_names(), created)
@@ -3364,7 +3364,7 @@ class GeneratorCacheProducerTests(unittest.TestCase):
             with self.subTest(signal=number):
                 out, err = self._signalled(number, signal_at='publish')
                 self.assertIn('generator-cache: ok pair_digest=', out)
-                self.assertEqual(err, '')
+                self.assertIn('stopped by a signal that came when the work was already done', err)
                 self._assert_cache()
                 self._assert_nothing_left_running()
                 shutil.rmtree(self.base / egress.GENERATOR_CACHE_DIRNAME)           # the next one publishes again
@@ -3520,7 +3520,7 @@ class GeneratorCacheProducerTests(unittest.TestCase):
                     ('/bin/bash', '-c', box.CANARY_SCRIPT),
                     mounts=(box.Mount(canary_app, '/app', 'O'),),
                 )
-                with self.assertRaisesRegex(box.BoxError, 'teardown was not confirmed'):
+                with self.assertRaisesRegex(box.BoxError, 'teardown was not confirmed'), box.owned_signals():
                     box.run_box(dummy_spec, timeout=5, repo_root=self.scratch.repo, persistent=self.scratch.base, session=live_sess)
         finally:
             live_sess.finish()

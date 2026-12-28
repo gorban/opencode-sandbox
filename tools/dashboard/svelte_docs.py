@@ -1236,6 +1236,8 @@ class Net:
 
     def fetch(self, url, *, method='GET', body=None, headers=None, limit=RESPONSE_LIMIT):
         """Returns (status, bytes). Raises CannotCheck when the server cannot be reached."""
+        from tools.dashboard import box
+        box.refuse_when_stopped()
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != 'https' or parts.hostname not in ALLOWED_HOSTS or parts.username or parts.port:
             raise CannotCheck('refusing a request to ' + clean(url))
@@ -2351,15 +2353,17 @@ def run_refresh(inputs, app_lock_bytes, sv_version, *, net, runner, scratch_root
 
     result = Refresh()
     result.review_date, result.run_date = review, clock
-    scratch, remove = make_scratch(runner, scratch_root)
-    try:
-        _pipeline(result, inputs, resolved, bound, (before, before_text), scratch, (net, runner),
-                  (remote_base, live_check, node_version), log)
-    finally:
-        if keep_scratch:
-            result.notes.append('scratch kept at ' + str(scratch))
-        else:
-            remove()
+    from tools.dashboard import box
+    with box.owned_signals():                    # a signal ends the run here, so its caller writes nothing
+        scratch, remove = make_scratch(runner, scratch_root)
+        try:
+            _pipeline(result, inputs, resolved, bound, (before, before_text), scratch, (net, runner),
+                      (remote_base, live_check, node_version), log)
+        finally:
+            if keep_scratch:
+                result.notes.append('scratch kept at ' + str(scratch))
+            else:
+                remove()
     return result
 
 
@@ -2411,7 +2415,9 @@ def _fetch_sources(inputs, scratch, net, remote_base, log):
     bare = {key: scratch / 'objects' / (key + '.git') for key in sha_of}
     log('step 1: fetching five commits by SHA')
     (scratch / 'objects').mkdir(mode=0o700)
+    from tools.dashboard import box
     for key in sha_of:
+        box.refuse_when_stopped()
         fetch_commit(bare[key], repo_of[key], sha_of[key], remote_base)
     trees = {key: list_tree(bare[key], sha_of[key]) for key in sha_of}
     pnpm_bin = fetch_pnpm(net, inputs['pnpm']['version'], inputs['pnpm']['tarball_sha512'], scratch / 'pnpm')
@@ -3037,9 +3043,21 @@ def cmd_compare(args):
     return 0 if equal else 1
 
 
+def _say_stopped(text):
+    """The last line after a signal. When the terminal is gone the streams are closed: Python's own flush at the exit would change the status."""
+    for stream, line in ((sys.stdout, ''), (sys.stderr, text)):
+        try:
+            stream.write(line)
+            stream.flush()
+        except OSError:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
+    from tools.dashboard import box
     try:
         args = parser.parse_args(argv)
     except _ParserExit as exc:
@@ -3054,6 +3072,9 @@ def main(argv=None):
         values = vars(args)
         refuse_in_sandbox(REPO_ROOT, __file__, os.getcwd(), *(values.get(name) for name in path_names))
         return handlers[args.command](args)
+    except box.Stopped as exc:
+        _say_stopped('svelte_docs.py: %s\n' % clean(exc))
+        return exc.status
     except DocsError as exc:
         print('svelte_docs.py: refused: %s' % clean(exc), file=sys.stderr)
         if args.command == 'compare':

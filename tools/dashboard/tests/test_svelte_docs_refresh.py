@@ -725,7 +725,7 @@ class BoxArgv(unittest.TestCase):
             scratch = pathlib.Path(box.new_scratch(session))
             for name in ('src/svelte.dev', 'pnpm'):
                 (scratch / name).mkdir(parents=True)
-            with self.assertRaises(sd.DocsError) as caught:
+            with self.assertRaises(sd.DocsError) as caught, box.owned_signals():
                 runner.run('install', scratch, 'bin/pnpm.mjs')
             self.assertEqual((host.runs(), host.starts(), host.containers()), ([], [], {}))
             self.assertIn('relay', str(caught.exception))

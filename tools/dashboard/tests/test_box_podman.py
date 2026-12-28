@@ -193,7 +193,8 @@ class Canaries(RealPodman):
         session = box.Session.start(self.base)
         with mock.patch.object(box, 'REPO_ROOT', probe):
             try:
-                status, out, err = box.run_box(spec, timeout=90, session=session, node_root=node)
+                with box.owned_signals():
+                    status, out, err = box.run_box(spec, timeout=90, session=session, node_root=node)
             finally:
                 self.assertTrue(session.finish())
         self.assertEqual((status, out.decode().splitlines()), (0, ['generated source', 'changed', 'y']), err)

@@ -398,7 +398,8 @@ class RunBoxSignals(BoundedTestCase):
                                                               box.Mount(str(self.s.app), '/app', 'O')))
 
     def run_box(self, **kwargs):
-        return box.run_box(self.spec(), session=self.session, node_root=self.s.node, **{'timeout': 30, **kwargs})
+        with box.owned_signals():
+            return box.run_box(self.spec(), session=self.session, node_root=self.s.node, **{'timeout': 30, **kwargs})
 
     def test_a_box_without_a_session_is_not_run(self):
         refused(self, box.run_box, self.spec(), timeout=5, session=None, node_root=self.s.node)
@@ -412,10 +413,11 @@ class RunBoxSignals(BoundedTestCase):
                 timer = threading.Timer(1.5, os.kill, (os.getpid(), number))
                 timer.start()
                 try:
-                    status, _out, _err = self.run_box()
+                    with self.assertRaises(box.Stopped) as stopped:
+                        self.run_box()
                 finally:
                     timer.cancel()
-                self.assertEqual(status, 128 + number)
+                self.assertEqual(stopped.exception.status, 128 + number)
                 self.assertEqual(self.s.containers(), {})
                 for row in self.s.starts():
                     self.assertTrue(wait_dead(row['pid']))
@@ -429,10 +431,11 @@ class RunBoxSignals(BoundedTestCase):
                 begun = time.monotonic()
                 timer.start()
                 try:
-                    status, _out, _err = self.run_box(timeout=timeout)
+                    with self.assertRaises(box.Stopped) as caught:
+                        self.run_box(timeout=timeout)
                 finally:
                     timer.cancel()
-                self.assertEqual(status, 128 + signal.SIGHUP)
+                self.assertEqual(caught.exception.status, 128 + signal.SIGHUP)
                 self.assertLess(time.monotonic() - begun, 9)
                 self.assertEqual(self.s.containers(), {})
                 for row in self.s.starts():

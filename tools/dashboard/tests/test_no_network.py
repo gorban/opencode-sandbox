@@ -85,7 +85,9 @@ class EveryNetworkedStepRefusesAtTheRoot(StepCase):
             with self.subTest(step=name):
                 spec = box.with_session(box.RunSpec(name, IMAGE, tuple(self.commands[name]), tuple(self.mounts[name])), SID)
                 self.assertIn(RELAY, refused(self, box.create_box, spec, **self.ctx))
-                refused(self, box.run_box, spec, timeout=10, session=self.session, node_root=self.s.node, repo_root=self.s.repo, persistent=self.s.base)
+                with box.owned_signals():
+                    self.assertIn(RELAY, refused(self, box.run_box, spec, timeout=10, session=self.session, node_root=self.s.node,
+                                                 repo_root=self.s.repo, persistent=self.s.base))
         self.assertEqual(self.s.runs(), [])
         self.assertEqual(self.s.starts(), [])
         self.assertEqual(self.s.containers(), {})

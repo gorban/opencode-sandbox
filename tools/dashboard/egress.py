@@ -928,9 +928,7 @@ class GeneratorCachePublishOptions:
 
 @dataclasses.dataclass(frozen=True)
 class GeneratorCacheAcquireOptions:
-    """Optional session, persistent-root, timeout, policy, clock, and pin overrides.
-
-    `scope` is the caller's entered `box.SignalScope`: a signal it recorded ends the acquisition before publication."""
+    """Optional session, persistent-root, timeout, policy, clock, and pin overrides."""
 
     persistent: pathlib.Path | None = None
     session: object = None
@@ -941,7 +939,6 @@ class GeneratorCacheAcquireOptions:
     now_utc: datetime.datetime | None = None
     fetch_source: pathlib.Path = GENERATOR_FETCH_SOURCE
     fetch_sha256: str = GENERATOR_FETCH_SHA256
-    scope: object = None
 
 
 def generator_cache_command(box_mod) -> tuple[str, ...]:
@@ -1618,12 +1615,6 @@ def _remove_scratch_subdir(out_dir: pathlib.Path, *, strict: bool = False) -> No
     shutil.rmtree(out_dir, ignore_errors=True)
 
 
-def _refuse_when_stopped(box_mod, scope) -> None:
-    """End the acquisition with status 128+n when the caller's scope recorded a signal; nothing is published then."""
-    if scope is not None and scope.stop.is_set():
-        raise box_mod.BoxError('stopped by a signal before publication: no generator cache was published', scope.status())
-
-
 def _end_acquisition(box_mod, scratch_dirs, session) -> None:
     """Remove what a failed acquisition still holds. A session whose containers were not confirmed gone is added to the failure."""
     failure = sys.exc_info()[1]
@@ -1684,16 +1675,13 @@ def acquire_generator_cache(
             generator_cache_command(box_mod),
             mounts=mounts,
         )
-        _refuse_when_stopped(box_mod, opts.scope)
         status, _, err = box_mod.run_box(
             spec,
             timeout=opts.timeout,
             persistent=persistent_root,
             session=active_session,
             node_root=node_root,
-            scope=opts.scope,
         )
-        _refuse_when_stopped(box_mod, opts.scope)
         if status != 0:
             box_mod.refuse(f'refused: generator-cache acquisition box exited {status}: {_decode_stderr(err or b"")}')
         payloads, raw_packuments = verify_generator_scratch(out_dir, specs=opts.specs)
@@ -1712,7 +1700,7 @@ def acquire_generator_cache(
             if not owned.finish():
                 box_mod.refuse('refused: generator-cache session container teardown was not confirmed')
         _wait_for_sole_task()
-        _refuse_when_stopped(box_mod, opts.scope)
+        box_mod.refuse_when_stopped()
         publish_opts = GeneratorCachePublishOptions(
             session_id=active_session.id,
             audit_digest=opts.audit_digest,

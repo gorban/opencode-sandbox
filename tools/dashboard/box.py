@@ -206,6 +206,16 @@ class BoxError(Exception):
         self.code = code
 
 
+class Stopped(BoxError):
+    """A signal the active SignalScope recorded ended the work; `status` is 128+n. It is a BoxError, so every cleanup and the command
+    line treat it as a refusal. A caller that catches it does not get past it: the scope remembers the signal, so the next run_box
+    refuses and `owned_signals` raises it again at the end."""
+
+    def __init__(self, message, status):
+        super().__init__(message, status)
+        self.status = status
+
+
 def refuse(message):
     raise BoxError(message, 1)
 
@@ -6026,8 +6036,10 @@ class SignalScope:
     ESCALATE_AFTER = 1.0
     FORCE_AFTER = 10.0
     WAIT_TURN = 0.2
+    current = None                                       # the scope this process is in: run_box takes no other and refuses without one
 
     def __init__(self):
+        self.outer = None
         self.received = []
         self.first_at = None
         self.stop = threading.Event()
@@ -6069,15 +6081,41 @@ class SignalScope:
     def __enter__(self):
         for number in self.NUMBERS:
             self.previous[number] = signal.signal(number, self.handler)
+        self.outer, SignalScope.current = SignalScope.current, self
         return self
 
     def __exit__(self, *exc):
+        SignalScope.current = self.outer
         for number, old in self.previous.items():
             signal.signal(number, old)
         return False
 
     def status(self, default=None):
         return 128 + self.received[0] if self.received else default
+
+
+def refuse_when_stopped():
+    """End the work here when the active scope recorded a signal: for the places after which something is started or published."""
+    scope = SignalScope.current
+    if scope is not None and scope.received:
+        raise Stopped('stopped by a signal', scope.status())
+
+
+@contextlib.contextmanager
+def owned_signals():
+    """Own SIGTERM, SIGINT and SIGHUP from before a session starts until its teardown has ended: every caller of run_box enters
+    this around its session. After a signal it always leaves with `Stopped` (128+n), which carries the refusal the work ended with, if any."""
+    with SignalScope() as scope:
+        try:
+            yield
+        except Stopped:
+            raise
+        except Exception as exc:
+            if scope.received:
+                raise Stopped(f'stopped by a signal: {exc}', scope.status()) from exc
+            raise
+        if scope.received:
+            raise Stopped('stopped by a signal that came when the work was already done', scope.status())
 
 
 @contextlib.contextmanager
@@ -7004,13 +7042,6 @@ def _prepare_relayed_spec(spec, relay):
     return dataclasses.replace(spec, mounts=tuple(mounts), command=cmd)
 
 
-def _box_scope(scope):
-    """The entered scope for one box: the caller's when it has one, else one of this box's own; off the main thread there is none."""
-    if scope is None and threading.current_thread() is threading.main_thread():
-        return SignalScope()
-    return contextlib.nullcontext(scope)
-
-
 def _wait_for_box(proc, timeout, scope):
     """Wait for the started box while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
     scope.child = proc
@@ -7027,39 +7058,39 @@ def _wait_for_box(proc, timeout, scope):
     return (scope.status() if scope.received else proc.returncode), out, err
 
 
-def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, scope=None, **context):
+def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **context):
     """Create, check, start and wait for one box of a session; returns (status, stdout, stderr). The box carries the
-    session's label and name (so the reaper finds it), SIGTERM, SIGINT and SIGHUP end it (status 128+n), and the
-    container is removed by name afterwards. For a relayed step (`STEPS[step].egress_step`), a confined Placement 4-D
+    session's label and name (so the reaper finds it), and the container is removed by name afterwards. For a relayed step
+    (`STEPS[step].egress_step`), a confined Placement 4-D
     `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`.
 
-    `scope` is a SignalScope the caller has entered around more than this box: it is used instead of one of this call's own,
-    and a signal it recorded while the relay started or the box was created ends the call (128+n) before the box starts."""
+    On the main thread the caller owns the signals (`owned_signals`, entered before the session starts); without that nothing
+    runs. SIGTERM, SIGINT and SIGHUP, whenever they came, end the call with `Stopped` once the box and the relay are gone."""
     spec = with_session(spec, session)
+    scope = SignalScope.current if threading.current_thread() is threading.main_thread() else SignalScope()
+    if scope is None:
+        refuse('refused: a box runs only while its caller owns the signals (box.owned_signals)')
+    refuse_when_stopped()
     step = STEPS.get(spec.step)
+    result = None
     with contextlib.ExitStack() as stack:
         if step is not None and step.egress_step and egress_security is None:
             egress = import_lane('egress')
             relay = stack.enter_context(egress.RelaySession(sys.modules[__name__], step.egress_step, session))
             spec = _prepare_relayed_spec(spec, relay)
             egress_security = (relay.mcs_level, str(relay.dirs.seccomp_path))
-        if scope is not None and scope.stop.is_set():
-            return scope.status(), b'', b''
-        create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
-        try:
-            with _box_scope(scope) as active:
-                if active is None:
-                    result = run_command(start_command(spec), timeout=timeout)
-                elif active.stop.is_set():
-                    result = active.status(), b'', b''
-                else:
+        if not scope.received:
+            create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
+            try:
+                if not scope.received:
                     proc = spawn(start_command(spec), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  close_fds=True, start_new_session=True)
-                    result = _wait_for_box(proc, timeout, active)
-        finally:
-            removed = remove_named(spec.name, deadline=time.monotonic() + 15)
-        if not removed:
-            refuse(f'refused: box container {spec.name} teardown was not confirmed')
+                    result = _wait_for_box(proc, timeout, scope)
+            finally:
+                removed = remove_named(spec.name, deadline=time.monotonic() + 15)
+            if not removed:
+                refuse(f'refused: box container {spec.name} teardown was not confirmed')
+    refuse_when_stopped()
     return result
 
 
@@ -7345,7 +7376,12 @@ def _run_relay_canary(image_id, node_root):
 def run_canary(image_id, *, node_root=None):
     """Start the canary box(es) with the exact flags and report what they see. Needs Podman; used by the probes and by hand.
     Runs `canary-none` (no network, overlay isolation) and, when `node_root` is provided, `canary-relay` (confined Placement 4-D
-    `oc_egress` relay with a host CanaryListener proving uniform 403 refusal and zero host hits)."""
+    `oc_egress` relay with a host CanaryListener proving uniform 403 refusal and zero host hits). A signal ends it with `Stopped`."""
+    with owned_signals():
+        return _canary_rows(image_id, node_root)
+
+
+def _canary_rows(image_id, node_root):
     results = {}
     session = Session.start(pathlib.Path(default_persistent()))
     try:
@@ -7581,21 +7617,19 @@ def cmd_generator_cache(argv):
     refuse_in_sandbox(persistent)
     image_id = verified_image('userspace')
     reap(persistent)
-    with SignalScope() as scope:
+    with owned_signals():
         try:
             receipt = egress.acquire_generator_cache(
                 sys.modules[__name__],
                 image_id,
                 node_root,
-                egress.GeneratorCacheAcquireOptions(persistent=persistent, scope=scope),
+                egress.GeneratorCacheAcquireOptions(persistent=persistent),
             )
-        except BoxError as exc:                              # after a signal the status names it, whatever the refusal says
-            raise BoxError(str(exc), scope.status(exc.code)) from exc
         except (OSError, ValueError, toolchain.CheckError) as exc:
-            raise BoxError(f'refused: {exc}', scope.status(1)) from exc
-    with contextlib.suppress(OSError):                       # the terminal may be gone: the status still says what happened
-        sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
-    return scope.status(0)                                   # a signal during the publication: the cache is complete, the status says so
+            refuse(f'refused: {exc}')
+        with contextlib.suppress(OSError):                   # the terminal may be gone: the status still says what happened
+            sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
+    return 0
 
 
 def cmd_refresh_docs(argv):

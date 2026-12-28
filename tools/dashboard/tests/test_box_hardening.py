@@ -31,7 +31,7 @@ NOEXEC_WRAPPER = '#!/bin/sh\n# oc-dashboard-fake-host\n"$@"\nexit $?\n'         
 def alive(pid):
     try:
         with open(f'/proc/{pid}/stat') as handle:
-            return handle.read().rsplit(')', 1)[1].split()[0] != 'Z'
+            return handle.read().rsplit(')', 1)[1].split()[0] not in ('Z', 'X')          # X: dead, seen for a moment while init reaps it
     except OSError:
         return False
 
