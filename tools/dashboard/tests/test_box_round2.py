@@ -22,7 +22,7 @@ from tools.dashboard.tests.box_support import IMAGE, Scratch
 from tools.dashboard.tests import test_box_steps
 from tools.dashboard.tests.box_support import mcp_spec
 from tools.dashboard.tests.test_box import refused
-from tools.dashboard.tests.test_box_hardening import NOEXEC_WRAPPER, wait_dead
+from tools.dashboard.tests.test_box_hardening import NOEXEC_WRAPPER, sigterm_blocked, wait_dead
 from tools.dashboard.tests.test_box_launch import start_mcp_cli
 from tools.dashboard.tests.test_box_steps import NPM_INSTALL, PNPM_INSTALL, StepCase
 
@@ -420,6 +420,23 @@ class RunBoxSignals(BoundedTestCase):
                 for row in self.s.starts():
                     self.assertTrue(wait_dead(row['pid']))
                 self.assertEqual({n: signal.getsignal(n) for n in box.SignalScope.NUMBERS}, before)
+
+    def test_a_box_that_ignores_sigterm_is_killed_and_removed_with_the_status_of_the_signal(self):
+        for grace, timeout in ((0.5, 30), (10.0, 2)):                              # the grace is over first, then the normal limit
+            with self.subTest(grace=grace), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER', grace):
+                self.s.set_conf({'sleep': 60})
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGHUP))
+                begun = time.monotonic()
+                timer.start()
+                try:
+                    status, _out, _err = self.run_box(timeout=timeout)
+                finally:
+                    timer.cancel()
+                self.assertEqual(status, 128 + signal.SIGHUP)
+                self.assertLess(time.monotonic() - begun, 9)
+                self.assertEqual(self.s.containers(), {})
+                for row in self.s.starts():
+                    self.assertTrue(wait_dead(row['pid']))
 
     def test_a_box_that_outlives_its_timeout_is_killed_and_removed(self):
         self.s.set_conf({'sleep': 60})

@@ -150,6 +150,16 @@ class ProcessGroups(BoundedTestCase):
             self.assertEqual(rm[0]['args'][-1], session.name)
 
 
+@contextlib.contextmanager
+def sigterm_blocked():
+    """A child started meanwhile inherits the mask, so SIGTERM does not end it: it stands for a program that ignores the signal."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
 class Signals(BoundedTestCase):
     """P3-2: SIGTERM, SIGINT and SIGHUP end mcp-cli and run as they end mcp."""
 
@@ -189,6 +199,31 @@ class Signals(BoundedTestCase):
                                                                    stdout=io.BytesIO(), stderr=io.BytesIO()))
             self.assertEqual(status, 128 + number)
             self.check_clean()
+
+    def test_a_child_that_ignores_sigterm_is_killed_after_the_grace_and_the_status_names_the_first_signal(self):
+        calls = {'run': lambda: box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO()),
+                 'mcp-cli': lambda: start_mcp_cli(self.s, ['list-sections'], sleep=60)[0]}
+        for name, call in calls.items():
+            with self.subTest(command=name), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER', 0.5):
+                self.s.set_conf({'sleep': 60})
+                begun = time.monotonic()
+                self.assertEqual(self.signal_after(signal.SIGHUP, call), 128 + signal.SIGHUP)
+                self.assertLess(time.monotonic() - begun, 20)
+                self.check_clean()
+
+    def test_the_wait_leaves_a_child_that_ends_in_time_alone_and_never_exceeds_the_normal_limit(self):
+        scope = box.SignalScope()
+        scope.child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        scope.handler(signal.SIGHUP, None)
+        self.assertEqual(scope.wait(scope.child.wait, 20), -signal.SIGTERM)            # it ended by itself: nothing raised, nothing to kill
+        with sigterm_blocked():
+            child = scope.child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        begun = time.monotonic()
+        with self.assertRaises(box.TimeoutExpired):
+            scope.wait(child.wait, 0.5)                                                # long before the grace is over
+        self.assertLess(time.monotonic() - begun, box.SignalScope.FORCE_AFTER / 2)
+        box.kill_group(child)
+        child.wait(30)
 
     def test_a_signal_during_the_create_does_not_start_the_box(self):
         scope = box.SignalScope()

@@ -30,6 +30,7 @@ from tools.dashboard import box, egress, images
 from tools.dashboard.tests import test_images, test_podman_guard as guard_tests
 from tools.dashboard.tests.box_support import BoundedTestCase, IMAGE, Scratch, bind_unix
 from tools.dashboard.tests.test_box import refused
+from tools.dashboard.tests.test_box_hardening import sigterm_blocked
 from tools.dashboard.tests.test_box_steps import NPM_INSTALL, PNPM_INSTALL, SID, StepCase
 
 RELAY_IMAGE = 'cd' * 32
@@ -3120,8 +3121,9 @@ class GeneratorCacheProducerTests(unittest.TestCase):
 
         def arrive(place):
             if place in places:
-                places.remove(place)                                 # once: a second signal ends the process at once
-                signal.raise_signal(number)
+                places.remove(place)
+                for _ in range(2 if number == signal.SIGHUP else 1):  # a closing terminal sends SIGHUP twice, at once
+                    signal.raise_signal(number)
 
         def labels(dirs):
             return {
@@ -3223,9 +3225,9 @@ class GeneratorCacheProducerTests(unittest.TestCase):
             for item in opened:
                 item.close()
 
-    def _run_command_offline(self, **kwargs):
+    def _run_command_offline(self, terminal=io.StringIO, **kwargs):
         """The status, stdout and stderr of `box.main(['generator-cache'])` run offline."""
-        out, err = io.StringIO(), io.StringIO()
+        out, err = terminal(), terminal()
         with self._offline_command(**kwargs), mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
             status = box.main(['generator-cache'])
         return status, out.getvalue(), err.getvalue()
@@ -3292,9 +3294,13 @@ class GeneratorCacheProducerTests(unittest.TestCase):
 
         def note(got, _frame):
             missed.append(got)
+
+        def ended(code):
+            raise AssertionError(f'the process would have ended here with {code}')
         before = signal.signal(number, note)
         try:
-            status, out, err = self._run_command_offline(number=number, **kwargs)
+            with mock.patch.object(os, '_exit', ended):
+                status, out, err = self._run_command_offline(number=number, **kwargs)
             self.assertIs(signal.getsignal(number), note)
         finally:
             signal.signal(number, before)
@@ -3307,7 +3313,7 @@ class GeneratorCacheProducerTests(unittest.TestCase):
         relay_only, both = [egress.RELAY_NAME_PREFIX], [egress.RELAY_NAME_PREFIX, box.NAME_PREFIX]
         cases = [(number, 'relay', relay_only) for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)]
         cases += [(signal.SIGTERM, place, both) for place in ('read back', 'start', 'remove box', 'remove relay', 'finish session')]
-        cases += [(signal.SIGHUP, place, both) for place in ('read back', 'remove box')]
+        cases += [(signal.SIGHUP, place, both) for place in ('read back', 'start', 'remove box', 'finish session')]
         for number, place, created in cases:
             with self.subTest(signal=number, place=place):
                 self.scratch.log.write_text('')
@@ -3329,6 +3335,14 @@ class GeneratorCacheProducerTests(unittest.TestCase):
         self._assert_no_cache()
         self.assertNotEqual(self._session_files(), [])
 
+    def test_command_reports_an_unconfirmed_removal_of_a_box_it_had_to_kill(self):
+        self.scratch.ready()
+        with sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER', 0.5):
+            out, err = self._signalled(signal.SIGHUP, signal_at='start', box_conf={'sleep': 60, 'rm_status': 1})
+        self.assertEqual(out, '')
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+
     def test_command_removes_or_names_what_a_killed_publication_left(self):
         self.scratch.ready()
         stage = self.base / f'.{egress.GENERATOR_CACHE_DIRNAME}.stage.7.{"a" * 16}'
@@ -3346,9 +3360,39 @@ class GeneratorCacheProducerTests(unittest.TestCase):
 
     def test_command_finishes_the_publication_a_signal_arrives_in(self):
         self.scratch.ready()
-        out, err = self._signalled(signal.SIGTERM, signal_at='publish')
-        self.assertIn('generator-cache: ok pair_digest=', out)
-        self.assertEqual(err, '')
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                out, err = self._signalled(number, signal_at='publish')
+                self.assertIn('generator-cache: ok pair_digest=', out)
+                self.assertEqual(err, '')
+                self._assert_cache()
+                self._assert_nothing_left_running()
+                shutil.rmtree(self.base / egress.GENERATOR_CACHE_DIRNAME)           # the next one publishes again
+
+    def test_command_writes_the_receipt_again_for_a_pair_that_has_an_old_one_or_none(self):
+        self.scratch.ready()
+        self.assertEqual(self._run_command_offline()[0], 0)
+        evidence = self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME
+        whole = json.loads(evidence.read_bytes())
+        for old in (None, b'{"old": true}'):
+            with self.subTest(old=old):
+                evidence.unlink()
+                if old is not None:
+                    evidence.write_bytes(old)
+                    evidence.chmod(0o600)
+                status, _out, err = self._run_command_offline()
+                self.assertEqual((status, err), (0, ''))
+                self._assert_cache()
+                self.assertEqual(json.loads(evidence.read_bytes()).keys(), whole.keys())
+
+    def test_command_keeps_its_status_when_the_terminal_is_gone(self):
+        class Gone(io.StringIO):
+            def write(self, _text):
+                raise OSError(5, 'Input/output error')
+        self.scratch.ready()
+        self.assertEqual(self._signalled(signal.SIGHUP, signal_at='read back', box_conf={'sleep': 60}, terminal=Gone), ('', ''))
+        self._assert_no_cache()
+        self.assertEqual(self._signalled(signal.SIGHUP, signal_at='publish', terminal=Gone), ('', ''))
         self._assert_cache()
         self._assert_nothing_left_running()
 

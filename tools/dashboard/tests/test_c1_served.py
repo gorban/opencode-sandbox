@@ -9,6 +9,7 @@ import pathlib
 import shutil
 import signal
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -152,11 +153,35 @@ class TheAppFileAndTheSignals(BoundedTestCase):
             stream.run()
             self.assertEqual(capped, [])
 
-    def test_a_second_signal_ends_the_process_and_the_child_with_it(self):
+    def test_a_closing_terminal_sends_sighup_twice_and_the_child_gets_one_sigterm(self):
+        scope, clock = box.SignalScope(), [100.0]
+        child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        scope.child = child
+        with mock.patch.object(os, '_exit', not_exiting), mock.patch.object(time, 'monotonic', lambda: clock[0]):
+            for clock[0] in (100.0, 100.001, 100.999):
+                scope.handler(signal.SIGHUP, None)                                 # none of them ends the process
+        self.assertEqual(child.wait(30), -signal.SIGTERM)                          # and the child was not killed
+        self.assertEqual(scope.status(), 128 + signal.SIGHUP)
+
+    def test_a_repeat_that_interrupts_the_recording_of_the_first_does_not_wait_for_it(self):
         scope = box.SignalScope()
-        with mock.patch.object(os, '_exit', not_exiting):
+        sets = []
+
+        def interrupted():
+            sets.append(1)
+            if len(sets) > 1:
+                raise AssertionError('the event is set again while its lock is held')
+            scope.handler(signal.SIGHUP, None)
+        with mock.patch.object(scope.stop, 'set', interrupted), mock.patch.object(os, '_exit', not_exiting):
+            scope.handler(signal.SIGHUP, None)
+        self.assertEqual((sets, scope.received), ([1], [signal.SIGHUP] * 2))
+
+    def test_a_second_signal_ends_the_process_and_the_child_with_it(self):
+        scope, clock = box.SignalScope(), [100.0]
+        with mock.patch.object(os, '_exit', not_exiting), mock.patch.object(time, 'monotonic', lambda: clock[0]):
             scope.handler(signal.SIGTERM, None)                                    # the first: recorded, no child to signal
             self.assertTrue(scope.stop.is_set())
+            clock[0] += box.SignalScope.ESCALATE_AFTER                             # what a closing terminal repeats comes sooner
             with self.assertRaises(Exited) as raised:
                 scope.handler(signal.SIGHUP, None)                                  # the second: no child, the process ends
             self.assertEqual(raised.exception.args, (128 + signal.SIGHUP,))

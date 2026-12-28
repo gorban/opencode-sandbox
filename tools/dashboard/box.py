@@ -6018,27 +6018,53 @@ class CappedStream(threading.Thread):
 
 class SignalScope:
     """SIGTERM, SIGINT and SIGHUP while a box runs: record the first, signal the child's whole process group (the
-    wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label."""
+    wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label. A closing
+    terminal sends SIGHUP twice within a millisecond (the shell and the kernel), so only a signal that comes ESCALATE_AFTER
+    seconds or more after the first ends the process at once. `wait` gives the child FORCE_AFTER seconds after the first signal."""
 
     NUMBERS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    ESCALATE_AFTER = 1.0
+    FORCE_AFTER = 10.0
+    WAIT_TURN = 0.2
 
     def __init__(self):
         self.received = []
+        self.first_at = None
         self.stop = threading.Event()
         self.child = None
         self.previous = {}
 
     def handler(self, number, _frame):
-        again = bool(self.received)
+        now = time.monotonic()
         self.received.append(number)
-        self.stop.set()
-        if again:
-            # a second signal means the cleanup is stuck: the supervisor's escalation must always end this process
+        if self.first_at is None:
+            self.first_at = now                          # before set(): a repeat that interrupts set() must not wait for its lock
+            self.stop.set()
+            if self.child is not None:
+                self.pass_on(self.child)
+        elif now - self.first_at >= self.ESCALATE_AFTER:
+            # a later signal means the cleanup is stuck: the supervisor's escalation must always end this process
             if self.child is not None:
                 kill_group(self.child)
             os._exit(128 + number)
-        if self.child is not None:
-            kill_group(self.child, number)
+
+    def pass_on(self, child):
+        """Send the first signal to the child's group; SIGHUP as SIGTERM, because process 1 of a box may not handle SIGHUP and would run on."""
+        number = self.received[0]
+        kill_group(child, signal.SIGTERM if number == signal.SIGHUP else number)
+
+    def wait(self, ended, timeout):
+        """`ended(timeout=seconds)`, the child's own wait or communicate, in short turns. It raises TimeoutExpired after `timeout` or, when a
+        signal came, FORCE_AFTER seconds after the first one if that is sooner; the caller then kills the child."""
+        deadline = time.monotonic() + timeout
+        while True:
+            end = deadline if self.first_at is None else min(deadline, self.first_at + self.FORCE_AFTER)
+            left = end - time.monotonic()
+            try:
+                return ended(timeout=max(0.0, min(left, self.WAIT_TURN)))
+            except subprocess.TimeoutExpired:
+                if left <= self.WAIT_TURN:
+                    raise
 
     def __enter__(self):
         for number in self.NUMBERS:
@@ -6990,12 +7016,12 @@ def _wait_for_box(proc, timeout, scope):
     scope.child = proc
     try:
         if scope.stop.is_set():                          # it came before there was a child to pass it on to
-            kill_group(proc, scope.received[0])
-        out, err = proc.communicate(timeout=timeout)
+            scope.pass_on(proc)
+        out, err = scope.wait(proc.communicate, timeout)
     except subprocess.TimeoutExpired:
         kill_group(proc)
         out, err = proc.communicate()
-        return 124, out or b'', err or b''
+        return scope.status(124), out or b'', err or b''
     finally:
         scope.child = None                               # waited for: the caller's scope may outlive it and must not signal its number
     return (scope.status() if scope.received else proc.returncode), out, err
@@ -7104,7 +7130,7 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
         reader.start()
     overran = False
     try:
-        proc.wait(timeout=deadline)
+        scope.wait(proc.wait, deadline)
     except subprocess.TimeoutExpired:
         overran = True
         remove_named(session.name, deadline=time.monotonic() + 10)
@@ -7567,7 +7593,8 @@ def cmd_generator_cache(argv):
             raise BoxError(str(exc), scope.status(exc.code)) from exc
         except (OSError, ValueError, toolchain.CheckError) as exc:
             raise BoxError(f'refused: {exc}', scope.status(1)) from exc
-    sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
+    with contextlib.suppress(OSError):                       # the terminal may be gone: the status still says what happened
+        sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
     return scope.status(0)                                   # a signal during the publication: the cache is complete, the status says so
 
 
@@ -7622,8 +7649,9 @@ def main(argv=None):
             usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | generator-cache | refresh-docs ... | clean-scratch')
         return _dispatch_command(argv[0], argv[1:])
     except BoxError as exc:
-        sys.stderr.write(f'box.py: {exc}\n')
-        sys.stderr.flush()
+        with contextlib.suppress(OSError):                   # the terminal may be gone: the status still says what happened
+            sys.stderr.write(f'box.py: {exc}\n')
+            sys.stderr.flush()
         return exc.code
 
 
