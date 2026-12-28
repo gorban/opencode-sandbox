@@ -35,7 +35,8 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   `none`, so prompts, answers and names of your files do not reach the system journal, whatever log
   driver your Podman uses. The Chromium, Postgres and Docker sidecars keep their logs, because a failed
   start shows their last lines. Postgres writes failing SQL statements there, with the values of the rows
-  concerned. These entries stay in the journal after you delete the sandbox.
+  concerned. These entries stay in the journal after you delete the sandbox. An
+  agent that an older version started keeps its log until you exit it; the next launch says so.
 - **Shared files:** every agent mounts all of `~/opencode-sandbox` and shares one SELinux
   level and the `oc-home` volume. Each pod has its own network namespace and volumes for
   Chromium, Postgres and the Docker sidecar.

@@ -431,21 +431,56 @@ echo reused
         source = LAUNCHER.read_text()
         create = source[source.index("agent_id=$(pm create -it"):]
         self.assertIn('--label "oc.hardening=$HARDENING"', create[:create.index("\n")+200])
-        self.assertIn('if [[ $(cstate "$AGENT") == running ]]; then\n  running_agent_current\n'
+        self.assertIn('if [[ $(cstate "$AGENT") == running ]]; then\n  running_agent_current\n  running_agent_log\n'
                       '  log "OpenCode is already running', source)
         exec_path = source[source.index("if (( EXEC )); then"):]
         exec_path = exec_path[:exec_path.index("\nfi\n")]
         self.assertLess(exec_path.index("running_agent_current"), exec_path.index("podman exec -it"))
+        self.assertLess(exec_path.index("running_agent_log attach"), exec_path.index("podman exec -it"))
         # A launch checks a running agent before it recreates or starts the pod or any sidecar.
         early = ("if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate \"$AGENT\") == running ]]; "
-                 "then running_agent_current; fi")
+                 "then running_agent_current; running_agent_log; fi")
         self.assertIn(early, source)
         for later in ('log "Recreating pod', 'log "Starting Chromium"', "if (( PG )); then\n  ensure_postgres",
                       "if (( DIND )); then ensure_dind; fi"):
             with self.subTest(later=later):
                 self.assertLess(source.index(early), source.index(later))
         # Defined before the -x path runs at the top level.
-        self.assertLess(source.index("running_agent_current() {"), source.index("if (( EXEC )); then"))
+        for name in ("running_agent_current", "running_agent_log"):
+            self.assertLess(source.index(f"{name}() {{"), source.index("if (( EXEC )); then"))
+
+    def run_log_check(self, answer, *mode):
+        source = LAUNCHER.read_text()
+        body = re.search(r"^running_agent_log\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL).group(0)
+        script = f"""set -euo pipefail
+pm() {{
+  [[ "$*" == "container inspect --format {{{{.HostConfig.LogConfig.Type}}}} oc-work-agent" ]] || exit 9
+  [[ -n $ANSWER ]] && printf '%s\\n' "$ANSWER"
+}}
+die() {{ echo "$*" >&2; exit 2; }}
+ILABEL=work AGENT=oc-work-agent INST=work
+{body}
+running_agent_log {" ".join(mode)}
+echo reused
+"""
+        env = {"PATH": os.environ["PATH"], "ANSWER": answer}
+        return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False, env=env)
+
+    def test_an_agent_that_still_keeps_a_log_is_not_called_up_to_date(self):
+        for mode in ((), ("attach",)):
+            with self.subTest(mode=mode, answer="none"):
+                result = self.run_log_check("none", *mode)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "reused\n", ""))
+            with self.subTest(mode=mode, answer="unreadable"):
+                self.assert_refused(self.run_log_check("", *mode), "could not inspect the running agent in instance 'work'")
+            for driver in ("journald", "k8s-file", "<no value>"):
+                with self.subTest(mode=mode, answer=driver):
+                    result = self.run_log_check(driver, *mode)
+                    self.assertIn("copies everything it shows to this computer's log", result.stderr)
+                    if mode:
+                        self.assertEqual((result.returncode, result.stdout), (0, "reused\n"))
+                    else:
+                        self.assert_refused(result, "; exit it, then rerun")
 
 
 class EnsureSeccompTests(unittest.TestCase):
