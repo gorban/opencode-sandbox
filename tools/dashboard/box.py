@@ -4176,12 +4176,15 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=N
     """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
     whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
     targets recorded by confirm_plan are appended to it."""
+    require_group_signals()
     try:
         proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
     except OSError as exc:
         return 127, b'', str(exc).encode('utf-8', 'replace')
     try:
+        if scope is None:                                # a scope holds the group itself, until its settle()
+            hold_group(proc)
         out, err = _communicate(proc, stdin, timeout, scope)
     except subprocess.TimeoutExpired:
         kill_group(proc)
@@ -4197,6 +4200,9 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=N
         if targets:
             exc.cleanup_targets = targets
         raise
+    finally:
+        if scope is None:
+            release_group(proc)
     targets = confirm_plan(proc.guard_plan, proc.returncode, out)
     if receipt is not None:
         receipt.extend(targets)
@@ -4221,27 +4227,47 @@ def last_read(proc):
 PIDFD_GROUP = 1 << 2                                     # PIDFD_SIGNAL_PROCESS_GROUP, which the signal module does not name
 
 
-def open_group(proc):
-    """A descriptor that stands for the process group of `proc`, just started and not collected yet: a number can be given to another group, this
-    cannot. None where the kernel cannot signal a group through one (before Linux 6.9); signal_group then goes by the number."""
-    fd = -1
+@functools.cache                                         # only a success is remembered
+def require_group_signals():
+    """Refuse where a process group cannot be signalled through a descriptor: before Linux 6.9, or where a call filter blocks it. It is tried,
+    with signal 0 to the own group, before the first session, box, relay or host command; a command that starts none of these does without."""
     try:
-        fd = os.pidfd_open(proc.pid, 0)
-        signal.pidfd_send_signal(fd, 0, None, PIDFD_GROUP)
-        return fd
-    except OSError:
-        if fd >= 0:
+        fd = os.pidfd_open(os.getpid(), 0)
+        try:
+            with contextlib.suppress(ProcessLookupError):          # the flag is known, but this process leads no group
+                signal.pidfd_send_signal(fd, 0, None, PIDFD_GROUP)
+        finally:
             os.close(fd)
-        return None
+    except OSError as exc:
+        refuse(f'refused: this system cannot signal a process group through a descriptor ({exc}). box.py needs that: Linux 6.9 or newer, and no '
+               'call filter (seccomp) that blocks pidfd_open or pidfd_send_signal')
+
+
+def hold_group(proc):
+    """Give `proc`, just started in a group of its own, the descriptor that stands for this group and no other, until release_group(). Without
+    one it does not run on: it is killed by its number, which is certain here because nobody has collected it yet."""
+    try:
+        proc.group_fd = os.pidfd_open(proc.pid, 0)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(LAST_READ_SECONDS)
+        refuse(f'refused: a started program was ended again, because no descriptor for its process group could be opened: {exc}')
+
+
+def release_group(proc):
+    fd, proc.group_fd = getattr(proc, 'group_fd', None), None
+    if fd is not None:
+        os.close(fd)
 
 
 def signal_group(proc, number):
-    """Send `number` (0: only ask) to the group of `proc`; ProcessLookupError when nothing of it is left."""
+    """Send `number` (0: only ask) to the group of `proc`; ProcessLookupError when nothing of it is left or nobody holds it."""
     fd = getattr(proc, 'group_fd', None)
     if fd is None:
-        os.killpg(proc.pid, number)
-    else:
-        signal.pidfd_send_signal(fd, number, None, PIDFD_GROUP)
+        raise ProcessLookupError('no descriptor stands for this process group')
+    signal.pidfd_send_signal(fd, number, None, PIDFD_GROUP)
 
 
 def _communicate(proc, stdin, timeout, scope):
@@ -5322,6 +5348,7 @@ class Session:
     @classmethod
     def start(cls, base, session_id=None, before_rename=None):
         """Create sessions/<id>.lock.tmp, take the exclusive lock, and only then rename it to <id>.lock."""
+        require_group_signals()                              # here too: some commands enter their SignalScope only after this
         session_id = session_id or secrets.token_hex(16)
         base_fd = open_dir(str(base))
         try:
@@ -6157,13 +6184,13 @@ class SignalScope:
 
     def take(self, proc):
         """`proc` was just started in a group of its own: signals go to it until settle()."""
-        proc.group_fd = open_group(proc)
+        hold_group(proc)
         self.child = proc
 
     def settle(self, seconds=FORCE_AFTER_DIRECT):
         """The child was waited for: end its part in this scope. What a wrapper left running in its group stays reachable for a signal until it has
         ended, or is killed after `seconds`. Once the group is gone its number can go to another process: the descriptor of take() never means that
-        one. On an older kernel, without it, the number is used."""
+        one."""
         proc = self.child
         if proc is not None:
             deadline = time.monotonic() + seconds
@@ -6175,11 +6202,10 @@ class SignalScope:
                 time.sleep(0.02)
             with self.retiring:
                 self.child = None                        # before the close: the handler may run in between
-                fd, proc.group_fd = getattr(proc, 'group_fd', None), None
-                if fd is not None:
-                    os.close(fd)
+                release_group(proc)
 
     def __enter__(self):
+        require_group_signals()
         for number in self.NUMBERS:
             self.previous[number] = signal.signal(number, self.handler)
         self.outer, SignalScope.current = SignalScope.current, self

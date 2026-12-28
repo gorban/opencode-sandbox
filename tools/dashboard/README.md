@@ -5,6 +5,11 @@ launcher for the Svelte MCP server, the gates that judge pull requests, and the 
 the gates. Everything here is standard-library Python run as `/usr/bin/python3 -I -B`, plus one
 JavaScript preload. Nothing is imported from `tools/ci/`.
 
+To run a box, a relay, an image build or a Podman command, `box.py`, `generate.py` and the docs refresh must
+be able to signal a process group through a descriptor: Linux 6.9 or newer, and no call filter (seccomp) that
+blocks `pidfd_open` or `pidfd_send_signal`. They try it first and refuse before they start any of these.
+Commands that start nothing work without it.
+
 Do not start a host agent session in a clone under the sandbox directory (`~/opencode-sandbox`).
 The launcher and the gates refuse to run from there, but a refusal inside an agent-writable file is a
 guard against an easy mistake, not a control.

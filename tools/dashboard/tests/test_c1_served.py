@@ -156,11 +156,12 @@ class TheAppFileAndTheSignals(BoundedTestCase):
     def test_a_closing_terminal_sends_sighup_twice_and_the_child_gets_one_sigterm(self):
         scope, clock = box.SignalScope(), [100.0]
         child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
-        scope.child = child
+        scope.take(child)
         with mock.patch.object(os, '_exit', not_exiting), mock.patch.object(time, 'monotonic', lambda: clock[0]):
             for clock[0] in (100.0, 100.001, 100.999):
                 scope.handler(signal.SIGHUP, None)                                 # none of them ends the process
         self.assertEqual(child.wait(30), -signal.SIGTERM)                          # and the child was not killed
+        scope.settle()
         self.assertEqual(scope.status(), 128 + signal.SIGHUP)
 
     def test_a_repeat_that_interrupts_the_recording_of_the_first_does_not_wait_for_it(self):
@@ -186,10 +187,11 @@ class TheAppFileAndTheSignals(BoundedTestCase):
                 scope.handler(signal.SIGHUP, None)                                  # the second: no child, the process ends
             self.assertEqual(raised.exception.args, (128 + signal.SIGHUP,))
             child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
-            scope.child = child
+            scope.take(child)
             with self.assertRaises(Exited):
                 scope.handler(signal.SIGINT, None)
             self.assertEqual(child.wait(30), -signal.SIGKILL)                      # the whole group of the child was killed first
+        scope.settle()
 
     def test_a_fresh_name_is_the_prefix_and_128_random_bits(self):
         first, second = box.fresh_name(), box.fresh_name()

@@ -2,6 +2,7 @@
 the dispatch of `main` to the commands the other tests call directly."""
 
 import contextlib
+import errno
 import io
 import os
 import signal
@@ -43,6 +44,28 @@ class CommandsWithAFakeHost(BoundedTestCase):
                 self.assertEqual(run(), 128 + signal.SIGTERM)
                 self.assertEqual(self.s.runs(), [])
                 self.assertEqual(os.listdir(self.s.base / 'sessions'), [])
+
+    def test_a_started_box_without_a_descriptor_is_ended_and_leaves_nothing(self):
+        """The check passed, but no descriptor is free once the box has started."""
+        real, taken = box.SignalScope.take, []
+
+        def take(scope, proc):
+            taken.append(proc)
+            with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.EMFILE, 'none free')):
+                real(scope, proc)
+        for label, argv in (('mcp-cli', ['mcp-cli', 'list-sections']), ('mcp', ['mcp']), ('canary', ['canary']),
+                            ('run', ['run', 'package', '--', '/opt/node/bin/node', '--version'])):
+            self.s.set_conf({'hang': True} if label == 'mcp' else {'sleep': 60})
+            streams = [io.TextIOWrapper(io.BytesIO()) for _ in range(3)]
+            with self.subTest(label), mock.patch.object(box.SignalScope, 'take', take), mock.patch.object(sys, 'stdin', streams[0]), \
+                    mock.patch.object(sys, 'stdout', streams[1]), mock.patch.object(sys, 'stderr', streams[2]):
+                self.assertEqual(box.main(argv), 1)
+                self.assertRegex(streams[2].buffer.getvalue(), b'was ended again.*none free')
+                self.assertEqual(taken[-1].returncode, -signal.SIGKILL)
+                self.assertEqual(self.s.containers(), {})
+                self.assertEqual(os.listdir(self.s.base / 'sessions'), [])
+                self.assertIsNone(box.SignalScope.current)
+        self.assertEqual(len(taken), 4)
 
     def test_run_refuses_what_the_toolchain_refuses(self):
         with mock.patch.object(self.s.toolchain, "persistent_dir", side_effect=self.s.toolchain.CheckError("no persistent directory")):
@@ -103,7 +126,7 @@ class CommandsWithAFakeHost(BoundedTestCase):
 class ProcessGroups(unittest.TestCase):
 
     def test_a_group_that_cannot_be_probed_is_taken_to_be_alive(self):
-        with mock.patch.object(os, 'killpg', side_effect=PermissionError(1, 'not permitted')):
-            self.assertTrue(box.group_alive(types.SimpleNamespace(pid=1)))
-        with mock.patch.object(os, 'killpg', side_effect=ProcessLookupError):
-            self.assertFalse(box.group_alive(types.SimpleNamespace(pid=1)))
+        with mock.patch.object(signal, 'pidfd_send_signal', side_effect=PermissionError(1, 'not permitted')):
+            self.assertTrue(box.group_alive(types.SimpleNamespace(group_fd=9)))
+        with mock.patch.object(signal, 'pidfd_send_signal', side_effect=ProcessLookupError):
+            self.assertFalse(box.group_alive(types.SimpleNamespace(group_fd=9)))

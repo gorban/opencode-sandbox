@@ -1,6 +1,7 @@
 """box.py fix round 1, part 2: process groups and kills, signals in every mode, the output cap, the API surfaces and the
 real interfaces of the other streams' modules (no stand-ins)."""
 
+import ast
 import contextlib
 import errno
 import io
@@ -60,6 +61,8 @@ class ProcessGroups(BoundedTestCase):
             time.sleep(0.02)
         grandchild = int(open(pidfile).read())
         self.addCleanup(lambda: os.kill(grandchild, signal.SIGKILL) if alive(grandchild) else None)
+        box.hold_group(proc)
+        self.addCleanup(box.release_group, proc)
         return proc, grandchild
 
     def test_kill_group_reaches_the_grandchild(self):
@@ -84,32 +87,28 @@ class ProcessGroups(BoundedTestCase):
             self.assertTrue(wait_dead(grandchild))
             proc.wait(5)
 
-    def taken(self, directory, kernel=True):
-        """(scope, child, grandchild) of a child a scope has taken; without `kernel` as on a kernel that knows no signal to a group by descriptor."""
+    def taken(self, directory):
+        """(scope, child, grandchild) of a child a scope has taken."""
         proc, grandchild = self.spawn(directory)
+        box.release_group(proc)
         scope = box.SignalScope()
-        with contextlib.nullcontext() if kernel else mock.patch.object(signal, 'pidfd_send_signal', side_effect=OSError(errno.EINVAL, 'flags')):
-            scope.take(proc)
-        if kernel and proc.group_fd is None:
-            self.skipTest('this kernel signals no group by descriptor (Linux 6.9)')
-        self.assertEqual(proc.group_fd is None, not kernel)
+        scope.take(proc)
         return scope, proc, grandchild
 
     def test_a_leftover_is_reached_after_the_child_was_collected_and_an_empty_group_is_gone(self):
-        for kernel in (True, False):
-            with self.subTest(descriptor=kernel), tempfile.TemporaryDirectory() as d:
-                scope, proc, grandchild = self.taken(d, kernel)
-                os.kill(proc.pid, signal.SIGKILL)                                  # the leader alone
-                self.assertEqual(proc.wait(5), -signal.SIGKILL)
-                self.assertTrue(alive(grandchild) and box.group_alive(proc))
-                box.signal_group(proc, signal.SIGTERM)
-                self.assertTrue(wait_dead(grandchild))
-                deadline = time.monotonic() + 5
-                while box.group_alive(proc) and time.monotonic() < deadline:       # until init has collected it
-                    time.sleep(0.02)
-                self.assertRaises(ProcessLookupError, box.signal_group, proc, 0)
-                self.assertRaises(ProcessLookupError, box.signal_group, proc, signal.SIGKILL)
-                scope.settle()
+        with tempfile.TemporaryDirectory() as d:
+            scope, proc, grandchild = self.taken(d)
+            os.kill(proc.pid, signal.SIGKILL)                                      # the leader alone
+            self.assertEqual(proc.wait(5), -signal.SIGKILL)
+            self.assertTrue(alive(grandchild) and box.group_alive(proc))
+            box.signal_group(proc, signal.SIGTERM)
+            self.assertTrue(wait_dead(grandchild))
+            deadline = time.monotonic() + 5
+            while box.group_alive(proc) and time.monotonic() < deadline:           # until init has collected it
+                time.sleep(0.02)
+            self.assertRaises(ProcessLookupError, box.signal_group, proc, 0)
+            self.assertRaises(ProcessLookupError, box.signal_group, proc, signal.SIGKILL)
+            scope.settle()
 
     def test_a_number_that_belongs_to_another_group_by_now_is_not_signalled(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
@@ -155,31 +154,102 @@ class ProcessGroups(BoundedTestCase):
             send.assert_not_called()
             proc.wait(5)
 
-    def test_with_a_descriptor_every_signal_goes_through_it_on_any_kernel(self):
-        """The kernel's part is replaced, so this does not depend on its version; the tests above ask the real one."""
-        fd, proc, scope, sent = os.open('/dev/null', os.O_RDONLY), types.SimpleNamespace(pid=1), box.SignalScope(), []
+    @contextlib.contextmanager
+    def refused_kernel(self, opening=None, sending=None):
+        """A kernel that answers the opening of a descriptor or the signal through it with the given error; this one was fine and is asked again."""
+        box.require_group_signals.cache_clear()
+        self.addCleanup(box.require_group_signals.cache_clear)
+        with mock.patch.object(os, 'pidfd_open', side_effect=opening, wraps=os.pidfd_open) as opened, \
+                mock.patch.object(signal, 'pidfd_send_signal', side_effect=sending, wraps=signal.pidfd_send_signal):
+            yield opened
 
-        def send(*args):
-            sent.append(args)
-            if len(sent) > 2:                                                      # the group has ended
-                raise ProcessLookupError
-        with mock.patch.object(os, 'pidfd_open', return_value=fd), mock.patch.object(signal, 'pidfd_send_signal', send), \
-                mock.patch.object(os, 'killpg') as killpg:
-            scope.take(proc)
-            box.kill_group(proc, signal.SIGTERM)
-            scope.settle()
-        self.assertEqual(sent, [(fd, number, None, box.PIDFD_GROUP) for number in (0, signal.SIGTERM, 0)])
-        killpg.assert_not_called()
-        self.assertEqual((scope.child, proc.group_fd), (None, None))
-        self.assertRaises(OSError, os.fstat, fd)
+    def test_a_kernel_without_group_signals_by_descriptor_is_refused(self):
+        for broken in ({'opening': OSError(errno.ENOSYS, 'no call')}, {'sending': OSError(errno.EINVAL, 'no flag')}):
+            with self.subTest(broken), self.refused_kernel(**broken):
+                before, handlers = os.listdir('/proc/self/fd'), [signal.getsignal(n) for n in box.SignalScope.NUMBERS]
+                with self.assertRaisesRegex(box.BoxError, r'no (call|flag).*needs that: Linux 6\.9 or newer') as raised, box.SignalScope():
+                    self.fail('the scope was entered')
+                self.assertEqual(raised.exception.code, 1)
+                self.assertIsNone(box.SignalScope.current)
+                self.assertEqual([signal.getsignal(n) for n in box.SignalScope.NUMBERS], handlers)
+                self.assertEqual(len(os.listdir('/proc/self/fd')), len(before))
+                with mock.patch.object(box, '_communicate') as communicate:
+                    self.assertRaisesRegex(box.BoxError, 'Linux 6', box.run_command, box.host_command(['/usr/bin/podman', 'version']), timeout=5)
+                communicate.assert_not_called()
 
-    def test_without_a_descriptor_the_number_is_used(self):
-        proc = types.SimpleNamespace(pid=1)
-        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.ENOSYS, 'no call')):
-            self.assertIsNone(box.open_group(proc))
-        with mock.patch.object(os, 'killpg') as killpg:
-            box.signal_group(proc, 0)
-        killpg.assert_called_once_with(1, 0)
+    def test_every_command_that_starts_something_refuses_such_a_system_first(self):
+        with Scratch() as s:
+            s.ready()
+            s.log.write_text('')
+            before = sorted(os.listdir(s.base))
+            errors = (OSError(errno.EINVAL, 'no flag'), PermissionError(errno.EPERM, 'call filter'))
+            for argv in (['mcp'], ['mcp-cli', 'list-sections'], ['run', 'package', '--', '/opt/node/bin/node', '--version'], ['canary'],
+                         ['generator-cache']):
+                for error in errors:
+                    with self.subTest(argv, error=error), self.refused_kernel(sending=error):
+                        status, err = self.main(argv)
+                        self.assertEqual(status, 1)
+                        self.assertRegex(err, 'cannot signal a process group through a descriptor.*Linux 6[.]9 or newer.*seccomp')
+                        self.assertEqual((s.calls(), sorted(os.listdir(s.base))), ([], before))
+            with self.refused_kernel(sending=errors[0]):
+                self.assertRaisesRegex(box.BoxError, 'cannot signal a process group', box.Session.start, s.base)
+                self.assertEqual(sorted(os.listdir(s.base)), before)
+                self.assertRaisesRegex(box.BoxError, 'cannot signal a process group', box.HostRunner().podman, ['images'], timeout=5)
+                self.assertEqual(s.calls(), [])
+
+    def main(self, argv):
+        streams = [io.TextIOWrapper(io.BytesIO()) for _ in range(3)]
+        with mock.patch.object(sys, 'stdin', streams[0]), mock.patch.object(sys, 'stdout', streams[1]), mock.patch.object(sys, 'stderr', streams[2]):
+            status = box.main(argv)
+            streams[2].flush()
+        return status, streams[2].buffer.getvalue().decode()
+
+    def test_a_command_that_starts_nothing_works_on_such_a_system(self):
+        with self.refused_kernel(opening=OSError(errno.ENOSYS, 'no call')) as opened:
+            for argv, text in (([], 'usage: '), (['--help'], 'unknown command'), (['mcp-cli', 'no-such'], ''), (['run'], 'usage: '),
+                               (['image'], 'usage: '), (['clean-scratch', '--hours', '1'], 'usage: ')):
+                with self.subTest(argv):
+                    status, err = self.main(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn(text, err)
+                    self.assertNotIn('descriptor', err)
+            opened.assert_not_called()
+
+    def test_a_process_that_leads_no_group_is_enough_to_know_the_flag(self):
+        with self.refused_kernel(sending=ProcessLookupError()):
+            box.require_group_signals()
+        with mock.patch.object(os, 'pidfd_open') as again:
+            box.require_group_signals()                                            # a success is remembered
+        again.assert_not_called()
+
+    def test_a_child_without_a_descriptor_is_ended_and_collected(self):
+        """The check passed, but there is no free descriptor when the child has started."""
+        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.EMFILE, 'none free')):
+            for number in (signal.SIGKILL, None):                                  # it is killed, or it is gone already
+                with self.subTest(number):
+                    proc, scope = box.start(['/usr/bin/sleep', '30'], start_new_session=True), box.SignalScope()
+                    with contextlib.nullcontext() if number else mock.patch.object(os, 'killpg', side_effect=lambda *_a: proc.kill() or self.gone()):
+                        self.assertRaisesRegex(box.BoxError, 'was ended again.*none free', scope.take, proc)
+                    self.assertEqual(proc.returncode, -signal.SIGKILL)
+                    self.assertIsNone(scope.child)
+                    self.assertFalse(box.group_alive(proc))
+                    self.assertRaises(ProcessLookupError, box.signal_group, proc, 0)
+
+    def gone(self):
+        raise ProcessLookupError
+
+    def test_a_child_that_cannot_be_killed_does_not_hold_up_the_refusal(self):
+        proc = types.SimpleNamespace(pid=1, wait=mock.Mock(side_effect=box.TimeoutExpired('x', 5)))
+        with mock.patch.object(os, 'pidfd_open', side_effect=OSError(errno.EMFILE, 'none free')), mock.patch.object(os, 'killpg') as killpg:
+            self.assertRaisesRegex(box.BoxError, 'was ended again', box.hold_group, proc)
+        killpg.assert_called_once_with(1, signal.SIGKILL)
+        proc.wait.assert_called_once_with(box.LAST_READ_SECONDS)
+
+    def test_the_number_of_a_group_is_used_in_one_place_only(self):
+        tree = ast.parse(pathlib.Path(box.__file__).read_text(encoding='utf-8'))
+        users = [f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                 for n in ast.walk(f) if isinstance(n, ast.Attribute) and n.attr == 'killpg']
+        self.assertEqual(users, ['hold_group'])
 
     def test_a_timed_out_host_command_is_killed_with_its_children(self):
         with box.isolated_registry():
@@ -195,10 +265,11 @@ class ProcessGroups(BoundedTestCase):
                 stream.write('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n')
             os.chmod(program, 0o755)
             os.chmod(wrapper, 0o755)
-            with box.fake_host(wrapper, program):
+            with box.fake_host(wrapper, program), mock.patch.object(box, 'hold_group', wraps=box.hold_group) as hold:
                 command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
                 status, _, _ = box.run_command(command, timeout=1.0)
             self.assertEqual(status, 124)
+            self.assertIsNone(hold.call_args.args[0].group_fd)                     # given back, although no scope did it
             grandchild = int(open(pidfile).read())
             self.assertTrue(wait_dead(grandchild))
 
@@ -437,8 +508,9 @@ class Signals(BoundedTestCase):
             for number, seconds in ((signal.SIGKILL, 10), (None, 0.3)):          # a signal ends it, or the limit does
                 with self.subTest(signal=number):
                     pidfile, scope = os.path.join(d, str(seconds)), box.SignalScope()
-                    proc = scope.child = box.start(['/usr/bin/sh', '-c', SLEEPER, pidfile], start_new_session=True,
-                                                   stdin=box.DEVNULL, stdout=box.DEVNULL, stderr=box.DEVNULL)
+                    proc = box.start(['/usr/bin/sh', '-c', SLEEPER, pidfile], start_new_session=True,
+                                     stdin=box.DEVNULL, stdout=box.DEVNULL, stderr=box.DEVNULL)
+                    scope.take(proc)
                     deadline = time.monotonic() + 5
                     while not os.path.exists(pidfile) or not open(pidfile).read().strip():
                         self.assertLess(time.monotonic(), deadline)
@@ -459,17 +531,20 @@ class Signals(BoundedTestCase):
 
     def test_the_wait_leaves_a_child_that_ends_in_time_alone_and_never_exceeds_the_normal_limit(self):
         scope = box.SignalScope()
-        scope.child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        scope.take(box.start(['/usr/bin/sleep', '30'], start_new_session=True))
         scope.handler(signal.SIGHUP, None)
         self.assertEqual(scope.wait(scope.child.wait, 20), -signal.SIGTERM)            # it ended by itself: nothing raised, nothing to kill
+        scope.settle()
         with sigterm_blocked():
-            child = scope.child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+            child = box.start(['/usr/bin/sleep', '30'], start_new_session=True)
+        scope.take(child)
         begun = time.monotonic()
         with self.assertRaises(box.TimeoutExpired):
             scope.wait(child.wait, 0.5)                                                # long before the grace is over
         self.assertLess(time.monotonic() - begun, box.SignalScope.FORCE_AFTER / 2)
         box.kill_group(child)
         child.wait(30)
+        scope.settle()
 
     def test_a_signal_during_the_create_does_not_start_the_box(self):
         scope = box.SignalScope()
