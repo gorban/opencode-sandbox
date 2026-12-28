@@ -4431,6 +4431,114 @@ class DisjointFiveLabelTest(unittest.TestCase):
             )
 
 
+class CoverageLauncherTest(unittest.TestCase):
+    """Exercise every host path with fixture wheel bytes and replies from an offline engine."""
+
+    def setUp(self):
+        if __package__:
+            from . import test_sonar_ci as fixtures
+        else:
+            import test_sonar_ci as fixtures
+        self.generator = fixtures.GeneratorAdapterTest()
+        self.generator.setUp()
+        self.repo = Path(__file__).resolve().parents[1]
+        self.required, self.empty = wheel.measured_files(self.repo)
+
+    def checkout(self):
+        files = {name: b'value = 1\n' for name in self.required}
+        files.update(dict.fromkeys(self.empty, b''))
+        files['tools/dashboard/tests/test_example.py'] = b'pass\n'
+        files[native_c.SOURCE] = b'example\n'
+        files[go.SOURCE] = GoAdapterTest.SOURCE
+        files.update(self.generator.sources)
+        files.update({name: (self.repo / name).read_bytes() for name in coverage.generic_asset_digests()})
+        for name, data in files.items():
+            target = self.source / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        self.assertEqual(wheel.measured_files(self.source), (self.required, self.empty))
+
+    def python_report(self, role, omit):
+        paths = sorted(name for name in self.required if wheel.reported_by(role, name))
+        if omit:
+            paths.pop()
+        rows = ''.join(f'<class filename="{name}"><lines><line number="1" hits="1" '
+                       'branch="true" condition-coverage="100% (2/2)"/></lines></class>' for name in paths)
+        return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>' + rows.encode()
+                + b'</classes></package></packages></coverage>')
+
+    def engine(self, command, *, cwd, env, label, monitor=None, **kwargs):
+        if monitor:
+            monitor()
+        self.calls.append(label)
+        if label == 'store_info':
+            runtime = Path(env['XDG_RUNTIME_DIR']).parent
+            return 0, f'{cwd}/graph|{runtime}/run|vfs|true'.encode(), b''
+        if label.startswith('run_py_'):
+            fault = self.fault if label == self.target else None
+            if fault == 'engine':
+                return 17, b'', b''
+            if fault == 'change':
+                (self.source / go.SOURCE).write_bytes(b'changed\n')
+            return 0, self.python_report(label.removeprefix('run_py_'), fault == 'missing'), b''
+        return 0, next(self.replies[label]) if label in self.replies else b'', b''
+
+    def launch(self, root, mode, fault):
+        import coverage_check as check
+
+        self.source = root / 'source'
+        self.checkout()
+        self.calls = []
+        self.fault = fault
+        self.target = 'run_py_own' if mode == 'dashboard' else 'run_py_root'
+        self.replies = {
+            'inspect_c': iter([f'{native_c.CONFIG}|{native_c.INDEX}|amd64|linux|'
+                               f'{json.dumps([native_c.REPOSITORY + "@" + native_c.INDEX])}'.encode()]),
+            'inspect_go': iter([(go.IMAGE_INSPECT + '\n').encode()]),
+            'inspect_js': iter([js.IMAGE_INSPECT.encode()]),
+            'run_c': iter([NativeCoverageTest.frame([[1, True, 2, 2]])]),
+            'run_go': iter([GoAdapterTest.profile((value,) * 3) for value in (b'0', b'1')]),
+            'run_js': iter([self.generator.golden, self.generator.frame(self.generator.report())]),
+        }
+        runtime = root / 'runtime'
+        runtime.mkdir(mode=0o700)
+        fixture = b'offline wheel fixture'
+        digest = sha256(fixture).hexdigest()
+
+        def private_path(path):
+            return runtime if str(path) == f'/run/user/{os.getuid()}' else Path(path)
+
+        with patch.dict(os.environ, RUNNER_TEMP=str(root)), patch.object(check, 'ROOT', self.source), \
+                patch.object(sandbox, 'Path', private_path), patch.object(sandbox, 'capture', self.engine), \
+                patch.object(cloud, 'download', return_value=fixture), patch.object(wheel, 'WHEEL_HASH', digest), \
+                patch.object(sandbox, 'WHEEL_ROOT_X86_64_HASH', digest), redirect_stdout(StringIO()) as out:
+            result = check.main([] if mode == 'serial' else [mode])
+        self.assertEqual(list(runtime.iterdir()), [], out.getvalue())
+        scratch = root / 'coverage-check'
+        self.assertEqual(sorted(p.name for p in scratch.iterdir()), ['tooling'], out.getvalue())
+        return result, out.getvalue()
+
+    def test_complete_and_refused_modes(self):
+        dashboard = {name for name in self.required if wheel.reported_by('own', name)}
+        all_files = self.required | coverage.generic_paths()
+        expected = {'dashboard': dashboard, 'core': all_files - dashboard, 'shared': all_files, 'serial': all_files}
+        failures = {'missing': 'exactly the measured files', 'change': 'original differs from capture', 'engine': 'container exit 17'}
+        for mode, paths in expected.items():
+            for fault in (None, *failures):
+                with self.subTest(mode=mode, fault=fault), TemporaryDirectory() as directory:
+                    status, output = self.launch(Path(directory), mode, fault)
+                    rows = [line.split(':', 1)[0] for line in output.splitlines() if line.endswith(' branches')]
+                    self.assertEqual(status, int(bool(fault)), output)
+                    self.assertEqual(rows, [] if fault else sorted(paths), output)
+                    if fault:
+                        self.assertIn(failures[fault], output)
+                    else:
+                        self.assertEqual(self.calls.count('run_py_own'), int(mode != 'core'))
+                        self.assertEqual(self.calls.count('run_py_root'), int(mode != 'dashboard'))
+                        for label, count in (('run_c', 1), ('run_go', 2), ('run_js', 2)):
+                            self.assertEqual(self.calls.count(label), 0 if mode == 'dashboard' else count)
+
+
 class ConcurrentPythonMeasurementTest(unittest.TestCase):
     def test_timing_modes_execute_only_the_requested_groups(self):
         wheel = self._wheel()
@@ -4454,6 +4562,70 @@ class ConcurrentPythonMeasurementTest(unittest.TestCase):
                     for phase, line in zip(('pull', 'run'), pair):
                         self.assertRegex(line, rf'^Coverage timing role={role} phase={phase} '
                                                r'start_ns=[0-9]+ elapsed_ns=[0-9]+$')
+
+    def test_dashboard_trial_binds_native_inputs_without_publishing_native_rows(self):
+        from contextlib import contextmanager
+        import sonar_r5_roles as roles
+
+        owners = coverage.generic_paths()
+        settings = Path(sandbox.__file__).with_name('sonar-project.properties').read_bytes()
+        with TemporaryDirectory() as root:
+            source = Path(root) / 'source'
+            scratch = Path(root) / 'scratch'
+            scratch.mkdir(mode=0o700)
+            for path in owners:
+                leaf = source / path
+                leaf.parent.mkdir(parents=True, exist_ok=True)
+                leaf.write_bytes(b'input\n')
+            target = source / go.SOURCE
+            store = Mock(retired=True)
+
+            @contextmanager
+            def engine(*args, **kwargs):
+                yield store
+
+            with patch.object(coverage, 'bound_generic_assets'), \
+                    patch.object(sandbox, 'prepare_tooling'), \
+                    patch.object(sandbox, 'private_store', engine), \
+                    patch.object(sandbox, 'measure', return_value=b'raw') as measure, \
+                    patch.object(coverage, 'canonical_report', return_value='own') as canonical, \
+                    patch.object(roles, 'collect_roles', side_effect=AssertionError), \
+                    patch.object(roles.c, 'measure', side_effect=AssertionError), \
+                    redirect_stdout(StringIO()):
+                def run():
+                    return sandbox.measure_with_native(
+                        source, scratch / 'tooling', scratch, (set(), set()), owners, None, settings,
+                        (), False, trial='dashboard',
+                    )
+
+                self.assertEqual(run(), 'own')
+                self.assertEqual(measure.call_args.kwargs['trial'], 'dashboard')
+                self.assertEqual(canonical.call_args.args[2:], ((set(), set()), ()))
+                self.assertEqual(list(scratch.iterdir()), [])
+                target.write_bytes(b'x' * (go.SOURCE_LIMIT + 1))
+                with self.assertRaises(PublishError):
+                    run()
+                target.write_bytes(b'')
+                with self.assertRaises(PublishError):
+                    run()
+                self.assertEqual(measure.call_count, 1)
+
+                target.write_bytes(b'input\n')
+                measure.side_effect = PublishError('dashboard command failed')
+                with self.assertRaisesRegex(PublishError, 'dashboard command failed'):
+                    run()
+                self.assertEqual(list(scratch.iterdir()), [])
+                measure.side_effect = None
+
+                @contextmanager
+                def late_change(*args, **kwargs):
+                    yield store
+                    target.write_bytes(b'changed\n')
+
+                with patch.object(sandbox, 'private_store', late_change), self.assertRaises(PublishError):
+                    run()
+                self.assertEqual(measure.call_count, 3)
+                self.assertEqual(list(scratch.iterdir()), [])
 
     def test_split_modes_require_their_own_inventory_and_source_recheck(self):
         from contextlib import nullcontext

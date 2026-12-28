@@ -501,6 +501,28 @@ def measure_checkout(source, tooling, store_path, measured, *, assets=None, trus
         return coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
 
 
+def _trial_reporter(source, tooling, measured, own_tooling, trial, started):
+    def python_report(parent, mount_source, *, own_store=None, own_mount_source=None):
+        print_timing('job', 'setup', started)
+        if own_store is not None:
+            raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source,
+                          own_store=own_store, own_mount_source=own_mount_source, own_tooling=own_tooling)
+        else:
+            options = {'trial': trial} if trial in ('core', 'dashboard') else {}
+            raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source, **options)
+        required, empty = measured
+        branched = coverage_wheel.CORES
+        if trial in ('core', 'dashboard'):
+            role = 'root' if trial == 'core' else 'own'
+            required = {path for path in required if coverage_wheel.reported_by(role, path)}
+            empty = {path for path in empty if coverage_wheel.reported_by(role, path)}
+            if trial == 'dashboard':
+                branched = ()
+        return coverage.canonical_report(raw, source, (required, empty), branched)
+
+    return python_report
+
+
 def measure_with_native(source, tooling, scratch, measured, owners, assets, settings, scanner_inputs,
                         allow_git_worktree, *, trial='serial'):
     from sonar_r5_python_copy import python_copy_slot
@@ -514,24 +536,7 @@ def measure_with_native(source, tooling, scratch, measured, owners, assets, sett
         has_own = trial == 'shared' and any(job[1] == '.' for job in _suite_jobs(source, coverage_wheel))
         own_tooling = scratch / TOOLING_OWN if has_own else None
 
-        def python_report(parent, mount_source, *, own_store=None, own_mount_source=None):
-            print_timing('job', 'setup', started)
-            if own_store is not None:
-                raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source,
-                              own_store=own_store, own_mount_source=own_mount_source, own_tooling=own_tooling)
-            else:
-                options = {'trial': trial} if trial in ('core', 'dashboard') else {}
-                raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source, **options)
-            required, empty = measured
-            branched = coverage_wheel.CORES
-            if trial in ('core', 'dashboard'):
-                role = 'root' if trial == 'core' else 'own'
-                required = {path for path in required if coverage_wheel.reported_by(role, path)}
-                empty = {path for path in empty if coverage_wheel.reported_by(role, path)}
-                if trial == 'dashboard':
-                    branched = ()
-            return coverage.canonical_report(raw, source, (required, empty), branched)
-
+        python_report = _trial_reporter(source, tooling, measured, own_tooling, trial, started)
         prepare_tooling(tooling, own_tooling=own_tooling)
         handed_off = False
 
@@ -559,7 +564,7 @@ def measure_with_native(source, tooling, scratch, measured, owners, assets, sett
                                  own_copy_slot=own_slot, own_tooling=own_tooling)
 
 
-class _SiblingAborted(BaseException):
+class _SiblingAborted(Exception):
     """Internal signal raised from a worker monitor when the sibling fails or aborts."""
 
     def __init__(self, role):
@@ -739,15 +744,16 @@ cat /measure/coverage.xml
             f'--env=OC_COVERAGE_EXPECT_TRACER={root_tracer}',
         )
     root_options = _python_options(root_mount, tooling, extra=root_extra)
+    own_extra = ('--env=COVERAGE_RCFILE=/inputs/own.ini',)
     if trial == 'dashboard':
-        own_options = _python_options(root_mount, tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        own_options = _python_options(root_mount, tooling, extra=own_extra)
         raw = _run_python_group(store, PYTHON_OWN, own_options, own_jobs, test_script, role='python_own')
         return merge_reports([raw], [lambda name: wheel.reported_by('own', name)])
     if trial == 'core':
         own_jobs = []
     if own_jobs and own_store is not None and own_mount_source is not None:
         _require_disjoint_mounts(store, own_store, root_mount, own_mount_source, tooling, own_tooling)
-        own_options = _python_options(own_mount_source, own_tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        own_options = _python_options(own_mount_source, own_tooling, extra=own_extra)
         root_out, own_out = _run_python_concurrent((
             ('python_root', store, PYTHON, root_options, root_jobs),
             ('python_own', own_store, PYTHON_OWN, own_options, own_jobs),
@@ -757,7 +763,7 @@ cat /measure/coverage.xml
     outputs = [_run_python_group(store, PYTHON, root_options, root_jobs, test_script, role='python_root')]
     accepts = [lambda name: wheel.reported_by('root', name)]
     if own_jobs:
-        own_options = _python_options(root_mount, tooling, extra=('--env=COVERAGE_RCFILE=/inputs/own.ini',))
+        own_options = _python_options(root_mount, tooling, extra=own_extra)
         target_store = store if own_store is None else own_store
         store.serial_pair = target_store is store
         outputs.append(_run_python_group(target_store, PYTHON_OWN, own_options, own_jobs, test_script,

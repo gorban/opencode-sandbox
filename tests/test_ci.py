@@ -1017,6 +1017,14 @@ class CoverageTests(unittest.TestCase):
                     self.assertEqual(measure.call_args.args[-1], args[0])
                     self.assertIn('phase=measure', out.getvalue())
 
+        with patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
+                patch.object(check.wheel, 'measured_files', return_value=(set(), set())), \
+                patch.object(check.sandbox, 'measure_checkout') as launch:
+            for mode in ('core', 'shared', 'dashboard'):
+                with self.assertRaisesRegex(check.PublishError, 'reviewed native source scope'):
+                    check.measure(ci.ROOT, ci.ROOT, mode)
+            launch.assert_not_called()
+
     def test_coverage_check_binds_the_active_local_checkout_inputs(self):
         from tools.ci import coverage_check as check
 

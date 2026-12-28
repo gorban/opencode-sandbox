@@ -49,6 +49,8 @@ def measure(root, scratch, trial='serial'):
         config = (TOOLS / 'sonar-project.properties').read_bytes()
         return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured,
                                         assets=assets, trusted_settings=config, allow_git_worktree=True, trial=trial)
+    if trial != 'serial':
+        raise PublishError('Parallel trials require the reviewed native source scope')
     return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured, assets=assets)
 
 

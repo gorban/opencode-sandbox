@@ -61,6 +61,15 @@ def _retire_copy_guard(copy, store_ref, message):
     return retire
 
 
+def bind_dashboard_inputs(source):
+    """Capture the reviewed source frontier even when only core will measure native code."""
+    for paths, limit in ((c.PATHS, c.SOURCE_LIMIT), ((go.SOURCE,), go.SOURCE_LIMIT), (js.PATHS, js.SOURCE_LIMIT)):
+        read = source.reader(paths)
+        for path in paths:
+            if not read(path, limit):
+                raise PublishError('Dashboard trial requires nonempty native source inputs')
+
+
 def measure_python_and_c(source, scratch, measure_python, assets, copy_slot, *, own_copy_slot=None,
                          own_tooling=None, dashboard_only=False):
     parent = None
@@ -79,6 +88,8 @@ def measure_python_and_c(source, scratch, measure_python, assets, copy_slot, *, 
                 _retire_copy_guard(copy, lambda: parent, 'Python coverage copy may still be mounted'),
                 f'Private Python source copy retained at {scratch}',
             ):
+        if dashboard_only:
+            bind_dashboard_inputs(source)
         python_input = copy.stage()
         with ExitStack() as own_stack:
             own_copy = None
