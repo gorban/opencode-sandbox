@@ -15,6 +15,9 @@ from oc_claude import t2c_protocol as t2c_proto
 from oc_claude import text_protocol as wire
 from oc_openai.session_protocol import RequestRefused
 from oc_providers import claude_effort
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 MODEL = "claude-fixture"

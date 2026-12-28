@@ -29,6 +29,9 @@ from unittest.mock import patch
 from oc_claude import t2c_egress, t2c_egress_bridge, t2c_holder, t2c_launch, t2c_namespace, t2c_pin
 from oc_egress.config import HostSnapshot, RouteLookupResult
 from oc_egress.tls_inspect import TLS_CONTENT_TYPE_HANDSHAKE, TLS_EXT_ALPN, read_and_validate_client_hello
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _make_client_hello_handshake(sni: str, *, alpn: bytes | None = None) -> bytes:
@@ -956,7 +959,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 holder_env=ns_env,
                 passwd_home=_pwd.getpwuid(os.getuid()).pw_dir,
                 runtime_max_sec=30,
-                allow_closed_live_route_for_testing=True,
             )
             self.assertIn("--property=UMask=0077", plan.argv)
             try:
@@ -1070,7 +1072,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         "        entrypoint_relpath='claude', claude_config_dir=cfg,",
                         "        derived_workspace_path='/sandbox', holder_argv=('/run/oc-claude-bin/claude',),",
                         "        holder_env={'PATH': '/run/oc-claude-bin'}, passwd_home=sys.argv[5],",
-                        "        popen_fn=_popen, allow_closed_live_route_for_testing=True,",
+                        "        popen_fn=_popen,",
                         "    )",
                         "    kill_fn()",
                         "print(json.dumps(seen))",
@@ -1679,7 +1681,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         holder_env=env_r,
                         passwd_home="/home/tester",
                         popen_fn=lambda *a, **kw: SimpleNamespace(poll=lambda: 0),
-                        allow_closed_live_route_for_testing=True,
                     )
                     k_ok()
                     self.assertEqual(stopped_units, [pl_ok.unit])
@@ -1695,7 +1696,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         holder_env=env_r,
                         passwd_home="/home/tester",
                         popen_fn=lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn fail")),
-                        allow_closed_live_route_for_testing=True,
                     )
             install_r.chmod(0o700)
             (install_r / "claude").chmod(0o700)
@@ -3893,7 +3893,6 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     },
                     derived_cwd="/sandbox",
                     private_root=root,
-                    allow_closed_live_route_for_testing=True,
                 )
             cleanup.callback(spawned.close_control)
             self.assertTrue(prepare.call_args.kwargs.get("egress_bridge_required"))

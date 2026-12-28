@@ -22,6 +22,13 @@ from unittest.mock import patch
 from e2e import claude_named_text_launcher as launcher
 from oc_claude import text_protocol as wire
 from tools.ci.supervisor import CheckError, PR_GET_CHILD_SUBREAPER, Supervisor, prctl
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+
+def setUpModule():
+    # The launcher compares the command line of its child with the one it asked for. The code is fixed: it runs
+    # this suite's fake Claude from an open file, with its own environment, and needs neither account nor network.
+    guard_real_accounts(exact=(launcher._BOOTSTRAP,))
 
 
 class InertClaudeLauncherTests(unittest.TestCase):

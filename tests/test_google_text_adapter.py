@@ -31,6 +31,9 @@ from oc_providers.contracts import (
 )
 from oc_providers.prepared_route import PreparedRouteBinding, project_prepared_route
 from tests import google_tool_continuation_cases
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 # Collect the cases through the suite that the trusted coverage runner selects from main.
 TestToolContinuation = google_tool_continuation_cases.ToolContinuationTests
@@ -1638,7 +1641,7 @@ class GoogleLiveSessionAdapterTest(unittest.TestCase):
         self.assertTrue(adapter.is_qualified("subscription", "sandbox"))
         self.assertFalse(adapter.is_qualified("api_key", "sandbox"))
 
-        # Plain multi-provider launch: discovers both Google instances; Claude stays unqualified/excluded.
+        # Plain multi-provider launch: discovers both Google instances; an unqualified adapter adds none.
         discovered = adapter.discover_instances()
         self.assertEqual([s.scoped_id for s in discovered], ["google--personal", "google--work"])
         pref_p = adapter.preflight_instance(discovered[0])

@@ -107,7 +107,7 @@ continuity on a separately retained domain. The controller passes the two
 anonymous holder sockets and the corresponding owner and controller pidfds
 into the holder. It passes the owner endpoint and holder pidfd to the measured
 owner. It closes unused ends. The worker receives only a projected job
-grant. Keep public bootstrap and provider paths disabled until placement is
+grant. Public bootstrap and provider paths are not released until placement is
 qualified.
 
 Archive the exact legacy tree at

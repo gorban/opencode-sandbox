@@ -16,6 +16,9 @@ from oc_openai.cli import (
     MODEL, PROPOSAL_MARKER, ConnectionBinding, ConnectionStatus, Reason, RouteUnavailable, SavedProfile,
     Stage, StreamTerminal, WorkerEvidence, run,
 )
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 BINDING = ConnectionBinding("a" * 43, "b" * 43, MODEL, "personal", "e" * 43)

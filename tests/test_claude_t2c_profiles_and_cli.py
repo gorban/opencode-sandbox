@@ -1,7 +1,8 @@
 """Offline tests for Claude T2c workstation profiles, key transitions, CLI entry, and oc-sandbox dispatcher.
 
-Strictly offline: fake `claude` installs and scratch `HOME` with stubbed `podman` only.
-Zero live Claude logins, zero real credentials, zero host probes while the live route is closed.
+Strictly offline: fake `claude` installs, scratch account roots, and a scratch checkout whose account helpers are stubs.
+Zero live Claude logins, zero real credentials, zero host probes. The account commands find their state through the
+passwd database, not `HOME`, so no test starts one: the launcher and the command entry are tested apart.
 """
 
 from __future__ import annotations
@@ -23,16 +24,20 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_claude import cli_entry, t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_namespace, t2c_pin, t2c_profiles, t2c_protocol, t2c_session_adapter
 from oc_claude.t2c_launch import T2cRefusal
 from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
 from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_keyed_account_key
+from tests.fixtures import seccomp_profile as shared
+from tests.fixtures.seccomp_profile import RealAccountAccess, account_home, guard_real_accounts, launcher_checkout
 
+setUpModule = guard_real_accounts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,7 +84,7 @@ class TestClaudeProfileModels(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.home / "opencode-sandbox").mkdir(mode=0o700)
-        self.manager = t2c_profiles.ClaudeProfileManager(home_dir=self.home, allow_closed_live_route_for_testing=True)
+        self.manager = t2c_profiles.ClaudeProfileManager(home_dir=self.home)
         self.install = _make_fake_install(self.home)
         self.directory = self.manager.profiles_root / "work"
 
@@ -127,7 +132,7 @@ class TestClaudeProfileModels(unittest.TestCase):
             data = json.loads((directory / "profile.json").read_bytes())
             t2c_profiles._atomic_write_json(directory, "profile.json", dict(data, models=original))
         adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
-            home_dir=self.home, allow_closed_live_route_for_testing=True, scan_credentials=False,
+            home_dir=self.home, scan_credentials=False,
             version_probe_fn=lambda _, pin: (pin.claude_version, pin.tree_sha256),
             feature_flags_fn=lambda _: {},
         )
@@ -391,7 +396,7 @@ class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
         super().setUp()
         self.manager = t2c_profiles.ClaudeProfileManager(
             home_dir=self.home, config_root=self.home / ".config" / "oc-sandbox", sandbox_root=self.sandbox,
-            state_root=self.state, allow_closed_live_route_for_testing=True,
+            state_root=self.state,
         )
         self.install = _make_fake_install(self.home)
         self.record = self.connect()
@@ -429,7 +434,7 @@ class TestClaudeStateFolderCallers(ClaudeStateFolderCase):
             return pin.claude_version, t2c_pin.compute_tree_digest(root)
         return t2c_session_adapter.ClaudeT2cSessionAdapter(
             home_dir=self.home, config_root=self.home / ".config" / "oc-sandbox", sandbox_root=self.sandbox,
-            state_root=self.state, scan_credentials=False, allow_closed_live_route_for_testing=True,
+            state_root=self.state, scan_credentials=False,
             version_probe_fn=probe,
         )
 
@@ -853,25 +858,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
 
-            # 1. Closed live route -> connect fails closed with 0 spawns and 0 writes
             called = [0]
             def _auth_shared(_bin, _cfg):
                 called[0] += 1
                 return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id=None)
 
-            closed_mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-            )
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_closed:
-                closed_mgr.connect("work", install_root=inst, auth_runner=_auth_shared)
-            self.assertEqual(e_closed.exception.code, "claude_live_route_closed")
-            self.assertEqual(called[0], 0)
-            self.assertFalse(mgr.profiles_root.exists())
-
-            # 2. Connect in shared_unverified mode -> RO immutable bin copy, providers.toml untouched!
+            # 1. Connect in shared_unverified mode -> RO immutable bin copy, providers.toml untouched!
             out_buf = io.StringIO()
             rec_shared = mgr.connect("work", install_root=inst, auth_runner=_auth_shared, stream=out_buf)
             self.assertEqual(rec_shared.identity_mode, t2c_profiles.IDENTITY_MODE_SHARED)
@@ -880,7 +874,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertEqual((rec_shared.install_root / "claude").lstat().st_mode & 0o777, 0o500)
             self.assertEqual((rec_shared.install_root / "data.txt").lstat().st_mode & 0o777, 0o400)
 
-            # Second unverified label shares the exact same shared fallback account_hold_key!
+            # 2. Second unverified label shares the exact same shared fallback account_hold_key!
             rec_personal = mgr.connect("personal", install_root=inst, auth_runner=_auth_shared, stream=io.StringIO())
             self.assertEqual(rec_personal.account_hold_key, rec_shared.account_hold_key)
 
@@ -955,6 +949,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_esc:
                 mgr.connect("bad1", install_root=bad_esc, auth_runner=_auth_shared)
             self.assertEqual(e_esc.exception.code, "install_symlink_escape")
+            self.assertIn(t2c_launch.INSTALL_ROOT_HELP, str(e_esc.exception))
 
             bad_abs = base / "bad_abs"
             bad_abs.mkdir(mode=0o700)
@@ -962,6 +957,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_abs:
                 mgr.connect("bad2", install_root=bad_abs, auth_runner=_auth_shared)
             self.assertEqual(e_abs.exception.code, "install_symlink_escape")
+            self.assertIn(t2c_launch.INSTALL_ROOT_HELP, str(e_abs.exception))
 
             bad_fifo = base / "bad_fifo"
             bad_fifo.mkdir(mode=0o700)
@@ -1000,7 +996,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             sandbox.mkdir(mode=0o700)
             manager = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, sandbox_root=sandbox, state_root=base / "state",
-                allow_closed_live_route_for_testing=True,
             )
             install = _make_fake_install(base)
             label = "work"
@@ -1054,24 +1049,15 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             inst = _make_fake_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
             auth_sh = lambda _b, _c: t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude")
             rec_a = mgr.connect("alpha", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
             rec_b = mgr.connect("beta", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
 
-            # status discloses shared-fallback-key without any Stage 0 line and returns 0 when clean
+            # status discloses shared-fallback-key and returns 0 when clean
             st_buf = io.StringIO()
             self.assertEqual(mgr.status(stream=st_buf), 0)
             self.assertIn("shared-fallback-key", st_buf.getvalue())
-            self.assertNotIn("Stage 0", st_buf.getvalue())
-            closed_st = io.StringIO()
-            closed_mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-            )
-            self.assertEqual(closed_mgr.status(stream=closed_st), 0)
-            self.assertIn("Claude is not available yet", closed_st.getvalue())
-            self.assertNotIn("Stage 0", closed_st.getvalue())
 
             # recover-hold with NO active hold -> 0 prompt, exit 0!
             prompted = [0]
@@ -1148,7 +1134,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 mounted_homes=(sbox,),
-                allow_closed_live_route_for_testing=True,
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             self.assertEqual(
@@ -1221,22 +1206,18 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 out = io.StringIO()
                 err = io.StringIO()
                 self.assertEqual(cli_entry.run(["local", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 0)
-                self.assertIn("Claude is not available yet", out.getvalue())
-                self.assertNotIn("Stage 0", out.getvalue())
+                self.assertEqual(out.getvalue(), "No Claude profiles registered.\n")
                 self.assertEqual(cli_entry.run(["badmode", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
                 self.assertEqual(cli_entry.run(["local", "bogus"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
-                self.assertEqual(
-                    cli_entry.run(["local", "connect", "work", "--install-root", str(base)], stdout=out, stderr=err, manager_factory=lambda: mgr),
-                    1,
-                )
-                self.assertIn("Claude is not available yet: required protections are still missing.", err.getvalue())
                 self.assertEqual(cli_entry.run(["local", "disconnect", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
                 self.assertEqual(cli_entry.run(["local", "recover-hold", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
             with patch.object(cli_entry, "load_cli", side_effect=ValueError("bad")):
                 err2 = io.StringIO()
                 self.assertEqual(cli_entry.run(["local", "status"], stderr=err2), 1)
 
-            # Stubbed real ./oc-sandbox bash CLI checks (scratch HOME + stub podman recording every call!)
+            # The real ./oc-sandbox in a scratch checkout: its account helpers are stubs that print their arguments,
+            # because a scratch HOME does not move the account state (stub podman records every call).
+            launcher = launcher_checkout(base)
             stub_bin = base / "stub-bin"
             stub_bin.mkdir(mode=0o700)
             podman_log = base / "podman.log"
@@ -1248,82 +1229,61 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 "PATH": f"{stub_bin}:/usr/bin:/bin",
                 "LC_ALL": "C",
             }
-            # 1. `oc-sandbox claude status` works offline while live route is closed and creates 0 podman calls!
-            r_st = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertEqual(r_st.returncode, 0, r_st.stderr)
-            self.assertIn("Claude is not available yet: required protections are still missing.", r_st.stdout)
-            self.assertNotIn("Stage 0", r_st.stdout)
-            self.assertFalse(podman_log.exists())
+            # 1. The commands reach the isolated entry with exactly their arguments and make 0 podman calls. What the
+            #    entry answers is checked in process above.
+            for claude_args in (
+                ("status",),
+                ("connect", "work", "--install-root", str(base)),
+                ("disconnect", "work"),
+                ("recover-hold", "work"),
+            ):
+                r_ok = subprocess.run(
+                    [str(launcher), "claude", *claude_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assertEqual(json.loads(r_ok.stdout), ["oc_claude/cli_entry.py", "local", *claude_args])
+                self.assertFalse(podman_log.exists())
 
-            # 2. `oc-sandbox claude connect work --install-root /tmp/x` fails closed while live route is closed (0 podman calls)
-            r_cn = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(base)],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_cn.returncode, 0)
-            self.assertIn("Claude is not available yet: required protections are still missing.", r_cn.stderr)
-            self.assertFalse(podman_log.exists())
+            # 2. Invalid label & misplaced --install-root are rejected by the bash dispatcher, before the entry starts
+            for claude_args in (("disconnect", "Bad_Label"), ("status", "--install-root", str(base))):
+                r_bad = subprocess.run(
+                    [str(launcher), "claude", *claude_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(r_bad.returncode, 2)
+                self.assertEqual(r_bad.stdout, "")
 
-            # 3. Invalid label & misplaced --install-root rejected by bash dispatcher
-            r_lbl = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "disconnect", "Bad_Label"],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_lbl.returncode, 0)
-            r_flag = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "status", "--install-root", str(base)],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_flag.returncode, 0)
-
-            # 4. `oc-sandbox --provider claude` & `--provider claude/work` (local & --remote) fail closed on LIVE_ROUTE_OPEN
-            #    offline before any DNS, SSH, key store, or Podman call!
-            unavail = "Claude is not available yet: required protections are still missing."
-            for extra_args in ((), ("--remote",)):
-                for prov in ("claude", "claude/work"):
+            # 3. The provider option takes a Claude account like any other: only a bad label or a second command is refused
+            mixed = "--provider cannot be combined with -n, -d, -x, -l or -k"
+            for launch_args, expected in (
+                (("--provider", "claude", "-n"), mixed),
+                (("--provider", "claude/work", "-n"), mixed),
+                (("--provider", "claude/Bad_Label"), "invalid provider instance label 'Bad_Label'"),
+                (("--remote", "--provider", "claude/Bad_Label"), "invalid provider instance label 'Bad_Label'"),
+                (("--remote", "--preflight", "--provider", "claude/work"), "--provider cannot be combined with --preflight"),
+            ):
+                with self.subTest(launch_args=launch_args):
                     r_p = subprocess.run(
-                        [str(REPO_ROOT / "oc-sandbox"), *extra_args, "--provider", prov],
-                        env=env_cli, capture_output=True, text=True, timeout=10.0,
+                        [str(launcher), *launch_args], env=env_cli, capture_output=True, text=True, timeout=10.0,
                     )
-                    self.assertNotEqual(r_p.returncode, 0)
-                    self.assertIn(unavail, r_p.stderr)
-                    self.assertNotIn("claude connect", r_p.stderr.lower())
+                    self.assertEqual((r_p.returncode, r_p.stdout), (2, ""))
+                    self.assertIn(expected, r_p.stderr)
                     self.assertFalse(podman_log.exists())
+            # A remote launch with a Claude account reaches the session helper, still without a local podman call
+            for provider in ("claude", "claude/work"):
+                r_remote = subprocess.run(
+                    [str(launcher), "--remote=work", "--provider", provider],
+                    env=env_cli, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(r_remote.returncode, 0, r_remote.stderr)
+                self.assertEqual(json.loads(r_remote.stdout), ["oc-openai-session.py", "--remote-session", "local"])
+                self.assertFalse(podman_log.exists())
 
-            # 4b. Broken live-route check reports a distinct fixed failure sentence (never mislabeled)
-            broken_dir = base / "broken-live-route-script"
-            broken_dir.mkdir(mode=0o700)
-            broken_oc = broken_dir / "oc-sandbox"
-            shutil.copy2(REPO_ROOT / "oc-sandbox", broken_oc)
-            broken_oc.chmod(0o755)
-            (broken_dir / "oc_claude").mkdir(mode=0o700)
-            (broken_dir / "oc_claude" / "__init__.py").write_text("", encoding="ascii")
-            (broken_dir / "oc_claude" / "live_route.py").write_text("raise RuntimeError('broken')\n", encoding="ascii")
-            r_broken = subprocess.run(
-                [str(broken_oc), "--remote", "--provider", "claude/work"],
-                env=env_cli, capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertNotEqual(r_broken.returncode, 0)
-            self.assertIn("availability check failed", r_broken.stderr)
-            self.assertNotIn("Claude is not available yet", r_broken.stderr)
-            self.assertNotIn("RuntimeError", r_broken.stderr)
-            self.assertFalse(podman_log.exists())
-
-            # 4c. ClaudeT2cSessionAdapter placement validation, for_remote_placement(), and build_claude_routes_payload()
+            # 4. ClaudeT2cSessionAdapter placement validation, for_remote_placement(), and build_claude_routes_payload()
             with self.assertRaises(ValueError):
                 t2c_session_adapter.ClaudeT2cSessionAdapter(placement="bogus")
-            # Default production adapter stays closed for BOTH local and remote
-            ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(config_root=cfg, sandbox_root=sbox, home_dir=home)
-            ad_closed_rem = ad_closed.for_remote_placement()
-            self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
-            self.assertFalse(ad_closed.is_qualified("subscription", "remote"))
-            self.assertFalse(ad_closed_rem.is_qualified("subscription", "sandbox"))
-            # Offline test opt-in qualifies subscription + sandbox/remote without any config file
+            # A subscription account qualifies on this computer and on a remote one; nothing else does
             ad_local = t2c_session_adapter.ClaudeT2cSessionAdapter(
-                config_root=cfg, sandbox_root=sbox, home_dir=home, allow_closed_live_route_for_testing=True,
+                config_root=cfg, sandbox_root=sbox, home_dir=home,
             )
             ad_rem = ad_local.for_remote_placement()
             self.assertFalse(ad_local.is_qualified("subscription", "bogus"))
@@ -1448,15 +1408,17 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 d.mkdir(parents=True, mode=0o700)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
             uid = os.getuid()
 
             # 1. _normalize_var_home & _default_home
             self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home")), Path("/home"))
             self.assertEqual(t2c_profiles._normalize_var_home(Path("/var/home/alice/x")), Path("/home/alice/x"))
-            self.assertTrue(t2c_profiles._default_home().is_absolute())
-            self.assertIsInstance(t2c_profiles.ClaudeProfileManager(), t2c_profiles.ClaudeProfileManager)
+            with account_home(home), patch.dict(os.environ, {"HOME": str(base)}):
+                self.assertEqual(t2c_profiles._default_home(), home.resolve())
+                default_mgr = t2c_profiles.ClaudeProfileManager()
+            self.assertEqual(default_mgr.state_root, home.resolve() / ".local" / "state" / "oc-sandbox" / "claude")
+            self.assertEqual(default_mgr.sandbox_root, home.resolve() / "opencode-sandbox")
 
             # 2. _verify_trusted_ancestor_walk edge cases: relative, lstat OSError, /home->/var/home, symlink, wrong owner, writable dir
             with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "absolute"):
@@ -1527,7 +1489,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         pass
 
             # _copy_reg_file_bounded size cap (fstat + streaming) & copy_install_root_immutable non-dir
-            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "directory"):
+            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "a folder that holds only the program file"):
                 t2c_profiles.copy_install_root_immutable(big_f, base / "dest_nd", sandbox_root=sbox, uid=uid)
             src_c = base / "srcc"; dst_c = base / "dstc"
             src_c.mkdir(mode=0o700); dst_c.mkdir(mode=0o700)
@@ -1749,7 +1711,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     l_a.export_origins_state()
 
             # 4. oc_claude/cli_entry.py complete coverage: recursive verify_package, _repo_root, _verified_spec,
-            # _load_package, load_cli, _default_closed_auth_runner, connect returning 0, main(), and __main__
+            # _load_package, load_cli, _build_default_connect_runner, connect returning 0, main(), and __main__
             pkg_root = base / "pkgroot"
             pkg_dir = pkg_root / "scratch_c6_pkg"
             (pkg_dir / "sub").mkdir(parents=True, mode=0o700)
@@ -1774,13 +1736,16 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 mod_tp = cli_entry.load_cli()
                 self.assertIs(mod_tp, t2c_profiles)
                 self.assertEqual(mock_lp.call_count, 3)
-            closed_runner = cli_entry._build_default_connect_runner(
-                label="w",
-                manager=SimpleNamespace(state_root=base, sandbox_root=base / "sb"),
-                allow_closed_live_route_for_testing=False,
+            # The sign-in that `connect` starts is bound to the label and the folders of its manager
+            runner = cli_entry._build_default_connect_runner(
+                label="w", manager=SimpleNamespace(state_root=base, sandbox_root=base / "sb"),
             )
-            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Claude is not available yet"):
-                closed_runner(base, base)
+            with patch("oc_claude.t2c_connect.run_interactive_claude_signin") as signin:
+                self.assertIs(runner(base / "bin", base / "cfg"), signin.return_value)
+            signin.assert_called_once_with(
+                label="w", bin_dir=base / "bin", cfg_dir=base / "cfg",
+                state_root=base, sandbox_root=base / "sb", deps=None,
+            )
             ok_mgr = SimpleNamespace(connect=lambda *a, **kw: None, state_root=base, sandbox_root=base / "sb")
             with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
                 self.assertEqual(
@@ -1788,7 +1753,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         ["local", "connect", "w", "--install-root", "/tmp"],
                         manager_factory=lambda: ok_mgr,
                         auth_runner=lambda b, c: None,
-                        allow_closed_live_route_for_testing=True,
                     ),
                     0,
                 )
@@ -1796,7 +1760,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     cli_entry.run(
                         ["local", "connect", "w", "--install-root", "/tmp"],
                         manager_factory=lambda: ok_mgr,
-                        allow_closed_live_route_for_testing=True,
                     ),
                     0,
                 )
@@ -1812,7 +1775,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         stderr=kb_err,
                         manager_factory=lambda: kb_mgr,
                         auth_runner=lambda b, c: None,
-                        allow_closed_live_route_for_testing=True,
                     ),
                     130,
                 )
@@ -1850,7 +1812,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             inst = _make_fake_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
             uid = os.getuid()
 
@@ -1935,11 +1896,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "resolving inside"):
                     t2c_profiles.copy_install_root_immutable(evil, base / "out-res", sandbox_root=sbox, uid=uid)
             r_dot = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(safe_sib / ".." / "opencode-sandbox")],
+                [str(launcher_checkout(base)), "claude", "connect", "work", "--install-root", str(safe_sib / ".." / "opencode-sandbox")],
                 env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                 capture_output=True, text=True, timeout=10.0,
             )
-            self.assertNotEqual(r_dot.returncode, 0)
+            self.assertEqual(r_dot.returncode, 2)
+            self.assertEqual(r_dot.stdout, "")
+            self.assertIn("a folder that holds only the program file 'claude', not a link", r_dot.stderr)
 
             # 5. Symlinked/untrusted host-only profile lock and holds dirs fail closed
             mgr_l = t2c_profiles.ClaudeProfileManager(
@@ -1982,7 +1945,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             sym_state.symlink_to(state)
             adapter_sym = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=sym_state,
-                allow_closed_live_route_for_testing=True,
             )
             spec_w = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
             pf = adapter_sym.preflight_instance(spec_w)
@@ -2013,7 +1975,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state_xl = base / "state-xl"
             mgr_xl = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_xl,
-                allow_closed_live_route_for_testing=True,
             )
             r_xsh = mgr_xl.connect("sh-one", install_root=inst, auth_runner=_auth(None), stream=io.StringIO())
             _latch_hold(mgr_xl._make_hold_store(), r_xsh.account_hold_key, "overage_hold")
@@ -2025,7 +1986,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state_rev = base / "state-rev"
             mgr_rev = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_rev,
-                allow_closed_live_route_for_testing=True,
             )
             r_rv = mgr_rev.connect("ver-only", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
             _latch_hold(mgr_rev._make_hold_store(), r_rv.account_hold_key, "overage_hold")
@@ -2075,7 +2035,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state_c3 = base / "state-c3"
             mgr_c3 = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state_c3,
-                allow_closed_live_route_for_testing=True,
             )
             # First connect with post-commit sweep OSError -> warning printed, profile ready & folders exist
             warn_out = io.StringIO()
@@ -2176,7 +2135,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     st_f = base / f"st-fsync-{err_kind}-{mode}"
                     mgr_f = t2c_profiles.ClaudeProfileManager(
                         home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=st_f,
-                        allow_closed_live_route_for_testing=True,
                     )
                     if mode == "reconnect":
                         mgr_f.connect("work", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
@@ -2237,7 +2195,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             st_enr = base / "st-enr-live"
             mgr_enr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=st_enr,
-                allow_closed_live_route_for_testing=True,
             )
             r_live = mgr_enr.connect("live-acct", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
             # Create a stuck `enrolling` profile with placeholder shared account_hold_key
@@ -2292,229 +2249,353 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 ledger.export_origins_state()
             self.assertEqual(ctx.exception.code, "untrusted_rolling_ledger")
 
-    def test_live_route_closed_gate_product_audit_and_regressions(self) -> None:
-        """Prove LIVE_ROUTE_OPEN is False, no production code opens it, and every live Claude path refuses safely."""
-        import ast
-        from oc_claude import live_route, t2c_egress_bridge
+    def _claude_account(self, base: Path, **adapter_options):
+        """An empty account home with its manager and the adapter of a launch; only the version probe is a stand-in."""
+        base.chmod(0o700)
+        home = base / "home"
+        roots = {
+            "home_dir": home,
+            "config_root": home / ".config" / "oc-sandbox",
+            "sandbox_root": home / "opencode-sandbox",
+            "state_root": home / ".local" / "state" / "oc-sandbox" / "claude",
+        }
+        for name in ("home_dir", "config_root", "sandbox_root"):
+            roots[name].mkdir(parents=True, mode=0o700)
+        options = {
+            "mounted_homes": (roots["sandbox_root"],),
+            "version_probe_fn": lambda tree, pin: (pin.claude_version, t2c_pin.compute_tree_digest(tree)),
+            **adapter_options,
+        }
+        return (
+            t2c_profiles.ClaudeProfileManager(**roots),
+            t2c_session_adapter.ClaudeT2cSessionAdapter(**roots, **options),
+        )
+
+    def _plan_with_claude(self, claude_adapter, *, provider_filter: str = "", terminal=None, configured=True, alone=False):
         from oc_providers.catalog import plan_interactive_launch
         from oc_providers.config import LaunchDefaults, ProviderConfig
-        from oc_providers.contracts import InstancePreflight, ProviderIntegrityError
-        from oc_providers.registry import default_session_adapters
         from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal, _StubHttpProviderAdapter
 
-        expected_msg = "Claude is not available yet: required protections are still missing."
-        self.assertIs(live_route.LIVE_ROUTE_OPEN, False)
-        self.assertEqual(live_route.CLAUDE_UNAVAILABLE_MESSAGE, expected_msg)
-        self.assertNotIn("claude connect", expected_msg.lower())
-        self.assertFalse(
-            any("registry.py" in item and "mounted_homes" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
+        instances = tuple(
+            ProviderInstanceSpec(kind=kind, label=label, enabled=True, auth_mode="subscription")
+            for kind, label in (("openai", "main"), ("google", "main"), ("claude", "work"))
         )
-        self.assertFalse(
-            any("t2c_launch.py" in item and "t2c_protocol.py" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
-        )
-        self.assertEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 1)
-
-        # 1. Product code audit: live_route.py imports nothing beyond __future__ (no env/file/CLI reading);
-        #    zero product code passes allow_closed_live_route_for_testing=True (or any literal override).
-        live_route_src = (REPO_ROOT / "oc_claude" / "live_route.py").read_text(encoding="utf-8")
-        lr_ast = ast.parse(live_route_src, filename="oc_claude/live_route.py")
-        lr_imports: set[str] = set()
-        for node in ast.walk(lr_ast):
-            if isinstance(node, ast.Import):
-                lr_imports.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                lr_imports.add(node.module)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                self.assertNotIn(node.func.id, {"open", "eval", "exec", "__import__"})
-        self.assertEqual(lr_imports, {"__future__"})
-
-        product_py_files = [
-            p for p in sorted(REPO_ROOT.rglob("*.py"))
-            if "tests" not in p.relative_to(REPO_ROOT).parts
-            and ".git" not in p.relative_to(REPO_ROOT).parts
-            and "docs" not in p.relative_to(REPO_ROOT).parts
-        ]
-        self.assertGreater(len(product_py_files), 10)
-        for py_path in product_py_files:
-            rel = py_path.relative_to(REPO_ROOT).as_posix()
-            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                for kw in node.keywords:
-                    if kw.arg != "allow_closed_live_route_for_testing":
-                        continue
-                    # Only forwarding a False-defaulted parameter inside oc_claude/ is allowed;
-                    # no product call may ever pass a truthy literal or open the gate.
-                    self.assertTrue(
-                        rel.startswith("oc_claude/"),
-                        f"unexpected production test-gate keyword in {rel}:{node.lineno}",
-                    )
-                    self.assertNotIsInstance(
-                        kw.value,
-                        ast.Constant,
-                        f"production code in {rel}:{node.lineno} must never pass a literal override",
-                    )
-        self.assertNotIn(
-            "allow_closed_live_route_for_testing",
-            (REPO_ROOT / "oc-sandbox").read_text(encoding="utf-8"),
-        )
-        reg_claude = default_session_adapters(backend_factory=lambda: None)["claude"]
-        self.assertFalse(getattr(reg_claude, "_allow_closed_live_route_for_testing", True))
-
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-gate-") as td:
-            base = Path(td)
-            base.chmod(0o700)
-            home = base / "home"
-            cfg = home / ".config" / "oc-sandbox"
-            sbox = home / "opencode-sandbox"
-            state = home / ".local" / "state" / "oc-sandbox" / "claude"
-            for d in (home, cfg, sbox):
-                d.mkdir(parents=True, mode=0o700)
-            inst = _make_fake_install(base)
-
-            # 2. `connect` while live route is closed refuses BEFORE creating state_root or account-scope.key!
-            prod_mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-            )
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_conn:
-                prod_mgr.connect(
-                    "work",
-                    install_root=inst,
-                    auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
-                )
-            self.assertEqual(e_conn.exception.code, "claude_live_route_closed")
-            self.assertEqual(str(e_conn.exception), expected_msg)
-            self.assertNotIn("claude connect", str(e_conn.exception).lower())
-            self.assertFalse(state.exists(), "connect must not create state dir or account-scope.key when closed")
-
-            # Also via cli_entry.run AND real stubbed `./oc-sandbox claude connect` while live route is closed
-            err_cli = io.StringIO()
-            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
-                rc_cli = cli_entry.run(
-                    ["local", "connect", "work", "--install-root", str(inst)],
-                    stderr=err_cli,
-                    manager_factory=lambda: prod_mgr,
-                )
-            self.assertEqual(rc_cli, 1)
-            self.assertIn(expected_msg, err_cli.getvalue())
-            self.assertFalse(state.exists())
-
-            r_sh = subprocess.run(
-                [str(REPO_ROOT / "oc-sandbox"), "claude", "connect", "work", "--install-root", str(inst)],
-                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-                capture_output=True, text=True, timeout=10.0,
-            )
-            self.assertEqual(r_sh.returncode, 1)
-            self.assertIn(expected_msg, r_sh.stderr)
-            self.assertNotIn("claude connect", r_sh.stderr.lower())
-            self.assertFalse(state.exists())
-
-            # 3. Complete copied ready profile while live route is closed -> production adapter still refuses!
-            test_mgr = t2c_profiles.ClaudeProfileManager(
-                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
-            )
-            ready_rec = test_mgr.connect(
-                "work",
-                install_root=inst,
-                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
-                stream=io.StringIO(),
-                billing_prompt_fn=lambda _p: "y",
-            )
-            prod_adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
-                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-            )
-            claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
-            self.assertFalse(prod_adapter.is_qualified("subscription", "sandbox"))
-            pf = prod_adapter.preflight_instance(claude_spec)
-            self.assertEqual(pf.readiness, ReadinessState.UNQUALIFIED)
-            self.assertEqual(pf.route_policy, expected_msg)
-            self.assertNotIn("claude connect", pf.route_policy.lower())
-
-            # Even a forged READY preflight cannot open a slot on the production adapter!
-            snap = t2c_session_adapter.ClaudeProfileSnapshot(
-                label=ready_rec.label,
-                account_hold_key=ready_rec.account_hold_key,
-                install_root=ready_rec.install_root,
-                binary_pin=ready_rec.binary_pin,
-                observed_claude_version=ready_rec.observed_claude_version,
-                models=ready_rec.models,
-                config_dir=ready_rec.config_dir,
-            )
-            forged_pf = InstancePreflight(
-                spec=claude_spec, readiness=ReadinessState.READY, models=ready_rec.models, handle=snap,
-            )
-            with self.assertRaises(ProviderIntegrityError) as e_slot:
-                with prod_adapter.open_slot(
-                    forged_pf, slot_index=0, slot_root=base / "slot-forged", port=8401,
-                    worker_token="tok", acknowledged_exposure_digest=None,
-                    on_revoke=lambda _i: None,
-                    request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                ):
-                    pass
-            self.assertEqual(e_slot.exception.code, "route_unqualified")
-            self.assertEqual(str(e_slot.exception), expected_msg)
-
-            # 4. Direct calls to _default_namespace_runner and start_bridged_unit_process are refused!
-            ns_direct = base / "ns-direct"
-            with patch.object(t2c_session_adapter.subprocess, "Popen") as mock_p1:
-                with self.assertRaises(live_route.ClaudeLiveRouteClosedError) as e_run:
-                    t2c_session_adapter._default_namespace_runner(
-                        snapshot=snap,
-                        entrypoint=ready_rec.install_root / "claude",
-                        holder_argv=(str(ready_rec.install_root / "claude"), "--output-format", "stream-json"),
-                        holder_env={"PATH": str(ready_rec.install_root), "LANG": "C.UTF-8"},
-                        derived_cwd="/sandbox",
-                        private_root=ns_direct,
-                    )
-                self.assertEqual(str(e_run.exception), expected_msg)
-                mock_p1.assert_not_called()
-                self.assertFalse(ns_direct.exists())
-
-            ns_bridge = base / "ns-bridge"
-            popen_calls: list[object] = []
-            with self.assertRaises(t2c_egress_bridge.EgressBridgeError) as e_br:
-                t2c_egress_bridge.start_bridged_unit_process(
-                    ns_root=ns_bridge,
-                    pinned_tree_root=ready_rec.install_root,
-                    pinned_tree_sha256=ready_rec.binary_pin.tree_sha256,
-                    entrypoint_relpath="claude",
-                    claude_config_dir=ready_rec.config_dir,
-                    derived_workspace_path="/sandbox",
-                    holder_argv=("/run/oc-claude-bin/claude",),
-                    holder_env={"PATH": "/run/oc-claude-bin"},
-                    passwd_home=str(home),
-                    popen_fn=lambda *a, **kw: popen_calls.append((a, kw)),
-                )
-            self.assertEqual(str(e_br.exception), expected_msg)
-            self.assertEqual(popen_calls, [])
-            self.assertFalse(ns_bridge.exists())
-
-            # 5. Launch with OpenAI + Google + Claude all enabled (and copied ready profile)
-            #    still succeeds cleanly with OpenAI and Google, excluding Claude!
-            oa_adapter = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
-            gg_adapter = _StubHttpProviderAdapter("google", "main", ("gemini-2.5-pro",))
-            multi_cfg = ProviderConfig(
-                instances=(
-                    ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
-                    ProviderInstanceSpec(kind="google", label="main", enabled=True, auth_mode="subscription"),
-                    claude_spec,
-                ),
+        return plan_interactive_launch(
+            instance_name="default",
+            cwd="app",
+            provider_filter=provider_filter,
+            cli_ui_mode="full",
+            config=ProviderConfig(
+                instances=instances,
                 provider_defaults={"openai": "main", "google": "main", "claude": "work"},
                 launch=LaunchDefaults(default_provider=("openai", "main"), default_model="gpt-5.4"),
+            ) if configured else None,
+            adapters=({} if alone else {
+                "openai": _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",)),
+                "google": _StubHttpProviderAdapter("google", "main", ("gemini-2.5-pro",)),
+            }) | {"claude": claude_adapter},
+            terminal=_AutoTerminal() if terminal is None else terminal,
+        )
+
+    def test_connected_claude_account_is_offered_beside_openai_and_google(self) -> None:
+        """connect and its billing answer are all a Claude account needs to take its place in a launch."""
+        from oc_providers.registry import default_session_adapters
+
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-t2c-offer-") as td,
+            patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+            patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+        ):
+            base = Path(td)
+            manager, adapter = self._claude_account(base)
+            with account_home(base / "home"):
+                product = default_session_adapters(backend_factory=object)["claude"]
+                self.assertEqual(product.discover_instances(), ())
+            self.assertIs(type(product), type(adapter))
+
+            def command(*args):
+                out, err = io.StringIO(), io.StringIO()
+                code = cli_entry.run(
+                    ["local", *args], stdout=out, stderr=err, manager_factory=lambda: manager,
+                    auth_runner=lambda _bin, _cfg: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+                )
+                self.assertEqual((code, err.getvalue()), (0, ""))
+                return out.getvalue()
+
+            self.assertEqual(command("status"), "No Claude profiles registered.\n")
+            command("connect", "work", "--install-root", str(_make_fake_install(base)))
+            self.assertIn("- work: ready |", command("status"))
+            self.assertIn("Claude billing attestation recorded for 'work'", command("attest-billing", "work", "--ttl-days", "15"))
+
+            claude = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            self.assertEqual(adapter.discover_instances(), (claude,))
+            self.assertEqual(adapter.active_label(), "work")
+            ready = adapter.preflight_instance(claude)
+            self.assertEqual(ready.readiness, ReadinessState.READY)
+            self.assertTrue(ready.route_policy.endswith("; text input only, no images or PDFs)"), ready.route_policy)
+
+            plan = self._plan_with_claude(adapter)
+            self.assertEqual(
+                [item.spec.scoped_id for item in plan.admitted], ["openai--main", "google--main", "claude--work"],
             )
-            plan = plan_interactive_launch(
-                instance_name="default",
-                cwd="app",
-                provider_filter="",
-                cli_ui_mode="full",
-                config=multi_cfg,
-                adapters={"openai": oa_adapter, "google": gg_adapter, "claude": prod_adapter},
-                terminal=_AutoTerminal(),
+            self.assertEqual(list(plan.excluded), [])
+            for provider_filter in ("claude", "claude/work"):
+                narrowed = self._plan_with_claude(adapter, provider_filter=provider_filter)
+                self.assertEqual([item.spec.scoped_id for item in narrowed.admitted], ["claude--work"])
+
+    def test_an_adapter_for_another_placement_reads_no_claude_account(self) -> None:
+        """The constructor refuses such a placement already; this is the second check, before any account is read."""
+        for placement, read in (("sandbox", True), ("remote", True), ("elsewhere", False)):
+            with self.subTest(placement=placement):
+                loader = Mock(return_value={})
+                adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(profile_loader=loader)
+                adapter._placement = placement
+                self.assertEqual(adapter.discover_instances(), ())
+                self.assertIs(loader.called, read)
+
+    def test_claude_account_that_is_not_ready_is_left_out_with_its_reason(self) -> None:
+        """Each reason keeps only the Claude account out and is shown, with and without providers.toml."""
+        from oc_providers.catalog import LaunchRefusedError
+        from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal
+
+        def signed_out(manager, record):
+            t2c_profiles.record_profile_signed_out(
+                manager.profiles_root / "work", label="work", cfg_dir_name=record.config_dir.name,
+                reason="auth_status_logged_out", sandbox_root=manager.sandbox_root,
             )
-            self.assertEqual([i.spec.scoped_id for i in plan.admitted], ["openai--main", "google--main"])
-            self.assertTrue(any(ex.kind == "claude" and ex.label == "work" for ex in plan.excluded))
+
+        def held(manager, record):
+            _latch_hold(manager._make_hold_store(), record.account_hold_key)
+
+        def no_billing_answer(manager, _record):
+            (manager.profiles_root / "work" / t2c_profiles._BILLING_ATTESTATION_FILE).unlink()
+
+        def damaged(manager, _record):
+            (manager.profiles_root / "work" / t2c_profiles._PROFILE_FILE).write_text("[]", encoding="ascii")
+
+        unfinished = (
+            "Claude sign-in is still running or did not finish; finish it, or run "
+            "`oc-sandbox claude connect work --install-root PATH` again"
+        )
+
+        def program_is_copied(manager, _record):
+            (manager.profiles_root / "work" / t2c_profiles._PROFILE_FILE).unlink()
+
+        def sign_in_is_open(manager, _record):
+            path = manager.profiles_root / "work" / t2c_profiles._PROFILE_FILE
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="ascii")), "state": "enrolling"}), encoding="ascii")
+
+        def credentials_in_the_sandbox(manager, _record):
+            folder = manager.sandbox_root / ".claude"
+            folder.mkdir(mode=0o700)
+            (folder / ".credentials.json").write_text('{"oauth":true}\n', encoding="ascii")
+
+        def nothing(_manager, _record):
+            return None
+
+        def state_open_to_others(manager, _record):
+            manager.state_root.chmod(0o770)
+
+        def holds_is_a_file(manager, _record):
+            manager.holds_root.rename(manager.state_root / "holds-aside")
+            manager.holds_root.write_text("", encoding="ascii")
+
+        def program_vanishes(tree, pin):
+            """A file goes away between the listing of its folder and the look at it."""
+            check, aside = t2c_pin._check_safe_name, tree.parent.parent / "aside"
+
+            def vanish(name):
+                check(name)
+                if name == "claude":
+                    (tree / name).rename(aside)
+
+            tree.chmod(0o700)
+            try:
+                with patch.object(t2c_pin, "_check_safe_name", vanish):
+                    return pin.claude_version, t2c_pin.compute_tree_digest(tree)
+            finally:
+                aside.rename(tree / "claude")
+
+        other_version = {"version_probe_fn": lambda tree, _pin: ("9.9.9", t2c_pin.compute_tree_digest(tree))}
+        other_files = {"version_probe_fn": lambda _tree, pin: (pin.claude_version, "0" * 64)}
+        for change, options, readiness, detail in (
+            (None, {}, ReadinessState.DISCONNECTED, "disconnected"),
+            (signed_out, {}, ReadinessState.DISCONNECTED, t2c_profiles.format_signed_out_message("work")),
+            (held, {}, ReadinessState.HELD, "held (overage_hold"),
+            (no_billing_answer, {}, ReadinessState.NEEDS_VERIFY,
+             t2c_profiles.format_billing_refusal_message("work", "billing_attestation_missing")),
+            (nothing, other_version, ReadinessState.NEEDS_VERIFY,
+             "Claude binary pin mismatch (claude_version_pin_mismatch). Run `oc-sandbox claude connect work --install-root PATH`. "
+             "PATH must be the absolute path of a folder that holds only the program file `claude` (version 2.1.355): the program itself, not a link."),
+            (nothing, other_files, ReadinessState.NEEDS_VERIFY, "Claude binary pin mismatch ("),
+            (damaged, {}, ReadinessState.NEEDS_VERIFY, "Claude profile damaged ("),
+            (program_is_copied, {}, ReadinessState.NEEDS_VERIFY, unfinished),
+            (sign_in_is_open, {}, ReadinessState.NEEDS_VERIFY, unfinished),
+            (credentials_in_the_sandbox, {}, ReadinessState.NEEDS_VERIFY, "competing Claude credentials detected ("),
+            (state_open_to_others, {}, ReadinessState.NEEDS_VERIFY, "Claude state unavailable ("),
+            (holds_is_a_file, {}, ReadinessState.NEEDS_VERIFY, "Claude state unavailable ("),
+            (nothing, {"version_probe_fn": program_vanishes}, ReadinessState.NEEDS_VERIFY, "Claude account check failed ("),
+        ):
+            with (
+                self.subTest(change=getattr(change, "__name__", "never connected"), options=sorted(options)),
+                tempfile.TemporaryDirectory(prefix="oc-t2c-out-") as td,
+            ):
+                base = Path(td)
+                manager, adapter = self._claude_account(base, **options)
+                if change is not None:
+                    change(manager, manager.connect(
+                        "work", install_root=_make_fake_install(base), stream=io.StringIO(),
+                        auth_runner=lambda _bin, _cfg: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+                        billing_prompt_fn=lambda _prompt: "y",
+                    ))
+                terminal = _AutoTerminal()
+                plan = self._plan_with_claude(adapter, terminal=terminal)
+                self.assertEqual([item.spec.scoped_id for item in plan.admitted], ["openai--main", "google--main"])
+                (excluded,) = plan.excluded
+                self.assertEqual((excluded.kind, excluded.label, excluded.reason), ("claude", "work", readiness.value))
+                self.assertTrue(excluded.detail.startswith(detail), excluded.detail)
+                self.assertIn(f"Excluded provider claude/work: {excluded.detail} (zero relay started).", terminal.lines)
+                with self.assertRaises(LaunchRefusedError) as refused:
+                    self._plan_with_claude(adapter, provider_filter="claude/work")
+                self.assertEqual(refused.exception.code, f"provider_{readiness.value}")
+                self.assertIn(excluded.detail, str(refused.exception))
+                # Only providers.toml still names an account whose folder is refused.
+                unnamed_account = change in (None, state_open_to_others)
+                bare = self._plan_with_claude(adapter, configured=False)
+                self.assertEqual([item.spec.scoped_id for item in bare.admitted], ["google--main", "openai--main"])
+                self.assertEqual(list(bare.excluded), [] if unnamed_account else [excluded])
+                with self.assertRaises(LaunchRefusedError) as unnamed:
+                    self._plan_with_claude(adapter, provider_filter="claude", configured=False)
+                self.assertIn(
+                    "No active 'claude' registration selected." if unnamed_account else excluded.detail, str(unnamed.exception),
+                )
+                if excluded.detail == unfinished:
+                    status = io.StringIO()
+                    self.assertEqual(manager.status(stream=status), 1)
+                    self.assertEqual(status.getvalue(), f"- work: {unfinished}\n")
+                    manager.connect(
+                        "work", install_root=_make_fake_install(base, "second-install"), stream=io.StringIO(),
+                        auth_runner=lambda _bin, _cfg: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+                        billing_prompt_fn=lambda _prompt: "y",
+                    )
+                    self.assertEqual(list(self._plan_with_claude(adapter).excluded), [])
+                    continue
+                with self.assertRaises(LaunchRefusedError) as alone:
+                    self._plan_with_claude(adapter, configured=False, alone=True)
+                self.assertIn(
+                    "`oc-sandbox claude connect LABEL --install-root PATH`" if unnamed_account
+                    else f"claude/work: {excluded.detail}", str(alone.exception),
+                )
+
+    def test_a_refused_claude_state_folder_is_not_read_and_the_other_providers_start(self) -> None:
+        from oc_providers.catalog import LaunchRefusedError
+        from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal
+
+        def private(manager, path):
+            t2c_profiles._ensure_private_dir(path, sandbox_root=manager.sandbox_root, uid=os.getuid())
+
+        def link(name):
+            def change(manager, target):
+                path = {"state": manager.state_root, "parent": manager.state_root.parent, "profiles": manager.profiles_root}[name]
+                private(manager, path.parent)
+                path.symlink_to(target / path.relative_to(manager.state_root.parent))
+            return change
+
+        def real_folder(manager, target):
+            private(manager, manager.state_root.parent.parent)
+            shutil.copytree(target, manager.state_root.parent)
+            for path in (manager.state_root.parent, manager.state_root, manager.profiles_root):
+                path.chmod(0o700)
+
+        def open_to_others(which):
+            def change(manager, target):
+                real_folder(manager, target)
+                getattr(manager, which).chmod(0o770)
+            return change
+
+        check = t2c_profiles._check_dir_stat_trusted
+
+        def owned_by_another(info, cur, **options):
+            owner = 12345 if cur.name == "claude" else info.st_uid
+            check(types.SimpleNamespace(st_uid=owner, st_mode=info.st_mode), cur, **options)
+
+        unreadable = {"_scan_profile_records": Mock(side_effect=PermissionError(13, "Permission denied", "profiles"))}
+        for title, change, replaced, said in (
+            ("state folder is a link", link("state"), {}, "Refusing symlink component"),
+            ("parent folder is a link", link("parent"), {}, "Refusing symlink component"),
+            ("profiles folder is a link", link("profiles"), {}, "Refusing symlink component"),
+            ("state folder open to others", open_to_others("state_root"), {}, "Refusing group/world-writable directory"),
+            ("profiles folder open to others", open_to_others("profiles_root"), {}, "Refusing group/world-writable directory"),
+            ("another owner", real_folder, {"_check_dir_stat_trusted": owned_by_another}, "owned by uid 12345"),
+            ("inside the sandbox", real_folder, {}, "inside the agent-writable sandbox"),
+            ("not readable", real_folder, unreadable, "Permission denied"),
+        ):
+            with self.subTest(title), tempfile.TemporaryDirectory(prefix="oc-t2c-refused-") as td:
+                base = Path(td)
+                manager, adapter = self._claude_account(base)
+                target = base / "other"
+                for label in ("elsewhere-one", "elsewhere-two"):
+                    (target / "claude" / "profiles" / label).mkdir(parents=True, mode=0o700)
+                change(manager, target)
+                if title == "inside the sandbox":
+                    manager._sandbox_root = adapter._sandbox_root = manager.state_root.parent
+                listed = []
+
+                def noted(real, listed=listed):
+                    def call(path=".", *args):
+                        listed.append(os.path.realpath(f"/proc/self/fd/{path}" if isinstance(path, int) else path))
+                        return real(path, *args)
+                    return call
+
+                terminal, out = _AutoTerminal(), io.StringIO()
+                with (
+                    patch.multiple(t2c_profiles, **replaced) if replaced else contextlib.nullcontext(),
+                    patch.object(os, "listdir", noted(os.listdir)), patch.object(os, "scandir", noted(os.scandir)),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    plan = self._plan_with_claude(adapter, configured=False, terminal=terminal)
+                    message = err.getvalue()
+                    refusals = []
+                    for provider_filter in ("claude", "claude/work"):
+                        with self.assertRaises(LaunchRefusedError) as refused:
+                            self._plan_with_claude(adapter, provider_filter=provider_filter, configured=False)
+                        refusals.append(str(refused.exception))
+                    with self.assertRaises((t2c_profiles.ClaudeProfileError, PermissionError)) as status:
+                        manager.status(stream=out)
+                    if title != "not readable":
+                        for command in (manager.recover_hold, manager.disconnect):
+                            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, said):
+                                command("elsewhere-one", stream=out)
+                self.assertEqual([item.spec.scoped_id for item in plan.admitted], ["google--main", "openai--main"])
+                self.assertEqual(list(plan.excluded), [])
+                self.assertTrue(message.startswith("Claude accounts are left out: Claude state unavailable ("), message)
+                self.assertEqual((message.count("\n"), message.count(said)), (1, 1), message)
+                self.assertIn("No active 'claude' registration selected.", refusals[0])
+                self.assertIn(said, refusals[1])
+                self.assertIn(said, str(status.exception))
+                self.assertNotIn("elsewhere", "\n".join([err.getvalue(), out.getvalue(), str(status.exception), *refusals, *terminal.lines]))
+                self.assertEqual([path for path in listed if os.path.realpath(base) in path], [])
+
+    def test_a_missing_claude_state_folder_is_no_message(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-list-") as td, contextlib.redirect_stderr(io.StringIO()) as err:
+            _manager, adapter = self._claude_account(Path(td))
+            self.assertEqual((adapter.discover_instances(), err.getvalue()), ((), ""))
+
+    def test_connect_says_which_folder_it_needs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-path-") as td, patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+            base = Path(td)
+            manager, _adapter = self._claude_account(base)
+            for path in (_make_fake_install(base) / "claude", base / "missing"):
+                with self.subTest(path.name):
+                    err = io.StringIO()
+                    code = cli_entry.run(
+                        ["local", "connect", "work", "--install-root", str(path)], stdout=io.StringIO(), stderr=err,
+                        manager_factory=lambda: manager, auth_runner=Mock(side_effect=AssertionError("sign-in started")),
+                    )
+                    self.assertEqual((code, err.getvalue()), (
+                        1, "oc-sandbox claude: PATH must be the absolute path of a folder that holds only the program file "
+                        "`claude` (version 2.1.355): the program itself, not a link.\n",
+                    ))
 
     def test_connect_objects_do_not_print_their_values(self) -> None:
         for cls in (t2c_profiles._ConnectStorageContext, t2c_profiles._ConnectStagingTarget):
@@ -2523,199 +2604,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             for name, value in values.items():
                 with self.subTest(cls=cls.__name__, field=name):
                     self.assertNotIn(value, shown)
-
-    def _populate_leftover_stage0(self, target: Path, kind: str) -> None:
-        if target.exists() or target.is_symlink():
-            target.unlink()
-        if kind == "valid":
-            target.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
-            target.chmod(0o600)
-        elif kind == "corrupt":
-            target.write_text("not = [valid toml", encoding="ascii")
-            target.chmod(0o600)
-        elif kind == "broken_symlink":
-            os.symlink(target.parent / "does-not-exist", target)
-        else:
-            os.mkfifo(target)
-
-    def _assert_in_process_paths_ignore_stage0(
-        self,
-        *,
-        home: Path,
-        cfg: Path,
-        sbox: Path,
-        state: Path,
-        inst: Path,
-        unavail: str,
-    ) -> None:
-        from oc_providers.catalog import LaunchRefusedError, plan_interactive_launch
-        from oc_providers.config import LaunchDefaults, ProviderConfig
-        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
-        from oc_remote import session as remote_session
-        from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal, _StubHttpProviderAdapter
-
-        claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
-        oa_spec = ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription")
-        both_cfg = ProviderConfig(
-            instances=(oa_spec, claude_spec),
-            provider_defaults={"openai": "main", "claude": "work"},
-            launch=LaunchDefaults(default_provider=("openai", "main"), default_model="gpt-5.4"),
-        )
-        oa_stub = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
-        term = _AutoTerminal()
-
-        ad_local = t2c_session_adapter.ClaudeT2cSessionAdapter(
-            home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-        )
-        ad_remote = ad_local.for_remote_placement()
-        self.assertFalse(ad_local.is_qualified("subscription", "sandbox"))
-        self.assertFalse(ad_local.is_qualified("subscription", "remote"))
-        self.assertFalse(ad_remote.is_qualified("subscription", "sandbox"))
-        self.assertFalse(ad_remote.is_qualified("subscription", "remote"))
-        for ad in (ad_local, ad_remote):
-            pf = ad.preflight_instance(claude_spec)
-            self.assertEqual(pf.readiness, ReadinessState.UNQUALIFIED)
-            self.assertEqual(pf.route_policy, unavail)
-
-        local_plan = plan_interactive_launch(
-            instance_name="default",
-            cwd="app",
-            provider_filter="",
-            cli_ui_mode="full",
-            config=both_cfg,
-            adapters={"openai": oa_stub, "claude": ad_local},
-            terminal=term,
-        )
-        self.assertEqual([i.spec.scoped_id for i in local_plan.admitted], ["openai--main"])
-        with self.assertRaises(LaunchRefusedError) as e_loc_f:
-            plan_interactive_launch(
-                instance_name="default",
-                cwd="app",
-                provider_filter="claude/work",
-                cli_ui_mode="full",
-                config=both_cfg,
-                adapters={"openai": oa_stub, "claude": ad_local},
-                terminal=term,
-            )
-        self.assertEqual(e_loc_f.exception.code, "route_unqualified")
-
-        rem_plan, _, _, _, rem_routes = remote_session._plan_remote_slots(
-            intent=remote_session.RemoteLaunchIntent(None, "dev1", "launch"),
-            instance="dev1",
-            config_dir=cfg,
-            adapters={"openai": oa_stub, "claude": ad_remote},
-            provider_config=both_cfg,
-            terminal=term,
-        )
-        self.assertEqual([i.spec.scoped_id for i in rem_plan.admitted], ["openai--main"])
-        self.assertIsNone(rem_routes)
-        with self.assertRaises(LaunchRefusedError) as e_rem_f:
-            remote_session._plan_remote_slots(
-                intent=remote_session.RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
-                instance="dev1",
-                config_dir=cfg,
-                adapters={"openai": oa_stub, "claude": ad_remote},
-                provider_config=both_cfg,
-                terminal=term,
-            )
-        self.assertEqual(e_rem_f.exception.code, "route_unqualified")
-
-        mgr = t2c_profiles.ClaudeProfileManager(
-            home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-        )
-        st_out = io.StringIO()
-        self.assertEqual(mgr.status(stream=st_out), 0)
-        self.assertIn(unavail, st_out.getvalue())
-        self.assertNotIn("Stage 0", st_out.getvalue())
-        with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cn:
-            mgr.connect(
-                "work",
-                install_root=inst,
-                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
-            )
-        self.assertEqual(e_cn.exception.code, "claude_live_route_closed")
-        with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
-            cli_out = io.StringIO()
-            cli_err = io.StringIO()
-            self.assertEqual(cli_entry.run(["local", "status"], stdout=cli_out, stderr=cli_err, manager_factory=lambda: mgr), 0)
-            self.assertIn(unavail, cli_out.getvalue())
-            self.assertNotIn("Stage 0", cli_out.getvalue())
-            self.assertEqual(
-                cli_entry.run(["local", "connect", "work", "--install-root", str(inst)], stdout=cli_out, stderr=cli_err, manager_factory=lambda: mgr),
-                1,
-            )
-            self.assertIn(unavail, cli_err.getvalue())
-
-    def test_leftover_claude_stage0_file_is_never_read_and_opens_nothing(self) -> None:
-        """A leftover claude-stage0.toml (valid, corrupt, symlink, or FIFO) is never read and opens nothing."""
-        import builtins
-        from oc_claude import live_route
-
-        unavail = live_route.CLAUDE_UNAVAILABLE_MESSAGE
-        real_os_open = os.open
-        real_open = builtins.open
-
-        def _assert_not_stage0(path_arg) -> None:
-            text = os.fsdecode(path_arg) if isinstance(path_arg, (bytes, str, os.PathLike)) else ""
-            if "claude-stage0.toml" in text:
-                raise AssertionError(f"unexpected open of leftover file: {text}")
-
-        def _spy_os_open(path, *args, **kwargs):
-            _assert_not_stage0(path)
-            return real_os_open(path, *args, **kwargs)
-
-        def _spy_open(file, *args, **kwargs):
-            _assert_not_stage0(file)
-            return real_open(file, *args, **kwargs)
-
-        with tempfile.TemporaryDirectory(prefix="oc-leftover-") as td:
-            base = Path(td)
-            base.chmod(0o700)
-            home = base / "home"
-            cfg = home / ".config" / "oc-sandbox"
-            sbox = home / "opencode-sandbox"
-            state = home / ".local" / "state" / "oc-sandbox" / "claude"
-            for d in (home, cfg, sbox):
-                d.mkdir(parents=True, mode=0o700)
-            inst = _make_fake_install(base)
-            leftover = cfg / "claude-stage0.toml"
-
-            stub_bin = base / "stub-bin"
-            stub_bin.mkdir(mode=0o700)
-            podman_log = base / "podman.log"
-            podman_stub = stub_bin / "podman"
-            podman_stub.write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
-            podman_stub.chmod(0o700)
-            env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
-
-            for kind in ("valid", "corrupt", "broken_symlink", "fifo"):
-                self._populate_leftover_stage0(leftover, kind)
-                with (
-                    patch.object(os, "open", side_effect=_spy_os_open),
-                    patch.object(builtins, "open", side_effect=_spy_open),
-                ):
-                    self._assert_in_process_paths_ignore_stage0(
-                        home=home, cfg=cfg, sbox=sbox, state=state, inst=inst, unavail=unavail,
-                    )
-                for cli_args in (
-                    ("--provider", "claude/work"),
-                    ("--remote", "--provider", "claude/work"),
-                    ("claude", "connect", "work", "--install-root", str(inst)),
-                ):
-                    res = subprocess.run(
-                        [str(REPO_ROOT / "oc-sandbox"), *cli_args],
-                        env=env_cli, capture_output=True, text=True, timeout=10.0,
-                    )
-                    self.assertNotEqual(res.returncode, 0, (kind, cli_args))
-                    self.assertIn(unavail, res.stderr, (kind, cli_args))
-                res_st = subprocess.run(
-                    [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
-                    env=env_cli, capture_output=True, text=True, timeout=10.0,
-                )
-                self.assertEqual(res_st.returncode, 0, (kind, res_st.stderr))
-                self.assertIn(unavail, res_st.stdout)
-                self.assertNotIn("Stage 0", res_st.stdout)
-                self.assertFalse(podman_log.exists())
 
     def _run_mock_tty_billing_prompt(self, chunks: list[bytes], *, account_key: str) -> t2c_profiles.BillingAttestation:
         idx = [0]
@@ -2739,10 +2627,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             return t2c_profiles.prompt_billing_attestation(label="work", account_hold_key=account_key)
 
     def test_p14_billing_attestation_custody_cli_prompt_and_connect_rollback(self) -> None:
-        """Point 14: attest-billing CLI (closed/open), TTY prompt, strict validation, dir_fd custody, and connect rollback."""
-        from oc_claude import live_route
-
-        unavail = live_route.CLAUDE_UNAVAILABLE_MESSAGE
+        """Point 14: attest-billing CLI, TTY prompt, strict validation, dir_fd custody, and connect rollback."""
         with tempfile.TemporaryDirectory(prefix="oc-p14-") as td:
             base = Path(td)
             base.chmod(0o700)
@@ -2756,36 +2641,30 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             uid = os.getuid()
             fake_ak = "a" * 64
 
-            # 0. LIVE_ROUTE_OPEN <-> REQUIRED_CLOSED_GAPS_BEFORE_OPEN tie: open ONLY when gap list is empty!
-            self.assertFalse(live_route.LIVE_ROUTE_OPEN)
-            self.assertTrue(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN) > 0)
-            with patch.object(live_route, "LIVE_ROUTE_OPEN", True):
-                self.assertFalse(live_route.is_live_route_open())
-                with patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()):
-                    self.assertTrue(live_route.is_live_route_open())
-
-            # 1. Real stubbed `./oc-sandbox claude attest-billing` while LIVE_ROUTE_OPEN = False -> refused offline
+            # 1. The launcher checks the attest-billing arguments and hands only good ones to the isolated entry
             stub_bin = base / "stub-bin"
             stub_bin.mkdir(mode=0o700)
             podman_log = base / "podman.log"
             (stub_bin / "podman").write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
             (stub_bin / "podman").chmod(0o700)
             env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+            launcher = launcher_checkout(base)
             for cli_args in (
                 ("claude", "attest-billing", "work"),
                 ("claude", "attest-billing", "work", "--ttl-days", "15"),
             ):
-                r_cl = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
-                self.assertEqual(r_cl.returncode, 1)
-                self.assertIn(unavail, r_cl.stderr)
+                r_cl = subprocess.run([str(launcher), *cli_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+                self.assertEqual(json.loads(r_cl.stdout), ["oc_claude/cli_entry.py", "local", *cli_args[1:]])
             for bad_args in (
                 ("claude", "attest-billing", "Bad_Label"),
                 ("claude", "attest-billing", "work", "--ttl-days", "0"),
                 ("claude", "attest-billing", "work", "--ttl-days", "31"),
                 ("claude", "attest-billing", "work", "--ttl-days", "abc"),
             ):
-                r_bad = subprocess.run([str(REPO_ROOT / "oc-sandbox"), *bad_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
-                self.assertNotEqual(r_bad.returncode, 0)
+                r_bad = subprocess.run([str(launcher), *bad_args], env=env_cli, capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(r_bad.returncode, 2)
+                self.assertEqual(r_bad.stdout, "")
             self.assertFalse(podman_log.exists())
             self.assertFalse(state.exists())
 
@@ -2825,22 +2704,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 )
             self.assertEqual(e_bad_mk.exception.code, "invalid_billing_record")
 
-            # 3. Closed-route manager & cli_entry refuse attest-billing; bad cli args return usage (2)
-            closed_mgr = t2c_profiles.ClaudeProfileManager(home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state)
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_clm:
-                closed_mgr.attest_billing("work", prompt_fn=lambda _p: "y")
-            self.assertEqual(e_clm.exception.code, "claude_live_route_closed")
-            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
-                err_b = io.StringIO()
-                self.assertEqual(cli_entry.run(["local", "attest-billing", "work"], stderr=err_b, manager_factory=lambda: closed_mgr), 1)
-                self.assertIn(unavail, err_b.getvalue())
-                self.assertEqual(cli_entry.run(["local", "attest-billing", "work", "--ttl-days", "nope"], stderr=io.StringIO(), manager_factory=lambda: closed_mgr), 2)
-
-            # 4. Open test manager: declining billing rolls back cleanly BEFORE history/profile commit; P3-7 rollback cleans up failure
+            # 3. Bad cli args return usage (2)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
+            with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+                self.assertEqual(cli_entry.run(["local", "attest-billing", "work", "--ttl-days", "nope"], stderr=io.StringIO(), manager_factory=lambda: mgr), 2)
+
+            # 4. Declining billing rolls back cleanly BEFORE history/profile commit; P3-7 rollback cleans up failure
             auth_ok = lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude")
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_bad_ttl:
                 mgr.connect("work", install_root=inst, auth_runner=auth_ok, billing_prompt_fn=lambda _p: "y", billing_ttl_days=31)
@@ -2891,7 +2762,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     cli_entry.run(
                         ["local", "attest-billing", "work"],
                         stdout=out_ab, stderr=io.StringIO(), manager_factory=lambda: mgr,
-                        allow_closed_live_route_for_testing=True,
                     ),
                     0,
                 )
@@ -3045,7 +2915,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     cli_entry.run(
                         ["local", "attest-billing", "work", "--ttl-days", "7"],
                         stdout=out_ttl, stderr=io.StringIO(), manager_factory=lambda: mgr,
-                        allow_closed_live_route_for_testing=True,
                     ),
                     0,
                 )
@@ -3067,7 +2936,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         cli_entry.run(
                             ["local", "attest-billing", "work", "--ttl-days", bad_ttl],
                             stdout=io.StringIO(), stderr=io.StringIO(), manager_factory=lambda: mgr,
-                            allow_closed_live_route_for_testing=True,
                         ),
                         2,
                         bad_ttl,
@@ -3325,7 +3193,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 mounted_homes=(sbox,),
                 profile_loader=lambda: {"work": snap},
                 version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
-                allow_closed_live_route_for_testing=True,
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
 
@@ -3490,7 +3357,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     mounted_homes=(sbox,),
                     profile_loader=lambda: {"work": snap},
                     version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
-                    allow_closed_live_route_for_testing=True,
                 )
 
                 def _owner() -> None:
@@ -3603,7 +3469,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 d.mkdir(parents=True, mode=0o700)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
-                allow_closed_live_route_for_testing=True,
             )
 
             def _fake_auth(bin_dir: Path, cfg_dir: Path) -> t2c_profiles.AuthStatusResult:
@@ -3635,7 +3500,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         stdout=out_ok, stderr=err_ok,
                         manager_factory=lambda: mgr,
                         auth_runner=_fake_auth,
-                        allow_closed_live_route_for_testing=True,
                     )
                 self.assertEqual(rc_ok, 0, err_ok.getvalue())
                 self.assertIn("Claude profile 'near1g' connected", out_ok.getvalue())
@@ -3655,7 +3519,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     stdout=out_big, stderr=err_big,
                     manager_factory=lambda: mgr,
                     auth_runner=_fake_auth,
-                    allow_closed_live_route_for_testing=True,
                 )
                 self.assertEqual(rc_big, 1)
                 self.assertIn(str(one_gib + 1), err_big.getvalue())
@@ -3677,7 +3540,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     stdout=out_tree, stderr=err_tree,
                     manager_factory=lambda: mgr,
                     auth_runner=_fake_auth,
-                    allow_closed_live_route_for_testing=True,
                 )
                 self.assertEqual(rc_tree, 1)
                 self.assertIn("1 GiB", err_tree.getvalue())
@@ -3724,7 +3586,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ig:
             t2c_connect.raise_if_invalid_grant("work", "oauth invalid_grant")
         self.assertEqual(e_ig.exception.code, "invalid_grant_reauth_required")
-        self.assertIn("oc-sandbox claude connect work", str(e_ig.exception))
+        self.assertIn("oc-sandbox claude connect work --install-root PATH", str(e_ig.exception))
         tail_buf = bytearray()
         t2c_connect._append_bounded_tail(tail_buf, b"", cap=8)
         self.assertEqual(tail_buf, b"")
@@ -4078,17 +3940,25 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_me:
                 t2c_connect.resolve_pinned_entrypoint_relpath(base / "no-bin")
             self.assertEqual(e_me.exception.code, "missing_pinned_entrypoint")
-            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_no:
                 t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir)
+            self.assertIn(t2c_launch.INSTALL_ROOT_HELP, str(e_no.exception))
             exe = bin_dir / "claude"
             exe.write_text("#!/bin/sh\n", encoding="utf-8")
             exe.chmod(0o600)
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_nx:
                 t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir)
             self.assertEqual(e_nx.exception.code, "non_executable_pinned_entrypoint")
+            self.assertIn(t2c_launch.INSTALL_ROOT_HELP, str(e_nx.exception))
             exe.chmod(0o700)
             self.assertEqual(t2c_connect.resolve_pinned_entrypoint_relpath(bin_dir), "claude")
             digest = t2c_pin.compute_tree_digest(bin_dir)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_run:
+                t2c_connect.verify_signin_claude_version(
+                    bin_dir, tree_sha256=digest, entrypoint_relpath="claude",
+                    probe_version_fn=Mock(side_effect=t2c_launch.T2cRefusal("claude_version_probe_failed")),
+                )
+            self.assertIn(t2c_launch.INSTALL_ROOT_HELP, str(e_run.exception))
             for wrong in ("2.1.247", "2.1.257", "2.1.356"):
                 with self.subTest(wrong=wrong), self.assertRaises(t2c_profiles.ClaudeProfileError) as refused:
                     t2c_connect.verify_signin_claude_version(
@@ -4097,7 +3967,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     )
                 self.assertEqual(refused.exception.code, "claude_connection_policy_unmeasured")
                 self.assertEqual(str(refused.exception),
-                                 f"This version of oc-sandbox needs Claude Code 2.1.355, but found {wrong}.")
+                                 f"This version of oc-sandbox needs Claude Code 2.1.355, but found {wrong}. {t2c_launch.format_connect_help('LABEL')}")
             # Bad return shape (bare str like r1's broken stub!) fails closed cleanly instead of crashing with TypeError
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_shape:
                 t2c_connect.verify_signin_claude_version(
@@ -4337,7 +4207,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         passwd_home=real_pw_home,
                         runtime_max_sec=300,
                         popen_fn=_stub_popen,
-                        allow_closed_live_route_for_testing=True,
                     )
                 try:
                     self.assertIs(type(real_started), tuple)
@@ -4417,7 +4286,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 home_dir=var_home_user,
                 sandbox_root=sb,
                 state_root=state_dir,
-                allow_closed_live_route_for_testing=True,
             )
             short_base = Path("/tmp") / f"oc-r2-{secrets.token_hex(4)}"
             short_base.mkdir(mode=0o700)
@@ -4483,7 +4351,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     label=label_32,
                     state_root=mgr.state_root,
                     sandbox_root=mgr.sandbox_root,
-                    allow_closed_live_route_for_testing=True,
                     deps=deps,
                 )
                 out, err = io.StringIO(), io.StringIO()
@@ -4498,7 +4365,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         stderr=err,
                         manager_factory=lambda: mgr,
                         auth_runner=runner,
-                        allow_closed_live_route_for_testing=True,
                     )
                 self.assertEqual(rc, 0, msg=err.getvalue())
                 self.assertEqual(len(seen_control_socks), 2)
@@ -4601,7 +4467,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     home_dir=base,
                     sandbox_root=sb,
                     state_root=state_dir,
-                    allow_closed_live_route_for_testing=True,
                 )
 
                 def _run_cli_connect(label: str, *, mode: str) -> tuple[int, str, str]:
@@ -4688,7 +4553,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     )
                     runner = t2c_connect.make_interactive_auth_runner(
                         label=label, state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                     out, err = io.StringIO(), io.StringIO()
                     orig_select = t2c_connect.selectors.DefaultSelector.select
@@ -4725,7 +4590,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                                 stdout=out, stderr=err,
                                 manager_factory=lambda: mgr,
                                 auth_runner=runner,
-                                allow_closed_live_route_for_testing=True,
                             )
                         warning = "The sign-in may still be listed in your Anthropic account. You can remove it there."
                         self.assertNotIn(warning.encode("ascii"), tty_output)
@@ -4966,7 +4830,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             runtime_root = Path(runtime_td)
             manager = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, state_root=base / "state", sandbox_root=base / "sandbox",
-                allow_closed_live_route_for_testing=True,
             )
             install = _make_fake_install(base)
             deps = t2c_connect.SigninRuntimeDeps(
@@ -4977,7 +4840,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             )
             runner = t2c_connect.make_interactive_auth_runner(
                 label="work", state_root=manager.state_root, sandbox_root=manager.sandbox_root,
-                allow_closed_live_route_for_testing=True, deps=deps,
+                deps=deps,
             )
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
@@ -4991,7 +4854,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 result = cli_entry.run(
                     ["local", "connect", "work", "--install-root", str(install)],
                     stdout=stdout, stderr=stderr, manager_factory=lambda: manager, auth_runner=runner,
-                    allow_closed_live_route_for_testing=True,
                 )
 
             notice = "The sign-in may still be listed in your Anthropic account. You can remove it there."
@@ -5038,7 +4900,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         ctx = t2c_connect._SigninContext(
             label=label, bin_dir=base, cfg_dir=cfg, locks_dir=base, sandbox_root=base,
             tree_sha256="a" * 64, entrypoint_relpath="claude", passwd_home=str(base), uid=os.getuid(),
-            allow_closed_live_route_for_testing=True, deps=t2c_connect.SigninRuntimeDeps(),
+            deps=t2c_connect.SigninRuntimeDeps(),
         )
         if phase == "login":
             payload = ("https://claude.ai/oauth/authorize?fixture=1", b"", b"")
@@ -5119,20 +4981,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             drainer2.start()
             try:
                 mgr = t2c_profiles.ClaudeProfileManager(
-                    home_dir=base, sandbox_root=sb, state_root=state_dir, allow_closed_live_route_for_testing=True,
+                    home_dir=base, sandbox_root=sb, state_root=state_dir,
                 )
 
-                # Closed route & invalid label guards
-                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cl:
-                    t2c_connect.run_interactive_claude_signin(
-                        label="a", bin_dir=inst, cfg_dir=base, state_root=state_dir, sandbox_root=sb,
-                        allow_closed_live_route_for_testing=False,
-                    )
-                self.assertEqual(e_cl.exception.code, "claude_live_route_closed")
+                # Invalid label guard
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_il:
                     t2c_connect.run_interactive_claude_signin(
                         label="BAD!", bin_dir=inst, cfg_dir=base, state_root=state_dir, sandbox_root=sb,
-                        allow_closed_live_route_for_testing=True,
                     )
                 self.assertEqual(e_il.exception.code, "invalid_label")
 
@@ -5166,7 +5021,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     )
                     runner = t2c_connect.make_interactive_auth_runner(
                         label=label, state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                     with patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"):
                         return mgr.connect(label, install_root=inst, auth_runner=runner, stream=io.StringIO())
@@ -5829,7 +5684,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 (inst / "claude").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 os.chmod(inst / "claude", 0o755)
                 mgr = t2c_profiles.ClaudeProfileManager(
-                    home_dir=base, state_root=base / "state", sandbox_root=sb, allow_closed_live_route_for_testing=True,
+                    home_dir=base, state_root=base / "state", sandbox_root=sb,
                 )
                 script_exhaust = (
                     "import sys\n"
@@ -5884,7 +5739,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 )
                 runner_ex = t2c_connect.make_interactive_auth_runner(
                     label="exhaust3", state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
-                    allow_closed_live_route_for_testing=True, deps=deps_ex,
+                    deps=deps_ex,
                 )
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ex:
                     mgr.connect("exhaust3", install_root=inst, auth_runner=runner_ex, stream=io.StringIO())
@@ -6280,7 +6135,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             )
             t2c_connect.run_interactive_claude_signin(
                 label="work", bin_dir=base, cfg_dir=base, state_root=base, sandbox_root=base,
-                allow_closed_live_route_for_testing=True, deps=deps,
+                deps=deps,
             )
             clock.assert_called_once_with(time.CLOCK_BOOTTIME)
         self.assertEqual(limits, [600, 30])
@@ -6313,11 +6168,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             ):
                 t2c_connect.run_interactive_claude_signin(
                     label="work", bin_dir=bin_dir, cfg_dir=base, state_root=base, sandbox_root=base,
-                    allow_closed_live_route_for_testing=True, deps=deps,
+                    deps=deps,
                 )
             login.assert_not_called()
             self.assertEqual(str(refused.exception),
-                             "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356.")
+                             "This version of oc-sandbox needs Claude Code 2.1.355, but found 2.1.356. " + t2c_launch.format_connect_help("LABEL"))
 
     def test_unexpected_signin_failure_after_a_sent_code_carries_the_account_note(self) -> None:
         from oc_claude import t2c_connect
@@ -6350,7 +6205,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as raised:
                     t2c_connect.run_interactive_claude_signin(
                         label="work", bin_dir=base, cfg_dir=base, state_root=base, sandbox_root=base,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 self.assertIs(raised.exception, failure)
                 notes = [
@@ -6504,7 +6359,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             sandbox.mkdir(mode=0o700)
             manager = t2c_profiles.ClaudeProfileManager(
                 home_dir=base, state_root=base / "state", sandbox_root=sandbox,
-                allow_closed_live_route_for_testing=True,
             )
             manager.profiles_root.mkdir(mode=0o700, parents=True)
             lock_path = manager.profiles_root / ".registration.lock"
@@ -6813,7 +6667,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 runtime_tmp_root=runtime_root,
             )
             manager = t2c_profiles.ClaudeProfileManager(
-                home_dir=base, sandbox_root=sandbox, state_root=state, allow_closed_live_route_for_testing=True,
+                home_dir=base, sandbox_root=sandbox, state_root=state,
             )
             if refused_step is None:
                 original_scan = t2c_connect._verify_post_run_state
@@ -6829,7 +6683,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 ):
                     signed_out = t2c_connect.probe_confined_auth_status_signed_out(
                         label=label, bin_dir=install, cfg_dir=cfg, state_root=state, sandbox_root=sandbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 self.assertTrue(signed_out)
                 self.assertEqual(events[0], ("status", "preflight"))
@@ -6847,12 +6701,12 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 if signed_out_probe:
                     t2c_connect.probe_confined_auth_status_signed_out(
                         label=label, bin_dir=install, cfg_dir=cfg, state_root=state, sandbox_root=sandbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 else:
                     runner = t2c_connect.make_interactive_auth_runner(
                         label=label, state_root=state, sandbox_root=sandbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                     manager.connect(
                         label, install_root=install, auth_runner=runner, stream=io.StringIO(),
@@ -6885,11 +6739,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         # 1. format_signed_out_message & parse_auth_status_signed_out
         self.assertEqual(
             t2c_profiles.format_signed_out_message("work"),
-            "Claude profile 'work' is signed out; run `oc-sandbox claude connect work`.",
+            "Claude profile 'work' is signed out; run `oc-sandbox claude connect work --install-root PATH`.",
         )
         self.assertEqual(
             t2c_profiles.format_signed_out_message(""),
-            "Claude profile is signed out; run `oc-sandbox claude connect <label>`.",
+            "Claude profile is signed out; run `oc-sandbox claude connect <label> --install-root PATH`.",
         )
         self.assertTrue(t2c_connect.parse_auth_status_signed_out(b'{"loggedIn":false,"authMethod":"none"}'))
         self.assertTrue(t2c_connect.parse_auth_status_signed_out(b'{"loggedIn":true,"authMethod":"none"}'))
@@ -6909,7 +6763,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             exe.chmod(0o700)
 
             mgr = t2c_profiles.ClaudeProfileManager(
-                state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+                home_dir=base, state_root=state, sandbox_root=sbox,
             )
             def _auth_ok(_b: Path, c: Path) -> t2c_profiles.AuthStatusResult:
                 cred = c / ".credentials.json"
@@ -6954,7 +6808,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     bad_body,
                 )
 
-            # Valid cfg_dir-bound signed-out marker -> status reports "signed out" + `oc-sandbox claude connect work`, zero .credentials.json opens
+            # Valid cfg_dir-bound signed-out marker -> status reports "signed out" + `oc-sandbox claude connect work --install-root PATH`, zero .credentials.json opens
             t2c_profiles.record_profile_signed_out(
                 label_dir, label="work", cfg_dir_name=cfg_name, reason="auth_status_logged_out", sandbox_root=sbox, now_unix=1700000000,
             )
@@ -6980,7 +6834,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             with patch.object(builtins, "open", side_effect=_no_cred_open), patch.object(os, "open", side_effect=_no_cred_os_open):
                 rc = mgr.status(stream=buf)
             self.assertEqual(rc, 0)
-            self.assertIn("- work: signed out | run `oc-sandbox claude connect work`", buf.getvalue())
+            self.assertIn("- work: signed out | run `oc-sandbox claude connect work --install-root PATH`", buf.getvalue())
 
             # Failed reconnect on an existing signed-out profile MUST preserve signed-out.json
             def _auth_fail(_b: Path, _c: Path) -> t2c_profiles.AuthStatusResult:
@@ -7008,16 +6862,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertIn("- work: ready |", buf2.getvalue())
             marker.unlink()
 
-            # 2. probe_confined_auth_status_signed_out: closed route gate, invalid label, egress refusal, rc=1 signed-out, rc=0 logged-in
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as closed_err:
-                t2c_connect.probe_confined_auth_status_signed_out(
-                    label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
-                )
-            self.assertEqual(closed_err.exception.code, "claude_live_route_closed")
+            # 2. probe_confined_auth_status_signed_out: invalid label, egress refusal, rc=1 signed-out, rc=0 logged-in
             with self.assertRaises(t2c_profiles.ClaudeProfileError) as inv_err:
                 t2c_connect.probe_confined_auth_status_signed_out(
                     label="bad!label", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
-                    allow_closed_live_route_for_testing=True,
                 )
             self.assertEqual(inv_err.exception.code, "invalid_label")
             rt_root = base / "rt"
@@ -7034,7 +6882,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertTrue(
                     t2c_connect.probe_confined_auth_status_signed_out(
                         label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 )
             with (
@@ -7044,16 +6892,619 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertFalse(
                     t2c_connect.probe_confined_auth_status_signed_out(
                         label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 )
             with patch.object(t2c_connect, "_run_confined_step_with_marker", return_value=((b"", b""), 1, object(), ("evil.example", "blocked"))):
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as eg_err:
                     t2c_connect.probe_confined_auth_status_signed_out(
                         label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
-                        allow_closed_live_route_for_testing=True, deps=deps,
+                        deps=deps,
                     )
                 self.assertEqual(eg_err.exception.code, "claude_egress_refused")
+
+
+class ClaudeCommandProcessTests(unittest.TestCase):
+    """The command as the launcher starts it: an isolated Python that finds only the packages of the entry file."""
+
+    _START = """\
+import os, pwd, runpy, sys
+checkout, home = sys.argv[1:]
+pwd.getpwuid = lambda uid: pwd.struct_passwd(("account", "x", uid, os.getgid(), "", home, "/bin/sh"))
+sys.argv = [checkout + "/oc_claude/cli_entry.py", "local", "status"]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit as end:
+    status = end.code
+from oc_claude import t2c_connect
+print("connect:", t2c_connect.make_interactive_auth_runner.__name__)
+print("loaded:", *sorted({name.partition(".")[0] for name in sys.modules if name.startswith("oc_")}))
+raise SystemExit(status)
+"""
+
+    def test_the_real_command_starts_isolated_and_imports_all_it_needs(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-command-"))).resolve()
+        home.chmod(0o700)
+        done = subprocess.run(
+            [sys.executable, "-IB", "-c", self._START, str(REPO_ROOT), str(home)],
+            cwd="/", env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60.0,
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(done.stdout.splitlines()[-3:], [
+            "No Claude profiles registered.",
+            "connect: make_interactive_auth_runner",
+            "loaded: oc_claude oc_egress oc_providers",
+        ])
+
+
+class RealAccountGuardTests(unittest.TestCase):
+    """The guard of the account suites catches each kind of access. A scratch home stands in for the real one."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-guard-"))).resolve()
+        self.base.chmod(0o700)
+        self.home = self.base / "home"
+        self.state_parent = self.home / ".local" / "state"
+        self.ran = self.base / "program-ran"
+        program_dir = self.home / ".local" / "bin"
+        for directory in (self.home, self.home / ".local", self.state_parent, program_dir):
+            directory.mkdir(mode=0o700)
+        self.program = program_dir / "claude"
+        self.program.write_text(f"#!/bin/sh\n: > '{self.ran}'\n", encoding="ascii")
+        self.program.chmod(0o700)
+        self.state = self.state_parent / "oc-sandbox"
+        self.guard = shared.AccountGuard(str(self.home))
+        self.guard.start()
+        self.addCleanup(self.guard.stop)
+
+    def assert_recorded(self, kind, count=1):
+        found = self.guard.take()
+        self.assertEqual([text.partition(": ")[0] for text in found], [kind] * count, found)
+
+    def assert_refused(self, kind, call):
+        with self.assertRaises(RealAccountAccess):
+            call()
+        self.assert_recorded(kind)
+
+    def python(self, code, *args, prefix=()):
+        return subprocess.run(
+            [*prefix, sys.executable, "-IB", "-c", code, *map(str, args)], capture_output=True, text=True, timeout=30.0,
+        )
+
+    def test_every_way_to_reach_the_state_folder_is_refused_and_changes_nothing(self):
+        parent = os.open(self.state_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.addCleanup(os.close, parent)
+        name = self.state.name
+        for title, call in (
+            ("stat", lambda: os.stat(self.state)),
+            ("exists", self.state.exists),
+            ("lstat below", lambda: os.lstat(self.state / "claude")),
+            ("stat from a descriptor", lambda: os.stat(name, dir_fd=parent, follow_symlinks=False)),
+            ("open from a descriptor", lambda: os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)),
+            ("mkdir from a descriptor", lambda: os.mkdir(name, 0o700, dir_fd=parent)),
+            ("mkdir", self.state.mkdir),
+            ("lock file", lambda: os.open(self.state / "a.lock", os.O_RDWR | os.O_CREAT, 0o600)),
+            ("read", lambda: open(self.state / "profile.json", encoding="ascii")),
+            ("list", lambda: os.listdir(self.state)),
+            ("link", lambda: os.symlink("elsewhere", self.state)),
+            ("rename", lambda: os.rename(self.ran, self.state)),
+            ("sign-in folder", lambda: os.stat(self.home / ".config" / "oc-sandbox" / "openai")),
+            ("own Claude folder", lambda: os.listdir(self.home / ".claude")),
+            ("own Claude file", lambda: os.stat(self.home / ".claude.json")),
+            ("Claude folder of the sandbox", lambda: os.stat(self.home / "opencode-sandbox" / ".claude")),
+            ("Claude file of the sandbox", lambda: os.stat(self.home / "opencode-sandbox" / ".claude.json")),
+        ):
+            with self.subTest(title):
+                self.assert_refused(shared.STATE, call)
+        self.assertEqual(os.listdir(self.state_parent), [])
+        self.assertEqual(self.guard.take(), [])
+
+    def test_the_default_roots_of_the_account_packages_are_refused(self):
+        from oc_google import registration as google_registration
+
+        def google_lock():
+            with google_registration.google_account_session_lock("d" * 64, shared=False):
+                self.fail("the account lock was created")
+
+        with account_home(self.home):
+            for title, call in (
+                ("claude status", lambda: t2c_profiles.ClaudeProfileManager().status(stream=io.StringIO())),
+                ("claude holds", lambda: t2c_session_adapter.ClaudeT2cSessionAdapter()._make_hold_store()),
+                ("google labels", google_registration.RegistrationJournal.list_labels),
+                ("google lock", google_lock),
+            ):
+                with self.subTest(title):
+                    self.assert_refused(shared.STATE, call)
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_the_installed_claude_program_and_the_default_runner_are_refused(self):
+        link = self.base / "linked-program"
+        link.symlink_to(self.program)
+        path = {"PATH": str(self.program.parent)}
+        default_runner = types.FunctionType(
+            compile("_default_namespace_runner()", "adapter-code", "eval"), vars(t2c_session_adapter),
+        )
+        for title, kind, call in (
+            ("absolute", shared.PROGRAM, lambda: subprocess.run([str(self.program), "--version"], timeout=10.0)),
+            ("from PATH", shared.PROGRAM, lambda: subprocess.run(["claude", "--version"], env=path, timeout=10.0)),
+            ("behind env", shared.PROGRAM, lambda: subprocess.run(["/usr/bin/env", "-i", str(self.program)], timeout=10.0)),
+            ("through a link", shared.PROGRAM, lambda: subprocess.run([str(link)], timeout=10.0)),
+            ("spawn", shared.PROGRAM, lambda: os.posix_spawn(str(self.program), [str(self.program)], {})),
+            ("read", shared.PROGRAM, self.program.read_bytes),
+            ("default runner", shared.RUNNER, default_runner),
+        ):
+            with self.subTest(title):
+                self.assert_refused(kind, call)
+        self.assertFalse(self.ran.exists())
+
+    def test_the_network_is_refused_and_local_sockets_are_not(self):
+        documentation_host = ("192.0.2.1", 9)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for title, call in (
+                ("connect", lambda: probe.connect(documentation_host)),
+                ("send", lambda: probe.sendto(b"x", documentation_host)),
+                ("name", lambda: socket.create_connection(("claude.invalid", 443), timeout=1.0)),
+                ("old lookup", lambda: socket.gethostbyname("claude.invalid")),
+            ):
+                with self.subTest(title):
+                    self.assert_refused(shared.NETWORK, call)
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            socket.create_connection(("localhost", server.getsockname()[1]), timeout=5.0).close()
+        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+            server.bind("\0" + self.base.name)
+            server.listen(1)
+            client.connect(server.getsockname())
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_python_child_is_guarded_too_even_when_it_hides_the_refusal(self):
+        reach = "import os, sys\nos.stat(sys.argv[1])\n"
+        child = self.python(reach, self.state)
+        self.assertEqual(child.returncode, 1)
+        self.assertIn("RealAccountAccess: real account state", child.stderr)
+        self.assert_recorded(shared.STATE)
+
+        hidden = "import os, sys\ntry:\n    os.mkdir(sys.argv[1])\nexcept BaseException:\n    pass\n"
+        self.assertEqual(self.python(hidden, self.state, prefix=("/usr/bin/env", "-i", "A=b")).returncode, 0)
+        self.assert_recorded(shared.STATE)
+
+        nested = "import subprocess, sys\nsubprocess.run([sys.executable, '-c', *sys.argv[1:]], stderr=subprocess.DEVNULL)\n"
+        self.assertEqual(self.python(nested, reach, self.state).returncode, 0)
+        self.assert_recorded(shared.STATE)
+
+        start = "import subprocess, sys\nsubprocess.run([sys.argv[1] + '/claude'])\n"
+        self.assertEqual(self.python(start, self.program.parent).returncode, 1)
+        self.assert_recorded(shared.PROGRAM)
+        connect = "import socket\nsocket.socket(type=socket.SOCK_DGRAM).connect(('192.0.2.1', 9))\n"
+        self.assertEqual(self.python(connect).returncode, 1)
+        self.assert_recorded(shared.NETWORK)
+
+        self.assertFalse(self.ran.exists())
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_every_form_of_a_python_child_is_guarded_and_keeps_its_names(self):
+        folder = self.base / "programs"
+        folder.mkdir(mode=0o700)
+        code = (
+            "import os, sys\n"
+            "try:\n    os.stat(sys.argv[1])\n    print('reached')\nexcept BaseException as error:\n    print(type(error).__name__)\n"
+            "print(__name__, sys.argv, globals().get('__file__'), repr(sys.path[0]))\n"
+        )
+        script = folder / "script.py"
+        script.write_text(code, encoding="ascii")
+        direct, wrapped = folder / "direct", folder / "wrapped"
+        direct.write_text(f"#!{sys.executable} -B\n{code}", encoding="ascii")
+        wrapped.write_text(f"#!/usr/bin/env python3\n{code}", encoding="ascii")
+        for program in (direct, wrapped):
+            program.chmod(0o700)
+        state = str(self.state)
+        beside = repr(str(folder))
+        for title, argv, text, first, file, path in (
+            ("file", [sys.executable, "-B", str(script), state], None, str(script), str(script), beside),
+            ("relative file", [sys.executable, "-B", "script.py", state], None, "script.py", str(script), beside),
+            ("first line", [str(direct), state], None, str(direct), str(direct), beside),
+            ("first line with env", [str(wrapped), state], None, str(wrapped), str(wrapped), beside),
+            ("behind env", ["/usr/bin/env", "-i", "A=b", sys.executable, str(script), state], None,
+             str(script), str(script), beside),
+            ("input", [sys.executable, "-IB", "-", state], code, "-", None, None),
+        ):
+            with self.subTest(title):
+                done = subprocess.run(
+                    argv, input=text, cwd=folder, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30.0,
+                )
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                refusal, names = done.stdout.splitlines()
+                self.assertEqual(refusal, "RealAccountAccess")
+                self.assertTrue(names.startswith(f"__main__ {[first, state]} {file} "), names)
+                if path is not None:
+                    self.assertTrue(names.endswith(path), names)
+                self.assert_recorded(shared.STATE)
+        direct.chmod(0o600)
+        with self.assertRaises(PermissionError):
+            subprocess.run([str(direct), state], timeout=30.0)
+        refused = subprocess.run([sys.executable, "-B", str(script), str(self.base)], capture_output=True, text=True, timeout=30.0)
+        self.assertEqual(refused.stdout.splitlines()[0], "reached")
+        self.assertEqual(self.guard.take(), [])
+        self.assertEqual(os.listdir(self.state_parent), [])
+
+    def test_python_in_any_other_form_is_refused_before_it_starts(self):
+        mark = f"open({str(self.ran)!r}, 'w').close()"
+        script = self.base / "script.py"
+        script.write_text(mark, encoding="ascii")
+        folder = self.base / "folder"
+        folder.mkdir(mode=0o700)
+        (folder / "__main__.py").write_text(mark, encoding="ascii")
+        tools = self.base / "tools"
+        tools.mkdir(mode=0o700)
+        for name, line in (("plain", sys.executable), ("split", f"/usr/bin/env -S {sys.executable} -B")):
+            (tools / name).write_text(f"#!{line}\n{mark}\n", encoding="ascii")
+            (tools / name).chmod(0o700)
+        path = {"PATH": f"{tools}:/usr/bin:/bin"}
+        for title, args, options in (
+            ("module", [sys.executable, "-m", "this"], {}),
+            ("long code", [sys.executable, "-c", mark + "#" * 100_000], {}),
+            ("no code", [sys.executable, "-c"], {}),
+            ("code in the same word", [sys.executable, f"-Bc{mark}"], {}),
+            ("only code in the same word", [sys.executable, f"-c{mark}", str(script)], {}),
+            ("unknown option", [sys.executable, "--check-hash-based-pycs", "never", str(script)], {}),
+            ("folder", [sys.executable, str(folder)], {}),
+            ("env with one string", ["/usr/bin/env", "-S", f"{sys.executable} {script}"], {}),
+            ("env that removes a name", ["env", "-u", "HOME", sys.executable, str(script)], {}),
+            ("first line with env and one string", [str(tools / "split")], {}),
+            ("script from PATH", ["plain"], {"env": path}),
+            ("script from PATH behind env", ["env", "plain"], {"env": path}),
+            ("script from PATH with its name in the working folder", ["plain"], {"env": path, "cwd": str(tools)}),
+            ("executable", ["any-name", str(script)], {"executable": sys.executable}),
+            ("one string", sys.executable, {"input": mark.encode()}),
+            ("shell string", f"{sys.executable} {script}", {"shell": True}),
+        ):
+            with self.subTest(title):
+                self.assert_refused(
+                    "child the guard cannot follow", lambda args=args, options=options: subprocess.run(args, timeout=30.0, **options),
+                )
+        with self.subTest("more words than a list"):
+            self.assert_refused("child the guard cannot follow", lambda: subprocess.Popen([sys.executable, str(script)], -1))
+        self.assertFalse(self.ran.exists())
+
+    def test_a_link_into_a_protected_folder_is_no_way_around(self):
+        links = self.base / "links"
+        links.mkdir(mode=0o700)
+        (links / "state").symlink_to(self.state)
+        (links / "file").symlink_to(self.state / "profile.json")
+        (links / "parent").symlink_to("../home/.local/state")
+        (links / "again").symlink_to("parent")
+        (links / "program").symlink_to(self.program)
+        (links / "deep").symlink_to(self.program.parent)
+        at = os.open(links, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.addCleanup(os.close, at)
+        for title, kind, call in (
+            ("read below", shared.STATE, lambda: open(links / "state" / "profile.json", encoding="ascii")),
+            ("read the file", shared.STATE, (links / "file").read_bytes),
+            ("list", shared.STATE, lambda: os.listdir(links / "state")),
+            ("chain", shared.STATE, lambda: os.stat(links / "again" / "oc-sandbox")),
+            ("write", shared.STATE, lambda: open(links / "parent" / "oc-sandbox" / "new", "w", encoding="ascii")),
+            ("remove", shared.STATE, lambda: os.unlink(links / "parent" / "oc-sandbox")),
+            ("behind two dots", shared.STATE, lambda: os.stat(f"{links}/deep/../state/oc-sandbox")),
+            ("from a descriptor", shared.STATE, lambda: os.stat("state", dir_fd=at)),
+            ("open from a descriptor", shared.STATE, lambda: os.open("state/profile.json", os.O_RDONLY, dir_fd=at)),
+            ("through /proc", shared.STATE, lambda: os.stat(f"/proc/self/fd/{at}/state/profile.json")),
+            ("program", shared.PROGRAM, (links / "program").read_bytes),
+        ):
+            with self.subTest(title):
+                self.assert_refused(kind, call)
+        # Linux follows 40 links in one name. The last one can still lead into the folder.
+        for number in range(41):
+            (links / f"hop{number}").symlink_to(f"hop{number - 1}" if number else self.state)
+        self.assert_refused(shared.STATE, lambda: os.stat(links / "hop39"))
+        with self.assertRaises(OSError):
+            os.stat(links / "hop40")
+        # The links themselves are scratch.
+        self.assertTrue(os.path.islink(links / "state"))
+        os.unlink(links / "state")
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_program_search_may_ask_for_an_entry_below_the_claude_folder_and_do_nothing_else_there(self):
+        tools = self.home / ".claude" / "tools"
+        with shared._quiet():
+            tools.mkdir(parents=True, mode=0o700)
+            (tools / "helper").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            (tools / "helper").chmod(0o700)
+            (tools / "alias").symlink_to(self.state)
+        with patch.dict(os.environ, {"PATH": f"{tools}:/usr/bin:/bin"}):
+            self.guard.searched = shared.AccountGuard(str(self.home)).searched
+            self.assertEqual(shutil.which("helper"), str(tools / "helper"))
+            self.assertIsNone(shutil.which("no-such-program"))
+        self.assertEqual(self.guard.take(), [])
+        for title, call in (
+            ("read", (tools / "helper").read_bytes),
+            ("write", lambda: (tools / "new").write_bytes(b"")),
+            ("list", lambda: os.listdir(tools)),
+            ("folder itself", lambda: os.stat(tools)),
+            ("below an entry", lambda: os.stat(tools / "helper" / "more")),
+            ("beside it", lambda: os.stat(self.home / ".claude" / "settings.json")),
+            ("link out of it", lambda: os.stat(tools / "alias")),
+        ):
+            with self.subTest(title):
+                self.assert_refused(shared.STATE, call)
+
+    def test_a_child_whose_record_is_lost_ends_at_once_and_is_noticed(self):
+        """Also when the child is a grandchild and the process between them ignores how it ended."""
+        lost = (
+            "import os, sys\n"
+            "report = sys.modules['_account_guard']._active[-1].report\n"
+            "{}\n"
+            "try:\n    os.stat(sys.argv[1])\nexcept BaseException:\n    pass\nprint('went on')\n"
+        )
+        between = (
+            "import subprocess, sys\n"
+            "print(subprocess.run([sys.executable, '-c', *sys.argv[1:]], capture_output=True, text=True).stdout + 'done')\n"
+        )
+        ways = [
+            ("removed", "os.unlink(report)"),
+            # Neither a write nor the removal of the record works here, whoever runs the test.
+            ("replaced", "os.unlink(report); os.mkdir(report)"),
+        ]
+        if os.geteuid():
+            ways.append(("not writable", "os.chmod(report, 0o400); os.chmod(os.path.dirname(report), 0o500)"))
+        reports = Path(self.guard.report).parent
+        for title, way in ways:
+            for nested in (False, True):
+                with self.subTest(title, nested=nested):
+                    try:
+                        if nested:
+                            done = self.python(between, lost.format(way), self.state)
+                            self.assertEqual((done.returncode, done.stdout), (0, "done\n"))
+                        else:
+                            done = self.python(lost.format(way), self.state)
+                            self.assertEqual((done.returncode, done.stdout), (119, ""))
+                    finally:
+                        reports.chmod(0o700)
+                    self.assert_recorded("child the guard cannot follow")
+
+    def test_a_child_without_a_place_for_its_record_does_not_start(self):
+        reports = Path(self.guard.report).parent
+        reports.rename(self.base / "aside")
+        try:
+            with self.assertRaisesRegex(RealAccountAccess, "no place for its records"):
+                self.python(f"open({str(self.ran)!r}, 'w').close()")
+        finally:
+            (self.base / "aside").rename(reports)
+        self.assert_recorded("child the guard cannot follow")
+        self.assertFalse(self.ran.exists())
+
+    def test_a_child_record_that_arrives_while_records_are_read_is_kept(self):
+        child = shared.AccountGuard(str(self.home), self.guard.scratch, self.guard.new_report())
+
+        def report(detail):
+            with self.assertRaises(RealAccountAccess):
+                child.refuse(shared.STATE, detail)
+
+        report("first")
+        real_loads = json.loads
+
+        def loads(line):
+            if not late:
+                late.append(True)
+                report("second")
+            return real_loads(line)
+
+        late = []
+        with patch.object(json, "loads", loads):
+            found = self.guard.take()
+        self.assertEqual([text.splitlines()[0] for text in found], [f"{shared.STATE}: first"])
+        self.assertEqual([text.splitlines()[0] for text in self.guard.take()], [f"{shared.STATE}: second"])
+
+    def test_the_default_runner_is_guarded_whenever_the_adapter_is_loaded(self):
+        done = self.python(
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from oc_claude import t2c_session_adapter as adapter\n"
+            "eval(compile('_default_namespace_runner()', 'adapter-code', 'eval'), vars(adapter))\n",
+            REPO_ROOT,
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("RealAccountAccess: default Claude runner", done.stderr)
+        self.assert_recorded(shared.RUNNER)
+
+    def tools(self):
+        folder = Path(tempfile.mkdtemp(dir=self.base))
+        for name in ("mkdir", "cat", "grep"):
+            (folder / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+        return folder
+
+    def shell(self, path, home, text=False, cwd=None):
+        """What a shell finds through PATH alone: its HOME, its PATH, and what `claude` printed and how it ended."""
+        made = Path(tempfile.mkdtemp(dir=self.base)) / "made"
+        script = "mkdir \"$MADE\"; printf '%s\\n' \"$HOME\" \"$PATH\" | cat | grep ''; claude 2>/dev/null; echo \"$?\""
+        done = subprocess.run(
+            script if text else ["/bin/sh", "-c", script], shell=text, cwd=cwd, timeout=10.0, capture_output=True, text=True,
+            env={"HOME": str(home), "PATH": path, "MADE": str(made)},
+        )
+        self.assertTrue(made.is_dir(), done.stderr)
+        found_home, found_path, *answer = done.stdout.splitlines()
+        return found_home, found_path, answer
+
+    def test_a_program_the_guard_cannot_follow_gets_no_account(self):
+        tools, stub, installed = self.tools(), self.base / "stub", self.program.parent
+        stub.mkdir(mode=0o700)
+        (stub / "claude").write_text("#!/bin/sh\necho stub\n", encoding="ascii")
+        (stub / "claude").chmod(0o700)
+        # The mark is the place of the folder with the refusing program.
+        for title, text, path, answer in (
+            ("list", False, f"@{installed}:{tools}", ["1"]),
+            ("text", True, f"@{installed}:{tools}", ["1"]),
+            ("last entry", False, f"{tools}:@{installed}", ["1"]),
+            ("stub ahead", False, f"{stub}:{tools}:@{installed}", ["stub", "0"]),
+        ):
+            with self.subTest(title):
+                home, found, ended = self.shell(path.replace("@", ""), self.home, text)
+                self.assertEqual(
+                    (os.listdir(home), found, ended), ([], path.replace("@", f"{self.guard.scratch}/programs:"), answer),
+                )
+                self.assert_recorded(shared.PROGRAM, int(answer == ["1"]))
+        self.assertFalse(self.ran.exists())
+        self.assertEqual(self.shell(str(tools), self.base), (str(self.base), str(tools), ["127"]))
+        if not any(map(os.path.lexists, shared._SYSTEM_PROGRAMS)):
+            self.assertEqual(self.shell("/usr/bin:/bin", self.base)[1], "/usr/bin:/bin")
+
+    def test_a_refusal_is_noticed_also_when_no_file_can_be_written(self):
+        # The limit stands for a full disk, and the shell hides how the program ended.
+        subprocess.run(
+            ["/bin/sh", "-c", "ulimit -f 0; claude 2>/dev/null || true"],
+            env={"PATH": str(self.program.parent)}, check=True, timeout=10.0,
+        )
+        self.assert_recorded(shared.PROGRAM)
+        self.assertFalse(self.ran.exists())
+
+    def test_a_guard_whose_refusing_program_cannot_run_does_not_start(self):
+        active, guard = list(shared._active), shared.AccountGuard(str(self.home))
+        with patch.object(shared.shutil, "which", return_value=None), self.assertRaisesRegex(RealAccountAccess, "no program can run"):
+            guard.start()
+        self.assertEqual(shared._active, active)
+        self.assertFalse(os.path.lexists(guard.scratch))
+
+    def test_an_installation_for_the_whole_system_is_refused_and_the_system_programs_stay(self):
+        system, version = self.tools(), self.base / "version"
+        version.write_text(f"#!/bin/sh\n: > '{self.ran}'\n", encoding="ascii")
+        version.chmod(0o700)
+        for installed in (False, True):
+            if installed:
+                (system / "claude").symlink_to(version)
+            with (
+                self.subTest(installed=installed), patch.object(shared, "_SYSTEM_PROGRAMS", (str(system / "claude"),)),
+                patch.object(shared, "_DEFAULT_PATH", str(system)),
+            ):
+                guard = shared.AccountGuard(str(self.home))
+                guard.start()
+                try:
+                    ahead = f"{guard.scratch}/programs:" if installed else ""
+                    # An empty entry, and an empty PATH, mean the folder the child starts in.
+                    for path, cwd in (
+                        (f"@{system}", None), (f"{self.base}:@{system}", None), (f"@{system}:", self.base), ("@", system),
+                    ):
+                        found = self.shell(path.replace("@", ""), self.base, cwd=cwd)[1:]
+                        self.assertEqual(found, (path.replace("@", ahead), ["1" if installed else "127"]), path)
+                    subprocess.run(["cat"], env={"PATH": str(system)}, stdin=subprocess.DEVNULL, check=True, timeout=10.0)
+                    # A child without PATH uses the default of the system.
+                    self.assertEqual(shared._unwatched_env({}, "."), {"PATH": f"{ahead}{system}"} if installed else {})
+                    for program in (system / "claude", version) if installed else ():
+                        with self.assertRaises(RealAccountAccess):
+                            subprocess.run([str(program)], timeout=10.0)
+                finally:
+                    found = [entry.partition(": ")[0] for entry in guard.stop()]
+                self.assertEqual(found, [shared.PROGRAM] * (6 if installed else 0))
+        self.assertFalse(self.ran.exists())
+
+    def test_a_suite_fails_when_a_program_it_started_changed_the_state(self):
+        with shared._quiet():
+            self.state.mkdir(mode=0o700)
+            (self.state / "old").touch()
+        for title, script in (
+            ("new file", ": > \"$1/new\""), ("changed file", "echo x > \"$1/old\""),
+            ("other permissions", "chmod 640 \"$1/old\""), ("removed file", "rm \"$1/new\""),
+        ):
+            with self.subTest(title):
+                with (
+                    patch.object(shared, "_ACCOUNT_HOME", str(self.home)),
+                    patch.object(unittest, "addModuleCleanup") as register,
+                ):
+                    guard_real_accounts()
+                subprocess.run(["/bin/sh", "-c", script, "_", str(self.state)], check=True, timeout=10.0)
+                with self.assertRaisesRegex(RealAccountAccess, "changed account state: .*another program of this account"):
+                    register.call_args.args[0]()
+        self.assertEqual(self.guard.take(), [])
+
+    def test_only_a_child_with_the_exact_code_a_suite_names_starts_unchanged(self):
+        code = "import sys\nprint(open('/proc/self/cmdline', 'rb').read().split(b'\\0')[3] == sys.argv[1].encode())\n"
+        self.assertEqual(self.python(code, code).stdout, "False\n")
+        with patch.object(shared, "_exact", {code}):
+            self.assertEqual(self.python(code, code).stdout, "True\n")
+            self.assertEqual(self.python(code + "\n", code + "\n").stdout, "False\n")
+            nested = "import subprocess, sys\nsubprocess.run([sys.executable, '-IB', '-c', sys.argv[1], sys.argv[1]])\n"
+            self.assertEqual(self.python(nested, code).stdout, "True\n")
+
+    def test_a_python_child_that_stays_inside_its_scratch_runs_as_before(self):
+        code = "from __future__ import annotations\nimport sys\nprint(__name__, sys.argv)\nraise SystemExit(7)\n"
+        child = self.python(code, "one", "two words")
+        self.assertEqual((child.returncode, child.stderr), (7, ""))
+        self.assertEqual(child.stdout, "__main__ ['-c', 'one', 'two words']\n")
+        self.assertEqual(self.guard.take(), [])
+
+    def test_the_account_commands_of_this_checkout_are_refused_and_a_scratch_checkout_is_not(self):
+        # Each start would end with a usage message if the guard let it through.
+        for argv in (
+            [str(REPO_ROOT / "oc-sandbox"), "claude", "no-such-command"],
+            ["/bin/bash", str(REPO_ROOT / "oc-sandbox"), "google", "no-such-command"],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc_claude" / "cli_entry.py")],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc_google" / "cli_entry.py")],
+            [sys.executable, "-IB", str(REPO_ROOT / "oc-openai-session.py"), "--remote-session"],
+            [str(REPO_ROOT / "oc-sandbox"), "--provider", "claude/work", "-n"],
+            [str(REPO_ROOT / "oc-sandbox"), "-n", "--provider=google"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_refused(shared.COMMAND, lambda argv=argv: subprocess.run(argv, capture_output=True, timeout=10.0))
+        done = subprocess.run(
+            [str(launcher_checkout(self.base)), "claude", "status"], env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10.0,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["oc_claude/cli_entry.py", "local", "status"])
+        self.assertEqual(self.guard.take(), [])
+
+    def test_a_launcher_copy_that_looks_into_the_account_home_is_refused(self):
+        launcher = self.base / "oc-sandbox"
+        shutil.copy2(REPO_ROOT / "oc-sandbox", launcher)
+        for argv in (
+            [str(launcher), "-i", "relay-0", "-n"], ["/bin/bash", str(launcher), "-n", "-i", "relay-0"],
+            ["bash", "-o", "pipefail", str(launcher), "-i", "relay-0"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_refused(shared.COMMAND, lambda argv=argv: subprocess.run(argv, capture_output=True, timeout=10.0))
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
+        skipped = subprocess.run([str(launcher), "-l", "-n", "-a"], env=env, capture_output=True, text=True, timeout=10.0)
+        self.assertIn("-a only makes sense with -d", skipped.stderr)
+        shared.launcher_uses_only_home(launcher)
+        done = subprocess.run(
+            [str(launcher), "-i", "relay-0", "-n"], env=env, capture_output=True, text=True, timeout=10.0,
+        )
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("invalid instance name", done.stderr)
+        self.assertEqual(self.guard.take(), [])
+        with self.assertRaisesRegex(AssertionError, "in another way now"):
+            shared.launcher_uses_only_home(launcher)
+
+    def test_a_suite_with_the_guard_fails_the_test_that_hides_an_access(self):
+        def hide():
+            with contextlib.suppress(AssertionError):
+                os.stat(self.state)
+
+        class Example(unittest.TestCase):
+            def test_clean(self):
+                """Reach nothing."""
+
+            def test_hidden(self):
+                hide()
+
+        with (
+            patch.object(shared, "_ACCOUNT_HOME", str(self.home)),
+            patch.object(unittest, "addModuleCleanup") as register,
+        ):
+            guard_real_accounts()
+        finish = register.call_args.args[0]
+        result = unittest.TestResult()
+        try:
+            # Not as a suite: a suite would run the module fixtures of this file a second time.
+            for name in ("test_clean", "test_hidden"):
+                Example(name).run(result)
+            hide()
+        finally:
+            with self.assertRaisesRegex(RealAccountAccess, "outside a test"):
+                finish()
+        self.assertEqual(result.testsRun, 2)
+        self.assertEqual(result.errors, [])
+        ((failed, message),) = result.failures
+        self.assertEqual(failed.id().rpartition(".")[2], "test_hidden")
+        self.assertIn(str(self.state), message)
 
 
 if __name__ == "__main__":

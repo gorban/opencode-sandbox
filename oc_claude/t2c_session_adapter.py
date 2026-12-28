@@ -40,7 +40,6 @@ from oc_providers.contracts import (
 )
 from oc_providers.ordinary_holds import POST_RUN_ANOMALY_FINDING_KINDS, OrdinaryHoldError, OrdinaryHoldRecord, OrdinaryHoldStore
 
-from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open, require_live_route_open
 from .t2c_accounting import (
     CLAUDE_STEP_CALLS,
     ClaudeCallAccountant,
@@ -84,6 +83,7 @@ from .t2c_profiles import (
     check_state_paths,
     format_billing_refusal_message,
     format_signed_out_message,
+    format_unfinished_sign_in,
     open_rolling_ledger,
     read_profile_signed_out_reason,
     record_profile_signed_out,
@@ -102,6 +102,7 @@ from .t2c_launch import (
     build_holder_argv,
     build_holder_env,
     derive_host_workspace_path,
+    format_connect_help,
     resolve_effective_output_tokens,
     validate_launch_inputs,
 )
@@ -832,9 +833,7 @@ def _default_namespace_runner(
     holder_env: Mapping[str, str],
     derived_cwd: str,
     private_root: Path,
-    allow_closed_live_route_for_testing: bool = False,
 ) -> SpawnedClaudeProcess:
-    require_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing)
     if snapshot.binary_pin.claude_version != CLAUDE_WIRE_COUNT_VERSION:
         raise T2cVersionRefusal(snapshot.binary_pin.claude_version)
     ns_root = private_root / "ns"
@@ -852,7 +851,6 @@ def _default_namespace_runner(
         holder_env=ns_env,
         passwd_home=str(_account_home()),
         popen_fn=subprocess.Popen,
-        allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
     )
     return SpawnedClaudeProcess(
         proc=proc,
@@ -1918,7 +1916,7 @@ class ClaudeT2cBroker:
             self._reply_pre_init_refusal(conn, ref.user_message)
             return
         except T2cRefusal as ref:
-            msg = f"Claude binary pin mismatch ({ref.code}); update or re-verify the pinned installation before launching."
+            msg = f"Claude binary pin mismatch ({ref.code}). {format_connect_help(self._snapshot.label)}"
             self._reply_pre_init_refusal(conn, msg)
             return
         try:
@@ -1926,7 +1924,7 @@ class ClaudeT2cBroker:
         except T2cRefusal as ref:
             msg = (
                 f"Claude stale OAuth refresh lock refused ({ref.code}) for '{self._snapshot.label}'; "
-                f"run `oc-sandbox claude connect {self._snapshot.label}` to re-enroll a clean profile folder."
+                f"run `oc-sandbox claude connect {self._snapshot.label} --install-root PATH` to re-enroll a clean profile folder."
             )
             self._reply_pre_init_refusal(conn, msg)
             return
@@ -2529,13 +2527,8 @@ class ClaudeT2cBroker:
             )
 
 
-def _default_claude_profile_loader() -> dict[str, ClaudeProfileSnapshot]:
-    """Offline default loader: zero host filesystem probes while live Claude is closed."""
-    return {}
-
-
 class ClaudeT2cSessionAdapter:
-    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on, closed-route gated)."""
+    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on)."""
 
     kind: ProviderId = "claude"
     requires_prepared_grant: bool = False
@@ -2553,7 +2546,6 @@ class ClaudeT2cSessionAdapter:
         runner_factory: Callable[..., SpawnedClaudeProcess] | None = None,
         scan_credentials: bool = True,
         placement: str = "sandbox",
-        allow_closed_live_route_for_testing: bool = False,
         version_probe_fn: Callable[[Path, ClaudeBinaryPin], tuple[str, str]] | None = None,
         feature_flags_fn: Callable[[Path], Mapping[str, object]] | None = None,
     ) -> None:
@@ -2568,7 +2560,6 @@ class ClaudeT2cSessionAdapter:
         self._profile_loader = profile_loader
         self._runner_factory = runner_factory
         self._scan_credentials = scan_credentials
-        self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
         self._version_probe_fn = version_probe_fn
         self._feature_flags_fn = feature_flags_fn
         self._placement = placement
@@ -2592,7 +2583,6 @@ class ClaudeT2cSessionAdapter:
             runner_factory=self._runner_factory,
             scan_credentials=False,
             placement="remote",
-            allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
             version_probe_fn=self._version_probe_fn,
             feature_flags_fn=self._feature_flags_fn,
         )
@@ -2639,8 +2629,6 @@ class ClaudeT2cSessionAdapter:
         return OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox)
 
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
-        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
-            return False
         return auth_mode == "subscription" and placement in ("sandbox", "remote")
 
     def _safe_load_profiles(self) -> dict[str, ClaudeProfileSnapshot]:
@@ -2662,7 +2650,7 @@ class ClaudeT2cSessionAdapter:
             if rec.state != _STATE_READY:
                 reason = rec.damaged_reason or rec.state
                 self._damaged_labels[rec.label] = reason if rec.repairable or rec.foreign_owner else (
-                    f"Claude profile damaged ({reason}); "
+                    format_unfinished_sign_in(rec) or f"Claude profile damaged ({reason}); "
                     f"run `oc-sandbox claude disconnect {rec.label}` before reconnecting."
                 )
                 continue
@@ -2689,9 +2677,16 @@ class ClaudeT2cSessionAdapter:
         return PersistedSelection(SelectionState.UNSET)
 
     def discover_instances(self) -> tuple[ProviderInstanceSpec, ...]:
+        """Every registered account, so that the check of an unusable one can give its reason.
+
+        A state folder that is refused stays unread, so there is no name to give.
+        """
+        labels = {*self._safe_load_profiles(), *self._damaged_labels}
+        if self._store_load_error:
+            print(f"Claude accounts are left out: Claude state unavailable ({self._store_load_error}).", file=sys.stderr)
         return tuple(
             ProviderInstanceSpec(kind="claude", label=label, enabled=True, auth_mode="subscription")
-            for label in sorted(self._safe_load_profiles())
+            for label in sorted(labels)
             if is_valid_instance_label(label)
         )
 
@@ -2790,16 +2785,10 @@ class ClaudeT2cSessionAdapter:
             billing_note += "; PAID OVERAGE ENABLED"
         return (
             f"subscription T2c (tools={instance.tools}; 5h={cap_5h:,}, 7d={cap_7d:,}; "
-            f"concurrency=1 (serialized for single-use token safety); {billing_note}; text-only)"
+            f"concurrency=1 (serialized for single-use token safety); {billing_note}; text input only, no images or PDFs)"
         )
 
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
-            return InstancePreflight(
-                spec=instance,
-                readiness=ReadinessState.UNQUALIFIED,
-                route_policy=CLAUDE_UNAVAILABLE_MESSAGE,
-            )
         if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, self._placement):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
         profiles = self._safe_load_profiles()
@@ -2818,7 +2807,14 @@ class ClaudeT2cSessionAdapter:
         snap = profiles.get(instance.label)
         if snap is None:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
-        return self._preflight_snapshot(instance, snap)
+        try:
+            return self._preflight_snapshot(instance, snap)
+        except (OSError, ClaudeProfileError, OrdinaryHoldError) as error:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=f"Claude account check failed ({error}); correct this and start again",
+            )
 
     def _preflight_snapshot(self, instance: ProviderInstanceSpec, snap: ClaudeProfileSnapshot) -> InstancePreflight:
         if snap.ignored_unlisted_models and snap.label not in self._warned_model_labels:
@@ -2855,7 +2851,7 @@ class ClaudeT2cSessionAdapter:
             return InstancePreflight(
                 spec=instance,
                 readiness=ReadinessState.NEEDS_VERIFY,
-                route_policy=f"Claude binary pin mismatch ({ref.code}); re-verify pinned installation",
+                route_policy=f"Claude binary pin mismatch ({ref.code}). {format_connect_help(instance.label)}",
             )
         competing = self._scan_mounted_homes(instance)
         if competing is not None:
@@ -2945,8 +2941,6 @@ class ClaudeT2cSessionAdapter:
         discovery_only: bool = False,
     ):
         del acknowledged_exposure_digest
-        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
-            raise ProviderIntegrityError("route_unqualified", CLAUDE_UNAVAILABLE_MESSAGE)
         if preflight.readiness is ReadinessState.UNQUALIFIED:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not qualified.")
         snap = preflight.handle
@@ -3017,7 +3011,6 @@ class ClaudeT2cSessionAdapter:
                     cfg_dir=snap.config_dir,
                     state_root=state,
                     sandbox_root=_sbox,
-                    allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
                 ),
             ),
         )

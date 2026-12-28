@@ -30,8 +30,9 @@ python3 -B tests/e2e/prepared_route_descriptor.py --run
 - Make the ordinary local attended launcher create and own the prepared route factory. Bind the
   exact validated config digest, foreground owner, placement, worker and relay incarnations,
   selected account and model, selection epoch, exposure authority, and the single approved turn.
-  Validate the holder and route again before any native startup and physical write. Keep live
-  provider registration closed until its independent holder and egress qualification passes.
+  Validate the holder and route again before any native startup and physical write. A live
+  provider registration is not merged or released until its independent holder and egress
+  qualification passes.
 - Add a socket-only relay layout to the verified creation and cleanup flow. Verify the relay's
   exact image, command, mount inode, SELinux contexts, and process lifetime before accepting its
   authenticated handoff. Keep the relay closed until the workstation has approved its startup.

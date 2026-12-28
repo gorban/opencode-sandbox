@@ -25,6 +25,11 @@ from oc_openai.proof_gate import ProofGateError
 from oc_openai.session_protocol import RequestRefused, StreamAborted
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
+
+
 def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
     return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 

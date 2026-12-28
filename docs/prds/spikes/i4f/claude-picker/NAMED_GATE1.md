@@ -40,8 +40,7 @@ or claim the selected-set or live milestone.
   #157 covers owner activation, durable claim and usage, refusal and a fake peer.
   #165 covers delivery after durable settlement on the original worker TCP socket
   through its local fixture; #166 fixes memfd portability. These admissions have no
-  composition with the stock public launcher. The ordinary registry still declares
-  Claude unqualified and the shell refuses explicit `--provider claude[/LABEL]`.
+  composition with the stock public launcher. This composition uses synthetic routes.
 - #168 is the separate namespaced no-forward stock measurement for GPT and Gemini. This
   amendment owns only the existing Claude picker fixture path. A PTY observation is
   test evidence about honest stock, without becoming a launch or dispatch credential.
@@ -189,7 +188,7 @@ limited to the existing two seams. If either drifts, stop and review the new sea
   the personal case that retains the initial composer.
 - `docs/prds/spikes/i4f/claude-picker/WALKTHROUGH.md` for the approved design and
   later exact evidence receipt. The production registry, shared launch/config
-  writer and attach, provider-approved transport, shared tests, and final Human review
+  writer and attach, provider transport, shared tests, and final Human review
   remain under their current owners.
 
 After both Gate 1 reviews, first run the existing picker qualification on the exact

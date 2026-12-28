@@ -86,7 +86,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   --mini      Launch OpenCode Mini (built-in minimal UI on the pinned OpenCode binary) instead of full OpenCode.
   --no-mini   Launch full OpenCode even when [launch].mini = true in ~/.config/oc-sandbox/providers.toml.
   --provider KIND[/LABEL]
-              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/LABEL, google, or google/LABEL).
+              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/LABEL, google/LABEL, or claude/LABEL).
   --remote[=NAME]
               [Not yet usable: end-to-end remote verification is not complete.]
               Planned hardened-SSH mode to run the OpenCode sandbox on a configured remote Linux host
@@ -313,8 +313,10 @@ if [[ ${1:-} == claude ]]; then
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Claude labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
-      [[ ${4:-} == --install-root && -n ${5:-} && ${5:-} == /* && "/${5}/" != *"/../"* && "/${5}/" != *"/./"* ]] ||
+      [[ ${4:-} == --install-root ]] ||
         die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}"
+      [[ -n ${5:-} && ${5:-} == /* && "/${5}/" != *"/../"* && "/${5}/" != *"/./"* ]] ||
+        die "PATH must be the absolute path, without . or .., of a folder that holds only the program file 'claude', not a link"
       ;;
     *) die "usage: oc-sandbox claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}" ;;
   esac
@@ -542,14 +544,14 @@ while (( $# )); do
       ;;
     --provider)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
-      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google/LABEL, or claude/LABEL)"
       PROVIDER=$2 PROVIDER_SET=1
       shift 2
       ;;
     --provider=*)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
       PROVIDER=${1#--provider=}
-      [[ -n $PROVIDER ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
+      [[ -n $PROVIDER ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google/LABEL, or claude/LABEL)"
       PROVIDER_SET=1
       shift
       ;;
@@ -634,23 +636,8 @@ if [[ -n $PROVIDER ]]; then
       die "invalid provider instance label '$provider_inst'"
   fi
   case $provider_kind in
-    openai|google) ;;
-    claude)
-      claude_route_rc=0
-      /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
-        /usr/bin/python3 -IB -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-from oc_claude.live_route import is_live_route_open
-raise SystemExit(0 if is_live_route_open() else 3)
-' "$SCRIPT_DIR" 2>/dev/null || claude_route_rc=$?
-      if (( claude_route_rc == 3 )); then
-        die "Claude is not available yet: required protections are still missing."
-      elif (( claude_route_rc != 0 )); then
-        die "--provider $PROVIDER availability check failed"
-      fi
-      ;;
-    *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;
+    openai|google|claude) ;;
+    *) die "unsupported provider '$PROVIDER' (supported: openai, google, claude)" ;;
   esac
 fi
 set -- ${GETOPTS_ARGS[@]+"${GETOPTS_ARGS[@]}"}

@@ -21,6 +21,9 @@ from oc_openai.profiles import ProfileError
 from oc_openai.responses import _StreamEvidence, response_error
 from oc_openai.worker import WorkerEvidence, run_worker
 from test_openai_worker import fixture_events
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 MODEL = cli.MODEL
 REGISTRATION = "r" * 43

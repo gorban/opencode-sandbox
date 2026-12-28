@@ -35,9 +35,8 @@ from oc_providers.ordinary_holds import (
 )
 from oc_providers.signin_ui import _ascii_local_tz
 
-from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
-from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal, _strict_parse_settings_json
+from .t2c_launch import INSTALL_ROOT_HELP, PINNED_SDK_VERSION, T2cRefusal, _strict_parse_settings_json
 from .t2c_namespace import (
     check_profile_run_open_marker,
     profile_refresh_lock_filename,
@@ -118,6 +117,8 @@ IDENTITY_MODE_SHARED = "shared_unverified"
 _STATE_ENROLLING = "enrolling"
 _STATE_READY = "ready"
 _STATE_DISCONNECTING = "disconnecting"
+# A first sign-in copies the program before it writes the record.
+_NO_RECORD = "profile has no record"
 _PROFILE_FILE = "profile.json"
 _ENROLLING_FILE = "enrolling.json"
 _BILLING_ATTESTATION_FILE = "billing-attestation.json"
@@ -259,10 +260,10 @@ class BillingAttestation:
 
 
 def format_signed_out_message(label: str) -> str:
-    """Return a plain-language signed-out message naming `oc-sandbox claude connect <label>`."""
+    """Return a plain-language signed-out message naming `oc-sandbox claude connect <label> --install-root PATH`."""
     if label:
-        return f"Claude profile '{label}' is signed out; run `oc-sandbox claude connect {label}`."
-    return "Claude profile is signed out; run `oc-sandbox claude connect <label>`."
+        return f"Claude profile '{label}' is signed out; run `oc-sandbox claude connect {label} --install-root PATH`."
+    return "Claude profile is signed out; run `oc-sandbox claude connect <label> --install-root PATH`."
 
 
 def _is_valid_cfg_dir_name(value: object) -> bool:
@@ -1084,10 +1085,10 @@ def _copy_reg_file_bounded(src_dfd: int, dst_dfd: int, name: str, *, mode: int, 
 def _copy_symlink_checked(src_dfd: int, dst_dfd: int, name: str, *, src_root_real: Path, rel: str) -> None:
     target = os.readlink(name, dir_fd=src_dfd)
     if os.path.isabs(target):
-        raise ClaudeProfileError("install_symlink_escape", f"Absolute symlink '{rel}' refused.")
+        raise ClaudeProfileError("install_symlink_escape", f"Absolute symlink '{rel}' refused. {INSTALL_ROOT_HELP}")
     resolved = (src_root_real / rel).parent.joinpath(target).resolve()
     if resolved != src_root_real and src_root_real not in resolved.parents:
-        raise ClaudeProfileError("install_symlink_escape", f"Escaping symlink '{rel}' refused.")
+        raise ClaudeProfileError("install_symlink_escape", f"Escaping symlink '{rel}' refused. {INSTALL_ROOT_HELP}")
     os.symlink(target, name, dir_fd=dst_dfd)
 
 
@@ -1137,13 +1138,16 @@ def _copy_tree_recursive(
 def copy_install_root_immutable(install_root: Path, dest_bin_dir: Path, *, sandbox_root: Path, uid: int) -> str:
     """Copy --install-root into RO bin-<16hex> with file/byte caps and escaping-symlink refusal; return tree SHA-256."""
     checked_src = _verify_trusted_ancestor_walk(install_root, sandbox_root=sandbox_root, uid=uid)
-    src_real = checked_src.resolve(strict=True)
+    try:
+        src_real = checked_src.resolve(strict=True)
+    except FileNotFoundError:
+        raise ClaudeProfileError("invalid_install_root", INSTALL_ROOT_HELP) from None
     resolved_sbox = _normalize_var_home(sandbox_root.resolve()) if sandbox_root.exists() else _normalize_var_home(sandbox_root)
     if _is_under(src_real, resolved_sbox):
         raise ClaudeProfileError("path_inside_sandbox", "Refusing install root resolving inside the agent-writable sandbox.")
     src_info = src_real.lstat()
     if not stat.S_ISDIR(src_info.st_mode):
-        raise ClaudeProfileError("invalid_install_root", "Install root must be a directory.")
+        raise ClaudeProfileError("invalid_install_root", INSTALL_ROOT_HELP)
     dest_bin_dir.mkdir(mode=0o700)
     src_dfd = os.open(src_real, _OPEN_DIR)
     dst_dfd = os.open(dest_bin_dir, _OPEN_DIR)
@@ -1443,7 +1447,10 @@ def _parse_opened_profile(label: str, label_dir: Path, at: Path, *, uid: int) ->
         raw = _read_bounded_file(at / _PROFILE_FILE, max_bytes=_MAX_PROFILE_BYTES, uid=uid)
         obj = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, ClaudeProfileError) as exc:
-        return _damaged_record(label, label_dir, f"profile unreadable ({getattr(exc, 'strerror', None) or exc})")
+        reason = _NO_RECORD if isinstance(exc, FileNotFoundError) else (
+            f"profile unreadable ({getattr(exc, 'strerror', None) or exc})"
+        )
+        return _damaged_record(label, label_dir, reason)
     if type(obj) is not dict:
         return _damaged_record(label, label_dir, "profile JSON must be an object")
     state = obj.get("state")
@@ -1492,6 +1499,16 @@ def _parse_opened_profile(label: str, label_dir: Path, at: Path, *, uid: int) ->
         install_root=label_dir / bin_name, config_dir=label_dir / cfg_name,
         binary_pin=pin, observed_claude_version=cver, models=models,
         ignored_unlisted_models=len(models) != len(models_raw),
+    )
+
+
+def format_unfinished_sign_in(rec: LoadedProfileRecord) -> str:
+    """The advice for a first sign-in that is running or broke off, or "" for any other record."""
+    if rec.state != _STATE_ENROLLING and rec.damaged_reason != _NO_RECORD:
+        return ""
+    return (
+        "Claude sign-in is still running or did not finish; finish it, or run "
+        f"`oc-sandbox claude connect {rec.label} --install-root PATH` again"
     )
 
 
@@ -1583,7 +1600,6 @@ class ClaudeProfileManager:
         config_root: Path | None = None,
         sandbox_root: Path | None = None,
         state_root: Path | None = None,
-        allow_closed_live_route_for_testing: bool = False,
     ) -> None:
         self._home = _default_home() if home_dir is None else Path(home_dir)
         self._config_root = (self._home / ".config" / "oc-sandbox") if config_root is None else Path(config_root)
@@ -1591,7 +1607,6 @@ class ClaudeProfileManager:
         self._state_root = (
             (self._home / ".local" / "state" / "oc-sandbox" / "claude") if state_root is None else Path(state_root)
         )
-        self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
 
     @property
     def state_root(self) -> Path:
@@ -1991,18 +2006,6 @@ class ClaudeProfileManager:
         except (OSError, ClaudeProfileError) as exc:
             out.write(f"Warning: deferred cleanup of old Claude folders for '{label}' ({exc}).\n")
 
-    def _check_connect_preconditions(
-        self,
-        label: str,
-        *,
-        allow_closed_live_route_for_testing: bool = False,
-    ) -> None:
-        allow = self._allow_closed_live_route_for_testing or allow_closed_live_route_for_testing is True
-        if not is_live_route_open(allow_closed_live_route_for_testing=allow):
-            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
-        if not is_valid_instance_label(label):
-            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
-
     def _snapshot_existing_billing(self, label_dir: Path, *, uid: int) -> dict[str, object] | None:
         try:
             dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=uid)
@@ -2043,14 +2046,12 @@ class ClaudeProfileManager:
         install_root: Path,
         auth_runner: Callable[[Path, Path], AuthStatusResult],
         stream=None,
-        allow_closed_live_route_for_testing: bool = False,
         billing_prompt_fn: Callable[[str], str] | None = None,
         billing_ttl_days: int | None = None,
     ) -> LoadedProfileRecord:
         """Enroll or re-verify a Claude label using a 3-state journal and immutable bin copy."""
-        self._check_connect_preconditions(
-            label, allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
-        )
+        if not is_valid_instance_label(label):
+            raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         if billing_ttl_days is not None:
             _validate_billing_ttl_days(billing_ttl_days)
         uid = os.getuid()
@@ -2126,13 +2127,9 @@ class ClaudeProfileManager:
         ttl_days: int | None = None,
         prompt_fn: Callable[[str], str] | None = None,
         stream=None,
-        allow_closed_live_route_for_testing: bool = False,
         now_unix: int | None = None,
     ) -> BillingAttestation:
         """Record or renew the host-trusted Extra Usage billing attestation for a ready Claude label."""
-        allow = self._allow_closed_live_route_for_testing or allow_closed_live_route_for_testing is True
-        if not is_live_route_open(allow_closed_live_route_for_testing=allow):
-            raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         if ttl_days is not None:
@@ -2183,10 +2180,8 @@ class ClaudeProfileManager:
         return f" [HELD: {reason_text}]", damaged
 
     def status(self, *, stream=None) -> int:
-        """Print redacted status for all Claude labels (works while live route is closed; returns 1 on damaged state)."""
+        """Print redacted status for all Claude labels; returns 1 on damaged state."""
         out = sys.stdout if stream is None else stream
-        if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
-            out.write(f"{CLAUDE_UNAVAILABLE_MESSAGE}\n")
         records = self.load_records()
         if not records:
             out.write("No Claude profiles registered.\n")
@@ -2196,7 +2191,8 @@ class ClaudeProfileManager:
         for rec in records:
             if rec.state != _STATE_READY:
                 has_damage = True
-                out.write(f"- {rec.label}: DAMAGED ({rec.state}: {rec.damaged_reason or 'incomplete registration'})\n")
+                problem = format_unfinished_sign_in(rec) or f"DAMAGED ({rec.state}: {rec.damaged_reason or 'incomplete registration'})"
+                out.write(f"- {rec.label}: {problem}\n")
                 continue
             held_suffix, hold_damaged = self._format_hold_suffix(hold_store, rec.account_hold_key)
             has_damage |= hold_damaged
@@ -2213,7 +2209,9 @@ class ClaudeProfileManager:
             sandbox_root=self._sandbox_root,
         )
         if signed_out is not None:
-            out.write(f"- {rec.label}: signed out | run `oc-sandbox claude connect {rec.label}`{held_suffix}\n")
+            out.write(
+                f"- {rec.label}: signed out | run `oc-sandbox claude connect {rec.label} --install-root PATH`{held_suffix}\n"
+            )
             return
         id_note = "shared-fallback-key (unverified account ID)" if rec.identity_mode == IDENTITY_MODE_SHARED else "verified-account-id"
         out.write(
@@ -2302,7 +2300,7 @@ class ClaudeProfileManager:
         confirm_fn: Callable[[str], bool] = _default_attended_prompt,
         stream=None,
     ) -> int:
-        """Two-phase TOCTOU-safe attended hold recovery (works while live route is closed; 0 prompt if unheld)."""
+        """Two-phase TOCTOU-safe attended hold recovery (0 prompt if unheld)."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         uid = os.getuid()
@@ -2384,7 +2382,7 @@ class ClaudeProfileManager:
         confirm_fn: Callable[[str], bool] = _default_attended_prompt,
         stream=None,
     ) -> int:
-        """Delete credentials first via O_NOFOLLOW (works while live route is closed and on damaged profiles); keep holds/rolling."""
+        """Delete credentials first via O_NOFOLLOW (also on damaged profiles); keep holds/rolling."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         uid = os.getuid()

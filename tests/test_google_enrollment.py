@@ -23,6 +23,13 @@ from test_google_oauth_exchange import (
 )
 
 
+def setUpModule():
+    # Not at the top: other programs load this file where the shared fixtures are missing.
+    from tests.fixtures.seccomp_profile import guard_real_accounts
+
+    guard_real_accounts()
+
+
 SUBJECT = b'{"id":"2527739134"}'
 BEARER = b"Bearer " + ACCESS.encode("ascii")
 LOAD_REQUEST = b'{"metadata": {"ideType": "ANTIGRAVITY"}}'

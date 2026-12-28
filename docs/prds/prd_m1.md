@@ -314,6 +314,6 @@ function handle_llm_broker_request(conn, lease, route, req):
 - [ ] **Gap M1.4 — Live SIWC 5h/7d header check ([prd_i4](prd_i4.md)):**
       verify empirically during live qualification whether `api.openai.com/v1/responses` (SIWC)
       emits `x-codex-{primary,secondary}-*` headers or requires an OS-confined `codex app-server`
-      companion. Live Claude subscription traffic remains behind the technical preconditions in
-      [prd_i4](prd_i4.md#host-only-claude-subscription-routing) and
+      companion. The first real Claude runs are open items in
+      [prd_i4](prd_i4.md#host-only-claude-subscription-routing); the route itself is described in
       [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md).

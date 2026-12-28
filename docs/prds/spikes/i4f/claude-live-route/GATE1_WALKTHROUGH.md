@@ -21,8 +21,8 @@ and billing attribution, crash containment, and the public launcher remain open.
 1. Obtain Gate 1 review of the exact proposed split between the unmodified native CLI, its
    workstation holder, the broker, and remote OpenCode. Qualify whether the pinned CLI
    supports this invocation with first-party OAuth, the intended subscription and model,
-   and the enforceable tool, egress, and usage limits below. Keep the route disabled
-   while any of those technical prerequisites is unproven.
+   and the enforceable tool, egress, and usage limits below. The route is not
+   released while any of those technical prerequisites is unproven.
 2. After #135 is merged, start the offline qualification slice from reviewed current main.
    Run custody, crash, protocol, stop and public-projection checks with synthetic material
    first. Record the exact reviewed source, native executable and dependency digests, OS,
@@ -67,7 +67,7 @@ and billing attribution, crash containment, and the public launcher remain open.
   positive control for each collector path, then force equivalent crashes before and after
   exec, profile access and I/O. Verify no marker escapes or persists and that policy drift
   prevents admission. If the unmodified binary and host cannot guarantee the invariant,
-  keep the route disabled and review a different custody topology before enrollment.
+  do not release the route, and review a different custody topology before enrollment.
   [Linux core dump behavior](https://man7.org/linux/man-pages/man5/core.5.html)
 - Pin a release whose fresh `claude auth status` JSON can verify `authMethod` is
   `claude.ai`, `configDirectory` matches the private profile, and `loginExpiresAt`

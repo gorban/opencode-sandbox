@@ -34,7 +34,6 @@ from oc_egress.relay import ActiveStreamRegistry, default_dns_resolver
 from oc_egress.tls_inspect import TLS_CONTENT_TYPE_HANDSHAKE, connect_pinned_ip, read_and_validate_client_hello
 from oc_providers.contracts import ProviderIntegrityError
 
-from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from oc_claude.t2c_egress import (
     ANTHROPIC_ALLOWED_PORT,
     ANTHROPIC_HOST_LOOPBACK_MAP,
@@ -2032,11 +2031,8 @@ def start_bridged_unit_process(
     passwd_home: str,
     runtime_max_sec: int = DEFAULT_RUNTIME_MAX_SEC,
     popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
-    allow_closed_live_route_for_testing: bool = False,
 ) -> tuple[subprocess.Popen[bytes], T2cNamespacePlan, BrokerControlServer, Callable[[], EgressActivitySnapshot | None]]:
     """Prepare egress-bridged namespace, start BrokerControlServer, and launch systemd-run starter."""
-    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
-        raise EgressBridgeError(CLAUDE_UNAVAILABLE_MESSAGE)
     ns_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     plan = prepare_t2c_namespace(
         ns_root,

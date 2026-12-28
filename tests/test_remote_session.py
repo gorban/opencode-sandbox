@@ -79,6 +79,9 @@ from oc_remote.session import (
 )
 from oc_remote.ssh import ManagedAgent, SshTransportError
 from oc_remote.worker import RemoteSessionSupervisor, WorkerError, derive_remote_seccomp_profile, serve_session_loop
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 _IMG_AGENT = "a" * 64
@@ -2206,7 +2209,6 @@ class RemoteSessionTests(unittest.TestCase):
         work_dir: Path,
         labels: Sequence[str] = ("work",),
         runner_factory=None,
-        allow_closed_live_route_for_testing: bool = True,
     ):
         from oc_claude import t2c_launch, t2c_pin, t2c_session_adapter
         from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
@@ -2262,11 +2264,10 @@ class RemoteSessionTests(unittest.TestCase):
             runner_factory=runner_factory,
             version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             scan_credentials=False,
-            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )
         return ad, snaps, store
 
-    def test_rc2_offline_first_live_route_disclosure_lock_order_and_prepared_grant_refusal(self):
+    def test_rc2_offline_first_disclosure_lock_order_and_prepared_grant_refusal(self):
         from oc_claude import t2c_session_adapter
         from oc_providers.contracts import ProviderIntegrityError
         from oc_providers.ordinary_holds import OrdinaryHoldRecord
@@ -2276,14 +2277,7 @@ class RemoteSessionTests(unittest.TestCase):
             default_ads = sess_mod._resolve_active_adapters(None)
         self.assertIsInstance(default_ads["claude"], t2c_session_adapter.ClaudeT2cSessionAdapter)
         self.assertEqual(default_ads["claude"]._placement, "remote")
-        self.assertFalse(default_ads["claude"]._allow_closed_live_route_for_testing)
 
-        # 1b. With LIVE_ROUTE_OPEN = False, a ready Claude profile MUST omit Claude quietly on unfiltered `--remote`
-        #     (0 disclosure, 0 DNS/SSH) and refuse `--remote --provider claude[/work]` offline (0 DNS/SSH)!
-        ad_prod_closed, _, _ = self._make_real_claude_adapter(
-            work_dir=self.root / "live-closed-remote",
-            allow_closed_live_route_for_testing=False,
-        )
         oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
         cfg_both = ProviderConfig(
             instances=(
@@ -2293,43 +2287,7 @@ class RemoteSessionTests(unittest.TestCase):
             launch=LaunchDefaults(mini=False),
             provider_defaults={},
         )
-        term_closed = _FakeTerminal()
-        active_closed = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_prod_closed})
-        plan_closed, _, _, _, routes_closed = sess_mod._plan_remote_slots(
-            intent=RemoteLaunchIntent(None, "dev1", "launch"),
-            instance="dev1",
-            config_dir=self.cfg_dir,
-            adapters=active_closed,
-            provider_config=cfg_both,
-            terminal=term_closed,
-        )
-        self.assertEqual([i.spec.scoped_id for i in plan_closed.admitted], ["openai--main"])
-        self.assertIsNone(routes_closed)
-        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_closed.messages))
-        self.assertFalse(any("not available in a remote sandbox" in line for line in term_closed.messages))
         dns_hits = [0]
-        for filt in ("claude", "claude/work"):
-            closed_errs: list[str] = []
-            rc_closed = run_remote_session(
-                RemoteLaunchIntent(None, "dev1", "launch", provider_filter=filt),
-                script_dir=self.root,
-                config_dir=self.cfg_dir,
-                state_dir=self.state_dir,
-                sandbox_root=self.sb_dir,
-                home=self.home,
-                err_write=closed_errs.append,
-                adapters={"openai": oa, "claude": ad_prod_closed},
-                provider_config=cfg_both,
-                terminal=_FakeTerminal(),
-                deps=sess_mod.RemoteSessionDeps(
-                    ip_resolver=lambda _h: (dns_hits.__setitem__(0, dns_hits[0] + 1), "10.0.0.1")[1],
-                    ssh_keygen_bin=str(self.fake_keygen),
-                    ssh_add_bin=str(self.fake_ssh_add),
-                ),
-            )
-            self.assertEqual(rc_closed, 1)
-            self.assertEqual(dns_hits[0], 0)
-            self.assertTrue(closed_errs)
 
         # 2. HELD Claude profile surfaces `oc-sandbox claude recover-hold work` OFFLINE (0 DNS/SSH)
         ad_held, snaps_held, store_held = self._make_real_claude_adapter(
@@ -3976,6 +3934,34 @@ class RemoteSessionTests(unittest.TestCase):
         ledger = t2c_accounting.DurableRollingLedger(state / "rolling" / snapshots["work"].account_hold_key)
         self.assertEqual(ledger.check_headroom(0), (1_032_768, 1_032_768))
 
+    def test_a_remote_launch_asks_only_the_providers_it_can_use(self) -> None:
+        from oc_providers.catalog import LaunchRefusedError
+
+        gpt = '[providers.openai.personal]\nenabled = true\nauth_mode = "subscription"\n'
+        claude_off = '[providers.claude.work]\nenabled = false\nauth_mode = "subscription"\n'
+        cfg_file = self.cfg_dir / "providers.toml"
+        for title, text in (("not configured", gpt), ("disabled", gpt + claude_off)):
+            with self.subTest(title):
+                cfg_file.write_text(text, encoding="utf-8")
+                cfg_file.chmod(0o600)
+                openai = _FakeProviderAdapter("openai", {"personal": ("Personal", ("gpt-5.4",))})
+                # Whatever a launch asks this adapter ends the test: it has no attribute at all.
+                plan, *_, verify = sess_mod._plan_remote_slots_checked(
+                    intent=RemoteLaunchIntent(None, "dev1", "launch"),
+                    instance="dev1",
+                    config_dir=self.cfg_dir,
+                    sandbox_root=self.sb_dir,
+                    adapters={"openai": openai, "claude": mock.Mock(spec=())},
+                    provider_config=None,
+                    terminal=_FakeTerminal(),
+                )
+                self.assertEqual([item.spec.qualified_name for item in plan.admitted], ["openai/personal"])
+                verify()
+                openai._instances = {"work": ("Work", ("gpt-5.4",))}
+                with self.assertRaises(LaunchRefusedError) as drift:
+                    verify()
+                self.assertEqual(drift.exception.code, "launch_config_drift")
+
     def test_remote_profile_sets_and_config_or_selection_drift(self) -> None:
         from oc_providers.catalog import LaunchRefusedError
         from oc_providers.config import ProviderConfigError
@@ -4127,7 +4113,7 @@ class RemoteSessionTests(unittest.TestCase):
     def test_wiring_proofs_fa1_fa2_fa3_real_remote_session_without_injected_adapter_or_preflight(self):
         """F-A1/F-A2/F-A3: real --remote-session -> run_remote_session(adapters=None), default preflight, and push scan."""
         import importlib.util
-        from oc_claude import live_route, t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
+        from oc_claude import t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
 
         work = Path(self._stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-fa1-")))
         work.chmod(0o700)
@@ -4154,7 +4140,6 @@ class RemoteSessionTests(unittest.TestCase):
         (src_inst / "claude").chmod(0o700)
         mgr = t2c_profiles.ClaudeProfileManager(
             home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=claude_state,
-            allow_closed_live_route_for_testing=True,
         )
         mgr.connect(
             "work",
@@ -4178,8 +4163,6 @@ class RemoteSessionTests(unittest.TestCase):
         # Verify default scan_credentials=True STILL refuses empty mounted_homes for BOTH sandbox and bare remote,
         # while for_remote_placement() explicitly clears mounted_homes and disables only the local home scan.
         with (
-            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
             mock.patch.object(
                 t2c_session_adapter, "probe_pinned_claude_version",
                 side_effect=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
@@ -4268,8 +4251,6 @@ class RemoteSessionTests(unittest.TestCase):
         stderr_buf = io.StringIO()
         try:
             with (
-                mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-                mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
                 mock.patch.object(Path, "home", return_value=home),
                 mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
                 mock.patch.object(
@@ -4316,8 +4297,6 @@ class RemoteSessionTests(unittest.TestCase):
             )
 
         with (
-            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
             mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
             mock.patch.object(
                 t2c_session_adapter, "probe_pinned_claude_version",
@@ -4355,8 +4334,6 @@ class RemoteSessionTests(unittest.TestCase):
         ip_calls_fa3: list[str] = []
         errs_fa3: list[str] = []
         with (
-            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
-            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
             mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
             mock.patch.object(
                 t2c_session_adapter, "probe_pinned_claude_version",
@@ -4423,8 +4400,15 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertIn(expected_phrase, res.stderr)
 
         # Gate 1 r2 R1-8: -x (exec) is EXEMPT from upfront non-TTY refusal; reaches SSH/exec and gives clear message if attach fails non-interactively
+        # The target is a loopback address, which the next step refuses: a host name would be looked up on the real network.
+        loop_hosts = self.cfg_dir / "known_hosts.loop"
+        loop_hosts.write_text("127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n", encoding="utf-8")
+        loop_hosts.chmod(0o600)
+        loop_env = self.cfg_dir / "remote-ssh.loop.env"
+        loop_env.write_text(f"OC_SSH_TARGET=dev@127.0.0.1\nOC_SSH_KNOWN_HOSTS={loop_hosts}\n", encoding="utf-8")
+        loop_env.chmod(0o600)
         res_x_entry = subprocess.run(
-            [str(oc_sandbox), "--remote=work", "-i", "dev1", "-x"],
+            [str(oc_sandbox), "--remote=loop", "-i", "dev1", "-x"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -4434,6 +4418,7 @@ class RemoteSessionTests(unittest.TestCase):
         )
         self.assertEqual(res_x_entry.returncode, 1)
         self.assertNotIn("requires an interactive terminal", res_x_entry.stderr)
+        self.assertIn("Refusing loopback remote SSH target", res_x_entry.stderr)
 
         # In-process _verify_upfront_attended_terminal checks (launch and build-images w/o -y refused; exec and build-images -y allowed)
         for unatt_intent in (

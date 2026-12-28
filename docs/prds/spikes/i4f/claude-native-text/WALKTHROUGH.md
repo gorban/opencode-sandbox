@@ -62,7 +62,7 @@ inferred from the old fixture.
   injected failures offline. An agent turn limit, `api_retry` event, token
   totals, or one TLS connection cannot witness every HTTPS inference request.
   The socket-only egress policy cannot independently gate each provider write.
-  Keep live closed until a provider-supported mechanism supplies that evidence
+  Do not release a live route until a provider-supported mechanism supplies that evidence
   and sufficient revocation control. Any exception to exactly one attempt needs
   separate Gate 1 review of the proposed operation budget, measured calls,
   authorization, tool and exposure bounds, and cancellation. The offline

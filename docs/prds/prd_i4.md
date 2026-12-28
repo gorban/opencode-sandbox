@@ -20,8 +20,8 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
 - [ ] Preserve streaming, tool calls, cancellation and session separation. Record model,
       latency, usage and failure metadata for the dashboard and health monitor. Keep raw
       model inputs, outputs and provider credentials out of routine gateway logs.
-- [ ] Validate eligible OpenAI subscription use against the provider's current authorization
-      rules and documented inference path. Verify that the exact worker client, host
+- [ ] Validate eligible OpenAI subscription use against the provider's documented
+      inference path. Verify that the exact worker client, host
       authentication flow and entitlement work together. LiteLLM documents both gateway-owned
       ChatGPT credentials and client-owned forwarding. Its gateway-owned route defaults to
       the ChatGPT backend. OpenAI's open-source Sign in with ChatGPT inference guide specifies
@@ -32,7 +32,7 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
 
 ## Host-only Claude subscription routing
 
-The planned Claude route runs the unmodified `claude` binary on the user's host, signed in with
+The Claude route runs the unmodified `claude` binary on the user's host, signed in with
 the user's subscription. OpenCode's tools are offered over MCP (`mcp__opencode__*`) and execute
 only inside the sandbox; no Claude credentials enter the sandbox or a remote computer. See the
 [host-holder design](spikes/i4/claude-host-holder/DESIGN.md) for the T2c placement (b) process
@@ -54,14 +54,14 @@ usage bounds, and launch preconditions `L1`–`L3`.
       provider session, the required provider connection, and the authenticated sandbox-tool relay.
       Deny model access to local files and shell, unrelated host credentials, inherited sockets,
       and arbitrary network destinations. Disable built-in local tools and untrusted config, hooks,
-      and plugins. Verify with mocks that local actions and cross-job requests fail before opening
-      the live route.
-- [ ] **First live qualification (text-only)** — once sign-in and the open protections clear
-      review, run the first live subscription qualification in text-only profile (`tools=off`,
-      OpenCode's tools off) and reconcile any subscription-only frames and egress allowlist entries
+      and plugins. Verify with mocks that local actions and cross-job requests fail before any
+      real request.
+- [ ] **First live qualification (text-only)** — record a live subscription run in the
+      text-only profile (`tools=off`, OpenCode's tools off) and reconcile any subscription-only
+      frames and egress allowlist entries
       fail-closed per [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md#text-only-profile-and-the-tools-switch).
-- [ ] **Tools step and exit criteria** — after text-only qualification clears, enable the `tools=on`
-      profile with OpenCode MCP tools executing only inside the sandbox and the isolated media
+- [ ] **Tools step and exit criteria** — qualify the `tools=on` profile with
+      OpenCode MCP tools executing only inside the sandbox and the isolated media
       re-encoder. Verify no provider login or token reaches the worker and no model action can
       invoke local host tools. Demonstrate streaming, tool-call round trips, per-session
       isolation, cancellation, refresh, and provider-limit behavior; measure host memory per active

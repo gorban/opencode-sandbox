@@ -36,6 +36,9 @@ from oc_providers.catalog import (
     validate_opencode_config,
 )
 from oc_providers.config import _parse_provider_config_bytes, hash_providers_config_bytes
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 def _request(job, *, port, token, body=None):

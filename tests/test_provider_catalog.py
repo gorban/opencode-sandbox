@@ -70,6 +70,9 @@ from oc_providers.standing_policy_records import (
     digest,
     encode_rules,
 )
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 class OrdinaryEntryCodecTests(unittest.TestCase):
@@ -639,11 +642,13 @@ class ProviderCatalogTests(unittest.TestCase):
         with self.assertRaises(ProviderIntegrityError):
             disc_cm.__enter__()
 
-        reg = default_session_adapters(backend_factory=lambda: object())
+        with account_home(tmp_root):
+            reg = default_session_adapters(backend_factory=lambda: object())
         self.assertEqual(set(reg), {"openai", "google", "claude"})
         self.assertIs(reg["google"].is_qualified("subscription", "sandbox"), True)
         self.assertIs(reg["google"].is_qualified("api_key", "sandbox"), False)
-        self.assertIs(reg["claude"].is_qualified("subscription", "sandbox"), False)
+        self.assertIs(reg["claude"].is_qualified("subscription", "sandbox"), True)
+        self.assertIs(reg["claude"].is_qualified("api_key", "sandbox"), False)
 
     def test_validate_opencode_config_rejects_tampering_pre_and_post_hardening(self):
         import copy
@@ -1578,10 +1583,18 @@ class CatalogRefusalTests(unittest.TestCase):
         claude = _FakeAdapter("claude")
         adapters = {"openai": openai, "claude": claude}
         snapshot = provider_catalog.snapshot_launch_selections
-        self.assertEqual(snapshot("", adapters), {"openai": openai.selection_state(), "claude": claude.selection_state()})
-        self.assertEqual(snapshot("openai", adapters), {"openai": openai.selection_state()})
-        self.assertEqual(snapshot("openai/work", adapters), {})
-        self.assertEqual(snapshot("google", adapters), {})
+        both = {"openai": openai.selection_state(), "claude": claude.selection_state()}
+        only_openai = {"openai": openai.selection_state()}
+        gpt, claude_on, claude_off = _spec("openai", "personal"), _spec("claude", "work"), _spec("claude", "work", enabled=False)
+        for config, expected in (
+            (None, both), (_config(gpt, claude_on), both), (_config(gpt), only_openai), (_config(gpt, claude_off), only_openai),
+            (_config(gpt, claude_off, _spec("claude", "home")), both), (_config(), {}),
+        ):
+            with self.subTest(config=config):
+                self.assertEqual(snapshot("", adapters, config), expected)
+                self.assertEqual(snapshot("openai", adapters, config), only_openai)
+                self.assertEqual(snapshot("openai/work", adapters, config), {})
+                self.assertEqual(snapshot("google", adapters, config), {})
 
 
 class PickerRowNameTests(unittest.TestCase):
@@ -5234,7 +5247,7 @@ class MultiProviderNeedsVerifyReportingTests(unittest.TestCase):
                 config=None, adapters=empty_adapters, terminal=term,
             )
         self.assertEqual(caught_empty.exception.code, "no_admitted_providers")
-        self.assertIn("oc-sandbox openai connect personal", str(caught_empty.exception))
+        self.assertIn("oc-sandbox openai connect LABEL", str(caught_empty.exception))
 
     def test_ready_with_empty_models_detail_is_not_bare_ready(self):
         from oc_providers.catalog import _not_ready_detail

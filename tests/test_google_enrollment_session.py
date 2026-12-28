@@ -42,6 +42,9 @@ from test_google_oauth_exchange import (
     AUTHORIZATION, CODE, ID_SENTINEL, OIDC_SCOPE, STATE, cold_credential, cold_grant,
     form, grant, native_json, offer, refresh_form,
 )
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 
 TOKEN = MetadataRoute.TOKEN

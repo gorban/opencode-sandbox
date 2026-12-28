@@ -34,6 +34,9 @@ if str(ROOT) not in sys.path:
 
 from oc_remote import bundle, image_builder, image_ledger, preflight, session, ssh, templates, worker
 from oc_remote.config import RemoteProfile
+from tests.fixtures.seccomp_profile import guard_real_accounts
+
+setUpModule = guard_real_accounts
 
 _BUNDLE_FOLDER_CASES = (
     ("home", "", "~", 0o770, "go-w"),

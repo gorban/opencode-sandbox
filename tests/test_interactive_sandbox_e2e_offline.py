@@ -55,6 +55,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
+from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
 from oc_google.session_adapter import GoogleSessionAdapter
 from oc_openai import responses as openai_responses
 from oc_openai import session_relay
@@ -81,6 +82,9 @@ from oc_providers.contracts import (
     SelectionState,
 )
 from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
+from tests.fixtures.seccomp_profile import account_home, guard_real_accounts, launcher_checkout
+
+setUpModule = guard_real_accounts
 
 
 # Exact pinned model slug used by tests/e2e/stock_worker_tools_protocol.py.
@@ -718,6 +722,25 @@ def _make_profile_state_parent(stack: ExitStack, prefix: str) -> Path:
     return parent
 
 
+def _isolated_session_adapters(stack: ExitStack, backend: ProfileBackend) -> dict:
+    """The production adapter map, with an empty scratch account for Claude and for Google."""
+    account = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-e2e-account-")))
+    with account_home(account):
+        adapters = default_session_adapters(backend_factory=lambda: backend)
+
+    def no_start(**_kwargs):
+        raise AssertionError("no test here starts Claude Code")
+
+    isolated = {
+        "claude": ClaudeT2cSessionAdapter(home_dir=account, runner_factory=no_start),
+        "google": GoogleSessionAdapter(profile_loader=lambda: {}, hold_state_dir=account / "google"),
+    }
+    for kind, adapter in isolated.items():
+        if type(adapters[kind]) is not type(adapter):
+            raise AssertionError(f"the production adapter for {kind} is {type(adapters[kind]).__name__}")
+    return adapters | isolated
+
+
 def _open_fds() -> set[int]:
     return {int(name) for name in os.listdir("/proc/self/fd")}
 
@@ -954,7 +977,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
             backend.select("work")
 
             # 1. Production adapter map, interactive launch plan, and generated opencode.json.
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
             terminal = _AutoConfirmTerminal()
             plan = plan_interactive_launch(
                 instance_name="default",
@@ -1330,7 +1353,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                     browser.join()
             backend.select("work")
 
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
             dual_cfg = ProviderConfig(
                 instances=(
                     ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription"),
@@ -1824,11 +1847,8 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
         self.assertEqual(fds_after, fds_before, f"Leaked FDs: {fds_after - fds_before}")
 
 
-class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
-    """Verify exact refusal points for Claude and Gemini through plain `oc-sandbox` on main 8f6aab85.
-
-    Does NOT invent missing production adapters, brokers, or CLI commands.
-    """
+class TestUnconnectedClaudeAndGeminiOffline(unittest.TestCase):
+    """What a launch says and refuses for Claude and Gemini while neither has a connected account."""
 
     def _make_connected_openai_backend(self, stack: ExitStack) -> tuple[ProfileBackend, FakeOpenAINetworkEnd]:
         clock = FakeClock()
@@ -1863,32 +1883,24 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
         backend.select("work")
         return backend, fake_net
 
-    def test_claude_and_gemini_refused_in_registry_planner_config_and_slot_open(self):
+    def test_unconnected_claude_and_gemini_are_left_out_of_planner_config_and_slots(self):
         threads_before = set(threading.enumerate())
         fds_before = _open_fds()
 
         with ExitStack() as stack:
             backend, fake_net = self._make_connected_openai_backend(stack)
-            adapters = default_session_adapters(backend_factory=lambda: backend)
+            adapters = _isolated_session_adapters(stack, backend)
 
-            # 1. Production registry binds claude to closed-route ClaudeT2cSessionAdapter and google to GoogleSessionAdapter.
-            from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
+            # 1. Both production adapters qualify, and an account nobody connected is reported as disconnected.
             claude_adapter = adapters["claude"]
             self.assertIsInstance(claude_adapter, ClaudeT2cSessionAdapter)
-            self.assertFalse(claude_adapter.is_qualified("subscription", "sandbox"))
+            self.assertTrue(claude_adapter.is_qualified("subscription", "sandbox"))
             self.assertEqual(claude_adapter.discover_instances(), ())
             self.assertEqual(claude_adapter.selection_state(), PersistedSelection(SelectionState.UNSET))
 
             claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
             claude_pf = claude_adapter.preflight_instance(claude_spec)
-            self.assertEqual(
-                claude_pf,
-                InstancePreflight(
-                    spec=claude_spec,
-                    readiness=ReadinessState.UNQUALIFIED,
-                    route_policy="Claude is not available yet: required protections are still missing.",
-                ),
-            )
+            self.assertEqual(claude_pf, InstancePreflight(spec=claude_spec, readiness=ReadinessState.DISCONNECTED))
 
             with self.assertRaises(ProviderIntegrityError) as cfg_err:
                 claude_adapter.provider_config_entry(claude_pf, port=8402, worker_token="tok-unused")
@@ -1906,15 +1918,20 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                     on_revoke=lambda _idx: None,
                 ):
                     self.fail("open_slot unexpectedly succeeded for claude")
-            self.assertEqual(slot_err.exception.code, "route_unqualified")
+            self.assertEqual(slot_err.exception.code, "claude_slot_invalid")
 
-            # Google is now qualified via GoogleSessionAdapter (isolated empty loader -> disconnected when not connected).
             self.assertIsInstance(adapters["google"], GoogleSessionAdapter)
             self.assertTrue(adapters["google"].is_qualified("subscription", "sandbox"))
-            adapters["google"] = GoogleSessionAdapter(profile_loader=lambda: {})
 
             # 2. Narrowed launch with no label -> no_active_selection for both claude and unconnected google.
-            for kind in ("claude", "google"):
+            for kind, advice in (
+                (
+                    "claude",
+                    "Run `oc-sandbox claude connect <label> --install-root PATH` first, "
+                    "or name a connected one with `--provider claude/<label>`.",
+                ),
+                ("google", "Run `oc-sandbox google connect <label>` first."),
+            ):
                 with self.assertRaises(LaunchRefusedError) as no_sel:
                     plan_interactive_launch(
                         instance_name="default",
@@ -1926,40 +1943,24 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                         terminal=_AutoConfirmTerminal(),
                     )
                 self.assertEqual(no_sel.exception.code, "no_active_selection")
-                self.assertEqual(
-                    str(no_sel.exception),
-                    f"No active '{kind}' registration selected. Run `oc-sandbox {kind} connect <label>` first.",
-                )
+                self.assertEqual(str(no_sel.exception), f"No active '{kind}' registration selected. {advice}")
 
-            # 3. Narrowed launch with explicit label -> route_unqualified for claude, provider_disconnected for unconnected google.
-            with self.assertRaises(LaunchRefusedError) as unqual:
-                plan_interactive_launch(
-                    instance_name="default",
-                    cwd="project",
-                    provider_filter="claude/work",
-                    cli_ui_mode="default",
-                    config=None,
-                    adapters=adapters,
-                    terminal=_AutoConfirmTerminal(),
-                )
-            self.assertEqual(unqual.exception.code, "route_unqualified")
-            self.assertEqual(
-                str(unqual.exception),
-                "Provider instance 'claude/work' (subscription) is not qualified for sandbox launch.",
-            )
-            with self.assertRaises(LaunchRefusedError) as disc:
-                plan_interactive_launch(
-                    instance_name="default",
-                    cwd="project",
-                    provider_filter="google/work",
-                    cli_ui_mode="default",
-                    config=None,
-                    adapters=adapters,
-                    terminal=_AutoConfirmTerminal(),
-                )
-            self.assertEqual(disc.exception.code, "provider_disconnected")
+            # 3. Narrowed launch with explicit label -> provider_disconnected for both.
+            for target in ("claude/work", "google/work"):
+                with self.assertRaises(LaunchRefusedError) as disc:
+                    plan_interactive_launch(
+                        instance_name="default",
+                        cwd="project",
+                        provider_filter=target,
+                        cli_ui_mode="default",
+                        config=None,
+                        adapters=adapters,
+                        terminal=_AutoConfirmTerminal(),
+                    )
+                self.assertEqual(disc.exception.code, "provider_disconnected")
+                self.assertEqual(str(disc.exception), f"Provider instance '{target}' is not ready (disconnected).")
 
-            # 4. providers.toml with ONLY Claude and unconnected Gemini enabled -> no_admitted_providers.
+            # 4. providers.toml with only unconnected Claude and Gemini enabled -> no_admitted_providers.
             only_cg_cfg = ProviderConfig(
                 instances=(
                     ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
@@ -1983,12 +1984,12 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             self.assertEqual(
                 only_cg_term.lines,
                 [
-                    "Excluded provider claude/work: subscription route is not yet qualified for sandbox launch (zero relay started).",
+                    "Excluded provider claude/work: disconnected (zero relay started).",
                     "Excluded provider google/work: disconnected (zero relay started).",
                 ],
             )
 
-            # 5. providers.toml with OpenAI + Claude + unconnected Gemini -> Claude & Gemini excluded; opencode.json contains ONLY OpenAI.
+            # 5. providers.toml with OpenAI + unconnected Claude and Gemini -> Claude & Gemini excluded; opencode.json contains ONLY OpenAI.
             mixed_cfg = ProviderConfig(
                 instances=(
                     ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription"),
@@ -2011,7 +2012,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             self.assertEqual([item.spec.scoped_id for item in plan.admitted], ["openai--work"])
             self.assertEqual(
                 {(ex.kind, ex.label, ex.reason) for ex in plan.excluded},
-                {("claude", "work", "unqualified"), ("google", "work", "disconnected")},
+                {("claude", "work", "disconnected"), ("google", "work", "disconnected")},
             )
             opencode_cfg = build_multi_provider_opencode_config(
                 plan=plan,
@@ -2029,15 +2030,12 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
         fds_after = _open_fds()
         self.assertEqual(fds_after, fds_before, f"Leaked FDs: {fds_after - fds_before}")
 
-    def test_claude_and_gemini_refused_by_oc_sandbox_cli_option_parser(self):
-        """Plain `oc-sandbox --provider claude` and invalid Google labels die before any container/Podman step."""
-        repo_root = Path(__file__).resolve().parent.parent
-        script = repo_root / "oc-sandbox"
-        self.assertTrue(script.is_file())
-
+    def test_wrong_claude_and_google_options_are_refused_by_the_launcher(self):
+        """Invalid provider labels, mixed options and wrong account commands die before any container/Podman step."""
         with tempfile.TemporaryDirectory(prefix="oc-cli-home-") as base_str:
             base = Path(base_str)
             os.chmod(base, 0o700)
+            script = launcher_checkout(base)
             home = base / "home"
             tmp_dir = base / "tmp"
             stub_bin = base / "stub-bin"
@@ -2067,9 +2065,14 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 "PATH": f"{stub_bin}:/usr/bin:/bin",
                 "LANG": "C.UTF-8",
             }
-            for target in ("claude", "claude/work"):
+            for args, expected in (
+                (("--provider", "claude/BAD_LABEL"), "invalid provider instance label 'BAD_LABEL'"),
+                (("--provider", "google/BAD_LABEL"), "invalid provider instance label 'BAD_LABEL'"),
+                (("--provider", "claude", "-n"), "--provider cannot be combined with -n, -d, -x, -l or -k"),
+                (("--provider", "claude/work", "-n"), "--provider cannot be combined with -n, -d, -x, -l or -k"),
+            ):
                 proc = subprocess.run(
-                    ["/bin/bash", str(script), "--provider", target],
+                    ["/bin/bash", str(script), *args],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -2078,14 +2081,11 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 )
                 self.assertFalse(
                     stub_log.exists(),
-                    f"Fail-closed host stub stopped --provider {target}: "
+                    f"Fail-closed host stub stopped {args}: "
                     f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
                 )
-                self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for --provider {target}")
-                self.assertEqual(
-                    proc.stderr.strip(),
-                    "oc-sandbox: Claude is not available yet: required protections are still missing.",
-                )
+                self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for {args}")
+                self.assertEqual(proc.stderr.strip(), f"oc-sandbox: {expected}")
             proc = subprocess.run(
                 ["/bin/bash", str(script), "claude", "connect", "work"],
                 env=env,
@@ -2120,8 +2120,9 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                     f"Expected shell wrapper refusal for --ttl-days {bad_ttl}, got: {proc_ttl.stderr!r}",
                 )
                 self.assertFalse(stub_log.exists(), f"Host stub should not run for bad --ttl-days {bad_ttl}")
-            # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
-            # and refuses the mismatched scratch HOME before any host tool or network step.
+            # `oc-sandbox google connect work` goes to the Google CLI before any host tool or network step. The CLI is
+            # a stand-in here: the real one finds the account of the person who runs the tests, whatever HOME says.
+            # Its refusal of a HOME that is not the account's is in test_provider_config.
             proc_g = subprocess.run(
                 ["/bin/bash", str(script), "google", "connect", "work"],
                 env=env,
@@ -2135,12 +2136,8 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 f"Fail-closed host stub stopped `google connect work`: "
                 f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
             )
-            self.assertEqual(proc_g.returncode, 1, f"Expected rc=1 from standalone Google CLI: {proc_g.stderr}")
-            self.assertEqual(proc_g.stdout, "")
-            self.assertEqual(
-                proc_g.stderr.strip(),
-                "oc-sandbox google: HOME does not match workstation account",
-            )
+            self.assertEqual(proc_g.returncode, 0, proc_g.stderr)
+            self.assertEqual(json.loads(proc_g.stdout), ["oc_google/cli_entry.py", "local", "connect", "work"])
             for bad_google in (["google", "connect", "BAD_LABEL"], ["google", "recover-hold", "BAD_LABEL"]):
                 proc_bad = subprocess.run(
                     ["/bin/bash", str(script), *bad_google],
