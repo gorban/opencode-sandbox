@@ -3105,6 +3105,8 @@ def _build_agent_args(
         "--label", f"oc.provider={provider_label}",
         "--label", f"oc.ui_mode={ui_mode}",
         "--http-proxy=false", "--image-volume=ignore", "--restart=no",
+        # Its terminal shows prompts and answers. Podman's default log driver would copy them to the journal.
+        "--log-driver=none",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--security-opt", f"label=level:{spec['level']}", *_hardening_args(spec),
         "--pids-limit=512", "--memory", spec["agent_mem"],
@@ -4662,16 +4664,18 @@ def _verify_agent_hardening(
     xdg_dir: Path | None = None,
     claude_mounts=None,
 ) -> None:
-    """The created agent must carry the applied profile, core limit, label, and XDG confinement."""
+    """The created agent must carry the applied profile, core limit, label, and XDG confinement, and keep no log."""
     details = inspected("container", "inspect", agent_id)
     host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
     config = details.get("Config") if type(details.get("Config")) is dict else {}
     options = host.get("SecurityOpt")
+    log = host.get("LogConfig")
     labels = config.get("Labels")
     expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
     allowed_mounts = _allowed_agent_mounts(spec, claude_mounts=claude_mounts)
     if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
             or not _valid_core_limit(host.get("Ulimits"))
+            or type(log) is not dict or log.get("Type") != "none"
             or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]
             or not _valid_agent_xdg_confinement(
                 details, config, allowed_mounts=allowed_mounts, xdg_dir=xdg_dir, claude_mounts=claude_mounts,

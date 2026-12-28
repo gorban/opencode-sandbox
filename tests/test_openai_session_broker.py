@@ -1045,6 +1045,7 @@ class SessionBrokerTests(unittest.TestCase):
                 return {
                     "HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}",
                                                    f"seccomp={spec['seccomp']}"],
+                                   "LogConfig": {"Type": "none"},
                                    "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
                     "Mounts": [{
                         "Type": "bind",
@@ -6008,6 +6009,7 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
                 self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args)
                 self.assertIn("BASH_ENV=/etc/opencode-xdg/restore-xdg.sh", args)
                 self.assertIn("ENV=/etc/opencode-xdg/restore-xdg.sh", args)
+                self.assertIn("--log-driver=none", args)
                 env_vals = [args[i + 1] for i, tok in enumerate(args[:-1]) if tok == "-e"]
                 env_keys = {entry.partition("=")[0] for entry in env_vals}
                 for forbidden in (
@@ -6126,6 +6128,7 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
         good_inspect = {
             "HostConfig": {
                 "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "LogConfig": {"Type": "none"},
                 "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
             },
             "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
@@ -6328,6 +6331,7 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
         applied = {
             "HostConfig": {
                 "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "LogConfig": {"Type": "none"},
                 "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
             },
             "Mounts": bindings,

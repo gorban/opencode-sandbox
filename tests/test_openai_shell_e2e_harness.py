@@ -1801,6 +1801,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 if args[:2] == ["volume", "create"]:
                     return subprocess.CompletedProcess(args, 0, b"ok\n", b"")
                 if args[0] == "run":
+                    self.assertIn("--log-driver=none", args)
                     return subprocess.CompletedProcess(args, 0, b"42:999\n", b"")
                 return subprocess.CompletedProcess(args, 0, b"", b"")
 
@@ -2812,6 +2813,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                         args, 0, json.dumps([{"Labels": {PROOF_OWNER_LABEL: TEST_RUN_ID}}]).encode(), b"",
                     )
                 if args[0] == "run":
+                    self.assertIn("--log-driver=none", args)
                     return subprocess.CompletedProcess(args, 0, b"12:34\n", b"")
                 return subprocess.CompletedProcess(args, 0, b"", b"")
 
@@ -3987,6 +3989,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
 
             def _run_wt_script(args, timeout=20.0):
                 del timeout
+                self.assertIn("--log-driver=none", args)
                 c_idx = args.index("-c")
                 script = args[c_idx + 1].replace("'/sandbox/wt'", repr(str(wt_dir)))
                 leaf_arg, dev_s, ino_s = args[c_idx + 2], args[c_idx + 3], args[c_idx + 4]

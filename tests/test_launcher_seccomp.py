@@ -4,10 +4,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import secrets
+import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from tests.fixtures.seccomp_profile import guard_real_accounts
@@ -174,6 +178,18 @@ class LauncherOptionTests(unittest.TestCase):
                 text = self.block(start)
                 self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
                 self.assertIn("--ulimit core=0", text)
+
+    def test_only_the_three_sidecars_keep_a_log(self):
+        # Every start, wherever it is written: a new one must keep no log, or be named here with a reason.
+        # Podman copies what a container prints to the system journal. The sidecars keep theirs, because a
+        # failed start shows their last lines.
+        sidecars = {'--name "$PGC"': "Postgres", '--name "$DINDC"': "docker-in-docker", '--name "$CHROME"': "Chromium"}
+        lines = [line for line in self.source.replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")]
+        starts = [line for line in lines if re.search(r"\b(?:pm|pm_pod|podman)\s+(?:container\s+)?(?:run|create)\s", line)]
+        self.assertGreaterEqual(len(starts), 9)
+        logging = [line for line in starts if not re.search(r"\s--log-driver=none\s", line)]
+        self.assertEqual([[name for option, name in sidecars.items() if option in line] for line in logging],
+                         [["Postgres"], ["docker-in-docker"], ["Chromium"]], logging)
 
     def test_pg_volume_inspector_stays_confined_and_read_only(self):
         text = self.block("inspect_pg_volume_state() {")
@@ -659,6 +675,7 @@ class ManagedSessionHardeningTests(unittest.TestCase):
     def test_the_created_agent_must_report_the_applied_hardening(self):
         good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{self.spec['level']}",
                                                f"seccomp={self.spec['seccomp']}"],
+                               "LogConfig": {"Type": "none"},
                                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
                 "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
                 "Config": {
@@ -688,6 +705,9 @@ class ManagedSessionHardeningTests(unittest.TestCase):
             {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": False, "Hard": 0}]}},
             {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": False}]}},
             {**good, "Config": {"Labels": {}}},
+            *({**good, "HostConfig": {**good["HostConfig"], "LogConfig": log}}
+              for log in ({"Type": "journald"}, {"Type": "k8s-file"}, {"Type": None}, {}, [], "none", None)),
+            {**good, "HostConfig": {name: value for name, value in good["HostConfig"].items() if name != "LogConfig"}},
             {},
         )
         for details in bad:
@@ -854,6 +874,123 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         from_shared, shared_digest = shared_seccomp.derive_seccomp_profile(sample)
         self.assertEqual(from_shared, from_launcher)
         self.assertEqual(shared_digest, hashlib.sha256(from_launcher).hexdigest())
+
+
+@unittest.skipUnless(os.environ.get("OC_AGENT_SCREEN_REAL") == "1", "requires rootless Podman and localhost/oc-agent")
+class RealAgentScreenTests(unittest.TestCase):
+    """What an agent shows reaches its terminal and nothing else.
+
+    Run it with OC_AGENT_SCREEN_REAL=1, on the host or in the devbox. It creates single containers without
+    a network from the options of both start paths, runs a small shell script in them instead of OpenCode,
+    pulls nothing and removes what it created. OC_AGENT_SCREEN_NAME_PREFIX changes the start of the names.
+    """
+
+    PREFIX = os.environ.get("OC_AGENT_SCREEN_NAME_PREFIX", "oc-agent-screen-test-")
+    IMAGE = "localhost/oc-agent:latest"
+    LEFT_OUT = {"--pod", "--name", "-v", "-w"}
+
+    def setUp(self):
+        from oc_openai import session_broker
+        from oc_orchestrator import runtime
+
+        self.addCleanup(runtime.configure_host_mode, runtime.get_host_mode())
+        runtime.configure_host_mode("distrobox" if Path("/run/.containerenv").exists() else "local")
+        self.in_distrobox = runtime.get_host_mode() == "distrobox"
+        self.host, self.broker = runtime.host, session_broker
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        profile = json.loads(next(
+            path for path in (Path("/usr/share/containers/seccomp.json"), Path("/run/host/usr/share/containers/seccomp.json"))
+            if path.exists()
+        ).read_text(encoding="utf-8"))
+        self.seccomp = self.root / "seccomp.json"
+        self.seccomp.write_text(json.dumps(profile), encoding="utf-8")
+
+    def launcher_options(self):
+        source = LAUNCHER.read_text()
+        start = source.index('agent_id=$(pm create -it')
+        block = source[start:source.index('"$AGENT_IMG")\n', start) + len('"$AGENT_IMG")\n')]
+        variables = {
+            "AGENT": "a", "POD": "p", "ILABEL": "screen", "HARDENING": "h", "LEVEL": "s0:c1,c2", "SECCOMP": str(self.seccomp),
+            "AGENT_MEM": "1g", "SB": "/s", "HOMEVOL": "v", "CWD": ".", "AGENT_IMG": self.IMAGE, "OUT": str(self.root / "options"),
+        }
+        script = "set -eu\nenvargs=()\npm() { printf '%s\\0' \"$@\" > \"$OUT\"; }\n" + block
+        subprocess.run(["/usr/bin/bash", "-c", script], env=variables, check=True, timeout=20)
+        return (self.root / "options").read_text().split("\0")[:-1]
+
+    def broker_options(self):
+        spec = {
+            "agent": "a", "pod": "p", "instance": "screen", "level": "s0:c1,c2", "seccomp": str(self.seccomp),
+            "hardening": "h", "agent_mem": "1g", "sandbox": "/s", "home_vol": "v", "cwd": ".", "pg_secret": "", "dind_run": "",
+            "agent_image": self.IMAGE,
+        }
+        config = self.broker._write_session_opencode_config(self.root, {})
+        return self.broker._build_agent_args(spec, config, self.root / "opencode-xdg")
+
+    def create(self, options, log=None):
+        """Create a container with these options, but without pod and volumes and with a script to run."""
+        options = options[1:options.index(self.IMAGE)]
+        kept, left = [], iter(options)
+        for option in left:
+            if option in self.LEFT_OUT:
+                next(left)
+            elif log is None or not option.startswith("--log-driver="):
+                kept.append(option)
+        name = self.PREFIX + secrets.token_hex(6)
+        self.addCleanup(self.host, "podman", "--remote=false", "rm", "-f", "--ignore", name, timeout=30)
+        return self.host(
+            "podman", "--remote=false", "create", *kept, *(() if log is None else (f"--log-driver={log}",)), "--pull=never",
+            "--name", name, "--network=none", "--entrypoint=/bin/sh", self.IMAGE,
+            "-c", 'echo question; read -r word; echo "answer-$word"', timeout=30,
+        ).stdout.decode("ascii").strip()
+
+    def on_a_terminal(self, *args):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        spawn = ["/usr/bin/host-spawn", "--env="] if self.in_distrobox else []
+        with os.fdopen(slave, "rb", buffering=0) as terminal:
+            child = subprocess.Popen(
+                [*spawn, "/usr/bin/podman", "--remote=false", *args], stdin=terminal, stdout=terminal, stderr=terminal,
+            )
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child, master
+
+    def read_until(self, master, wanted):
+        seen, deadline = b"", time.monotonic() + 30
+        while wanted not in seen and select.select([master], [], [], max(0.0, deadline - time.monotonic()))[0]:
+            try:
+                seen += os.read(master, 65_536)
+            except OSError:
+                break
+        self.assertIn(wanted, seen)
+
+    def test_the_screen_works_but_leaves_nothing_in_the_journal(self):
+        cases = (
+            # The control: with the journal as log driver the same script is found there.
+            ("control", self.launcher_options(), "journald"),
+            ("without a provider", self.launcher_options(), None),
+            ("with a provider", self.broker_options(), None),
+        )
+        for name, options, log in cases:
+            with self.subTest(name):
+                container = self.create(options, log)
+                [details] = json.loads(self.host("podman", "--remote=false", "container", "inspect", container).stdout)
+                attached, screen = self.on_a_terminal("start", "-ai", "--detach-keys=", container)
+                self.read_until(screen, b"question")
+                shell, second = self.on_a_terminal("exec", "-it", container, "/bin/sh", "-c", "echo from-the-shell")
+                self.read_until(second, b"from-the-shell")
+                self.assertEqual(shell.wait(30), 0)
+                os.write(screen, b"typed\n")
+                self.read_until(screen, b"answer-typed")
+                self.assertEqual(attached.wait(30), 0)
+                journal = self.host(
+                    "journalctl", "--no-pager", "-q", "-o", "cat", f"CONTAINER_ID_FULL={container}", check=False,
+                ).stdout.decode("utf-8", "replace")
+                self.assertEqual("answer-typed" in journal, log is not None)
+                self.assertNotIn("from-the-shell", journal)
+                self.assertEqual(details["HostConfig"]["LogConfig"]["Type"], log or "none")
 
 
 class PostgresImageLayoutTests(unittest.TestCase):

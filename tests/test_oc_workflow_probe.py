@@ -1561,6 +1561,7 @@ class TestLifecycleFenceT217(unittest.TestCase):
         self.assertEqual(out, b"probe-ok")
         self.assertIn("--network=none", port.last_argv)
         self.assertIn("--http-proxy=false", port.last_argv)
+        self.assertIn("--log-driver=none", port.last_argv)
         self.assertIn("--read-only", port.last_argv)
         self.assertIn("--cap-drop=ALL", port.last_argv)
         self.assertIn("--security-opt=no-new-privileges", port.last_argv)

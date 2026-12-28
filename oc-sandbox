@@ -1165,7 +1165,7 @@ agent_pg_passfile() {
   mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile is missing; rerun with -p"
   current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --log-driver=none --user 0 \
     --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
     --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile secret is missing; rerun with -p"
@@ -1391,16 +1391,19 @@ verify_bridge_stage() {
 
 # label=disable: these runs relabel sandbox files that do not carry the sandbox level yet, which a
 # level-confined container cannot do. They run only fixed scripts (python3 -IB or sh -c) on /sandbox.
+# --log-driver=none, here and for every container but the sidecars: Podman copies whatever a container prints
+# to its log, by default the system journal. That is what the agent shows, and names of the user's files.
 safe_run() {
   ensure_seccomp || return 1
   pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 -v "$SB":/sandbox "$@"
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
+    --log-driver=none -v "$SB":/sandbox "$@"
 }
 tree_run() {
   ensure_seccomp || return 1
   "${H[@]}" timeout -k 5s 70s podman run --rm --network=none --http-proxy=false \
     --timeout=60 --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
-    --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
+    --security-opt "seccomp=$SECCOMP" --ulimit core=0 --log-driver=none --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
     --entrypoint python3 "$AGENT_IMG" -IB -c "$SANDBOX_TREE_PY" "$@" </dev/null
 }
 
@@ -3963,7 +3966,7 @@ inspect_pg_volume_state() {
       --security-opt=no-new-privileges \
       --security-opt "label=level:$inspect_level" \
       --security-opt "seccomp=$SECCOMP" \
-      --ulimit core=0 --pids-limit=64 --memory=256m --pull=never \
+      --ulimit core=0 --log-driver=none --pids-limit=64 --memory=256m --pull=never \
       -v "$PGVOL":/vol:ro \
       --entrypoint python3 "$AGENT_IMG" -IB -c "$PG_VOL_INSPECT_PY"); then
     echo "Could not safely inspect Postgres volume '$PGVOL' read-only under SELinux confinement; refusing to start." >&2
@@ -4749,7 +4752,7 @@ if [[ -z $have_id ]]; then
   # A crash/reboot leaves SingletonLock naming the old pod's hostname; Chromium then refuses the profile.
   # No Chromium container for this instance exists at this point, so clearing the locks is safe.
   pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
-    -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
+    --log-driver=none -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
      -c 'rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket' >/dev/null 2>&1 || true
   log "Starting Chromium"
   # DAC_OVERRIDE: Chromium's crashpad handler aborts without it under --cap-drop=ALL.
@@ -4892,6 +4895,7 @@ log "Preparing OpenCode (instance '$ILABEL') in /sandbox/$CWD"
 # No ':Z' on the shared mounts: relabel_shared already gave them this level (see above).
 ensure_seccomp || die "refusing to start the agent without the sandbox seccomp profile"
 agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+  --log-driver=none \
   --label "oc.hardening=$HARDENING" --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
   --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
   --pids-limit=512 --memory="$AGENT_MEM" \

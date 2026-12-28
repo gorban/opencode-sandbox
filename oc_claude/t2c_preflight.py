@@ -665,7 +665,7 @@ def _build_volume_scan_args(volume_name: str, *, relay_image: str, selinux_level
         "--pull=never",
         "--user=0:0",
         "--http-proxy=false",
-        "--image-volume=ignore",
+        "--image-volume=ignore", "--log-driver=none",
         "--network=none", "--read-only",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
     ]

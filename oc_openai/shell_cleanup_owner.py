@@ -820,6 +820,7 @@ class _OwnershipJournal:
         res = self._pm(
             [
                 "run", "--rm", "--pull=never", "--network=none", "--http-proxy=false",
+                "--log-driver=none",
                 "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--security-opt", f"label=level:{self.level}",
                 "--pids-limit=64", "--memory=128m",
@@ -1208,6 +1209,7 @@ class _OwnershipJournal:
         res = self._pm(
             [
                 "run", "--rm", "--pull=never", "--network=none", "--http-proxy=false",
+                "--log-driver=none",
                 "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--security-opt", f"label=level:{self.level}",
                 "--pids-limit=64", "--memory=128m",
