@@ -815,8 +815,9 @@ credits are consumed on the user's account.
   charge from below after earlier settled calls and proven free refusals are subtracted. A bound
   above the reservation results in an overage hold. The host also holds after an automatic renewal
   that left unknown liabilities since the last usable settlement. A final error with no HTTP
-  status uses neutral retry guidance unless it has recognized sign-in, model, or account wording.
-  The neutral guidance tells the user to continue if a tool step already finished.
+  status uses neutral retry guidance unless its text or its error list has recognized sign-in,
+  model, or account wording. The neutral guidance tells the user to continue if a tool step already
+  finished.
 - **Accounting window.** Per job, and per rolling five-hour window and seven-day window per
   instance, with the caps set by the operator at enablement. At a cap the holder holds the route
   with a typed reason and needs foreground action to resume. It does not retry.

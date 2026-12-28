@@ -171,7 +171,12 @@ _SIGN_IN_PHRASES = (
 _MODEL_REFUSAL_PHRASES = (
     "there's an issue with the selected model", "access to this model requires an access grant", "model_not_available",
 )
-_ACCOUNT_ERROR_WORDS = re.compile(r"\b(?:not logged in|accounts?|organizations?|credits?|usage limits?)\b|/login\b")
+# A word too many only brings back the general account sentence, so the list is wide.
+_ACCOUNT_ERROR_WORDS = re.compile(
+    r"\b(?:not (?:logged|signed) in|(?:sign|log) in again|authenticat\w*|oauth|(?:access|refresh) token|api[ -]key"
+    r"|credentials?|accounts?|organizations?|your (?:org|plan)|subscriptions?|billing|credits?|(?:out of|extra) usage"
+    r"|(?:usage|spend|session|weekly) limits?|(?:hit|reached) your|(?:permission|rate_limit|billing)_error)\b|/login\b"
+)
 _DNS_FAILURE_TOKENS: tuple[str, ...] = (
     "eai_again", "eai_noname", "enotfound", "getaddrinfo",
     "name or service not known", "temporary failure in name resolution", "could not resolve host",
@@ -380,6 +385,15 @@ class _TurnOutputBufferFull(Exception):
     """The bounded turn output buffer has reached its limit."""
 
 
+def _final_error_text(frame: Mapping[str, object]) -> str:
+    """Return the lowercase text of a final error. Without a status, the entries of `errors` count as well."""
+    parts = [frame.get(_TYPE_RESULT)]
+    errors = frame.get("errors")
+    if frame.get("api_error_status") is None and type(errors) is list:
+        parts.extend(errors)
+    return "\n".join(part for part in parts if type(part) is str).lower()
+
+
 def classify_claude_error_message(frame: Mapping[str, object], *, finished_tool_step: bool = False) -> str:
     """Classify numeric statuses and the closed phrases on a final result."""
     status = frame.get("api_error_status")
@@ -391,8 +405,7 @@ def classify_claude_error_message(frame: Mapping[str, object], *, finished_tool_
             return _ERR_MSG_SERVER
         if status not in (403, 404):
             return _ERR_MSG_OTHER
-    result = frame.get(_TYPE_RESULT)
-    text = result.lower() if isinstance(result, str) else ""
+    text = _final_error_text(frame)
     if any(phrase in text for phrase in _SIGN_IN_PHRASES):
         return _ERR_MSG_SIGN_IN
     if any(phrase in text for phrase in _MODEL_REFUSAL_PHRASES):
