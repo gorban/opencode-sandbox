@@ -1255,6 +1255,7 @@ class HardeningCheckTests(unittest.TestCase):
         spec = _spec()
         good = {'HostConfig': {'SecurityOpt': ['no-new-privileges', f"label=level:{spec['level']}",
                                                f"seccomp={spec['seccomp']}"],
+                               'LogConfig': {'Type': 'none'},
                                'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
                 'Mounts': [{'Type': 'bind', 'Destination': '/etc/opencode-xdg', 'RW': False}],
                 'Config': {

@@ -1021,7 +1021,7 @@ def inspect_session_export(
     )
     res = podman_runner(
         [
-            "run", "--rm", "--pull=never", "--network=none", "--http-proxy=false",
+            "run", "--rm", "--pull=never", "--network=none", "--http-proxy=false", "--log-driver=none",
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--security-opt", f"label=level:{level}",
             "--pids-limit=128", "--memory=512m",

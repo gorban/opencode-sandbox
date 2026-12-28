@@ -178,6 +178,9 @@ oc-sandbox -l                               # what is running
 - **An agent gets "Permission denied" on a file in `~/opencode-sandbox`:** the file kept a label from
   elsewhere (for example after `mv` on the host); rerun `oc-sandbox` (any instance, `-n` is enough) to
   relabel.
+- **"OpenCode … was started by an older version and copies everything it shows to this computer's log":**
+  the running agent still has the old log setting, and that can't be changed while it runs. Exit it, then
+  rerun. `-x` still opens a shell in it and shows the sentence as a note.
 - **"OpenCode … was started under another seccomp profile or core limit; exit it, then rerun":** the
   running agent was started by an earlier `oc-sandbox`, or before a Podman update changed its default
   seccomp profile. Exit OpenCode in that instance and run the same command again; no pod or sidecar was

@@ -219,8 +219,10 @@ def phase(prefix, directory, token, name, options, image, level, memory, inp, ou
     try:
         label = [] if name == 'stage' else ['--security-opt', f'label=level:{level}']
         hardening = SECCOMP.container_hardening_args(seccomp_profile)
+        # No log: the stage phase prints the whole new program, and Podman would copy it to the system journal.
         create = [*prefix, 'podman', 'create', '--cidfile', str(cidfile), '--label', f'{OWNER_LABEL}={token}',
-                  '-i', '--http-proxy=false', '--entrypoint', 'python3', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                  '--log-driver=none', '-i', '--http-proxy=false', '--entrypoint', 'python3',
+                  '--cap-drop=ALL', '--security-opt=no-new-privileges',
                   *label, *hardening, '--pids-limit=128', f'--memory={memory}',
                   *options, '--', image, '-IB', '/usr/local/bin/oc-opencode-update', name]
         attempted = True

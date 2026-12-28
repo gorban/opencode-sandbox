@@ -1217,6 +1217,7 @@ def build_probe_podman_argv(
         "--rm",
         "--network=none",
         "--http-proxy=false",
+        "--log-driver=none",
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,nodev,size=256m",

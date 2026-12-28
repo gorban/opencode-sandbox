@@ -1457,6 +1457,10 @@ class PgMigrateTests(unittest.TestCase):
         self.assertEqual(pod_args[pod_args.index("--share") + 1], "net")
         for args, _ in pm.calls:
             self.assertFalse(any("label=disable" in tok for tok in args), f"label=disable in {args!r}")
+        # The volume size, the extension list and the three servers. Postgres quotes failing rows in its log.
+        starts = [args for args, _ in pm.calls if args[0] == "run"]
+        self.assertGreaterEqual({args[1] for args in starts}, {"--rm", "-d"})
+        self.assertEqual([args for args in starts if "--log-driver=none" not in args], [])
         ext_probes = [args for args, _ in pm.calls if args[:2] == ["run", "--rm"] and any("pg_config --sharedir" in tok for tok in args)]
         self.assertEqual(len(ext_probes), 1)
         self.assertIn("--tmpfs", ext_probes[0])

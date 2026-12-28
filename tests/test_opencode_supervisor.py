@@ -372,6 +372,7 @@ class SupervisorTest(unittest.TestCase):
                 ])
                 self.assertIn(f'seccomp={profile.host_path}', create.args[0])
                 self.assertIn('core=0', create.args[0])
+                self.assertIn('--log-driver=none', create.args[0])
                 self.assertIn(f'oc.hardening={profile.hardening}', create.args[0])
                 self.assertEqual(create.args[0][-7:],
                                  ['--memory=64m', '--network=none', '--', 'fixture-image', '-IB',

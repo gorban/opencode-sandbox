@@ -6947,6 +6947,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                                 f"label=level:{base_spec['level']}",
                                 f"seccomp={base_spec['seccomp']}",
                             ],
+                            "LogConfig": {"Type": "none"},
                             "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                         },
                         "Mounts": [
@@ -7053,6 +7054,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
                             f"label=level:{spec['level']}",
                             f"seccomp={spec['seccomp']}",
                         ],
+                        "LogConfig": {"Type": "none"},
                         "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                     },
                     "Mounts": mounts_list,

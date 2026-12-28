@@ -990,6 +990,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertIn("--user=0:0", run_args)
             self.assertIn("--http-proxy=false", run_args)
             self.assertIn("--image-volume=ignore", run_args)
+            self.assertIn("--log-driver=none", run_args)
             self.assertIn("label=level:s0:c7,c9", run_args)
             self.assertIn("oc-openai-home:/scan:ro", run_args)
             ep_idx = run_args.index("--entrypoint")
@@ -7517,6 +7518,7 @@ class ClaudeDialogRepairTests(unittest.TestCase):
         applied = {
             "HostConfig": {
                 "SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"],
+                "LogConfig": {"Type": "none"},
                 "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
             },
             "Config": {

@@ -50,6 +50,8 @@ FLAG_NO_NEW_PRIVS = "--security-opt=no-new-privileges"
 FLAG_CAP_DROP_ALL = "--cap-drop=ALL"
 OPT_CORE_ZERO = "core=0"
 FLAG_PULL_NEVER = "--pull=never"
+# Postgres quotes failing statements and rows. Podman would copy them to the system journal.
+FLAG_NO_LOG = "--log-driver=none"
 
 SQL_DB_META = (
     "SELECT COALESCE(json_agg(json_build_object("
@@ -603,7 +605,7 @@ def _pg_server_base_args(
         "--memory=2g",
         "--security-opt", f"seccomp={seccomp}",
         "--ulimit", OPT_CORE_ZERO,
-        FLAG_PULL_NEVER,
+        FLAG_NO_LOG, FLAG_PULL_NEVER,
     ]
 
 
@@ -634,7 +636,7 @@ class PostgresMigrator:
             FLAG_NO_NEW_PRIVS,
             "--security-opt", f"label=level:{self.cfg['src_mcs']}",
             "--security-opt", f"seccomp={self.cfg['seccomp']}",
-            "--ulimit", OPT_CORE_ZERO, "--pids-limit=64", "--memory=256m", FLAG_PULL_NEVER,
+            "--ulimit", OPT_CORE_ZERO, "--pids-limit=64", "--memory=256m", FLAG_NO_LOG, FLAG_PULL_NEVER,
             "-v", f"{self.cfg['src_vol']}:/vol:ro",
             "--entrypoint", "python3", self.cfg["agent_img"], "-IB", "-c", VOL_SIZE_PY,
         ])
@@ -867,7 +869,7 @@ class PostgresMigrator:
             "--tmpfs", f"{self.cfg['to_mount']}:rw,noexec,nosuid,size=1m",
             FLAG_CAP_DROP_ALL, FLAG_NO_NEW_PRIVS,
             "--security-opt", f"seccomp={self.cfg['seccomp']}",
-            "--ulimit", OPT_CORE_ZERO, "--pids-limit=64", "--memory=256m", FLAG_PULL_NEVER,
+            "--ulimit", OPT_CORE_ZERO, "--pids-limit=64", "--memory=256m", FLAG_NO_LOG, FLAG_PULL_NEVER,
             "--entrypoint", "sh", self.cfg["to_image_id"], "-c",
             'ls -1 "$(pg_config --sharedir)/extension"',
         ])
