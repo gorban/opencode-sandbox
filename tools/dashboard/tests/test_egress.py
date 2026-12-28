@@ -6,6 +6,7 @@ import dataclasses
 import datetime
 import errno
 import fcntl
+import functools
 import hashlib
 import io
 import ipaddress
@@ -13,6 +14,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import stat
 import sys
@@ -74,6 +76,13 @@ class FakeBackend:
 
     def close(self):
         self.closed = True
+
+
+def connect_local(ctrl_dir, sock_name, _pid):
+    """The control connection by the path below the scratch directory: the guard refuses the /proc/self/fd path the real one takes."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(pathlib.Path(ctrl_dir) / sock_name))
+    return sock
 
 
 class FakeControlServer:
@@ -440,11 +449,6 @@ class RelaySessionLifecycleTests(BoundedTestCase):
         )
         return fake_box, state
 
-    def _connect_local(self, ctrl_dir, sock_name, _pid):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(str(pathlib.Path(ctrl_dir) / sock_name))
-        return sock
-
     def _cleanup_state(self, state):
         for srv in state['servers']:
             srv.close()
@@ -466,7 +470,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                     session,
                     with_build_shim=with_shim,
                     backend_factory=lambda: backend,
-                    connect_control=self._connect_local,
+                    connect_control=connect_local,
                     ready_timeout_s=2.0,
                     base_seccomp_path=seccomp,
                 )
@@ -533,7 +537,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                     session,
                     with_build_shim=with_shim,
                     backend_factory=FakeBackend,
-                    connect_control=self._connect_local,
+                    connect_control=connect_local,
                     ready_timeout_s=0.1,
                     base_seccomp_path=seccomp,
                 )
@@ -563,7 +567,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             fake_box, state = self._make_stub_box(scratch)
             fake_box.host_root = lambda: str(root / 'missing-host-root')
             relay = egress.RelaySession(fake_box, 'resolve', session, backend_factory=FakeBackend,
-                                        connect_control=self._connect_local, ready_timeout_s=0.1)
+                                        connect_control=connect_local, ready_timeout_s=0.1)
             with self.assertRaisesRegex(box.BoxError, 'could not prepare egress relay staging'):
                 with relay:
                     pass
@@ -577,7 +581,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             fake_box.verify_egress_host_placement = lambda: (4242, (7, 999))
             default_backend = FakeBackend()
             relay_default = egress.RelaySession(
-                fake_box, 'resolve', session, connect_control=self._connect_local,
+                fake_box, 'resolve', session, connect_control=connect_local,
                 ready_timeout_s=2.0, base_seccomp_path=seccomp,
             )
             orig_prepare = egress.prepare_egress_dirs
@@ -3094,6 +3098,259 @@ class GeneratorCacheProducerTests(unittest.TestCase):
             self.assertEqual(remaining, [])
         finally:
             caller_sess.finish()
+
+    @contextlib.contextmanager
+    def _offline_command(self, *, signal_at='', number=signal.SIGTERM, extra_file=False, sign_d=None, box_conf=None):
+        """Everything `box.main(['generator-cache'])` needs offline: the fake Podman of the scratch host for every container call, a local
+        control server where the relay container would listen, and the files the box would have left. The pinned fake answers no
+        `podman image inspect`, so the relay image's ID is given instead of looked up. `signal_at` names where `number` arrives."""
+        from tools.dashboard import toolchain
+        specs, payloads = self._make_specs_and_payloads()
+        mcs = 's0:c100,c200'
+        seccomp = pathlib.Path(self.scratch.root / 'host-root' / egress.HOST_SECCOMP_DEFAULT.lstrip('/'))
+        seccomp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_make_base_seccomp(self.scratch.root), seccomp)
+        opened = []
+        control_dir = tempfile.mkdtemp(dir=self.scratch.root)        # the directory of a session is too deep for a socket address
+        real_prepare, real_create, real_start = egress.prepare_egress_dirs, box.create_box, box.start_command
+        real_write, real_read_back, real_remove = egress._write_private_file_at, box.inspect_problems, box.remove_named
+        removals = iter(('remove box', 'remove relay', 'finish session'))
+
+        places = [signal_at]
+
+        def arrive(place):
+            if place in places:
+                places.remove(place)                                 # once: a second signal ends the process at once
+                signal.raise_signal(number)
+
+        def labels(dirs):
+            return {
+                'inspect_patch': {
+                    'ProcessLabel': f'system_u:system_r:container_t:{mcs}',
+                    'HostConfig.SecurityOpt': ['no-new-privileges', f'label=level:{mcs}', f'seccomp={dirs.seccomp_path}'],
+                },
+                'oci_patch': {
+                    'process.selinuxLabel': f'system_u:system_r:container_t:{mcs}',
+                    'linux.mountLabel': f'system_u:object_r:container_file_t:{mcs}',
+                    'linux.seccomp': VALID_EGRESS_OCI_SECCOMP,
+                },
+            }
+
+        def prepare(*args, **kwargs):
+            dirs, nonce = real_prepare(*args, **kwargs)
+            opened.append(FakeControlServer(control_dir, nonce))
+            opened.extend(_make_unix_socket_file(path) for path in (dirs.ctrl_dir / 'hostview.sock', dirs.sock_dir / 'relay.sock'))
+            notes = {
+                'io.podman.annotations.autoremove': 'TRUE',
+                'io.podman.annotations.pids-limit': '128',
+                'io.podman.annotations.label': f'level:{mcs}',
+                'io.podman.annotations.seccomp': str(dirs.seccomp_path),
+            }
+            conf = labels(dirs)
+            conf['inspect_patch'].update({
+                'State': {'Running': True, 'Pid': os.getpid()},
+                'HostConfig.Memory': 512 * 1024 ** 2,
+                'HostConfig.PidsLimit': 128,
+                'Config.Annotations': notes,
+            })
+            conf['oci_patch'].update({
+                'linux.resources': {'memory': {'limit': 512 * 1024 ** 2}, 'pids': {'limit': 128}},
+                'annotations': {'io.container.manager': 'libpod', **notes},
+            })
+            self.scratch.set_conf(conf)
+            self.relay_dirs = dirs
+            return dirs, nonce
+
+        def host_view(dial_uid):
+            self.assertEqual(dial_uid, os.getuid())
+            arrive('relay')
+            return FakeBackend()
+
+        def create(spec, **kwargs):
+            self.scratch.set_conf({**labels(self.relay_dirs), **(box_conf or {})})
+            args = real_create(spec, **kwargs)
+            out_dir = pathlib.Path(next(m.src for m in spec.mounts if m.dst == box.WORK_MOUNT))
+            for item in specs:
+                (out_dir / item.leaf_name).write_bytes(payloads[item.leaf_name])
+                (out_dir / item.packument_name).write_bytes(self._make_packument(item, sign_d=sign_d))
+            if extra_file:
+                (out_dir / 'fifth.json').write_bytes(b'{}')
+            return args
+
+        def read_back(*args, **kwargs):
+            arrive('read back')
+            return real_read_back(*args, **kwargs)
+
+        def remove(name, **kwargs):
+            arrive(next(removals, None))
+            return real_remove(name, **kwargs)
+
+        def start(spec):
+            arrive('start')
+            return real_start(spec)
+
+        def relay_image(box_mod):
+            box_mod.record_egress_image(RELAY_IMAGE)
+            return RELAY_IMAGE
+
+        def write(dir_fd, filename, data):
+            if filename.endswith('.tgz'):
+                self.assertTrue(self._stages())
+                arrive('publish')
+            return real_write(dir_fd, filename, data)
+
+        options = functools.partial(egress.GeneratorCacheAcquireOptions, specs=specs, policy_path=self._write_policy(),
+                                    now_utc=self.now_utc)
+        self.scratch.set_conf({})
+        try:
+            with (
+                self._legacy_py314_interpreter_guard(),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=self.scratch.base),
+                mock.patch.object(egress, 'GeneratorCacheAcquireOptions', options),
+                mock.patch.object(egress, 'allocate_mcs_pair', return_value=mcs),
+                mock.patch.object(egress, 'resolve_relay_image', relay_image),
+                mock.patch.object(egress, 'prepare_egress_dirs', prepare),
+                mock.patch.object(egress, 'LinuxNetlinkHostView', host_view),
+                mock.patch.object(egress, 'connect_control_uds_safe', lambda _dir, name, pid: connect_local(control_dir, name, pid)),
+                mock.patch.object(egress, '_write_private_file_at', write),
+                mock.patch.object(box, 'create_box', create),
+                mock.patch.object(box, 'start_command', start),
+                mock.patch.object(box, 'inspect_problems', read_back),
+                mock.patch.object(box, 'remove_named', remove),
+            ):
+                yield
+        finally:
+            for item in opened:
+                item.close()
+
+    def _run_command_offline(self, **kwargs):
+        """The status, stdout and stderr of `box.main(['generator-cache'])` run offline."""
+        out, err = io.StringIO(), io.StringIO()
+        with self._offline_command(**kwargs), mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+            status = box.main(['generator-cache'])
+        return status, out.getvalue(), err.getvalue()
+
+    def _stages(self):
+        return [p.name for p in self.base.iterdir() if p.name.startswith(f'.{egress.GENERATOR_CACHE_DIRNAME}.stage.')]
+
+    def _session_files(self):
+        return [p.name for name in ('sessions', 'run', 'scratch') if (self.base / name).is_dir() for p in (self.base / name).iterdir()]
+
+    def _assert_no_cache(self):
+        self.assertFalse((self.base / egress.GENERATOR_CACHE_DIRNAME).exists())
+        self.assertFalse((self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME).exists())
+        self.assertEqual(self._stages(), [])
+
+    def _assert_cache(self):
+        _specs, payloads = self._make_specs_and_payloads()
+        cache = self.base / egress.GENERATOR_CACHE_DIRNAME
+        self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, payloads)
+        self.assertTrue((self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME).is_file())
+        self.assertEqual(self._stages(), [])
+
+    def _assert_nothing_left_running(self):
+        self.assertEqual(self.scratch.containers(), {})
+        self.assertEqual(self._session_files(), [])
+
+    def _created_names(self):
+        return [run['parsed']['name'].rstrip('0123456789abcdef') for run in self.scratch.runs()]
+
+    def test_command_publishes_through_the_relay_and_the_box(self):
+        self.scratch.ready()
+        status, out, err = self._run_command_offline()
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('generator-cache: ok pair_digest=', out)
+        self._assert_cache()
+        self._assert_nothing_left_running()
+        self.assertEqual(self._created_names(), [egress.RELAY_NAME_PREFIX, box.NAME_PREFIX])
+
+    def test_command_refuses_a_fifth_file_and_a_wrong_signature(self):
+        from tools.dashboard.tests import lock_review_support as lrs
+        self.scratch.ready()
+        for kwargs, reason in (({'extra_file': True}, 'unexpected or missing'), ({'sign_d': lrs.OTHER_D}, 'signature')):
+            with self.subTest(reason=reason):
+                status, out, err = self._run_command_offline(**kwargs)
+                self.assertEqual((status, out), (1, ''))
+                self.assertIn(reason, err)
+                self._assert_no_cache()
+                self._assert_nothing_left_running()
+
+    def test_command_refuses_an_unconfirmed_removal_and_the_next_run_reaps_it(self):
+        self.scratch.ready()
+        status, out, err = self._run_command_offline(box_conf={'rm_status': 1})
+        self.assertEqual((status, out), (1, ''))
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+        self.assertNotEqual(self._session_files(), [])
+        self.assertEqual(self._run_command_offline()[0], 0)
+        self._assert_cache()
+        self._assert_nothing_left_running()
+
+    def _signalled(self, number, **kwargs):
+        """Run the command with `number` arriving; a handler of the test's own stands where the process would otherwise die."""
+        missed = []
+
+        def note(got, _frame):
+            missed.append(got)
+        before = signal.signal(number, note)
+        try:
+            status, out, err = self._run_command_offline(number=number, **kwargs)
+            self.assertIs(signal.getsignal(number), note)
+        finally:
+            signal.signal(number, before)
+        self.assertEqual(missed, [])
+        self.assertEqual(status, 128 + number)
+        return out, err
+
+    def test_command_ends_clean_on_a_signal_before_publication(self):
+        self.scratch.ready()
+        relay_only, both = [egress.RELAY_NAME_PREFIX], [egress.RELAY_NAME_PREFIX, box.NAME_PREFIX]
+        cases = [(number, 'relay', relay_only) for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)]
+        cases += [(signal.SIGTERM, place, both) for place in ('read back', 'start', 'remove box', 'remove relay', 'finish session')]
+        cases += [(signal.SIGHUP, place, both) for place in ('read back', 'remove box')]
+        for number, place, created in cases:
+            with self.subTest(signal=number, place=place):
+                self.scratch.log.write_text('')
+                conf = {'sleep': 60} if place in ('read back', 'start') else {}
+                out, err = self._signalled(number, signal_at=place, box_conf=conf)
+                self.assertEqual(out, '')
+                self.assertIn('stopped by a signal before publication', err)
+                self._assert_no_cache()
+                self._assert_nothing_left_running()
+                self.assertEqual(self._created_names(), created)
+                # at 'start' the client is killed as soon as there is one: it may or may not have got as far as the log
+                self.assertIn(len(self.scratch.starts()), {'relay': (1,), 'read back': (1,), 'start': (1, 2)}.get(place, (2,)))
+
+    def test_command_reports_an_unconfirmed_removal_after_a_signal(self):
+        self.scratch.ready()
+        out, err = self._signalled(signal.SIGTERM, signal_at='read back', box_conf={'rm_status': 1})
+        self.assertEqual(out, '')
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+        self.assertNotEqual(self._session_files(), [])
+
+    def test_command_removes_or_names_what_a_killed_publication_left(self):
+        self.scratch.ready()
+        stage = self.base / f'.{egress.GENERATOR_CACHE_DIRNAME}.stage.7.{"a" * 16}'
+        evidence = self.base / f'.{egress.GENERATOR_CACHE_EVIDENCE_FILENAME}.tmp.7.{"b" * 16}'
+        for leaf in ('sv-1.7.1.tgz', 'other'):
+            stage.mkdir(mode=0o700, exist_ok=True)
+            (stage / leaf).write_bytes(b'partial')
+            evidence.write_bytes(b'partial')
+            with self.subTest(leaf=leaf):
+                status, _out, err = self._run_command_offline()
+                self.assertFalse(evidence.exists())
+                self.assertEqual((status, stage.exists()), (0, False) if leaf != 'other' else (1, True))
+                self.assertEqual(stage.name in err, leaf == 'other')
+        self._assert_nothing_left_running()
+
+    def test_command_finishes_the_publication_a_signal_arrives_in(self):
+        self.scratch.ready()
+        out, err = self._signalled(signal.SIGTERM, signal_at='publish')
+        self.assertIn('generator-cache: ok pair_digest=', out)
+        self.assertEqual(err, '')
+        self._assert_cache()
+        self._assert_nothing_left_running()
 
     def test_main_interpreter_and_sole_task_and_teardown_regressions(self):
         # Platform / interpreter / subinterpreter refusals

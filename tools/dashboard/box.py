@@ -6978,11 +6978,37 @@ def _prepare_relayed_spec(spec, relay):
     return dataclasses.replace(spec, mounts=tuple(mounts), command=cmd)
 
 
-def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **context):
+def _box_scope(scope):
+    """The entered scope for one box: the caller's when it has one, else one of this box's own; off the main thread there is none."""
+    if scope is None and threading.current_thread() is threading.main_thread():
+        return SignalScope()
+    return contextlib.nullcontext(scope)
+
+
+def _wait_for_box(proc, timeout, scope):
+    """Wait for the started box while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
+    scope.child = proc
+    try:
+        if scope.stop.is_set():                          # it came before there was a child to pass it on to
+            kill_group(proc, scope.received[0])
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        out, err = proc.communicate()
+        return 124, out or b'', err or b''
+    finally:
+        scope.child = None                               # waited for: the caller's scope may outlive it and must not signal its number
+    return (scope.status() if scope.received else proc.returncode), out, err
+
+
+def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, scope=None, **context):
     """Create, check, start and wait for one box of a session; returns (status, stdout, stderr). The box carries the
     session's label and name (so the reaper finds it), SIGTERM, SIGINT and SIGHUP end it (status 128+n), and the
     container is removed by name afterwards. For a relayed step (`STEPS[step].egress_step`), a confined Placement 4-D
-    `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`."""
+    `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`.
+
+    `scope` is a SignalScope the caller has entered around more than this box: it is used instead of one of this call's own,
+    and a signal it recorded while the relay started or the box was created ends the call (128+n) before the box starts."""
     spec = with_session(spec, session)
     step = STEPS.get(spec.step)
     with contextlib.ExitStack() as stack:
@@ -6991,25 +7017,19 @@ def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **con
             relay = stack.enter_context(egress.RelaySession(sys.modules[__name__], step.egress_step, session))
             spec = _prepare_relayed_spec(spec, relay)
             egress_security = (relay.mcs_level, str(relay.dirs.seccomp_path))
+        if scope is not None and scope.stop.is_set():
+            return scope.status(), b'', b''
         create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
-        scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
         try:
-            if scope is None:
-                result = run_command(start_command(spec), timeout=timeout)
-            else:
-                with scope:
-                    command = start_command(spec)
-                    proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
-                                 start_new_session=True)
-                    scope.child = proc
-                    try:
-                        out, err = proc.communicate(timeout=timeout)
-                    except subprocess.TimeoutExpired:
-                        kill_group(proc)
-                        out, err = proc.communicate()
-                        result = (124, out or b'', err or b'')
-                    else:
-                        result = (scope.status() if scope.received else proc.returncode, out, err)
+            with _box_scope(scope) as active:
+                if active is None:
+                    result = run_command(start_command(spec), timeout=timeout)
+                elif active.stop.is_set():
+                    result = active.status(), b'', b''
+                else:
+                    proc = spawn(start_command(spec), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 close_fds=True, start_new_session=True)
+                    result = _wait_for_box(proc, timeout, active)
         finally:
             removed = remove_named(spec.name, deadline=time.monotonic() + 15)
         if not removed:
@@ -7532,18 +7552,23 @@ def cmd_generator_cache(argv):
         node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
     except toolchain.CheckError as exc:
         refuse(f'refused: {exc}')
+    refuse_in_sandbox(persistent)
     image_id = verified_image('userspace')
-    try:
-        receipt = egress.acquire_generator_cache(
-            sys.modules[__name__],
-            image_id,
-            node_root,
-            egress.GeneratorCacheAcquireOptions(persistent=persistent),
-        )
-    except (OSError, ValueError, toolchain.CheckError) as exc:
-        refuse(f'refused: {exc}')
+    reap(persistent)
+    with SignalScope() as scope:
+        try:
+            receipt = egress.acquire_generator_cache(
+                sys.modules[__name__],
+                image_id,
+                node_root,
+                egress.GeneratorCacheAcquireOptions(persistent=persistent, scope=scope),
+            )
+        except BoxError as exc:                              # after a signal the status names it, whatever the refusal says
+            raise BoxError(str(exc), scope.status(exc.code)) from exc
+        except (OSError, ValueError, toolchain.CheckError) as exc:
+            raise BoxError(f'refused: {exc}', scope.status(1)) from exc
     sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
-    return 0
+    return scope.status(0)                                   # a signal during the publication: the cache is complete, the status says so
 
 
 def cmd_refresh_docs(argv):

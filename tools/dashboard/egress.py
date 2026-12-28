@@ -20,6 +20,7 @@ import dataclasses
 import datetime
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -128,6 +129,9 @@ OC_EGRESS_FILES = (
 GENERATOR_CACHE_DIRNAME = 'generator-cache'
 GENERATOR_CACHE_EVIDENCE_FILENAME = 'generator-cache-evidence.json'
 GENERATOR_CACHE_LOCK_FILENAME = '.generator-cache.lock'
+_STAGE_PREFIX = f'.{GENERATOR_CACHE_DIRNAME}.stage.'
+_EVIDENCE_TMP_PREFIX = f'.{GENERATOR_CACHE_EVIDENCE_FILENAME}.tmp.'
+_PUBLICATION_LEFTOVER_RE = re.compile(f'(?:{re.escape(_STAGE_PREFIX)}|{re.escape(_EVIDENCE_TMP_PREFIX)})[0-9]+[.][0-9a-f]{{16}}')
 GENERATOR_TARBALL_CAP = 4 * 1024 * 1024
 GENERATOR_POLICY_CAP = 1024 * 1024
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -924,7 +928,9 @@ class GeneratorCachePublishOptions:
 
 @dataclasses.dataclass(frozen=True)
 class GeneratorCacheAcquireOptions:
-    """Optional session, persistent-root, timeout, policy, clock, and pin overrides."""
+    """Optional session, persistent-root, timeout, policy, clock, and pin overrides.
+
+    `scope` is the caller's entered `box.SignalScope`: a signal it recorded ends the acquisition before publication."""
 
     persistent: pathlib.Path | None = None
     session: object = None
@@ -935,6 +941,7 @@ class GeneratorCacheAcquireOptions:
     now_utc: datetime.datetime | None = None
     fetch_source: pathlib.Path = GENERATOR_FETCH_SOURCE
     fetch_sha256: str = GENERATOR_FETCH_SHA256
+    scope: object = None
 
 
 def generator_cache_command(box_mod) -> tuple[str, ...]:
@@ -1332,6 +1339,27 @@ def _cleanup_stage_dir(
         os.rmdir(stage_name, dir_fd=root_fd)
 
 
+def _sweep_publication_leftovers(root_fd: int, specs: tuple[GeneratorTarballSpec, ...]) -> None:
+    """Remove what a killed publication left, or refuse and name it. The caller holds the cache lock: such names are made only under it."""
+    for name in sorted(os.listdir(root_fd)):
+        if not _PUBLICATION_LEFTOVER_RE.fullmatch(name):
+            continue
+        try:
+            if name.startswith(_STAGE_PREFIX):
+                stage_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=root_fd)
+                try:
+                    for spec in specs:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(spec.leaf_name, dir_fd=stage_fd)
+                finally:
+                    os.close(stage_fd)
+                os.rmdir(name, dir_fd=root_fd)
+            else:
+                os.unlink(name, dir_fd=root_fd)
+        except OSError as exc:
+            raise ValueError(f'cannot remove {name}, left by an interrupted publication: {exc.strerror}') from exc
+
+
 def _verify_existing_cache_dir(cache_fd: int, specs: tuple[GeneratorTarballSpec, ...]) -> None:
     """Validate an existing same-pin `generator-cache/` without mutating it; refuse repair of invalid state."""
     try:
@@ -1351,7 +1379,7 @@ def _publish_new_cache_dir(
     specs: tuple[GeneratorTarballSpec, ...],
 ) -> None:
     """Stage both verified mode-0600 leaves in a private sibling directory and publish atomically via os.rename."""
-    stage_name = f'.{GENERATOR_CACHE_DIRNAME}.stage.{os.getpid()}.{secrets.token_hex(8)}'
+    stage_name = f'{_STAGE_PREFIX}{os.getpid()}.{secrets.token_hex(8)}'
     leaf_names = tuple(spec.leaf_name for spec in specs)
     os.mkdir(stage_name, 0o700, dir_fd=root_fd)
     try:
@@ -1405,7 +1433,7 @@ def _write_generator_evidence(root_fd: int, receipt: GeneratorCacheReceipt) -> N
         'entries': receipt.entries,
     }
     encoded = (json.dumps(body, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n').encode(UTF8_ENCODING)
-    tmp_name = f'.{GENERATOR_CACHE_EVIDENCE_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(8)}'
+    tmp_name = f'{_EVIDENCE_TMP_PREFIX}{os.getpid()}.{secrets.token_hex(8)}'
     _write_private_file_at(root_fd, tmp_name, encoded)
     try:
         os.replace(tmp_name, GENERATOR_CACHE_EVIDENCE_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
@@ -1590,6 +1618,26 @@ def _remove_scratch_subdir(out_dir: pathlib.Path, *, strict: bool = False) -> No
     shutil.rmtree(out_dir, ignore_errors=True)
 
 
+def _refuse_when_stopped(box_mod, scope) -> None:
+    """End the acquisition with status 128+n when the caller's scope recorded a signal; nothing is published then."""
+    if scope is not None and scope.stop.is_set():
+        raise box_mod.BoxError('stopped by a signal before publication: no generator cache was published', scope.status())
+
+
+def _end_acquisition(box_mod, scratch_dirs, session) -> None:
+    """Remove what a failed acquisition still holds. A session whose containers were not confirmed gone is added to the failure."""
+    failure = sys.exc_info()[1]
+    teardown = _Teardown()
+    for scratch_dir in scratch_dirs:
+        if scratch_dir is not None:
+            teardown.run(functools.partial(_remove_scratch_subdir, scratch_dir, strict=False))
+    finished = session is None or teardown.run(session.finish)
+    if teardown.first_stop is not None:
+        raise teardown.first_stop
+    if not finished and isinstance(failure, Exception):
+        raise box_mod.BoxError(f'{failure}; the session container teardown was not confirmed') from failure
+
+
 def acquire_generator_cache(
     box_mod,
     image_id: str,
@@ -1602,7 +1650,11 @@ def acquire_generator_cache(
     persistent_root = _resolve_validated_persistent_root(box_mod, opts.persistent)
     _check_sandbox_paths(persistent_root, box_mod.refuse_in_sandbox)
     root_fd = _open_private_root_dir(persistent_root)
-    os.close(root_fd)
+    try:
+        with _generator_cache_lock(root_fd):
+            _sweep_publication_leftovers(root_fd, opts.specs)
+    finally:
+        os.close(root_fd)
     preflight_clock = _resolve_utc_clock(opts.now_utc)
     _load_review_policy(opts.policy_path, preflight_clock.date())
     owns_session = opts.session is None
@@ -1632,13 +1684,16 @@ def acquire_generator_cache(
             generator_cache_command(box_mod),
             mounts=mounts,
         )
+        _refuse_when_stopped(box_mod, opts.scope)
         status, _, err = box_mod.run_box(
             spec,
             timeout=opts.timeout,
             persistent=persistent_root,
             session=active_session,
             node_root=node_root,
+            scope=opts.scope,
         )
+        _refuse_when_stopped(box_mod, opts.scope)
         if status != 0:
             box_mod.refuse(f'refused: generator-cache acquisition box exited {status}: {_decode_stderr(err or b"")}')
         payloads, raw_packuments = verify_generator_scratch(out_dir, specs=opts.specs)
@@ -1657,6 +1712,7 @@ def acquire_generator_cache(
             if not owned.finish():
                 box_mod.refuse('refused: generator-cache session container teardown was not confirmed')
         _wait_for_sole_task()
+        _refuse_when_stopped(box_mod, opts.scope)
         publish_opts = GeneratorCachePublishOptions(
             session_id=active_session.id,
             audit_digest=opts.audit_digest,
@@ -1666,12 +1722,4 @@ def acquire_generator_cache(
         )
         return publish_generator_cache(persistent_root, payloads, summary, publish_opts)
     finally:
-        teardown = _Teardown()
-        if out_dir is not None:
-            teardown.run(lambda: _remove_scratch_subdir(out_dir, strict=False))
-        if fetch_dir is not None:
-            teardown.run(lambda: _remove_scratch_subdir(fetch_dir, strict=False))
-        if session_to_finish is not None:
-            teardown.run(session_to_finish.finish)
-        if teardown.first_stop is not None:
-            raise teardown.first_stop
+        _end_acquisition(box_mod, (out_dir, fetch_dir), session_to_finish)
