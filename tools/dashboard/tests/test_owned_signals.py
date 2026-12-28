@@ -8,13 +8,16 @@ import json
 import os
 import pathlib
 import signal
+import threading
+import time
 import unittest
 from unittest import mock
 
-from tools.dashboard import box, generate as gen, svelte_docs as sd
+from tools.dashboard import box, egress, generate as gen, svelte_docs as sd
 from tools.dashboard.tests import svelte_docs_support as docs_support, test_generate
 from tools.dashboard.tests.box_support import IMAGE, BoundedTestCase, Scratch
 from tools.dashboard.tests.test_box import refused
+from tools.dashboard.tests.test_box_hardening import SLEEPING_PODMAN, sigterm_blocked, wait_dead
 
 
 class Gone(io.StringIO):
@@ -250,6 +253,114 @@ class DocsRefresh(SignalCase):
         self.assertEqual(str(stopped.exception), 'stopped by a signal')
         self.assertEqual(stopped.exception.status, 128 + signal.SIGTERM)
 
+    def hanging_remote(self):
+        """(bare, repo, remote_base) of a fetch that never ends: HEAD of the remote is a FIFO without a writer, so the program git starts for the
+        other side waits in open(). It holds git's stderr, as the https helper does."""
+        files = self.enterContext(docs_support.Scratch())
+        remote = files.path / 'remote' / 'o' / 'r.git'
+        (remote / 'objects').mkdir(parents=True)
+        (remote / 'refs').mkdir()
+        os.mkfifo(remote / 'HEAD')
+        return files.path / 'store', 'o/r', 'file://' + str(files.path / 'remote')
+
+    def test_a_signal_ends_a_fetch_that_hangs_and_all_that_git_started(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                bare, repo, remote_base = self.hanging_remote()
+                children, begun = [], time.monotonic()
+
+                def stop(number=number, children=children):
+                    children.append(box.SignalScope.current.child)
+                    os.kill(os.getpid(), number)
+                timer = threading.Timer(1.0, stop)
+                self.addCleanup(timer.cancel)
+                with self.assertRaises(box.Stopped) as stopped, box.owned_signals():
+                    timer.start()
+                    sd.fetch_commit(bare, repo, 'a' * 40, remote_base)
+                self.assertLess(time.monotonic() - begun, 8)
+                self.assertEqual(stopped.exception.status, 128 + number)
+                self.assertIn('git fetch failed', str(stopped.exception))
+                self.assertFalse(box.group_alive(children[0]))
+
+    def test_the_time_limit_of_a_fetch_holds_although_a_helper_keeps_the_pipe(self):
+        bare, repo, remote_base = self.hanging_remote()
+        with box.owned_signals():
+            sd.git_run(bare.parent, 'init', '--quiet', '--bare')
+            begun = time.monotonic()
+            with self.assertRaisesRegex(sd.CannotCheck, 'timed out'):
+                sd.git_run(bare.parent, 'fetch', '--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules', sd.remote_url(repo, remote_base),
+                           'a' * 40, timeout=1.0, network=True, file_remote=True)
+            self.assertLess(time.monotonic() - begun, 8)
+            self.assertIsNone(box.SignalScope.current.child)
+
+
+class ImageBuild(SignalCase):
+    """`box.py image build`: the relay and the session go, and the one long call, `podman build`, gets the signal."""
+
+    def build_args(self):
+        context = self.s.root / 'context'
+        context.mkdir(mode=0o700, exist_ok=True)
+        containerfile = self.s.root / 'context.Containerfile'
+        containerfile.write_text('FROM scratch\n')
+        return ['build', '--pull=never', '--network=none', '--tag', 'localhost/oc-dashboard-userspace:build-' + 'a' * 12,
+                '--file', str(containerfile), str(context)]
+
+    def test_a_signal_ends_a_running_build_and_the_cleanup_after_it_still_runs(self):
+        for number, blocked, status in ((signal.SIGTERM, False, None), (signal.SIGHUP, False, None), (signal.SIGTERM, True, 124)):
+            with self.subTest(signal=number, blocked=blocked):
+                pidfile = self.s.root / f'pid-{number}-{blocked}'
+                self.s.podman.write_text(SLEEPING_PODMAN.replace('@PID@', str(pidfile)))
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), number))
+                self.addCleanup(timer.cancel)
+                begun = time.monotonic()
+                with self.assertRaises(box.Stopped) as stopped, box.owned_signals():
+                    with sigterm_blocked() if blocked else contextlib.nullcontext():
+                        timer.start()
+                        result = box.HostRunner().podman(self.build_args(), timeout=60)
+                    self.assertLess(time.monotonic() - begun, box.SignalScope.FORCE_AFTER + 6)          # the sleep is 30 seconds
+                    self.assertNotEqual(result.status, 0)
+                    if status is not None:
+                        self.assertEqual(result.status, status)
+                    self.assertIsNone(box.SignalScope.current.child)
+                    self.s.write_podman()
+                    self.assertEqual(box.HostRunner().podman(['image', 'exists', 'a' * 64], timeout=20).status, 0)
+                self.assertEqual(stopped.exception.status, 128 + number)
+                self.assertTrue(wait_dead(int(pidfile.read_text())))
+
+    def test_the_command_removes_the_relay_and_the_session_and_ends_with_the_status(self):
+        seen = []
+
+        class Relay:
+            build_network_arg, shim_port = '--network=ns:/run/user/1000/netns/netns-deadbeef', 18080
+
+            def __init__(self, *_args, **_kwargs):
+                seen.append('made')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                seen.append('gone')
+                return False
+
+        def build(kind, **_kwargs):
+            signal.raise_signal(number)
+            box.refuse_when_stopped()
+            raise AssertionError('the build went on')
+        self.s.images.build = build
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number), mock.patch.object(egress, 'RelaySession', Relay):
+                seen.clear()
+                out, err = io.StringIO(), io.StringIO()
+                before = signal.signal(number, lambda *_: seen.append('missed'))
+                try:
+                    with mock.patch.object(box.sys, 'stdout', out), mock.patch.object(box.sys, 'stderr', err):
+                        status = box.main(['image', 'build', 'userspace'])
+                finally:
+                    signal.signal(number, before)
+                self.assertEqual((status, out.getvalue(), seen), (128 + number, '', ['made', 'gone']))
+                self.assertIn('stopped by a signal', err.getvalue())
+                self.assert_nothing_left()
 
 if __name__ == '__main__':
     unittest.main()

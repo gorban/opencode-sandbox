@@ -180,6 +180,7 @@ CLI_STDERR_CAP = 64 * 1024
 CLI_INPUT_CAP = 256 * 1024
 CLEANUP_SECONDS = 15.0
 PODMAN_STEP_SECONDS = 20.0
+LAST_READ_SECONDS = 5.0           # for the output of a program that was killed (last_read)
 
 # Bounds of the served copy.
 MAX_COPY_FILES = 1000
@@ -4045,7 +4046,10 @@ def start(argv, *, env=None, _scratch=False, **popen_kwargs):
 
 def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_output=False, text=False, check=False,
                 stdin=None, stdout=None, stderr=None, encoding=None, start_new_session=False):
-    """subprocess.run through the guard: returns a CompletedProcess; a timeout kills the process and raises TimeoutExpired."""
+    """subprocess.run through the guard: returns a CompletedProcess; a timeout kills the process and raises TimeoutExpired. A program with
+    `start_new_session` gets no signal from the terminal: inside a SignalScope (and without `input`) a signal goes on to its whole group, and a
+    timeout kills the whole group."""
+    scope = SignalScope.current if start_new_session and input is None else None
     if capture_output:
         stdout = stderr = PIPE
     if input is not None:
@@ -4054,14 +4058,21 @@ def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_o
                  start_new_session=start_new_session)
     with proc:
         try:
-            out, err = proc.communicate(input, timeout=timeout)
+            out, err = _communicate(proc, input, timeout, scope)
         except TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            if scope is None:
+                proc.kill()
+                proc.communicate()
+            else:                                                     # a helper of its own (git's transport) may hold the pipes
+                kill_group(proc)
+                last_read(proc)
             raise
         except BaseException:
             proc.kill()
             raise
+        finally:
+            if scope is not None:
+                scope.settle()
     if check and proc.returncode:
         raise CalledProcessError(proc.returncode, list(argv), out, err)
     return CompletedProcess(list(argv), proc.returncode, out, err)
@@ -4161,7 +4172,7 @@ def kill_group(proc, number=signal.SIGKILL):
             proc.send_signal(number)
 
 
-def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
+def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=None):
     """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
     whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
     targets recorded by confirm_plan are appended to it."""
@@ -4171,17 +4182,17 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
     except OSError as exc:
         return 127, b'', str(exc).encode('utf-8', 'replace')
     try:
-        out, err = proc.communicate(stdin, timeout=timeout)
+        out, err = _communicate(proc, stdin, timeout, scope)
     except subprocess.TimeoutExpired:
         kill_group(proc)
-        out, err = proc.communicate()
+        out, err = last_read(proc)
         targets = confirm_plan(proc.guard_plan, 124, out)
         if receipt is not None:
             receipt.extend(targets)
         return 124, out or b'', err or b''
     except BaseException as exc:
         kill_group(proc)
-        proc.communicate()
+        last_read(proc)
         targets = _record_build_cleanup_custody(proc.guard_plan)
         if targets:
             exc.cleanup_targets = targets
@@ -4190,6 +4201,31 @@ def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
     if receipt is not None:
         receipt.extend(targets)
     return proc.returncode, out, err
+
+
+def last_read(proc):
+    """What a killed `proc` wrote: (stdout, stderr). From inside the devbox the kill reaches only this side of the bridge, and a program
+    on the host may keep the pipes open, so the read has a limit of its own; after it the pipes are closed and only the child is waited for."""
+    try:
+        return proc.communicate(timeout=LAST_READ_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(LAST_READ_SECONDS)
+        return exc.output or b'', exc.stderr or b''
+
+
+def _communicate(proc, stdin, timeout, scope):
+    """`proc.communicate`, for run_command and run_program. With a `scope` (an image build or git, which get no stdin) a signal goes on to the child."""
+    if scope is None:
+        return proc.communicate(stdin, timeout=timeout)
+    scope.child = proc
+    if scope.stop.is_set():                              # it came before there was a child to pass it on to
+        scope.pass_on(proc)
+    return scope.wait(proc.communicate, timeout)
 
 
 PIPE, DEVNULL, STDOUT, TimeoutExpired = subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT, subprocess.TimeoutExpired       # for the callers of start
@@ -4315,7 +4351,12 @@ class HostRunner:
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
         receipt = []
-        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt)
+        scope = SignalScope.current if conf == 'build' else None          # the one long call; the calls that clean up after a signal must run to their end
+        try:
+            status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt, scope=scope)
+        finally:
+            if scope is not None:
+                scope.settle()
         # (An image ID becomes removable only from a build or commit of this process, recorded by run_command from the
         # command's own output; never from an `image inspect` of a tag, which anything could have moved.)
         return HostResult(status, out, err, tuple(receipt))
@@ -6030,11 +6071,12 @@ class SignalScope:
     """SIGTERM, SIGINT and SIGHUP while a box runs: record the first, signal the child's whole process group (the
     wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label. A closing
     terminal sends SIGHUP twice within a millisecond (the shell and the kernel), so only a signal that comes ESCALATE_AFTER
-    seconds or more after the first ends the process at once. `wait` gives the child FORCE_AFTER seconds after the first signal."""
+    seconds or more after the first ends the process at once. `wait` gives the child `grace` seconds after the first signal."""
 
     NUMBERS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     ESCALATE_AFTER = 1.0
     FORCE_AFTER = 10.0
+    FORCE_AFTER_DIRECT = 2.0                             # no relay, so no shim: process 1 is Node or the command itself, and the kernel drops its SIGTERM
     WAIT_TURN = 0.2
     current = None                                       # the scope this process is in: run_box takes no other and refuses without one
 
@@ -6065,18 +6107,31 @@ class SignalScope:
         number = self.received[0]
         kill_group(child, signal.SIGTERM if number == signal.SIGHUP else number)
 
-    def wait(self, ended, timeout):
+    def wait(self, ended, timeout, grace=FORCE_AFTER):
         """`ended(timeout=seconds)`, the child's own wait or communicate, in short turns. It raises TimeoutExpired after `timeout` or, when a
-        signal came, FORCE_AFTER seconds after the first one if that is sooner; the caller then kills the child."""
+        signal came, `grace` seconds after the first one if that is sooner; the caller then kills the child."""
         deadline = time.monotonic() + timeout
         while True:
-            end = deadline if self.first_at is None else min(deadline, self.first_at + self.FORCE_AFTER)
+            end = deadline if self.first_at is None else min(deadline, self.first_at + grace)
             left = end - time.monotonic()
             try:
                 return ended(timeout=max(0.0, min(left, self.WAIT_TURN)))
             except subprocess.TimeoutExpired:
                 if left <= self.WAIT_TURN:
                     raise
+
+    def settle(self, seconds=FORCE_AFTER_DIRECT):
+        """The child was waited for: end its part in this scope. What a wrapper left running in its group stays reachable for a signal until it has
+        ended, or is killed after `seconds`. Once the group is gone its number can go to another process, so nothing may signal it any more."""
+        proc = self.child
+        if proc is not None:
+            deadline = time.monotonic() + seconds
+            while group_alive(proc):
+                if time.monotonic() >= deadline:
+                    kill_group(proc)
+                    break
+                time.sleep(0.02)
+        self.child = None
 
     def __enter__(self):
         for number in self.NUMBERS:
@@ -7042,19 +7097,21 @@ def _prepare_relayed_spec(spec, relay):
     return dataclasses.replace(spec, mounts=tuple(mounts), command=cmd)
 
 
-def _wait_for_box(proc, timeout, scope):
-    """Wait for the started box while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
+def _wait_for_box(proc, timeout, scope, spec):
+    """Wait for the started box of `spec` while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
+    relayed = spec.step in STEPS and STEPS[spec.step].egress_step
     scope.child = proc
     try:
         if scope.stop.is_set():                          # it came before there was a child to pass it on to
             scope.pass_on(proc)
-        out, err = scope.wait(proc.communicate, timeout)
+        out, err = scope.wait(proc.communicate, timeout, scope.FORCE_AFTER if relayed else scope.FORCE_AFTER_DIRECT)
     except subprocess.TimeoutExpired:
-        kill_group(proc)
-        out, err = proc.communicate()
+        kill_group(proc)                                 # first: a removal that hangs must not hold it up
+        remove_named(spec.name, deadline=time.monotonic() + 10)          # before the read: the kill may not reach the program on the host (last_read)
+        out, err = last_read(proc)
         return scope.status(124), out or b'', err or b''
     finally:
-        scope.child = None                               # waited for: the caller's scope may outlive it and must not signal its number
+        scope.settle()                                   # the caller's scope may outlive the child
     return (scope.status() if scope.received else proc.returncode), out, err
 
 
@@ -7085,7 +7142,7 @@ def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **con
                 if not scope.received:
                     proc = spawn(start_command(spec), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  close_fds=True, start_new_session=True)
-                    result = _wait_for_box(proc, timeout, scope)
+                    result = _wait_for_box(proc, timeout, scope, spec)
             finally:
                 removed = remove_named(spec.name, deadline=time.monotonic() + 15)
             if not removed:
@@ -7154,19 +7211,22 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
     scope.child = proc
 
     def on_cap():
-        kill_group(proc)
+        if scope.child is proc:                          # not after settle(): its number may be another process's by then
+            kill_group(proc)
 
     readers = [CappedStream(proc.stdout, stdout, out_cap, on_cap), CappedStream(proc.stderr, stderr, err_cap, on_cap)]
     for reader in readers:
         reader.start()
     overran = False
     try:
-        scope.wait(proc.wait, deadline)
+        scope.wait(proc.wait, deadline, scope.FORCE_AFTER_DIRECT)          # mcp-cli and run have no relay
     except subprocess.TimeoutExpired:
         overran = True
-        remove_named(session.name, deadline=time.monotonic() + 10)
-        kill_group(proc)
+        kill_group(proc)                                 # first: a removal that hangs must not hold it up
         proc.wait()
+        remove_named(session.name, deadline=time.monotonic() + 10)
+    finally:
+        scope.settle()
     for reader in readers:
         reader.join(5)
     for pipe in (proc.stdout, proc.stderr):
@@ -7221,6 +7281,7 @@ def cmd_mcp(argv, *, client_in=None, client_out=None):
         finally:
             if child is not None:
                 terminate(child)
+                scope.settle()
             session.finish()
 
 
@@ -7575,22 +7636,23 @@ def cmd_image(argv):
             if kind == 'browsers':
                 check_install_tree(REPO_ROOT / 'apps' / 'dashboard', base)
             reap(base)
-            session = Session.start(base)
-            try:
-                with egress.RelaySession(sys.modules[__name__], f'image-build-{kind}', session, with_build_shim=True) as relay:
-                    build_egress = images.BuildEgress(
-                        relay.build_network_arg,
-                        tuple(egress.build_proxy_args(relay.shim_port)),
-                        True,
-                    )
-                    record = images.build(
-                        kind,
-                        host=HostRunner(),
-                        directory=base,
-                        egress=build_egress,
-                    )
-            finally:
-                session.finish()
+            with owned_signals():
+                session = Session.start(base)
+                try:
+                    with egress.RelaySession(sys.modules[__name__], f'image-build-{kind}', session, with_build_shim=True) as relay:
+                        build_egress = images.BuildEgress(
+                            relay.build_network_arg,
+                            tuple(egress.build_proxy_args(relay.shim_port)),
+                            True,
+                        )
+                        record = images.build(
+                            kind,
+                            host=HostRunner(),
+                            directory=base,
+                            egress=build_egress,
+                        )
+                finally:
+                    session.finish()
     except (images.CheckError, BoxError) as exc:
         if isinstance(exc, BoxError):
             raise

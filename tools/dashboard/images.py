@@ -1056,6 +1056,8 @@ class Created:
 
 def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created,
               build_network=NETWORK_NONE, build_proxy_args=(), canary_args=()):
+    from tools.dashboard import box
+    box.refuse_when_stopped()
     token = secrets.token_hex(6)
     tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{token}"
     created.tags.append(tag)
@@ -1469,6 +1471,7 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
                              f"({first['browser_tree_sha256'][:12]} against {effective['browser_tree_sha256'][:12]})")
         created.remove([result['id'] for result in results[1:] if result['id'] != first['id']])
         record = _build_record(kind, first, version)
+        box.refuse_when_stopped()                    # from here on the image is published: a later signal lets it finish
         host_ok(host.podman(['tag', first['id'], tag_for(kind)], timeout=60), 'podman tag')
         for tag in created.tags:
             host.podman(['rmi', tag], timeout=60)

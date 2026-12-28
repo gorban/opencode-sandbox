@@ -1559,12 +1559,13 @@ def git_invocation(repo, args, *, network=False, file_remote=False):
     return argv, env
 
 
-def git_run(repo, *args, timeout=900, input_bytes=None, network=False, file_remote=False):
-    """Run git_invocation's command through box.py's executor and return its standard output."""
+def git_run(repo, *args, timeout=900, network=False, file_remote=False):
+    """Run git_invocation's command through box.py's executor and return its standard output. Inside box.owned_signals a signal goes on to git
+    and to what git started: a fetch that hangs must not hold up the end of the command."""
     from tools.dashboard import box
     argv, env = git_invocation(repo, args, network=network, file_remote=file_remote)
     try:
-        proc = box.run_program(argv, env=env, input=input_bytes, stdout=box.PIPE, stderr=box.PIPE, timeout=timeout)
+        proc = box.run_program(argv, env=env, stdin=box.DEVNULL, stdout=box.PIPE, stderr=box.PIPE, timeout=timeout, start_new_session=True)
     except (OSError, box.SubprocessError, box.BoxError) as exc:
         raise CannotCheck('git could not run: %s' % exc)
     if proc.returncode != 0:
@@ -2037,8 +2038,9 @@ class BoxRunner:
 
     def close_scratch(self):
         session, self.session = self.session, None
-        if session is not None:
-            session.finish()
+        if session is not None and session.finish() is False:
+            failure = sys.exception()                # the error the refresh is ending with, if any: it stays in the message
+            raise DocsError('%sthe session container teardown was not confirmed' % ('%s; ' % clean(failure) if failure else ''))
 
     def run(self, kind, scratch, pnpm_bin=None):
         from tools.dashboard import box

@@ -80,6 +80,18 @@ class BoxSpecAndRunner(unittest.TestCase):
         runner.close_scratch()
         self.assertEqual((finished, runner.session), ([1], None))
 
+    def test_a_teardown_that_was_not_confirmed_is_an_error_and_keeps_the_first_one(self):
+        runner = sd.BoxRunner('/node', 'img')
+        runner.session = types.SimpleNamespace(finish=lambda: False)
+        with self.assertRaisesRegex(sd.DocsError, '^the session container teardown was not confirmed$'):
+            runner.close_scratch()
+        runner.session = types.SimpleNamespace(finish=lambda: False)
+        with self.assertRaisesRegex(sd.DocsError, '^the sync box failed; the session container teardown was not confirmed$'):
+            try:
+                raise sd.DocsError('the sync box failed')
+            finally:
+                runner.close_scratch()
+
     def test_the_runner_refuses_a_run_without_a_session(self):
         with self.assertRaisesRegex(sd.DocsError, 'has no open session'):
             sd.BoxRunner('/node', 'img').run('sync', '/scratch')

@@ -204,12 +204,89 @@ class Signals(BoundedTestCase):
         calls = {'run': lambda: box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO()),
                  'mcp-cli': lambda: start_mcp_cli(self.s, ['list-sections'], sleep=60)[0]}
         for name, call in calls.items():
-            with self.subTest(command=name), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER', 0.5):
+            with self.subTest(command=name), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER_DIRECT', 0.5):
                 self.s.set_conf({'sleep': 60})
                 begun = time.monotonic()
                 self.assertEqual(self.signal_after(signal.SIGHUP, call), 128 + signal.SIGHUP)
                 self.assertLess(time.monotonic() - begun, 20)
                 self.check_clean()
+
+    def test_the_client_is_killed_before_a_removal_that_may_hang(self):
+        calls = {'run': lambda: box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO()),
+                 'mcp-cli': lambda: start_mcp_cli(self.s, ['list-sections'], sleep=60)[0]}
+        real = box.remove_named
+        for name, call in calls.items():
+            with self.subTest(command=name), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER_DIRECT', 0.5):
+                ended = []
+
+                def remove(container, *, deadline):
+                    ended.append(all(wait_dead(row['pid'], seconds=2) for row in self.s.starts()))
+                    return real(container, deadline=deadline)
+                self.s.set_conf({'sleep': 60})
+                with mock.patch.object(box, 'remove_named', remove):
+                    self.assertEqual(self.signal_after(signal.SIGTERM, call), 128 + signal.SIGTERM)
+                self.assertTrue(ended and all(ended), ended)
+
+    def test_a_child_that_was_waited_for_is_no_target_while_its_session_is_removed(self):
+        targets, real = [], box.remove_session_containers
+
+        def remove(session_id, *, deadline):
+            targets.append(box.SignalScope.current.child)
+            return real(session_id, deadline=deadline)
+        read_end, write_end = os.pipe()
+        os.close(write_end)
+        with os.fdopen(read_end, 'rb') as client_in, mock.patch.object(box, 'remove_session_containers', remove):
+            box.cmd_run(['package', '--', '/opt/node/bin/node'], stdout=io.BytesIO(), stderr=io.BytesIO())
+            start_mcp_cli(self.s, ['list-sections'])
+            box.cmd_mcp([], client_in=client_in, client_out=io.BytesIO())
+        self.assertEqual(targets, [None] * 3)
+
+    def test_output_over_the_cap_kills_nothing_once_the_child_was_waited_for(self):
+        kills = []
+
+        class Late(box.CappedStream):
+            """A reader that finds the output too long only after the child has ended."""
+
+            def join(self, timeout=None):
+                super().join(timeout)
+                with mock.patch.object(box.os, 'killpg') as killpg:
+                    self.on_cap()
+                kills.append(killpg.call_count)
+        with mock.patch.object(box, 'CappedStream', Late):
+            start_mcp_cli(self.s, ['list-sections'])
+        self.assertEqual(kills, [0, 0])
+
+    def test_a_scope_without_a_child_has_nothing_to_settle(self):
+        scope = box.SignalScope()
+        with mock.patch.object(box.os, 'killpg') as killpg:
+            scope.settle()
+        self.assertIsNone(scope.child)
+        killpg.assert_not_called()
+
+    def test_what_a_wrapper_left_running_stays_reachable_until_it_ends_or_is_killed(self):
+        with tempfile.TemporaryDirectory() as d:
+            for number, seconds in ((signal.SIGKILL, 10), (None, 0.3)):          # a signal ends it, or the limit does
+                with self.subTest(signal=number):
+                    pidfile, scope = os.path.join(d, str(seconds)), box.SignalScope()
+                    proc = scope.child = box.start(['/usr/bin/sh', '-c', SLEEPER, pidfile], start_new_session=True,
+                                                   stdin=box.DEVNULL, stdout=box.DEVNULL, stderr=box.DEVNULL)
+                    deadline = time.monotonic() + 5
+                    while not os.path.exists(pidfile) or not open(pidfile).read().strip():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.02)
+                    grandchild = int(open(pidfile).read())
+                    os.kill(proc.pid, signal.SIGKILL)                              # the shell alone
+                    proc.wait(5)
+                    self.assertTrue(alive(grandchild))
+                    timer = threading.Timer(0.3, lambda: box.kill_group(scope.child))
+                    if number is not None:
+                        timer.start()
+                        self.addCleanup(timer.cancel)
+                    begun = time.monotonic()
+                    scope.settle(seconds)
+                    self.assertLess(time.monotonic() - begun, 5)
+                    self.assertIsNone(scope.child)
+                    self.assertTrue(wait_dead(grandchild))
 
     def test_the_wait_leaves_a_child_that_ends_in_time_alone_and_never_exceeds_the_normal_limit(self):
         scope = box.SignalScope()
