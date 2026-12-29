@@ -5,6 +5,11 @@ launcher for the Svelte MCP server, the gates that judge pull requests, and the 
 the gates. Everything here is standard-library Python run as `/usr/bin/python3 -I -B`, plus one
 JavaScript preload. Nothing is imported from `tools/ci/`.
 
+To run a box, a relay, an image build or a Podman command, `box.py`, `generate.py` and the docs refresh must
+be able to signal a process group through a descriptor: Linux 6.9 or newer, and no call filter (seccomp) that
+blocks `pidfd_open` or `pidfd_send_signal`. They try it first and refuse before they start any of these.
+Commands that start nothing work without it.
+
 Do not start a host agent session in a clone under the sandbox directory (`~/opencode-sandbox`).
 The launcher and the gates refuse to run from there, but a refusal inside an agent-writable file is a
 guard against an easy mistake, not a control.
@@ -18,6 +23,7 @@ guard against an easy mistake, not a control.
 | `treehash.py` | Canonical tree hash used to verify images and trees. Never follows a link. |
 | `images.py`, `images.lock`, `images/` | The userspace and browsers images and their locks. |
 | `box.py`, `egress.py`, `egress-shim.mjs`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`, and the confined Placement 4-D `oc_egress` relay (`registries-only`). |
+| `generator-fetch.mjs` | Pinned zero-dependency in-box fetcher for `box.py generator-cache` (`sv@1.7.1`, `@sveltejs/sv-utils@1.1.4`, and their full packuments over the confined relay; verified on the host before atomic handover). |
 | `mcp_filter.py`, `svelte-docs-preload.mjs` | The stdio filter between the client and the MCP server, and the preload that serves the committed docs. |
 | `svelte_docs.py` | Refresh, re-derivation, `check` and `compare` for the docs snapshot (`apps/dashboard/svelte-docs/`). |
 | `lock_review.py`, `review-policy.json` | Pre-install review of `package-lock.json` and its stamp. |
@@ -345,6 +351,7 @@ Run each from the repository root (the launcher from `apps/dashboard`).
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar; needs an installed package tree
 /usr/bin/python3 -I -B tools/dashboard/box.py canary                         # canary-none + canary-relay on the verified userspace image; prints what they saw
+/usr/bin/python3 -I -B tools/dashboard/box.py generator-cache                # acquire sv@1.7.1 & @sveltejs/sv-utils@1.1.4 via confined relay, verify SRI/SHA-256/ECDSA/7d-age, publish to generator-cache
 /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config|exact-pins|workflow-pin|register|svelte-docs --rev REV
 /usr/bin/python3 -I -B tools/dashboard/gate.py plan|lock-review --base-rev BASE --rev REV
 /usr/bin/python3 -I -B tools/dashboard/lock_review.py --offline|--online --ci --today YYYY-MM-DD --policy tools/dashboard/review-policy.json ...

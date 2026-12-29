@@ -1236,6 +1236,8 @@ class Net:
 
     def fetch(self, url, *, method='GET', body=None, headers=None, limit=RESPONSE_LIMIT):
         """Returns (status, bytes). Raises CannotCheck when the server cannot be reached."""
+        from tools.dashboard import box
+        box.refuse_when_stopped()
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != 'https' or parts.hostname not in ALLOWED_HOSTS or parts.username or parts.port:
             raise CannotCheck('refusing a request to ' + clean(url))
@@ -1557,12 +1559,13 @@ def git_invocation(repo, args, *, network=False, file_remote=False):
     return argv, env
 
 
-def git_run(repo, *args, timeout=900, input_bytes=None, network=False, file_remote=False):
-    """Run git_invocation's command through box.py's executor and return its standard output."""
+def git_run(repo, *args, timeout=900, network=False, file_remote=False):
+    """Run git_invocation's command through box.py's executor and return its standard output. Inside box.owned_signals a signal goes on to git
+    and to what git started: a fetch that hangs must not hold up the end of the command."""
     from tools.dashboard import box
     argv, env = git_invocation(repo, args, network=network, file_remote=file_remote)
     try:
-        proc = box.run_program(argv, env=env, input=input_bytes, stdout=box.PIPE, stderr=box.PIPE, timeout=timeout)
+        proc = box.run_program(argv, env=env, stdin=box.DEVNULL, stdout=box.PIPE, stderr=box.PIPE, timeout=timeout, start_new_session=True)
     except (OSError, box.SubprocessError, box.BoxError) as exc:
         raise CannotCheck('git could not run: %s' % exc)
     if proc.returncode != 0:
@@ -2035,8 +2038,9 @@ class BoxRunner:
 
     def close_scratch(self):
         session, self.session = self.session, None
-        if session is not None:
-            session.finish()
+        if session is not None and session.finish() is False:
+            failure = sys.exception()                # the error the refresh is ending with, if any: it stays in the message
+            raise DocsError('%sthe session container teardown was not confirmed' % ('%s; ' % clean(failure) if failure else ''))
 
     def run(self, kind, scratch, pnpm_bin=None):
         from tools.dashboard import box
@@ -2351,15 +2355,17 @@ def run_refresh(inputs, app_lock_bytes, sv_version, *, net, runner, scratch_root
 
     result = Refresh()
     result.review_date, result.run_date = review, clock
-    scratch, remove = make_scratch(runner, scratch_root)
-    try:
-        _pipeline(result, inputs, resolved, bound, (before, before_text), scratch, (net, runner),
-                  (remote_base, live_check, node_version), log)
-    finally:
-        if keep_scratch:
-            result.notes.append('scratch kept at ' + str(scratch))
-        else:
-            remove()
+    from tools.dashboard import box
+    with box.owned_signals():                    # a signal ends the run here, so its caller writes nothing
+        scratch, remove = make_scratch(runner, scratch_root)
+        try:
+            _pipeline(result, inputs, resolved, bound, (before, before_text), scratch, (net, runner),
+                      (remote_base, live_check, node_version), log)
+        finally:
+            if keep_scratch:
+                result.notes.append('scratch kept at ' + str(scratch))
+            else:
+                remove()
     return result
 
 
@@ -2411,7 +2417,9 @@ def _fetch_sources(inputs, scratch, net, remote_base, log):
     bare = {key: scratch / 'objects' / (key + '.git') for key in sha_of}
     log('step 1: fetching five commits by SHA')
     (scratch / 'objects').mkdir(mode=0o700)
+    from tools.dashboard import box
     for key in sha_of:
+        box.refuse_when_stopped()
         fetch_commit(bare[key], repo_of[key], sha_of[key], remote_base)
     trees = {key: list_tree(bare[key], sha_of[key]) for key in sha_of}
     pnpm_bin = fetch_pnpm(net, inputs['pnpm']['version'], inputs['pnpm']['tarball_sha512'], scratch / 'pnpm')
@@ -3037,9 +3045,21 @@ def cmd_compare(args):
     return 0 if equal else 1
 
 
+def _say_stopped(text):
+    """The last line after a signal. When the terminal is gone the streams are closed: Python's own flush at the exit would change the status."""
+    for stream, line in ((sys.stdout, ''), (sys.stderr, text)):
+        try:
+            stream.write(line)
+            stream.flush()
+        except OSError:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
+    from tools.dashboard import box
     try:
         args = parser.parse_args(argv)
     except _ParserExit as exc:
@@ -3054,6 +3074,9 @@ def main(argv=None):
         values = vars(args)
         refuse_in_sandbox(REPO_ROOT, __file__, os.getcwd(), *(values.get(name) for name in path_names))
         return handlers[args.command](args)
+    except box.Stopped as exc:
+        _say_stopped('svelte_docs.py: %s\n' % clean(exc))
+        return exc.status
     except DocsError as exc:
         print('svelte_docs.py: refused: %s' % clean(exc), file=sys.stderr)
         if args.command == 'compare':

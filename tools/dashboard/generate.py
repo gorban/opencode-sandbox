@@ -1474,28 +1474,31 @@ def run_generator(repo, ctx, out, cache_only=False):
     if not first:
         _check_seed_mode(app, cache_only)
     tarballs = _verified_fixed_cache() if cache_only else verified_tarballs(ctx.fetch, ctx.cache)
-    scratch = ctx.new_scratch()
-    try:
-        headers, entries = generate_once(ctx, scratch, 'a', tarballs)
-        if first:
-            headers2, entries2 = generate_once(ctx, scratch, 'b', tarballs)
-            diffs = compare_manifests(headers, entries_dict(entries), headers2, entries_dict(entries2))
-            if diffs:
-                out.write('FAIL the two runs differ; nothing was written\n')
-                for d in diffs:
-                    out.write('  ' + d + '\n')
-                return 1
-            records = (
-                (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
-                (GENERATOR_MD, generator_md(ctx.node_version, cache_only).encode()),
-            )
-            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records, repo)
-            out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
-            return 0
-        return _verify_committed_records(app, headers, entries, ctx.node_version, out, cache_only)
-    finally:
-        if not ctx.remove_scratch(scratch):
-            out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')
+    from tools.dashboard import box
+    with box.owned_signals():
+        scratch = ctx.new_scratch()
+        try:
+            headers, entries = generate_once(ctx, scratch, 'a', tarballs)
+            if first:
+                headers2, entries2 = generate_once(ctx, scratch, 'b', tarballs)
+                diffs = compare_manifests(headers, entries_dict(entries), headers2, entries_dict(entries2))
+                if diffs:
+                    out.write('FAIL the two runs differ; nothing was written\n')
+                    for d in diffs:
+                        out.write('  ' + d + '\n')
+                    return 1
+                records = (
+                    (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
+                    (GENERATOR_MD, generator_md(ctx.node_version, cache_only).encode()),
+                )
+                box.refuse_when_stopped()                # nothing is written after a signal; one that comes now lets the writing finish
+                copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records, repo)
+                out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
+                return 0
+            return _verify_committed_records(app, headers, entries, ctx.node_version, out, cache_only)
+        finally:
+            if not ctx.remove_scratch(scratch):
+                out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')
 
 
 # ---------------------------------------------------------------------------------------
@@ -1919,11 +1922,23 @@ def _run_generator_command(args, context, out):
     return run_generator(str(REPO_ROOT), ctx, out, args.cache_only)
 
 
+def _say_stopped(out, text):
+    """The last line after a signal. When the terminal is gone the stream is closed: Python's own flush at the exit would change the status."""
+    try:
+        out.write(text)
+        out.flush()
+    except OSError:
+        try:
+            out.close()
+        except OSError:
+            return
+
+
 def main(argv=None, stdout=None, context=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
+    from tools.dashboard import box
     try:
-        from tools.dashboard import box
         repo = _cli_repo(args)
         cache = args.cache if args.command == 'run' else None
         app = args.app if args.command == 'register' else None
@@ -1943,6 +1958,9 @@ def main(argv=None, stdout=None, context=None):
     except GenError as exc:
         out.write('FAIL %s\n' % str(exc).replace('\n', ' '))
         return 1
+    except box.Stopped as exc:
+        _say_stopped(out, 'STOPPED %s\n' % str(exc).replace('\n', ' '))
+        return exc.status
     except CannotCheck as exc:
         out.write('CANNOT-CHECK %s\n' % str(exc).replace('\n', ' '))
         return 2

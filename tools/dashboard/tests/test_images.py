@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import tempfile
 import time
 import unittest
@@ -1211,6 +1212,39 @@ class BrowsersBuildTests(Base):
         self.assertEqual(host.mounted, [])
         self.assertEqual(images.local_record('browsers', self.directory, userspace_lock(), self.lock(tree))['id'], record['id'])
         self.assertIn('PLAYWRIGHT_VERSION=1.65.1', next(call for call in host.calls if call[0] == 'build'))
+
+    def test_a_signal_stops_the_build_until_the_tag_moves_and_then_lets_it_finish(self):
+        tree, final = self.observed_tree(self.files()), images.tag_for('browsers')
+
+        class Signalled(FakeHost):
+            """The signal arrives in the call `at` names; a build it arrives in fails, as Podman's does."""
+
+            def podman(self, args, **kwargs):
+                builds = sum(1 for call in self.calls if call[0] == 'build')
+                place = f'build {builds + 1}' if args[0] == 'build' else 'tag' if args[0] == 'tag' and args[-1] == final else 'between' \
+                    if args[:3] == ['unshare', images.PODMAN, 'image'] and args[3] == 'unmount' and builds == 1 else ''
+                if place != self.at:
+                    return super().podman(args, **kwargs)
+                signal.raise_signal(signal.SIGTERM)
+                if args[0] == 'build':
+                    self.calls.append(list(args))
+                    return HostResult(143, b'', b'')
+                return super().podman(args, **kwargs)
+        for at, builds, kept in (('build 1', 1, 0), ('between', 1, 0), ('build 2', 2, 0), ('tag', 2, 1)):
+            with self.subTest(at=at):
+                host = Signalled(self.host_dir, specs=[self.files(), self.files()])
+                host.at = at
+                with self.assertRaises(box.Stopped) as stopped, box.owned_signals():
+                    build_image('browsers', host=host, directory=self.directory, lock=userspace_lock(), playwright_lock=self.lock(tree),
+                                modules=self.modules)
+                self.assertEqual(stopped.exception.status, 128 + signal.SIGTERM)
+                self.assertEqual(sum(1 for call in host.calls if call[0] == 'build'), builds)
+                self.assertEqual((len(host.images), list(host.tags)), (kept, [final] * kept))
+                self.assertEqual(list((self.directory / 'build').iterdir()), [])
+                if not kept:
+                    with self.assertRaises(ImageMissing):
+                        images.local_record('browsers', self.directory, userspace_lock(), self.lock(tree))
+        self.assertIn(images.local_record('browsers', self.directory, userspace_lock(), self.lock(tree))['id'], host.images)
 
     def test_two_builds_with_different_tree_hashes_write_no_lock_and_keep_no_image(self):
         tree = self.observed_tree(self.files())

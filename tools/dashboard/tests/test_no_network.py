@@ -85,7 +85,9 @@ class EveryNetworkedStepRefusesAtTheRoot(StepCase):
             with self.subTest(step=name):
                 spec = box.with_session(box.RunSpec(name, IMAGE, tuple(self.commands[name]), tuple(self.mounts[name])), SID)
                 self.assertIn(RELAY, refused(self, box.create_box, spec, **self.ctx))
-                refused(self, box.run_box, spec, timeout=10, session=self.session, node_root=self.s.node, repo_root=self.s.repo, persistent=self.s.base)
+                with box.owned_signals():
+                    self.assertIn(RELAY, refused(self, box.run_box, spec, timeout=10, session=self.session, node_root=self.s.node,
+                                                 repo_root=self.s.repo, persistent=self.s.base))
         self.assertEqual(self.s.runs(), [])
         self.assertEqual(self.s.starts(), [])
         self.assertEqual(self.s.containers(), {})
@@ -129,6 +131,8 @@ class NoBoxOfTheTableHasANetwork(StepCase):
         sync.append(box.Mount(out, box.OUT_DIR, 'rw,Z'))
         canary_app = os.path.join(root, 'app')
         os.mkdir(canary_app, 0o700)
+        gen_fetch = os.path.join(root, 'gen-fetch')
+        os.mkdir(gen_fetch, 0o700)
         return {'mcp': mcp_spec(self.s),
                 'mcp-cli': box.RunSpec('mcp-cli', IMAGE, (box.NODE_BIN, box.PRELOAD_IMPORT, box.SERVER_JS, 'list-sections'), mcp_spec(self.s).mounts),
                 'package': box.RunSpec('package', IMAGE, ('/opt/node/bin/node', '--version'), (self.node(), self.app())),
@@ -137,6 +141,12 @@ class NoBoxOfTheTableHasANetwork(StepCase):
                                         (self.node(), box.Mount(work, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z'))),
                 'resolve': box.RunSpec('resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
                                        (self.node(), box.Mount(work, '/work', 'rw,Z'), *egress_mounts)),
+                'generator-cache': box.RunSpec(
+                    'generator-cache', IMAGE,
+                    (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', box.NODE_BIN, box.GENERATOR_FETCH_ENTRY),
+                    (self.node(), box.Mount(work, '/work', 'rw,Z'),
+                     box.Mount(gen_fetch, box.GENERATOR_FETCH_MOUNT_TARGET, 'ro,Z'), *egress_mounts),
+                ),
                 'refresh-install': box.RunSpec('refresh-install', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *PNPM_INSTALL),
                                                (self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(src, box.WORK_SVELTE_DEV, 'rw,Z'), *egress_mounts)),
                 'refresh-sync': box.RunSpec('refresh-sync', IMAGE, ('/opt/node/bin/node', box.WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts'), tuple(sync)),

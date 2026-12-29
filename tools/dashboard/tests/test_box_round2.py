@@ -22,7 +22,7 @@ from tools.dashboard.tests.box_support import IMAGE, Scratch
 from tools.dashboard.tests import test_box_steps
 from tools.dashboard.tests.box_support import mcp_spec
 from tools.dashboard.tests.test_box import refused
-from tools.dashboard.tests.test_box_hardening import NOEXEC_WRAPPER, wait_dead
+from tools.dashboard.tests.test_box_hardening import NOEXEC_WRAPPER, sigterm_blocked, wait_dead
 from tools.dashboard.tests.test_box_launch import start_mcp_cli
 from tools.dashboard.tests.test_box_steps import NPM_INSTALL, PNPM_INSTALL, StepCase
 
@@ -398,7 +398,8 @@ class RunBoxSignals(BoundedTestCase):
                                                               box.Mount(str(self.s.app), '/app', 'O')))
 
     def run_box(self, **kwargs):
-        return box.run_box(self.spec(), session=self.session, node_root=self.s.node, **{'timeout': 30, **kwargs})
+        with box.owned_signals():
+            return box.run_box(self.spec(), session=self.session, node_root=self.s.node, **{'timeout': 30, **kwargs})
 
     def test_a_box_without_a_session_is_not_run(self):
         refused(self, box.run_box, self.spec(), timeout=5, session=None, node_root=self.s.node)
@@ -412,14 +413,105 @@ class RunBoxSignals(BoundedTestCase):
                 timer = threading.Timer(1.5, os.kill, (os.getpid(), number))
                 timer.start()
                 try:
-                    status, _out, _err = self.run_box()
+                    with self.assertRaises(box.Stopped) as stopped:
+                        self.run_box()
                 finally:
                     timer.cancel()
-                self.assertEqual(status, 128 + number)
+                self.assertEqual(stopped.exception.status, 128 + number)
                 self.assertEqual(self.s.containers(), {})
                 for row in self.s.starts():
                     self.assertTrue(wait_dead(row['pid']))
                 self.assertEqual({n: signal.getsignal(n) for n in box.SignalScope.NUMBERS}, before)
+
+    def test_a_box_that_ignores_sigterm_is_killed_and_removed_with_the_status_of_the_signal(self):
+        for grace, timeout in ((0.5, 30), (10.0, 2)):                              # the grace is over first, then the normal limit
+            with self.subTest(grace=grace), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER_DIRECT', grace):
+                self.s.set_conf({'sleep': 60})
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGHUP))
+                begun = time.monotonic()
+                timer.start()
+                try:
+                    with self.assertRaises(box.Stopped) as caught:
+                        self.run_box(timeout=timeout)
+                finally:
+                    timer.cancel()
+                self.assertEqual(caught.exception.status, 128 + signal.SIGHUP)
+                self.assertLess(time.monotonic() - begun, 9)
+                self.assertEqual(self.s.containers(), {})
+                for row in self.s.starts():
+                    self.assertTrue(wait_dead(row['pid']))
+
+    def held_open(self, command):
+        """Keep the output pipe of the next `podman <command>` open, as a program does that the kill cannot reach: from inside the devbox
+        it runs on the host. A thread of this process takes the end over; the returned function lets go."""
+        taken, seen = [], len(self.s.calls())
+
+        def take():
+            while not taken:
+                for row in self.s.calls()[seen:]:
+                    if row['args'][:1] == [command]:
+                        with contextlib.suppress(OSError):          # it may have ended already
+                            taken.append(os.open(f"/proc/{row['pid']}/fd/1", os.O_WRONLY))
+                time.sleep(0.02)
+
+        def let_go():
+            while taken and taken[0] is not None:
+                os.close(taken.pop(0))
+            taken.append(None)
+        thread = threading.Thread(target=take, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_a_box_the_kill_does_not_reach_is_removed_before_the_rest_is_read(self):
+        for number, timeout in ((None, 1), (signal.SIGTERM, 40)):
+            with self.subTest(signal=number), sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER_DIRECT', 0.5):
+                self.s.set_conf({'sleep': 60})
+                let_go, removals, real = self.held_open('start'), [], box.remove_named
+
+                def remove(name, *, deadline):          # the removal ends the program on the host
+                    removals.append(name)
+                    let_go()
+                    return real(name, deadline=deadline)
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), number or 0))
+                timer.start()
+                self.addCleanup(timer.cancel)
+                begun = time.monotonic()
+                with mock.patch.object(box, 'remove_named', remove):
+                    if number is None:
+                        self.assertEqual(self.run_box(timeout=timeout)[0], 124)
+                    else:
+                        with self.assertRaises(box.Stopped) as caught:
+                            self.run_box(timeout=timeout)
+                        self.assertEqual(caught.exception.status, 128 + number)
+                self.assertLess(time.monotonic() - begun, box.LAST_READ_SECONDS)
+                self.assertEqual(len(removals), 2)
+                self.assertEqual(self.s.containers(), {})
+
+    def test_the_client_is_killed_before_a_removal_that_may_hang(self):
+        self.s.set_conf({'sleep': 60})
+        ended, real = [], box.remove_named
+
+        def remove(name, *, deadline):
+            ended.append(all(wait_dead(row['pid'], seconds=2) for row in self.s.starts()))
+            return real(name, deadline=deadline)
+        with sigterm_blocked(), mock.patch.object(box, 'remove_named', remove):
+            self.assertEqual(self.run_box(timeout=1)[0], 124)
+        self.assertEqual(ended, [True, True])
+
+    def test_a_pipe_that_stays_open_does_not_hold_the_wait_or_a_removal(self):
+        for command, conf in (('start', {'sleep': 60, 'stdout': 'seen'}), ('rm', {'sleep': 60, 'rm_sleep': 60})):
+            with self.subTest(command=command), mock.patch.object(box, 'LAST_READ_SECONDS', 0.5), mock.patch.object(box, 'PODMAN_STEP_SECONDS', 2.0):
+                self.s.set_conf(conf)
+                self.held_open(command)
+                begun = time.monotonic()
+                if command == 'start':
+                    self.assertEqual(self.run_box(timeout=1), (124, b'seen', b''))
+                else:
+                    self.assertIn('teardown was not confirmed', refused(self, self.run_box, timeout=1))
+                self.assertLess(time.monotonic() - begun, 15)
+                self.s.set_conf({})
 
     def test_a_box_that_outlives_its_timeout_is_killed_and_removed(self):
         self.s.set_conf({'sleep': 60})

@@ -1,12 +1,20 @@
 """Unit and integration tests for Slice 1B: confined Placement 4-D oc_egress relay wiring in tools/dashboard."""
 
+import base64
 import contextlib
+import dataclasses
+import datetime
+import errno
+import fcntl
+import functools
+import hashlib
 import io
 import ipaddress
 import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import stat
 import sys
@@ -22,6 +30,7 @@ from tools.dashboard import box, egress, images
 from tools.dashboard.tests import test_images, test_podman_guard as guard_tests
 from tools.dashboard.tests.box_support import BoundedTestCase, IMAGE, Scratch, bind_unix
 from tools.dashboard.tests.test_box import refused
+from tools.dashboard.tests.test_box_hardening import sigterm_blocked
 from tools.dashboard.tests.test_box_steps import NPM_INSTALL, PNPM_INSTALL, SID, StepCase
 
 RELAY_IMAGE = 'cd' * 32
@@ -68,6 +77,13 @@ class FakeBackend:
 
     def close(self):
         self.closed = True
+
+
+def connect_local(ctrl_dir, sock_name, _pid):
+    """The control connection by the path below the scratch directory: the guard refuses the /proc/self/fd path the real one takes."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(pathlib.Path(ctrl_dir) / sock_name))
+    return sock
 
 
 class FakeControlServer:
@@ -434,11 +450,6 @@ class RelaySessionLifecycleTests(BoundedTestCase):
         )
         return fake_box, state
 
-    def _connect_local(self, ctrl_dir, sock_name, _pid):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(str(pathlib.Path(ctrl_dir) / sock_name))
-        return sock
-
     def _cleanup_state(self, state):
         for srv in state['servers']:
             srv.close()
@@ -460,7 +471,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                     session,
                     with_build_shim=with_shim,
                     backend_factory=lambda: backend,
-                    connect_control=self._connect_local,
+                    connect_control=connect_local,
                     ready_timeout_s=2.0,
                     base_seccomp_path=seccomp,
                 )
@@ -527,7 +538,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                     session,
                     with_build_shim=with_shim,
                     backend_factory=FakeBackend,
-                    connect_control=self._connect_local,
+                    connect_control=connect_local,
                     ready_timeout_s=0.1,
                     base_seccomp_path=seccomp,
                 )
@@ -557,7 +568,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             fake_box, state = self._make_stub_box(scratch)
             fake_box.host_root = lambda: str(root / 'missing-host-root')
             relay = egress.RelaySession(fake_box, 'resolve', session, backend_factory=FakeBackend,
-                                        connect_control=self._connect_local, ready_timeout_s=0.1)
+                                        connect_control=connect_local, ready_timeout_s=0.1)
             with self.assertRaisesRegex(box.BoxError, 'could not prepare egress relay staging'):
                 with relay:
                     pass
@@ -571,7 +582,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             fake_box.verify_egress_host_placement = lambda: (4242, (7, 999))
             default_backend = FakeBackend()
             relay_default = egress.RelaySession(
-                fake_box, 'resolve', session, connect_control=self._connect_local,
+                fake_box, 'resolve', session, connect_control=connect_local,
                 ready_timeout_s=2.0, base_seccomp_path=seccomp,
             )
             orig_prepare = egress.prepare_egress_dirs
@@ -1814,7 +1825,7 @@ class RelayedStepsAndCanaryTests(StepCase):
                 'linux.seccomp': VALID_EGRESS_OCI_SECCOMP,
             },
         })
-        with mock.patch.object(egress, 'RelaySession', StubRelay):
+        with mock.patch.object(egress, 'RelaySession', StubRelay), box.owned_signals():
             status, out, _ = box.run_box(bare_spec, timeout=30, session=self.session,
                                          repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
         self.assertEqual((status, out, entered), (0, b'ok\n', ['resolve']))
@@ -1824,7 +1835,7 @@ class RelayedStepsAndCanaryTests(StepCase):
             'resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
             (self.node(), box.Mount(work, '/work', 'rw,Z'), *mounts),
         )
-        with mock.patch.object(egress, 'RelaySession', StubRelay):
+        with mock.patch.object(egress, 'RelaySession', StubRelay), box.owned_signals():
             status2, _, _ = box.run_box(prewrapped, timeout=30, session=self.session,
                                         repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
         self.assertEqual(status2, 0)
@@ -2386,6 +2397,1133 @@ class BuildOneIIDCustodyTests(guard_tests.Base):
         argv = [box.PODMAN, 'start', '--', '-not-a-container']
         with self.assertRaisesRegex(box.PodmanRefused, 'is not a container name or ID'):
             box.host_command(argv, wrapper=False)
+
+
+class GeneratorCacheProducerTests(unittest.TestCase):
+    """Offline tests for confined generator archive acquisition, packument/ECDSA/7d-age verification, and atomic handover."""
+
+    def setUp(self):
+        self.scratch = self.enterContext(Scratch())
+        self.base = pathlib.Path(self.scratch.base)
+        self.now_utc = datetime.datetime(2026, 12, 24, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        self.old_published = '2026-12-10T00:00:00.000Z'
+
+    def _make_specs_and_payloads(self):
+        data_a = b'synthetic-sv-tarball-payload-171'
+        data_b = b'synthetic-sv-utils-tarball-payload-114'
+        specs = (
+            egress.GeneratorTarballSpec(
+                name='sv',
+                version='1.7.1',
+                leaf_name='sv-1.7.1.tgz',
+                packument_name='sv-packument.json',
+                size=len(data_a),
+                sha256=hashlib.sha256(data_a).hexdigest(),
+                sri=egress._sri_sha512(data_a),
+                url='https://registry.npmjs.org/sv/-/sv-1.7.1.tgz',
+            ),
+            egress.GeneratorTarballSpec(
+                name='@sveltejs/sv-utils',
+                version='1.1.4',
+                leaf_name='sv-utils-1.1.4.tgz',
+                packument_name='sv-utils-packument.json',
+                size=len(data_b),
+                sha256=hashlib.sha256(data_b).hexdigest(),
+                sri=egress._sri_sha512(data_b),
+                url='https://registry.npmjs.org/@sveltejs/sv-utils/-/sv-utils-1.1.4.tgz',
+            ),
+        )
+        return specs, {'sv-1.7.1.tgz': data_a, 'sv-utils-1.1.4.tgz': data_b}
+
+    def _write_policy(self, *, keys=None, raw_bytes=None):
+        from tools.dashboard.tests import lock_review_support as lrs
+        path = self.base / 'review-policy.json'
+        if raw_bytes is not None:
+            path.write_bytes(raw_bytes)
+        else:
+            path.write_text(json.dumps(lrs.make_policy(keys=keys)), encoding='utf-8')
+        os.chmod(path, 0o600)
+        return path
+
+    def _make_packument(self, spec, *, published=None, sign_d=None, keyid=None, sig_override=None,
+                        extra_vdoc=None, name_override=None, tarball_override=None, integrity_override=None):
+        from tools.dashboard.tests import lock_review_support as lrs
+        pub = self.old_published if published is None else published
+        kid = lrs.TEST_KEYID if keyid is None else keyid
+        d_val = lrs.TEST_D if sign_d is None else sign_d
+        msg = f'{spec.name}@{spec.version}:{spec.sri}'.encode('utf-8')
+        sig_b64 = base64.b64encode(lrs.sign(msg, d=d_val)).decode('ascii') if sig_override is None else sig_override
+        vdoc = {
+            'name': spec.name,
+            'version': spec.version,
+            'dist': {
+                'tarball': spec.url if tarball_override is None else tarball_override,
+                'integrity': spec.sri if integrity_override is None else integrity_override,
+                'signatures': [{'keyid': kid, 'sig': sig_b64}],
+            },
+        }
+        if extra_vdoc:
+            vdoc.update(extra_vdoc)
+        doc = {
+            'name': spec.name if name_override is None else name_override,
+            'versions': {spec.version: vdoc},
+            'time': {spec.version: pub},
+        }
+        return json.dumps(doc).encode('utf-8')
+
+    @contextlib.contextmanager
+    def _legacy_py314_interpreter_guard(self):
+        """Allow main-interpreter tests to run on Python < 3.14 while keeping negative tests intact."""
+        if sys.version_info >= (3, 14):
+            yield
+            return
+        fake_mod = types.SimpleNamespace(get_current=lambda: 'main', get_main=lambda: 'main')
+        with mock.patch.object(egress, '_load_concurrent_interpreters', return_value=fake_mod):
+            yield
+
+    def _make_persistent(self):
+        root = self.base / 'persistent'
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        return root
+
+    def _make_base_seccomp(self):
+        p = self.base / 'base-seccomp.json'
+        p.write_text(json.dumps({'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': []}), encoding='utf-8')
+        os.chmod(p, 0o600)
+        return p
+
+    def test_pins_match_generate_py_and_fetcher_sha256_matches_file(self):
+        from tools.dashboard import generate
+        self.assertEqual(box.GENERATOR_FETCH_SHA256, egress.GENERATOR_FETCH_SHA256)
+        actual = hashlib.sha256(egress.GENERATOR_FETCH_SOURCE.read_bytes()).hexdigest()
+        self.assertEqual(actual, egress.GENERATOR_FETCH_SHA256)
+        self.assertEqual(len(egress.GENERATOR_TARBALL_SPECS), len(generate.TARBALLS))
+        for spec, raw in zip(egress.GENERATOR_TARBALL_SPECS, generate.TARBALLS):
+            self.assertEqual(spec.name, raw['name'])
+            self.assertEqual(spec.version, raw['version'])
+            self.assertEqual(spec.leaf_name, raw['file'])
+            self.assertEqual(spec.size, raw['size'])
+            self.assertEqual(spec.sha256, raw['sha256'])
+            self.assertEqual(spec.sri, raw['sri'])
+            self.assertEqual(spec.url, raw['url'])
+        with mock.patch.object(generate, 'TARBALLS', ({'name': 'evil-pkg'},)):
+            with self.assertRaisesRegex(ValueError, 'unexpected generator tarball pin'):
+                egress._load_generator_tarball_specs()
+
+    def test_stage_generator_fetch_verifies_pin_and_writes_file(self):
+        target = self.base / 'stage-fetch'
+        target.mkdir(mode=0o700)
+        staged = egress.stage_generator_fetch(target)
+        self.assertEqual(staged, target / 'fetch.mjs')
+        self.assertEqual(staged.read_bytes(), egress.GENERATOR_FETCH_SOURCE.read_bytes())
+        target_bad = self.base / 'stage-fetch-bad'
+        target_bad.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            egress.stage_generator_fetch(target_bad, expected_sha256='0' * 64)
+
+    def test_verify_generator_scratch_census_and_integrity_checks(self):
+        specs, payloads = self._make_specs_and_payloads()
+        sdir = self.base / 'acq-scratch'
+        sdir.mkdir(mode=0o700)
+        os.chmod(sdir, 0o700)
+        for spec in specs:
+            (sdir / spec.leaf_name).write_bytes(payloads[spec.leaf_name])
+            (sdir / spec.packument_name).write_bytes(self._make_packument(spec))
+        tarballs, packuments = egress.verify_generator_scratch(sdir, specs=specs)
+        self.assertEqual(tarballs, payloads)
+        self.assertEqual(set(packuments), set(payloads))
+
+        # Extra stray file refused
+        stray = sdir / 'unexpected.txt'
+        stray.write_bytes(b'x')
+        with self.assertRaisesRegex(ValueError, 'unexpected or missing'):
+            egress.verify_generator_scratch(sdir, specs=specs)
+        stray.unlink()
+
+        # Hardlink refused
+        hl = self.base / 'hl-target'
+        os.link(sdir / specs[0].leaf_name, hl)
+        with self.assertRaisesRegex(ValueError, 'single-link regular file'):
+            egress.verify_generator_scratch(sdir, specs=specs)
+        hl.unlink()
+
+        # Wrong mode on scratch dir refused
+        os.chmod(sdir, 0o755)
+        with self.assertRaisesRegex(ValueError, 'mode-0700'):
+            egress.verify_generator_scratch(sdir, specs=specs)
+        os.chmod(sdir, 0o700)
+
+        # Size mismatch, SRI mismatch, SHA-256 mismatch
+        orig = payloads[specs[0].leaf_name]
+        (sdir / specs[0].leaf_name).write_bytes(orig + b'x')
+        with self.assertRaisesRegex(ValueError, 'size .* does not match'):
+            egress.verify_generator_scratch(sdir, specs=specs)
+        (sdir / specs[0].leaf_name).write_bytes(b'Z' * len(orig))
+        with self.assertRaisesRegex(ValueError, 'sha512 integrity differs'):
+            egress.verify_generator_scratch(sdir, specs=specs)
+        bad_sha_spec = dataclasses.replace(specs[0], sha256='0' * 64)
+        (sdir / specs[0].leaf_name).write_bytes(orig)
+        with self.assertRaisesRegex(ValueError, 'sha256 digest differs'):
+            egress.verify_generator_scratch(sdir, specs=(bad_sha_spec, specs[1]))
+
+        # Oversize cap and short/blocking stream checks
+        sfd = os.open(sdir, egress._DIR_OPEN_FLAGS)
+        try:
+            with self.assertRaisesRegex(ValueError, 'exceeds 4 byte cap'):
+                egress._read_bounded_regular_at(sfd, specs[0].leaf_name, 4)
+            with mock.patch.object(egress, '_read_bounded_stream', return_value=b'x' * (len(orig) + 2)):
+                with self.assertRaisesRegex(ValueError, 'exceeded .* while reading'):
+                    egress._read_bounded_regular_at(sfd, specs[0].leaf_name, len(orig))
+            class _BlockStream:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, _n): return None
+            with mock.patch.object(os, 'fdopen', return_value=_BlockStream()):
+                with self.assertRaises(BlockingIOError):
+                    egress._read_bounded_stream(99, 10)
+            # Loop exits cleanly when len(data) reaches limit
+            tfd = os.open(specs[0].leaf_name, egress._FILE_OPEN_FLAGS, dir_fd=sfd)
+            try:
+                self.assertEqual(len(egress._read_bounded_stream(tfd, 4)), 4)
+            finally:
+                os.close(tfd)
+            os.chmod(sdir / specs[0].leaf_name, 0o644)
+            with self.assertRaisesRegex(ValueError, 'must have mode 0600'):
+                egress._read_bounded_regular_at(sfd, specs[0].leaf_name, 1024, exact_mode=0o600)
+        finally:
+            os.close(sfd)
+
+    def test_verify_generator_packuments_ecdsa_age_scripts_and_strict_json(self):
+        from tools.dashboard.tests import lock_review_support as lrs
+        specs, _ = self._make_specs_and_payloads()
+        policy = self._write_policy()
+        packs = {spec.leaf_name: self._make_packument(spec) for spec in specs}
+        summary = egress.verify_generator_packuments(packs, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        self.assertEqual(summary.min_age_days, 7)
+        self.assertEqual(summary.cutoff_utc, '2026-12-17T12:00:00Z')
+        self.assertEqual(summary.leaves['sv-1.7.1.tgz'].verified_keyids, (lrs.TEST_KEYID,))
+
+        # Non-UTC clock refused; wrong packument key set refused
+        with self.assertRaisesRegex(ValueError, 'exact pinned generator set'):
+            egress.verify_generator_packuments({'sv-1.7.1.tgz': packs['sv-1.7.1.tgz']}, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        with self.assertRaisesRegex(ValueError, 'timezone-aware UTC'):
+            egress.verify_generator_packuments(packs, policy_path=policy, now_utc=datetime.datetime(2026, 12, 24, 12, 0), specs=specs)
+
+        # Invalid policy refused
+        bad_pol = self._write_policy(raw_bytes=b'{"schema":1,"registry_keys":[]}')
+        with self.assertRaisesRegex(ValueError, 'review-policy.json failed'):
+            egress.verify_generator_packuments(packs, policy_path=bad_pol, now_utc=self.now_utc, specs=specs)
+        policy = self._write_policy()
+
+        # Strict JSON: duplicate keys, NaN constant, non-object top-level
+        dup_packs = dict(packs)
+        dup_packs['sv-1.7.1.tgz'] = b'{"name":"sv","name":"sv"}'
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+            egress.verify_generator_packuments(dup_packs, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        nan_packs = dict(packs)
+        nan_packs['sv-1.7.1.tgz'] = b'{"name":NaN}'
+        with self.assertRaisesRegex(ValueError, 'non-standard JSON constant'):
+            egress.verify_generator_packuments(nan_packs, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        arr_packs = dict(packs)
+        arr_packs['sv-1.7.1.tgz'] = b'[]'
+        with self.assertRaisesRegex(ValueError, 'must be an object'):
+            egress.verify_generator_packuments(arr_packs, policy_path=policy, now_utc=self.now_utc, specs=specs)
+
+        # Packument field mismatches
+        for label_re, kw in (
+            ('packument name .* disagrees', {'name_override': 'other'}),
+            ('dist.tarball differs', {'tarball_override': 'https://evil.example/sv.tgz'}),
+            ('dist.integrity differs', {'integrity_override': 'sha512-' + 'A' * 86 + '=='}),
+            ('install script present', {'extra_vdoc': {'scripts': {'postinstall': 'echo pwn'}}}),
+            ('forbidden lifecycle script', {'extra_vdoc': {'scripts': {'preprepare': 'echo x'}}}),
+            ('scripts must be a JSON object', {'extra_vdoc': {'scripts': ['bad']}}),
+            ('bundled dependencies', {'extra_vdoc': {'bundledDependencies': ['foo']}}),
+            ('missing publish timestamp', {'published': 123}),
+            ('unparseable publish timestamp', {'published': 'not-a-date'}),
+            ('in the future', {'published': '2026-12-25T00:00:00.000Z'}),
+            ('younger than 7 days', {'published': '2026-12-20T00:00:00.000Z'}),
+            ('unknown registry signing keyid', {'keyid': lrs.OTHER_KEYID}),
+            ('invalid base64 signature', {'sig_override': '!!!not-b64!!!'}),
+            ('ECDSA signature .* failed', {'sign_d': lrs.OTHER_D}),
+        ):
+            mut = dict(packs)
+            mut['sv-1.7.1.tgz'] = self._make_packument(specs[0], **kw)
+            with self.subTest(case=label_re):
+                with self.assertRaisesRegex(ValueError, label_re):
+                    egress.verify_generator_packuments(mut, policy_path=policy, now_utc=self.now_utc, specs=specs)
+
+        # Missing signatures, non-string signature entry, and expired key
+        no_sig = json.loads(packs['sv-1.7.1.tgz'])
+        no_sig['versions']['1.7.1']['dist']['signatures'] = []
+        mut = dict(packs)
+        mut['sv-1.7.1.tgz'] = json.dumps(no_sig).encode('utf-8')
+        with self.assertRaisesRegex(ValueError, 'missing dist.signatures'):
+            egress.verify_generator_packuments(mut, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        bad_entry = json.loads(packs['sv-1.7.1.tgz'])
+        bad_entry['versions']['1.7.1']['dist']['signatures'] = [{'keyid': 1, 'sig': 'x'}]
+        mut['sv-1.7.1.tgz'] = json.dumps(bad_entry).encode('utf-8')
+        with self.assertRaisesRegex(ValueError, 'string keyid and sig'):
+            egress.verify_generator_packuments(mut, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        exp_pol = self._write_policy(keys=[lrs.key_record(expires='2025-01-29T00:00:00.000Z')])
+        with self.assertRaisesRegex(ValueError, 'expired before publication'):
+            egress.verify_generator_packuments(packs, policy_path=exp_pol, now_utc=self.now_utc, specs=specs)
+        # Valid key with future expiry and benign non-lifecycle scripts passes
+        future_exp_pol = self._write_policy(keys=[lrs.key_record(expires='2027-01-01T00:00:00.000Z')])
+        benign_packs = dict(packs)
+        benign_packs['sv-1.7.1.tgz'] = self._make_packument(specs[0], extra_vdoc={'scripts': {'test': 'vitest'}})
+        ok_summary = egress.verify_generator_packuments(benign_packs, policy_path=future_exp_pol, now_utc=self.now_utc, specs=specs)
+        self.assertEqual(ok_summary.leaves['sv-1.7.1.tgz'].verified_keyids, (lrs.TEST_KEYID,))
+
+    def test_publish_and_acquire_generator_cache_atomic_handover_and_failures(self):
+        specs, payloads = self._make_specs_and_payloads()
+        policy = self._write_policy()
+        packs = {spec.leaf_name: self._make_packument(spec) for spec in specs}
+        summary = egress.verify_generator_packuments(packs, policy_path=policy, now_utc=self.now_utc, specs=specs)
+        persistent = self._make_persistent()
+        sid = 'a' * 32
+
+        with self._legacy_py314_interpreter_guard():
+            # Validation failures
+            for msg_re, bad_payloads, bad_summary, bad_opts in (
+                ('32-hex', payloads, summary, egress.GeneratorCachePublishOptions(session_id='bad', specs=specs)),
+                ('64-hex', payloads, summary, egress.GeneratorCachePublishOptions(session_id=sid, audit_digest='bad', specs=specs)),
+                ('policy_sha256', payloads, dataclasses.replace(summary, policy_sha256='bad'), egress.GeneratorCachePublishOptions(session_id=sid, specs=specs)),
+                ('exact pinned leaf set', {'sv-1.7.1.tgz': payloads['sv-1.7.1.tgz']}, summary, egress.GeneratorCachePublishOptions(session_id=sid, specs=specs)),
+                ('packument verification summary', payloads, dataclasses.replace(summary, leaves=types.MappingProxyType({})), egress.GeneratorCachePublishOptions(session_id=sid, specs=specs)),
+                ('payload does not match', {'sv-1.7.1.tgz': b'bad', 'sv-utils-1.1.4.tgz': payloads['sv-utils-1.1.4.tgz']}, summary, egress.GeneratorCachePublishOptions(session_id=sid, specs=specs)),
+                ('missing published_at', payloads, dataclasses.replace(summary, leaves=types.MappingProxyType({'sv-1.7.1.tgz': egress.VerifiedPackumentLeaf('', ()), 'sv-utils-1.1.4.tgz': summary.leaves['sv-utils-1.1.4.tgz']})), egress.GeneratorCachePublishOptions(session_id=sid, specs=specs)),
+            ):
+                with self.subTest(case=msg_re):
+                    with self.assertRaisesRegex(ValueError, msg_re):
+                        egress.publish_generator_cache(persistent, bad_payloads, bad_summary, bad_opts)
+
+            # Relative and non-0700 persistent paths refused
+            with self.assertRaisesRegex(ValueError, 'absolute path'):
+                egress._open_private_root_dir(pathlib.Path('relative/path'))
+            bad_root = self.base / 'bad-mode-root'
+            bad_root.mkdir(mode=0o755)
+            os.chmod(bad_root, 0o755)
+            with self.assertRaisesRegex(ValueError, 'mode-0700'):
+                egress._open_private_root_dir(bad_root)
+
+            # Atomic failure during staging leaves no generator-cache/ and cleans sibling stage dir
+            with mock.patch.object(os, 'rename', side_effect=OSError('rename boom')):
+                with self.assertRaises(OSError):
+                    egress.publish_generator_cache(
+                        persistent, payloads, summary,
+                        egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                    )
+            self.assertFalse((persistent / egress.GENERATOR_CACHE_DIRNAME).exists())
+            self.assertEqual([n for n in os.listdir(persistent) if '.stage.' in n], [])
+
+            # Failure opening stage_fd cleans up empty stage dir
+            real_open = os.open
+            def fail_stage_open(path, flags, *args, **kwargs):
+                if isinstance(path, str) and '.stage.' in path:
+                    raise OSError('stage open boom')
+                return real_open(path, flags, *args, **kwargs)
+            with mock.patch.object(os, 'open', side_effect=fail_stage_open):
+                with self.assertRaises(OSError):
+                    egress.publish_generator_cache(
+                        persistent, payloads, summary,
+                        egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                    )
+            self.assertEqual([n for n in os.listdir(persistent) if '.stage.' in n], [])
+
+            # Failure writing file inside stage unlinks partial file
+            with mock.patch.object(os, 'fsync', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    egress.publish_generator_cache(
+                        persistent, payloads, summary,
+                        egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                    )
+            self.assertFalse((persistent / egress.GENERATOR_CACHE_DIRNAME).exists())
+
+            # Successful atomic publish
+            receipt = egress.publish_generator_cache(
+                persistent, payloads, summary,
+                egress.GeneratorCachePublishOptions(
+                    session_id=sid,
+                    audit_digest='b' * 64,
+                    acquired_at='2026-12-24T12:00:00Z',
+                    refuse_in_sandbox=box.refuse_in_sandbox,
+                    specs=specs,
+                ),
+            )
+            self.assertEqual(receipt.cache_dir, persistent / egress.GENERATOR_CACHE_DIRNAME)
+            ev = json.loads(receipt.evidence_path.read_text(encoding='utf-8'))
+            self.assertEqual(ev['schema_version'], 2)
+            self.assertEqual(ev['policy_sha256'], summary.policy_sha256)
+            self.assertEqual(ev['min_age_days'], 7)
+            self.assertEqual(len(ev['entries']), 2)
+
+            # Re-publishing onto valid same-pin cache succeeds in place without mutating leaves
+            receipt2 = egress.publish_generator_cache(
+                persistent, payloads, summary,
+                egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+            )
+            self.assertEqual(receipt2.pair_digest, receipt.pair_digest)
+
+            # Evidence os.replace failure unlinks tmp file
+            with mock.patch.object(os, 'replace', side_effect=OSError('replace boom')):
+                with self.assertRaises(OSError):
+                    egress.publish_generator_cache(
+                        persistent, payloads, summary,
+                        egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                    )
+            self.assertEqual([n for n in os.listdir(persistent) if '.tmp.' in n], [])
+
+            # Damaged existing cache refused without repair
+            (persistent / egress.GENERATOR_CACHE_DIRNAME / 'extra').write_bytes(b'bad')
+            with self.assertRaisesRegex(ValueError, 'inspect and remove'):
+                egress.publish_generator_cache(
+                    persistent, payloads, summary,
+                    egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                )
+            (persistent / egress.GENERATOR_CACHE_DIRNAME / 'extra').unlink()
+
+            # Lock contention (EWOULDBLOCK) and lock identity/hardlink checks
+            lock_path = persistent / egress.GENERATOR_CACHE_LOCK_FILENAME
+            lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ValueError, 'already in progress'):
+                    egress.publish_generator_cache(
+                        persistent, payloads, summary,
+                        egress.GeneratorCachePublishOptions(session_id=sid, specs=specs),
+                    )
+            finally:
+                os.close(lfd)
+
+            rfd = egress._open_private_root_dir(persistent)
+            try:
+                with mock.patch.object(fcntl, 'flock', side_effect=OSError(errno.EINVAL, 'einval')):
+                    with self.assertRaises(OSError):
+                        with egress._generator_cache_lock(rfd):
+                            pass
+                hl = self.base / 'lock-hl'
+                os.link(lock_path, hl)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'single-link regular file'):
+                        with egress._generator_cache_lock(rfd):
+                            pass
+                finally:
+                    hl.unlink()
+                fake_stat = types.SimpleNamespace(st_dev=0, st_ino=0)
+                with mock.patch.object(os, 'stat', return_value=fake_stat):
+                    with self.assertRaisesRegex(ValueError, 'lock path changed'):
+                        with egress._generator_cache_lock(rfd):
+                            pass
+            finally:
+                os.close(rfd)
+
+    def test_acquire_generator_cache_end_to_end_and_box_cli(self):
+        from tools.dashboard import toolchain
+        specs, payloads = self._make_specs_and_payloads()
+        policy = self._write_policy()
+        packs = {spec.leaf_name: self._make_packument(spec) for spec in specs}
+        persistent = self._make_persistent()
+        node_root = self.base / 'node-root'
+        node_root.mkdir(mode=0o700)
+        scratch_parent = self.base / 'sess-scratch'
+        scratch_parent.mkdir(mode=0o700)
+
+        class _FakeSession:
+            def __init__(self, base_dir, finish_ok=True):
+                self.id = 'c' * 32
+                self.base = base_dir
+                self.finished = False
+                self._finish_ok = finish_ok
+            def finish(self):
+                self.finished = True
+                return self._finish_ok
+
+        def fake_run_box(spec, **kwargs):
+            self.assertEqual(spec.step, box.STEP_GENERATOR_CACHE)
+            self.assertEqual(spec.command, egress.generator_cache_command(box))
+            work_mount = next(m for m in spec.mounts if m.dst == box.WORK_MOUNT)
+            fetch_mount = next(m for m in spec.mounts if m.dst == box.GENERATOR_FETCH_MOUNT_TARGET)
+            self.assertTrue((pathlib.Path(fetch_mount.src) / 'fetch.mjs').is_file())
+            for item in specs:
+                (pathlib.Path(work_mount.src) / item.leaf_name).write_bytes(payloads[item.leaf_name])
+                (pathlib.Path(work_mount.src) / item.packument_name).write_bytes(packs[item.leaf_name])
+            return 0, b'', b''
+
+        with self._legacy_py314_interpreter_guard():
+            sess = _FakeSession(persistent)
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(box.Session, 'start', return_value=sess),
+                mock.patch.object(box, 'new_scratch', return_value=str(scratch_parent)),
+                mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+            ):
+                receipt = egress.acquire_generator_cache(
+                    box, 'd' * 64, node_root,
+                    egress.GeneratorCacheAcquireOptions(
+                        persistent=persistent, specs=specs, policy_path=policy, now_utc=self.now_utc,
+                    ),
+                )
+            self.assertTrue(sess.finished)
+            self.assertTrue((persistent / egress.GENERATOR_CACHE_DIRNAME / 'sv-1.7.1.tgz').is_file())
+            self.assertEqual(list(scratch_parent.iterdir()), [])
+
+            # Caller-owned matching session is NOT finished by acquire_generator_cache
+            caller_sess = _FakeSession(persistent)
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(box, 'new_scratch', return_value=str(scratch_parent)),
+                mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+            ):
+                egress.acquire_generator_cache(
+                    box, 'd' * 64, node_root,
+                    egress.GeneratorCacheAcquireOptions(
+                        persistent=persistent, session=caller_sess, specs=specs, policy_path=policy, now_utc=self.now_utc,
+                    ),
+                )
+            self.assertFalse(caller_sess.finished)
+
+            # BaseException during finally teardown propagates teardown.first_stop
+            class _InterruptSession(_FakeSession):
+                def finish(self):
+                    raise KeyboardInterrupt('teardown sigint')
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(box.Session, 'start', return_value=_InterruptSession(persistent)),
+                mock.patch.object(box, 'new_scratch', return_value=str(scratch_parent)),
+                mock.patch.object(box, 'run_box', side_effect=RuntimeError('box boom')),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, 'teardown sigint'):
+                    egress.acquire_generator_cache(
+                        box, 'd' * 64, node_root,
+                        egress.GeneratorCacheAcquireOptions(
+                            persistent=persistent, specs=specs, policy_path=policy, now_utc=self.now_utc,
+                        ),
+                    )
+
+            # Non-zero box exit refuses; unconfirmed owned session finish refuses; mismatched caller session refuses
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(box.Session, 'start', return_value=_FakeSession(persistent)),
+                mock.patch.object(box, 'new_scratch', return_value=str(scratch_parent)),
+                mock.patch.object(box, 'run_box', return_value=(1, b'', b'boom')),
+            ):
+                with self.assertRaisesRegex(box.BoxError, 'exited 1'):
+                    egress.acquire_generator_cache(
+                        box, 'd' * 64, node_root,
+                        egress.GeneratorCacheAcquireOptions(persistent=persistent, specs=specs, policy_path=policy, now_utc=self.now_utc),
+                    )
+
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(box.Session, 'start', return_value=_FakeSession(persistent, finish_ok=False)),
+                mock.patch.object(box, 'new_scratch', return_value=str(scratch_parent)),
+                mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+            ):
+                with self.assertRaisesRegex(box.BoxError, 'teardown was not confirmed'):
+                    egress.acquire_generator_cache(
+                        box, 'd' * 64, node_root,
+                        egress.GeneratorCacheAcquireOptions(persistent=persistent, specs=specs, policy_path=policy, now_utc=self.now_utc),
+                    )
+
+            wrong_sess = _FakeSession(self.base / 'other')
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+            ):
+                with self.assertRaisesRegex(box.BoxError, 'supplied session base does not match'):
+                    egress.acquire_generator_cache(
+                        box, 'd' * 64, node_root,
+                        egress.GeneratorCacheAcquireOptions(persistent=persistent, session=wrong_sess, specs=specs, policy_path=policy, now_utc=self.now_utc),
+                    )
+
+            # Persistent root mismatch checks
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(self.base / 'other-a')),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+            ):
+                with self.assertRaisesRegex(ValueError, 'disagrees with the validated'):
+                    egress._resolve_validated_persistent_root(box, None)
+            with (
+                mock.patch.object(box, 'default_persistent', return_value=str(persistent)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+            ):
+                with self.assertRaisesRegex(ValueError, 'requested persistent root disagrees'):
+                    egress._resolve_validated_persistent_root(box, self.base / 'other-b')
+
+            # box.main(['generator-cache']) CLI dispatch, usage error, toolchain error, ValueError, and success
+            self.assertEqual(box.main(['generator-cache', '--unexpected']), 2)
+            real_lanes = {'toolchain': toolchain, 'egress': egress}
+            with (
+                mock.patch.object(box, 'import_lane', side_effect=real_lanes.__getitem__),
+                mock.patch.object(toolchain, 'persistent_dir', side_effect=toolchain.CheckError('bad tc')),
+            ):
+                self.assertEqual(box.main(['generator-cache']), 1)
+            with (
+                mock.patch.object(box, 'import_lane', side_effect=real_lanes.__getitem__),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(toolchain, 'node_dir', return_value=node_root),
+                mock.patch.object(box, 'verified_image', return_value='d' * 64),
+                mock.patch.object(egress, 'acquire_generator_cache', side_effect=ValueError('verify failed')),
+            ):
+                self.assertEqual(box.main(['generator-cache']), 1)
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(box, 'import_lane', side_effect=real_lanes.__getitem__),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=persistent),
+                mock.patch.object(toolchain, 'node_dir', return_value=node_root),
+                mock.patch.object(box, 'verified_image', return_value='d' * 64),
+                mock.patch.object(egress, 'acquire_generator_cache', return_value=receipt),
+                mock.patch.object(sys, 'stdout', out_buf),
+            ):
+                self.assertEqual(box.main(['generator-cache']), 0)
+            self.assertIn('generator-cache: ok pair_digest=', out_buf.getvalue())
+
+    def test_symlinked_home_cmd_generator_cache_and_caller_session_and_scratch_cleanup(self):
+        from tools.dashboard import toolchain
+        specs, payloads = self._make_specs_and_payloads()
+        policy_path = self._write_policy()
+        var_home = self.base / 'var-home'
+        real_persistent = var_home / '.local' / 'share' / 'oc-sandbox-dashboard'
+        real_persistent.mkdir(parents=True, mode=0o700)
+        os.chmod(real_persistent, 0o700)
+        sym_home = self.base / 'home'
+        os.symlink(var_home, sym_home)
+        logical_persistent = sym_home / '.local' / 'share' / 'oc-sandbox-dashboard'
+        evil_link = self.base / 'evil-persistent-link'
+        os.symlink(real_persistent, evil_link)
+        node_root = self.base / 'node-sym'
+        node_root.mkdir(mode=0o700)
+
+        with (
+            mock.patch.object(box, 'default_persistent', return_value=str(logical_persistent)),
+            mock.patch.object(toolchain, 'persistent_dir', return_value=logical_persistent),
+        ):
+            self.assertEqual(egress._resolve_validated_persistent_root(box, real_persistent), real_persistent)
+            self.assertEqual(egress._resolve_validated_persistent_root(box, logical_persistent), real_persistent)
+            with self.assertRaisesRegex(ValueError, 'requested persistent root disagrees'):
+                egress._resolve_validated_persistent_root(box, evil_link)
+
+        def fake_run_box(spec, **kwargs):
+            work_mount = next(m for m in spec.mounts if m.dst == box.WORK_MOUNT)
+            out_dir = pathlib.Path(work_mount.src)
+            for item in specs:
+                p = out_dir / item.leaf_name
+                p.write_bytes(payloads[item.leaf_name])
+                os.chmod(p, 0o600)
+                pk = out_dir / item.packument_name
+                pk.write_bytes(self._make_packument(item))
+                os.chmod(pk, 0o600)
+            return 0, b'', b''
+
+        real_opts_cls = egress.GeneratorCacheAcquireOptions
+        def test_opts_factory(*, persistent=None, **kwargs):
+            return real_opts_cls(
+                persistent=persistent,
+                specs=specs,
+                policy_path=policy_path,
+                now_utc=self.now_utc,
+                **kwargs,
+            )
+
+        real_lanes = {'toolchain': toolchain, 'egress': egress}
+        out_buf = io.StringIO()
+        with (
+            self._legacy_py314_interpreter_guard(),
+            mock.patch.object(box, 'import_lane', side_effect=real_lanes.__getitem__),
+            mock.patch.object(box, 'default_persistent', return_value=str(logical_persistent)),
+            mock.patch.object(toolchain, 'persistent_dir', return_value=logical_persistent),
+            mock.patch.object(toolchain, 'node_dir', return_value=node_root),
+            mock.patch.object(box, 'verified_image', return_value='d' * 64),
+            mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+            mock.patch.object(egress, 'GeneratorCacheAcquireOptions', side_effect=test_opts_factory),
+            mock.patch.object(sys, 'stdout', out_buf),
+        ):
+            self.assertEqual(box.main(['generator-cache']), 0)
+        self.assertIn(f'dir={real_persistent / egress.GENERATOR_CACHE_DIRNAME}', out_buf.getvalue())
+        self.assertTrue((real_persistent / egress.GENERATOR_CACHE_DIRNAME / 'sv-1.7.1.tgz').is_file())
+
+        # Caller-supplied Session on symlinked home (Session.base is realpath'd) succeeds and
+        # P3-1: failure removing gen-cache scratch still cleans gen-fetch in finally.
+        real_persistent2 = var_home / '.local' / 'share' / 'oc-sandbox-dashboard-2'
+        real_persistent2.mkdir(parents=True, mode=0o700)
+        os.chmod(real_persistent2, 0o700)
+        logical_persistent2 = sym_home / '.local' / 'share' / 'oc-sandbox-dashboard-2'
+        caller_sess = box.Session.start(logical_persistent2)
+        try:
+            self.assertEqual(caller_sess.base, real_persistent2)
+            with (
+                self._legacy_py314_interpreter_guard(),
+                mock.patch.object(box, 'default_persistent', return_value=str(logical_persistent2)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=logical_persistent2),
+                mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+            ):
+                receipt = egress.acquire_generator_cache(
+                    box,
+                    'd' * 64,
+                    node_root,
+                    real_opts_cls(session=caller_sess, specs=specs, policy_path=policy_path, now_utc=self.now_utc),
+                )
+            self.assertEqual(receipt.cache_dir, real_persistent2 / egress.GENERATOR_CACHE_DIRNAME)
+
+            # P3-1: strict removal failure on gen-cache must still clean gen-fetch in finally
+            real_remove = egress._remove_scratch_subdir
+            seen_scratch_parent = []
+            def fail_first_out(path, *, strict=False):
+                if strict and path.name.startswith('gen-cache-'):
+                    seen_scratch_parent.append(path.parent)
+                    raise OSError('busy gen-cache')
+                return real_remove(path, strict=strict)
+
+            with (
+                self._legacy_py314_interpreter_guard(),
+                mock.patch.object(box, 'default_persistent', return_value=str(logical_persistent2)),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=logical_persistent2),
+                mock.patch.object(box, 'run_box', side_effect=fake_run_box),
+                mock.patch.object(egress, '_remove_scratch_subdir', side_effect=fail_first_out),
+            ):
+                with self.assertRaisesRegex(OSError, 'busy gen-cache'):
+                    egress.acquire_generator_cache(
+                        box,
+                        'd' * 64,
+                        node_root,
+                        real_opts_cls(session=caller_sess, specs=specs, policy_path=policy_path, now_utc=self.now_utc),
+                    )
+            self.assertEqual(len(seen_scratch_parent), 1)
+            remaining = [p.name for p in seen_scratch_parent[0].iterdir() if p.name.startswith('gen-fetch-')]
+            self.assertEqual(remaining, [])
+        finally:
+            caller_sess.finish()
+
+    @contextlib.contextmanager
+    def _offline_command(self, *, signal_at='', number=signal.SIGTERM, extra_file=False, sign_d=None, box_conf=None):
+        """Everything `box.main(['generator-cache'])` needs offline: the fake Podman of the scratch host for every container call, a local
+        control server where the relay container would listen, and the files the box would have left. The pinned fake answers no
+        `podman image inspect`, so the relay image's ID is given instead of looked up. `signal_at` names where `number` arrives."""
+        from tools.dashboard import toolchain
+        specs, payloads = self._make_specs_and_payloads()
+        mcs = 's0:c100,c200'
+        seccomp = pathlib.Path(self.scratch.root / 'host-root' / egress.HOST_SECCOMP_DEFAULT.lstrip('/'))
+        seccomp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_make_base_seccomp(self.scratch.root), seccomp)
+        opened = []
+        control_dir = tempfile.mkdtemp(dir=self.scratch.root)        # the directory of a session is too deep for a socket address
+        real_prepare, real_create, real_start = egress.prepare_egress_dirs, box.create_box, box.start_command
+        real_write, real_read_back, real_remove = egress._write_private_file_at, box.inspect_problems, box.remove_named
+        removals = iter(('remove box', 'remove relay', 'finish session'))
+
+        places = [signal_at]
+
+        def arrive(place):
+            if place in places:
+                places.remove(place)
+                for _ in range(2 if number == signal.SIGHUP else 1):  # a closing terminal sends SIGHUP twice, at once
+                    signal.raise_signal(number)
+
+        def labels(dirs):
+            return {
+                'inspect_patch': {
+                    'ProcessLabel': f'system_u:system_r:container_t:{mcs}',
+                    'HostConfig.SecurityOpt': ['no-new-privileges', f'label=level:{mcs}', f'seccomp={dirs.seccomp_path}'],
+                },
+                'oci_patch': {
+                    'process.selinuxLabel': f'system_u:system_r:container_t:{mcs}',
+                    'linux.mountLabel': f'system_u:object_r:container_file_t:{mcs}',
+                    'linux.seccomp': VALID_EGRESS_OCI_SECCOMP,
+                },
+            }
+
+        def prepare(*args, **kwargs):
+            dirs, nonce = real_prepare(*args, **kwargs)
+            opened.append(FakeControlServer(control_dir, nonce))
+            opened.extend(_make_unix_socket_file(path) for path in (dirs.ctrl_dir / 'hostview.sock', dirs.sock_dir / 'relay.sock'))
+            notes = {
+                'io.podman.annotations.autoremove': 'TRUE',
+                'io.podman.annotations.pids-limit': '128',
+                'io.podman.annotations.label': f'level:{mcs}',
+                'io.podman.annotations.seccomp': str(dirs.seccomp_path),
+            }
+            conf = labels(dirs)
+            conf['inspect_patch'].update({
+                'State': {'Running': True, 'Pid': os.getpid()},
+                'HostConfig.Memory': 512 * 1024 ** 2,
+                'HostConfig.PidsLimit': 128,
+                'Config.Annotations': notes,
+            })
+            conf['oci_patch'].update({
+                'linux.resources': {'memory': {'limit': 512 * 1024 ** 2}, 'pids': {'limit': 128}},
+                'annotations': {'io.container.manager': 'libpod', **notes},
+            })
+            self.scratch.set_conf(conf)
+            self.relay_dirs = dirs
+            return dirs, nonce
+
+        def host_view(dial_uid):
+            self.assertEqual(dial_uid, os.getuid())
+            arrive('relay')
+            return FakeBackend()
+
+        def create(spec, **kwargs):
+            self.scratch.set_conf({**labels(self.relay_dirs), **(box_conf or {})})
+            args = real_create(spec, **kwargs)
+            out_dir = pathlib.Path(next(m.src for m in spec.mounts if m.dst == box.WORK_MOUNT))
+            for item in specs:
+                (out_dir / item.leaf_name).write_bytes(payloads[item.leaf_name])
+                (out_dir / item.packument_name).write_bytes(self._make_packument(item, sign_d=sign_d))
+            if extra_file:
+                (out_dir / 'fifth.json').write_bytes(b'{}')
+            return args
+
+        def read_back(*args, **kwargs):
+            arrive('read back')
+            return real_read_back(*args, **kwargs)
+
+        def remove(name, **kwargs):
+            arrive(next(removals, None))
+            return real_remove(name, **kwargs)
+
+        def start(spec):
+            arrive('start')
+            return real_start(spec)
+
+        def relay_image(box_mod):
+            box_mod.record_egress_image(RELAY_IMAGE)
+            return RELAY_IMAGE
+
+        def write(dir_fd, filename, data):
+            if filename.endswith('.tgz'):
+                self.assertTrue(self._stages())
+                arrive('publish')
+            return real_write(dir_fd, filename, data)
+
+        options = functools.partial(egress.GeneratorCacheAcquireOptions, specs=specs, policy_path=self._write_policy(),
+                                    now_utc=self.now_utc)
+        self.scratch.set_conf({})
+        try:
+            with (
+                self._legacy_py314_interpreter_guard(),
+                mock.patch.object(toolchain, 'persistent_dir', return_value=self.scratch.base),
+                mock.patch.object(egress, 'GeneratorCacheAcquireOptions', options),
+                mock.patch.object(egress, 'allocate_mcs_pair', return_value=mcs),
+                mock.patch.object(egress, 'resolve_relay_image', relay_image),
+                mock.patch.object(egress, 'prepare_egress_dirs', prepare),
+                mock.patch.object(egress, 'LinuxNetlinkHostView', host_view),
+                mock.patch.object(egress, 'connect_control_uds_safe', lambda _dir, name, pid: connect_local(control_dir, name, pid)),
+                mock.patch.object(egress, '_write_private_file_at', write),
+                mock.patch.object(box, 'create_box', create),
+                mock.patch.object(box, 'start_command', start),
+                mock.patch.object(box, 'inspect_problems', read_back),
+                mock.patch.object(box, 'remove_named', remove),
+            ):
+                yield
+        finally:
+            for item in opened:
+                item.close()
+
+    def _run_command_offline(self, terminal=io.StringIO, **kwargs):
+        """The status, stdout and stderr of `box.main(['generator-cache'])` run offline."""
+        out, err = terminal(), terminal()
+        with self._offline_command(**kwargs), mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+            status = box.main(['generator-cache'])
+        return status, out.getvalue(), err.getvalue()
+
+    def _stages(self):
+        return [p.name for p in self.base.iterdir() if p.name.startswith(f'.{egress.GENERATOR_CACHE_DIRNAME}.stage.')]
+
+    def _session_files(self):
+        return [p.name for name in ('sessions', 'run', 'scratch') if (self.base / name).is_dir() for p in (self.base / name).iterdir()]
+
+    def _assert_no_cache(self):
+        self.assertFalse((self.base / egress.GENERATOR_CACHE_DIRNAME).exists())
+        self.assertFalse((self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME).exists())
+        self.assertEqual(self._stages(), [])
+
+    def _assert_cache(self):
+        _specs, payloads = self._make_specs_and_payloads()
+        cache = self.base / egress.GENERATOR_CACHE_DIRNAME
+        self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, payloads)
+        self.assertTrue((self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME).is_file())
+        self.assertEqual(self._stages(), [])
+
+    def _assert_nothing_left_running(self):
+        self.assertEqual(self.scratch.containers(), {})
+        self.assertEqual(self._session_files(), [])
+
+    def _created_names(self):
+        return [run['parsed']['name'].rstrip('0123456789abcdef') for run in self.scratch.runs()]
+
+    def test_command_publishes_through_the_relay_and_the_box(self):
+        self.scratch.ready()
+        status, out, err = self._run_command_offline()
+        self.assertEqual((status, err), (0, ''))
+        self.assertIn('generator-cache: ok pair_digest=', out)
+        self._assert_cache()
+        self._assert_nothing_left_running()
+        self.assertEqual(self._created_names(), [egress.RELAY_NAME_PREFIX, box.NAME_PREFIX])
+
+    def test_command_refuses_a_fifth_file_and_a_wrong_signature(self):
+        from tools.dashboard.tests import lock_review_support as lrs
+        self.scratch.ready()
+        for kwargs, reason in (({'extra_file': True}, 'unexpected or missing'), ({'sign_d': lrs.OTHER_D}, 'signature')):
+            with self.subTest(reason=reason):
+                status, out, err = self._run_command_offline(**kwargs)
+                self.assertEqual((status, out), (1, ''))
+                self.assertIn(reason, err)
+                self._assert_no_cache()
+                self._assert_nothing_left_running()
+
+    def test_command_refuses_an_unconfirmed_removal_and_the_next_run_reaps_it(self):
+        self.scratch.ready()
+        status, out, err = self._run_command_offline(box_conf={'rm_status': 1})
+        self.assertEqual((status, out), (1, ''))
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+        self.assertNotEqual(self._session_files(), [])
+        self.assertEqual(self._run_command_offline()[0], 0)
+        self._assert_cache()
+        self._assert_nothing_left_running()
+
+    def _signalled(self, number, **kwargs):
+        """Run the command with `number` arriving; a handler of the test's own stands where the process would otherwise die."""
+        missed = []
+
+        def note(got, _frame):
+            missed.append(got)
+
+        def ended(code):
+            raise AssertionError(f'the process would have ended here with {code}')
+        before = signal.signal(number, note)
+        try:
+            with mock.patch.object(os, '_exit', ended):
+                status, out, err = self._run_command_offline(number=number, **kwargs)
+            self.assertIs(signal.getsignal(number), note)
+        finally:
+            signal.signal(number, before)
+        self.assertEqual(missed, [])
+        self.assertEqual(status, 128 + number)
+        return out, err
+
+    def test_command_ends_clean_on_a_signal_before_publication(self):
+        self.scratch.ready()
+        relay_only, both = [egress.RELAY_NAME_PREFIX], [egress.RELAY_NAME_PREFIX, box.NAME_PREFIX]
+        cases = [(number, 'relay', relay_only) for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)]
+        cases += [(signal.SIGTERM, place, both) for place in ('read back', 'start', 'remove box', 'remove relay', 'finish session')]
+        cases += [(signal.SIGHUP, place, both) for place in ('read back', 'start', 'remove box', 'finish session')]
+        for number, place, created in cases:
+            with self.subTest(signal=number, place=place):
+                self.scratch.log.write_text('')
+                conf = {'sleep': 60} if place in ('read back', 'start') else {}
+                out, err = self._signalled(number, signal_at=place, box_conf=conf)
+                self.assertEqual(out, '')
+                self.assertIn('stopped by a signal', err)
+                self._assert_no_cache()
+                self._assert_nothing_left_running()
+                self.assertEqual(self._created_names(), created)
+                # at 'start' the client is killed as soon as there is one: it may or may not have got as far as the log
+                self.assertIn(len(self.scratch.starts()), {'relay': (1,), 'read back': (1,), 'start': (1, 2)}.get(place, (2,)))
+
+    def test_command_reports_an_unconfirmed_removal_after_a_signal(self):
+        self.scratch.ready()
+        out, err = self._signalled(signal.SIGTERM, signal_at='read back', box_conf={'rm_status': 1})
+        self.assertEqual(out, '')
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+        self.assertNotEqual(self._session_files(), [])
+
+    def test_command_reports_an_unconfirmed_removal_of_a_box_it_had_to_kill(self):
+        self.scratch.ready()
+        with sigterm_blocked(), mock.patch.object(box.SignalScope, 'FORCE_AFTER', 0.5):
+            out, err = self._signalled(signal.SIGHUP, signal_at='start', box_conf={'sleep': 60, 'rm_status': 1})
+        self.assertEqual(out, '')
+        self.assertIn('teardown was not confirmed', err)
+        self._assert_no_cache()
+
+    def test_command_removes_or_names_what_a_killed_publication_left(self):
+        self.scratch.ready()
+        stage = self.base / f'.{egress.GENERATOR_CACHE_DIRNAME}.stage.7.{"a" * 16}'
+        evidence = self.base / f'.{egress.GENERATOR_CACHE_EVIDENCE_FILENAME}.tmp.7.{"b" * 16}'
+        for leaf in ('sv-1.7.1.tgz', 'other'):
+            stage.mkdir(mode=0o700, exist_ok=True)
+            (stage / leaf).write_bytes(b'partial')
+            evidence.write_bytes(b'partial')
+            with self.subTest(leaf=leaf):
+                status, _out, err = self._run_command_offline()
+                self.assertFalse(evidence.exists())
+                self.assertEqual((status, stage.exists()), (0, False) if leaf != 'other' else (1, True))
+                self.assertEqual(stage.name in err, leaf == 'other')
+        self._assert_nothing_left_running()
+
+    def test_command_finishes_the_publication_a_signal_arrives_in(self):
+        self.scratch.ready()
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                out, err = self._signalled(number, signal_at='publish')
+                self.assertIn('generator-cache: ok pair_digest=', out)
+                self.assertIn('stopped by a signal that came when the work was already done', err)
+                self._assert_cache()
+                self._assert_nothing_left_running()
+                shutil.rmtree(self.base / egress.GENERATOR_CACHE_DIRNAME)           # the next one publishes again
+
+    def test_command_writes_the_receipt_again_for_a_pair_that_has_an_old_one_or_none(self):
+        self.scratch.ready()
+        self.assertEqual(self._run_command_offline()[0], 0)
+        evidence = self.base / egress.GENERATOR_CACHE_EVIDENCE_FILENAME
+        whole = json.loads(evidence.read_bytes())
+        for old in (None, b'{"old": true}'):
+            with self.subTest(old=old):
+                evidence.unlink()
+                if old is not None:
+                    evidence.write_bytes(old)
+                    evidence.chmod(0o600)
+                status, _out, err = self._run_command_offline()
+                self.assertEqual((status, err), (0, ''))
+                self._assert_cache()
+                self.assertEqual(json.loads(evidence.read_bytes()).keys(), whole.keys())
+
+    def test_command_keeps_its_status_when_the_terminal_is_gone(self):
+        class Gone(io.StringIO):
+            def write(self, _text):
+                raise OSError(5, 'Input/output error')
+        self.scratch.ready()
+        self.assertEqual(self._signalled(signal.SIGHUP, signal_at='read back', box_conf={'sleep': 60}, terminal=Gone), ('', ''))
+        self._assert_no_cache()
+        self.assertEqual(self._signalled(signal.SIGHUP, signal_at='publish', terminal=Gone), ('', ''))
+        self._assert_cache()
+        self._assert_nothing_left_running()
+
+    def test_main_interpreter_and_sole_task_and_teardown_regressions(self):
+        # Platform / interpreter / subinterpreter refusals
+        with mock.patch.object(sys, 'platform', 'darwin'):
+            with self.assertRaisesRegex(ValueError, 'Linux CPython'):
+                egress._require_main_interpreter_context()
+        with mock.patch.object(egress, '_load_concurrent_interpreters', side_effect=ImportError('no interpreters')):
+            with self.assertRaisesRegex(ValueError, 'Python 3.14'):
+                egress._require_main_interpreter_context()
+        fake_sub = types.SimpleNamespace(get_current=lambda: 'sub', get_main=lambda: 'main')
+        with mock.patch.object(egress, '_load_concurrent_interpreters', return_value=fake_sub):
+            with self.assertRaisesRegex(ValueError, 'main Python interpreter'):
+                egress._require_main_interpreter_context()
+
+        # _wait_for_sole_task timeout
+        with mock.patch.object(os, 'listdir', return_value=['1', '2']):
+            with self.assertRaisesRegex(ValueError, 'sole native task'):
+                egress._wait_for_sole_task(timeout_s=0.05)
+
+        # _chmod_tree_dirs_private & _remove_scratch_subdir (strict vs best-effort, 0500 and 0000 subdirs, vanishing entry)
+        tree = self.base / 'chmod-tree'
+        sub_a = tree / 'a'
+        sub_b = tree / 'b'
+        sub_z = tree / 'z'
+        sub_a.mkdir(parents=True)
+        sub_b.mkdir(parents=True)
+        sub_z.mkdir(parents=True)
+        (sub_b / 'f').write_bytes(b'x')
+        (sub_z / 'g').write_bytes(b'y')
+        os.chmod(sub_b, 0o500)
+        os.chmod(sub_z, 0o000)
+        egress._remove_scratch_subdir(tree, strict=True)
+        self.assertFalse(tree.exists())
+
+        missing = self.base / 'does-not-exist'
+        egress._chmod_tree_dirs_private(missing, strict=False)
+        with self.assertRaises(OSError):
+            egress._chmod_tree_dirs_private(missing, strict=True)
+
+        # strict=False continues past per-entry OSError; strict=True raises
+        tree2 = self.base / 'chmod-tree2'
+        (tree2 / 's1').mkdir(parents=True)
+        (tree2 / 's2').mkdir(parents=True)
+        os.chmod(tree2 / 's2', 0o500)
+        real_stat = os.stat
+        def flaky_stat(p, *a, **kw):
+            if p == 's1':
+                raise FileNotFoundError('gone')
+            return real_stat(p, *a, **kw)
+        with mock.patch.object(os, 'stat', side_effect=flaky_stat):
+            egress._chmod_tree_dirs_private(tree2, strict=False)
+            self.assertEqual(stat.S_IMODE((tree2 / 's2').stat().st_mode), 0o700)
+        with mock.patch.object(os, 'stat', side_effect=flaky_stat):
+            with self.assertRaises(FileNotFoundError):
+                egress._chmod_tree_dirs_private(tree2, strict=True)
+        egress._remove_scratch_subdir(tree2, strict=False)
+
+        # _open_dir_restoring_private_mode and _open_dir_frame close fd on error
+        err_dir = self.base / 'err-dir'
+        err_dir.mkdir(mode=0o700)
+        os.chmod(err_dir, 0o500)
+        with mock.patch.object(os, 'chmod', side_effect=OSError('chmod failed')):
+            with self.assertRaises(OSError):
+                egress._open_dir_restoring_private_mode(os.fspath(err_dir))
+        os.chmod(err_dir, 0o700)
+        with mock.patch.object(os, 'listdir', side_effect=OSError('listdir failed')):
+            with self.assertRaises(OSError):
+                egress._open_dir_frame(os.fspath(err_dir))
+        err_dir.rmdir()
+
+        # _remove_scratch_subdir strict=True fails when lexists stays True
+        tree3 = self.base / 'chmod-tree3'
+        tree3.mkdir(mode=0o700)
+        with mock.patch.object(shutil, 'rmtree'):
+            with self.assertRaisesRegex(OSError, 'failed to remove'):
+                egress._remove_scratch_subdir(tree3, strict=True)
+        tree3.rmdir()
+
+        # RelaySession.close() retains stuck control thread and dirs, fails closed in __exit__ on normal exit
+        fake_box = types.SimpleNamespace(
+            remove_named=lambda *_a, **_kw: True,
+            clear_build_netns=lambda *_a, **_kw: None,
+            refuse=box.refuse,
+        )
+        fake_sess = types.SimpleNamespace(id='e' * 32, label='oc-dashboard-mcp=' + 'e' * 32)
+        relay = egress.RelaySession(fake_box, 'generator-cache', fake_sess)
+        scratch_dir = self.base / 'relay-stuck'
+        scratch_dir.mkdir(mode=0o700)
+        dirs, _ = egress.prepare_egress_dirs(scratch_dir, base_seccomp_path=self._make_base_seccomp())
+        relay.dirs = dirs
+        alive_flag = [True]
+        class _FakeThread:
+            def join(self, timeout=None): pass
+            def is_alive(self): return alive_flag[0]
+        relay._ctrl_thread = _FakeThread()
+        with self.assertRaisesRegex(box.BoxError, 'teardown was not confirmed'):
+            relay.__exit__(None, None, None)
+        self.assertIsNotNone(relay._ctrl_thread)
+        self.assertIsNotNone(relay.dirs)
+        self.assertTrue(dirs.root.exists())
+        # Unwinding exit preserves outer exception without masking
+        self.assertFalse(relay.__exit__(RuntimeError, RuntimeError('outer'), None))
+        # Once thread stops, if scratch removal fails dirs stays preserved; retry succeeds cleanly
+        alive_flag[0] = False
+        with mock.patch.object(egress, '_remove_scratch_subdir', side_effect=OSError('busy dir')):
+            self.assertFalse(relay.close())
+        self.assertIsNotNone(relay.dirs)
+        self.assertTrue(relay.close())
+        self.assertIsNone(relay._ctrl_thread)
+        self.assertIsNone(relay.dirs)
+        self.assertFalse(dirs.root.exists())
+
+        # box.run_box refuses when remove_named returns False
+        from tools.dashboard.tests import box_support
+        self.scratch.ready()
+        live_sess = box.Session.start(self.scratch.base)
+        try:
+            canary_app = box.new_scratch(live_sess)
+            with mock.patch.object(box, 'remove_named', return_value=False):
+                dummy_spec = box.RunSpec(
+                    'canary-none',
+                    box_support.IMAGE,
+                    ('/bin/bash', '-c', box.CANARY_SCRIPT),
+                    mounts=(box.Mount(canary_app, '/app', 'O'),),
+                )
+                with self.assertRaisesRegex(box.BoxError, 'teardown was not confirmed'), box.owned_signals():
+                    box.run_box(dummy_spec, timeout=5, repo_root=self.scratch.repo, persistent=self.scratch.base, session=live_sess)
+        finally:
+            live_sess.finish()
 
 
 if __name__ == '__main__':

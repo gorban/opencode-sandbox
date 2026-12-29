@@ -2763,7 +2763,7 @@ class FakeHostFixture(Base):
         texts = {
             'wrapper': support.FAKE_WRAPPER, 'quiet podman': support.QUIET_PODMAN, 'no-exec wrapper': hardening.NOEXEC_WRAPPER,
             'stdin wrapper': hardening.STDIN_WRAPPER.replace('@MARKER@', self.top + '/stdin-seen'),
-            'sleeping podman': hardening.SLEEPING_PODMAN.replace('@PID@', self.top + '/pid'),
+            'sleeping podman': hardening.SLEEPING_PODMAN,
             'launcher podman': support.FAKE_PODMAN.replace('@CONF@', self.top + '/conf.json').replace('@STATE@', self.top + '/state').replace('@LOG@', self.top + '/log'),
             'guard podman': FAKE_PODMAN.replace('@LOG@', self.top + '/log').replace('@OUT@', self.top + '/out').replace('@RC@', self.top + '/rc').replace('@IID@', self.top + '/iid')}
         digests = {box.fake_template_digest(text.encode()) for text in texts.values()}

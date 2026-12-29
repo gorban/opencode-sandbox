@@ -81,7 +81,7 @@ class NetworkedBoxesFetchAndRunNothing(StepCase):
     def test_exactly_no_step_has_a_network_and_canary_pasta_stays_out_of_the_table(self):
         self.assertEqual(sorted(name for name, step in box.STEPS.items() if step.network != 'none'), [])
         self.assertEqual(sorted(box.NETWORKED_STEPS), ['canary-pasta'])
-        for name in ('mcp', 'mcp-cli', 'package', 'browsers', 'generate', 'resolve', 'refresh-install', 'refresh-sync', 'canary-none', 'canary-relay'):
+        for name in ('mcp', 'mcp-cli', 'package', 'browsers', 'generate', 'resolve', 'generator-cache', 'refresh-install', 'refresh-sync', 'canary-none', 'canary-relay'):
             self.assertEqual(box.STEPS[name].network, 'none', name)
 
     def test_relayed_steps_enforce_pinned_egress_shim_and_refuse_every_unlisted_command_and_canary_pasta(self):
@@ -104,18 +104,33 @@ class NetworkedBoxesFetchAndRunNothing(StepCase):
         box.check_command('refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *PNPM_INSTALL))
         for bad in self.pnpm_forms():
             refused(self, box.check_command, 'refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *bad))
+        gen_fetch = (box.NODE_BIN, box.GENERATOR_FETCH_ENTRY)
+        refused(self, box.check_command, 'generator-cache', gen_fetch)
+        box.check_command('generator-cache', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *gen_fetch))
+        for bad in (NPM_INSTALL, (*gen_fetch, '--extra'), (box.NPM_BIN, 'pack', 'sv@1.7.1'), (box.NODE_BIN, '/tmp/evil.mjs')):
+            refused(self, box.check_command, 'generator-cache', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *bad))
 
     def test_the_builder_refuses_canary_pasta_and_relayed_steps_without_egress_security(self):
         root = self.scratch_root()
-        pnpm, svelte_dev, work = (os.path.join(root, n) for n in ('pnpm', 'svelte.dev', 'work'))
-        for directory in (pnpm, svelte_dev, work):
+        pnpm, svelte_dev, work, gen_fetch_dir = (os.path.join(root, n) for n in ('pnpm', 'svelte.dev', 'work', 'gen-fetch'))
+        for directory in (pnpm, svelte_dev, work, gen_fetch_dir):
             os.mkdir(directory, 0o700)
         refresh = [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')]
         resolve = [self.node(), box.Mount(work, '/work', 'rw,Z')]
+        gen_cache = [
+            self.node(),
+            box.Mount(work, '/work', 'rw,Z'),
+            box.Mount(gen_fetch_dir, box.GENERATOR_FETCH_MOUNT_TARGET, 'ro,Z'),
+        ]
+        gen_cmd = (box.NODE_BIN, box.GENERATOR_FETCH_ENTRY)
         message = refused(self, self.build, 'canary-pasta', [], ['/bin/bash', '-c', 'true'])
         self.assertIn('egress relay', message)
         self.assertIn('canary-pasta', message)
-        for step, mounts, command in (('refresh-install', refresh, PNPM_INSTALL), ('resolve', resolve, NPM_INSTALL)):
+        for step, mounts, command in (
+            ('refresh-install', refresh, PNPM_INSTALL),
+            ('resolve', resolve, NPM_INSTALL),
+            ('generator-cache', gen_cache, gen_cmd),
+        ):
             refused(self, self.build, step, mounts, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *command))
 
 

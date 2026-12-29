@@ -5,6 +5,7 @@
     /usr/bin/python3 -I -B tools/dashboard/box.py image build|verify userspace|browsers
     /usr/bin/python3 -I -B tools/dashboard/box.py run package|browsers -- /opt/node/bin/node|npm ARGS...
     /usr/bin/python3 -I -B tools/dashboard/box.py canary
+    /usr/bin/python3 -I -B tools/dashboard/box.py generator-cache
     /usr/bin/python3 -I -B tools/dashboard/box.py refresh-docs ...
     /usr/bin/python3 -I -B tools/dashboard/box.py clean-scratch [--hours N]
 
@@ -55,15 +56,19 @@ CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
 EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
+GENERATOR_FETCH_SHA256 = 'ce89e3ceef9602dd6328e7a5b82ec069ae3e4d5359e1754718d1b7f645e051d5'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
+GENERATOR_FETCH_MOUNT_TARGET = '/opt/gen-fetch'
+GENERATOR_FETCH_ENTRY = GENERATOR_FETCH_MOUNT_TARGET + '/fetch.mjs'
 RELAY_NAME_PREFIX = 'oc-dashboard-relay-'
 SHIM_NAME_PREFIX = 'oc-dashboard-shim-'
 NETWORK_PREFIX = '--network='
 WORK_MOUNT = '/work'
 NPM_NO_WORKSPACES = '--workspaces=false'
 IGNORE_SCRIPTS_FLAG = '--ignore-scripts'
+STEP_GENERATOR_CACHE = 'generator-cache'
 STEP_REFRESH_INSTALL = 'refresh-install'
 STEP_CANARY_RELAY = 'canary-relay'
 SCRATCH_EGRESS_KIND = 'scratch-egress'
@@ -175,6 +180,7 @@ CLI_STDERR_CAP = 64 * 1024
 CLI_INPUT_CAP = 256 * 1024
 CLEANUP_SECONDS = 15.0
 PODMAN_STEP_SECONDS = 20.0
+LAST_READ_SECONDS = 5.0           # for the output of a program that was killed (last_read)
 
 # Bounds of the served copy.
 MAX_COPY_FILES = 1000
@@ -199,6 +205,16 @@ class BoxError(Exception):
     def __init__(self, message, code=1):
         super().__init__(message)
         self.code = code
+
+
+class Stopped(BoxError):
+    """A signal the active SignalScope recorded ended the work; `status` is 128+n. It is a BoxError, so every cleanup and the command
+    line treat it as a refusal. A caller that catches it does not get past it: the scope remembers the signal, so the next run_box
+    refuses and `owned_signals` raises it again at the end."""
+
+    def __init__(self, message, status):
+        super().__init__(message, status)
+        self.status = status
 
 
 def refuse(message):
@@ -4030,7 +4046,10 @@ def start(argv, *, env=None, _scratch=False, **popen_kwargs):
 
 def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_output=False, text=False, check=False,
                 stdin=None, stdout=None, stderr=None, encoding=None, start_new_session=False):
-    """subprocess.run through the guard: returns a CompletedProcess; a timeout kills the process and raises TimeoutExpired."""
+    """subprocess.run through the guard: returns a CompletedProcess; a timeout kills the process and raises TimeoutExpired. A program with
+    `start_new_session` gets no signal from the terminal: inside a SignalScope (and without `input`) a signal goes on to its whole group, and a
+    timeout kills the whole group."""
+    scope = SignalScope.current if start_new_session and input is None else None
     if capture_output:
         stdout = stderr = PIPE
     if input is not None:
@@ -4039,14 +4058,21 @@ def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_o
                  start_new_session=start_new_session)
     with proc:
         try:
-            out, err = proc.communicate(input, timeout=timeout)
+            out, err = _communicate(proc, input, timeout, scope)
         except TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            if scope is None:
+                proc.kill()
+                proc.communicate()
+            else:                                                     # a helper of its own (git's transport) may hold the pipes
+                kill_group(proc)
+                last_read(proc)
             raise
         except BaseException:
             proc.kill()
             raise
+        finally:
+            if scope is not None:
+                scope.settle()
     if check and proc.returncode:
         raise CalledProcessError(proc.returncode, list(argv), out, err)
     return CompletedProcess(list(argv), proc.returncode, out, err)
@@ -4140,41 +4166,133 @@ def kill_group(proc, number=signal.SIGKILL):
     """Signal the whole process group of a child started with start_new_session: the wrapper script runs host-spawn as
     a child, not by exec, so a signal to the shell alone would leave host-spawn and Podman running."""
     try:
-        os.killpg(proc.pid, number)
+        signal_group(proc, number)
     except OSError:
         with contextlib.suppress(OSError):
             proc.send_signal(number)
 
 
-def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
+def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None, scope=None):
     """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
     whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
     targets recorded by confirm_plan are appended to it."""
-    try:
-        proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
-    except OSError as exc:
-        return 127, b'', str(exc).encode('utf-8', 'replace')
-    try:
-        out, err = proc.communicate(stdin, timeout=timeout)
+    require_group_signals()
+    proc = None
+    try:                                                 # around the start too: Ctrl-C may come right after it, before the group is held
+        try:
+            proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
+        except OSError as exc:
+            return 127, b'', str(exc).encode('utf-8', 'replace')
+        if scope is None:                                # a scope holds the group itself, until its settle()
+            hold_group(proc)
+        out, err = _communicate(proc, stdin, timeout, scope)
     except subprocess.TimeoutExpired:
         kill_group(proc)
-        out, err = proc.communicate()
+        out, err = last_read(proc)
         targets = confirm_plan(proc.guard_plan, 124, out)
         if receipt is not None:
             receipt.extend(targets)
         return 124, out or b'', err or b''
     except BaseException as exc:
+        if proc is None:
+            raise
+        kill_unheld_group(proc)
         kill_group(proc)
-        proc.communicate()
+        last_read(proc)
         targets = _record_build_cleanup_custody(proc.guard_plan)
         if targets:
             exc.cleanup_targets = targets
         raise
+    finally:
+        if scope is None:
+            release_group(proc)
     targets = confirm_plan(proc.guard_plan, proc.returncode, out)
     if receipt is not None:
         receipt.extend(targets)
     return proc.returncode, out, err
+
+
+def last_read(proc):
+    """What a killed `proc` wrote: (stdout, stderr). From inside the devbox the kill reaches only this side of the bridge, and a program
+    on the host may keep the pipes open, so the read has a limit of its own; after it the pipes are closed and only the child is waited for."""
+    try:
+        return proc.communicate(timeout=LAST_READ_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(LAST_READ_SECONDS)
+        return exc.output or b'', exc.stderr or b''
+
+
+PIDFD_GROUP = 1 << 2                                     # PIDFD_SIGNAL_PROCESS_GROUP, which the signal module does not name
+
+
+@functools.cache                                         # only a success is remembered
+def require_group_signals():
+    """Refuse where a process group cannot be signalled through a descriptor: before Linux 6.9, or where a call filter blocks it. It is tried,
+    with signal 0 to the own group, before the first session, box, relay or host command; a command that starts none of these does without."""
+    try:
+        fd = os.pidfd_open(os.getpid(), 0)
+        try:
+            with contextlib.suppress(ProcessLookupError):          # the flag is known, but this process leads no group
+                signal.pidfd_send_signal(fd, 0, None, PIDFD_GROUP)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        refuse(f'refused: this system cannot signal a process group through a descriptor ({exc}). box.py needs that: Linux 6.9 or newer, and no '
+               'call filter (seccomp) that blocks pidfd_open or pidfd_send_signal')
+
+
+def kill_unheld_group(proc):
+    """Send SIGKILL to the group of a started `proc` that has no descriptor, by its number: the one place that uses it. The number is certain
+    while nobody has collected `proc`; waitid asks the kernel, because an interrupted wait may have collected it without noting its status.
+    Only the thread that started `proc` collects it, so nothing comes between the question and the signal."""
+    if getattr(proc, 'group_fd', None) is None and proc.returncode is None:
+        with contextlib.suppress(OSError):                # ChildProcessError: it was collected
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
+def hold_group(proc):
+    """Give `proc`, just started in a group of its own, the descriptor that stands for this group and no other, until release_group(). Without
+    one its group is sent SIGKILL, and the wait for its end is limited: the refusal does not prove that it has ended."""
+    try:
+        proc.group_fd = os.pidfd_open(proc.pid, 0)
+    except OSError as exc:
+        kill_unheld_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(LAST_READ_SECONDS)
+        refuse(f'refused: a started program was sent SIGKILL, because no descriptor for its process group could be opened: {exc}')
+
+
+def release_group(proc):
+    """Close the descriptor of hold_group(), if there is one; `proc` is None when nothing was started."""
+    fd = getattr(proc, 'group_fd', None)
+    if fd is not None:
+        proc.group_fd = None
+        os.close(fd)
+
+
+def signal_group(proc, number):
+    """Send `number` (0: only ask) to the group of `proc`; ProcessLookupError when nothing of it is left or nobody holds it."""
+    fd = getattr(proc, 'group_fd', None)
+    if fd is None:
+        raise ProcessLookupError('no descriptor stands for this process group')
+    signal.pidfd_send_signal(fd, number, None, PIDFD_GROUP)
+
+
+def _communicate(proc, stdin, timeout, scope):
+    """`proc.communicate`, for run_command and run_program. With a `scope` (an image build, the tree hasher or git, which get no stdin) a signal goes on to the child."""
+    if scope is None:
+        return proc.communicate(stdin, timeout=timeout)
+    scope.take(proc)
+    if scope.stop.is_set():                              # it came before there was a child to pass it on to
+        scope.pass_on(proc)
+    return scope.wait(proc.communicate, timeout)
 
 
 PIPE, DEVNULL, STDOUT, TimeoutExpired = subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT, subprocess.TimeoutExpired       # for the callers of start
@@ -4300,7 +4418,12 @@ class HostRunner:
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
         receipt = []
-        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt)
+        scope = SignalScope.current if conf == 'build' else None          # the other calls are short, and those that clean up after a signal must run to their end
+        try:
+            status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt, scope=scope)
+        finally:
+            if scope is not None:
+                scope.settle()
         # (An image ID becomes removable only from a build or commit of this process, recorded by run_command from the
         # command's own output; never from an `image inspect` of a tag, which anything could have moved.)
         return HostResult(status, out, err, tuple(receipt))
@@ -4324,6 +4447,9 @@ class HostRunner:
         return HostResult(status, out, err)
 
     def tree_hash(self, mode, mount, *extra, timeout):
+        """Read a mounted image; it takes minutes for a large one, so after a signal it does not start, and a signal ends it. The caller unmounts."""
+        refuse_when_stopped()
+        scope = SignalScope.current
         words = []
         if mode:
             words = mode.split(' ', 1)
@@ -4334,7 +4460,11 @@ class HostRunner:
         # the verified bytes of treehash.py are the `-c` argument (their sha256 is a constant the guard compares); nothing is
         # read from stdin and no path is run
         argv = [PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', treehash_source().decode('utf-8'), *words, mount, *extra]
-        status, out, err = run_command(host_command(argv), timeout=timeout)
+        try:
+            status, out, err = run_command(host_command(argv), timeout=timeout, scope=scope)
+        finally:
+            if scope is not None:
+                scope.settle()
         return HostResult(status, out, err)
 
 
@@ -4489,6 +4619,18 @@ STEPS = {
     # Wave 0 npm resolve/frozen-install over the confined registries-only egress relay (--network=none)
     'resolve': Step('resolve', 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT, egress_step='resolve',
                     slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    # Confined acquisition of the two pinned generator tarballs + full packuments into private scratch (--network=none)
+    STEP_GENERATOR_CACHE: Step(
+        STEP_GENERATOR_CACHE, 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT,
+        egress_step=STEP_GENERATOR_CACHE,
+        slots=(
+            NODE_SLOT,
+            Slot(WORK_MOUNT, ('rw,Z',), 'scratch'),
+            Slot(GENERATOR_FETCH_MOUNT_TARGET, ('ro,Z',), 'scratch'),
+            EGRESS_SOCK_SLOT,
+            EGRESS_SHIM_SLOT,
+        ),
+    ),
     # Appendix C.2: docs refresh install (over confined registries-only relay) and offline sync box
     STEP_REFRESH_INSTALL: Step(STEP_REFRESH_INSTALL, 'userspace', 'none', timeout=REFRESH_INSTALL_TIMEOUT,
                                egress_step=STEP_REFRESH_INSTALL,
@@ -4798,6 +4940,12 @@ def _resolve_command_ok(command):
     return inner == (NPM_BIN, 'audit', 'signatures', NPM_NO_WORKSPACES)
 
 
+def _generator_cache_command_ok(command):
+    """Closed grammar of `generator-cache`: pinned shim wrapping the pinned Node fetcher for the two generator archives."""
+    inner = _unwrap_egress_shim(command)
+    return inner == (NODE_BIN, GENERATOR_FETCH_ENTRY)
+
+
 def _refresh_install_command_ok(command):
     """Closed grammar of `refresh-install`: pinned shim wrapping the exact pnpm frozen-lockfile install."""
     inner = _unwrap_egress_shim(command)
@@ -4822,27 +4970,8 @@ def check_command(step, command):
     command = tuple(command)
     if not command or not command[0].startswith('/'):
         refuse('refused: the in-box command must be an absolute path')
-    if step == 'mcp':
-        ok = command == (NODE_BIN, PRELOAD_IMPORT, SERVER_JS)
-    elif step == 'mcp-cli':
-        ok = _mcp_cli_command_ok(command)
-    elif step in ('package', 'browsers'):
-        ok = command[0] in (NODE_BIN, NPM_BIN)
-    elif step == 'generate':
-        ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
-    elif step == 'resolve':
-        ok = _resolve_command_ok(command)
-    elif step == STEP_REFRESH_INSTALL:
-        ok = _refresh_install_command_ok(command)
-    elif step == 'refresh-sync':
-        ok = command == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
-    elif step == 'canary-none':
-        ok = command == ('/bin/bash', '-c', CANARY_SCRIPT)           # the one script of the canary, as it is: nothing else
-    elif step == STEP_CANARY_RELAY:
-        ok = _canary_relay_command_ok(command)
-    else:
-        ok = False
-    if not ok:
+    checker = _COMMAND_CHECKS.get(step)
+    if checker is None or not checker(command):
         refuse(f'refused: the command is not of the shape the {step} step allows')
 
 
@@ -4862,6 +4991,21 @@ def _mcp_cli_command_ok(command):
     if rest[:1] == ['--svelte-version'] and len(rest) > 1 and SVELTE_VERSION.fullmatch(rest[1]):
         rest = rest[2:]
     return len(rest) == 2 and rest[0] == '--' and bool(CLI_FILE.fullmatch(rest[1]))
+
+
+_COMMAND_CHECKS = types.MappingProxyType({
+    'mcp': lambda cmd: cmd == (NODE_BIN, PRELOAD_IMPORT, SERVER_JS),
+    'mcp-cli': _mcp_cli_command_ok,
+    'package': lambda cmd: cmd[0] in (NODE_BIN, NPM_BIN),
+    'browsers': lambda cmd: cmd[0] in (NODE_BIN, NPM_BIN),
+    'generate': lambda cmd: cmd[0] == NODE_BIN and len(cmd) > 1 and cmd[1] == '/opt/gen/launch.mjs',
+    'resolve': _resolve_command_ok,
+    STEP_GENERATOR_CACHE: _generator_cache_command_ok,
+    STEP_REFRESH_INSTALL: _refresh_install_command_ok,
+    'refresh-sync': lambda cmd: cmd == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts'),
+    'canary-none': lambda cmd: cmd == ('/bin/bash', '-c', CANARY_SCRIPT),
+    STEP_CANARY_RELAY: _canary_relay_command_ok,
+})
 
 
 def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman',
@@ -5219,6 +5363,7 @@ class Session:
     @classmethod
     def start(cls, base, session_id=None, before_rename=None):
         """Create sessions/<id>.lock.tmp, take the exclusive lock, and only then rename it to <id>.lock."""
+        require_group_signals()                              # here too: some commands enter their SignalScope only after this
         session_id = session_id or secrets.token_hex(16)
         base_fd = open_dir(str(base))
         try:
@@ -5999,40 +6144,121 @@ class CappedStream(threading.Thread):
 
 class SignalScope:
     """SIGTERM, SIGINT and SIGHUP while a box runs: record the first, signal the child's whole process group (the
-    wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label."""
+    wrapper shell, host-spawn and Podman), and let the caller's cleanup remove the container by name and label. A closing
+    terminal sends SIGHUP twice within a millisecond (the shell and the kernel), so only a signal that comes ESCALATE_AFTER
+    seconds or more after the first ends the process at once. `wait` gives the child `grace` seconds after the first signal."""
 
     NUMBERS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    ESCALATE_AFTER = 1.0
+    FORCE_AFTER = 10.0
+    FORCE_AFTER_DIRECT = 2.0                             # no relay, so no shim: process 1 is Node or the command itself, and the kernel drops its SIGTERM
+    WAIT_TURN = 0.2
+    current = None                                       # the scope this process is in: run_box takes no other and refuses without one
 
     def __init__(self):
+        self.outer = None
         self.received = []
+        self.first_at = None
         self.stop = threading.Event()
         self.child = None
+        self.retiring = threading.RLock()                # held to end the child's part, and by a thread that kills it (kill_child_of)
         self.previous = {}
 
     def handler(self, number, _frame):
-        again = bool(self.received)
+        now = time.monotonic()
         self.received.append(number)
-        self.stop.set()
-        if again:
-            # a second signal means the cleanup is stuck: the supervisor's escalation must always end this process
+        if self.first_at is None:
+            self.first_at = now                          # before set(): a repeat that interrupts set() must not wait for its lock
+            self.stop.set()
+            if self.child is not None:
+                self.pass_on(self.child)
+        elif now - self.first_at >= self.ESCALATE_AFTER:
+            # a later signal means the cleanup is stuck: the supervisor's escalation must always end this process
             if self.child is not None:
                 kill_group(self.child)
             os._exit(128 + number)
-        if self.child is not None:
-            kill_group(self.child, number)
+
+    def pass_on(self, child):
+        """Send the first signal to the child's group; SIGHUP as SIGTERM, because process 1 of a box may not handle SIGHUP and would run on."""
+        number = self.received[0]
+        kill_group(child, signal.SIGTERM if number == signal.SIGHUP else number)
+
+    def wait(self, ended, timeout, grace=FORCE_AFTER):
+        """`ended(timeout=seconds)`, the child's own wait or communicate, in short turns. It raises TimeoutExpired after `timeout` or, when a
+        signal came, `grace` seconds after the first one if that is sooner; the caller then kills the child."""
+        deadline = time.monotonic() + timeout
+        while True:
+            end = deadline if self.first_at is None else min(deadline, self.first_at + grace)
+            left = end - time.monotonic()
+            try:
+                return ended(timeout=max(0.0, min(left, self.WAIT_TURN)))
+            except subprocess.TimeoutExpired as exc:
+                if left <= self.WAIT_TURN:
+                    exc.timeout = timeout if end == deadline else grace          # its text names the limit, not the last turn
+                    raise
+
+    def take(self, proc):
+        """`proc` was just started in a group of its own: signals go to it until settle()."""
+        hold_group(proc)
+        self.child = proc
+
+    def settle(self, seconds=FORCE_AFTER_DIRECT):
+        """The child was waited for: end its part in this scope. What a wrapper left running in its group stays reachable for a signal until it has
+        ended, or is killed after `seconds`. Once the group is gone its number can go to another process: the descriptor of take() never means that
+        one."""
+        proc = self.child
+        if proc is not None:
+            deadline = time.monotonic() + seconds
+            while group_alive(proc):
+                if time.monotonic() >= deadline:
+                    kill_group(proc)
+                    break
+                proc.poll()                              # a child nobody collected counts as alive: one that was killed on an error
+                time.sleep(0.02)
+            with self.retiring:
+                self.child = None                        # before the close: the handler may run in between
+                release_group(proc)
 
     def __enter__(self):
+        require_group_signals()
         for number in self.NUMBERS:
             self.previous[number] = signal.signal(number, self.handler)
+        self.outer, SignalScope.current = SignalScope.current, self
         return self
 
     def __exit__(self, *exc):
+        self.settle()                                    # done already unless an error came first; after the scope nothing signals its child
+        SignalScope.current = self.outer
         for number, old in self.previous.items():
             signal.signal(number, old)
         return False
 
     def status(self, default=None):
         return 128 + self.received[0] if self.received else default
+
+
+def refuse_when_stopped():
+    """End the work here when the active scope recorded a signal: for the places after which something is started or published."""
+    scope = SignalScope.current
+    if scope is not None and scope.received:
+        raise Stopped('stopped by a signal', scope.status())
+
+
+@contextlib.contextmanager
+def owned_signals():
+    """Own SIGTERM, SIGINT and SIGHUP from before a session starts until its teardown has ended: every caller of run_box enters
+    this around its session. After a signal it always leaves with `Stopped` (128+n), which carries the refusal the work ended with, if any."""
+    with SignalScope() as scope:
+        try:
+            yield
+        except Stopped:
+            raise
+        except Exception as exc:
+            if scope.received:
+                raise Stopped(f'stopped by a signal: {exc}', scope.status()) from exc
+            raise
+        if scope.received:
+            raise Stopped('stopped by a signal that came when the work was already done', scope.status())
 
 
 @contextlib.contextmanager
@@ -6959,40 +7185,58 @@ def _prepare_relayed_spec(spec, relay):
     return dataclasses.replace(spec, mounts=tuple(mounts), command=cmd)
 
 
+def _wait_for_box(proc, timeout, scope, spec):
+    """Wait for the started box of `spec` while `scope`, already entered, passes signals on to it: (status, stdout, stderr)."""
+    relayed = spec.step in STEPS and STEPS[spec.step].egress_step
+    scope.take(proc)
+    try:
+        if scope.stop.is_set():                          # it came before there was a child to pass it on to
+            scope.pass_on(proc)
+        out, err = scope.wait(proc.communicate, timeout, scope.FORCE_AFTER if relayed else scope.FORCE_AFTER_DIRECT)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)                                 # first: a removal that hangs must not hold it up
+        remove_named(spec.name, deadline=time.monotonic() + 10)          # before the read: the kill may not reach the program on the host (last_read)
+        out, err = last_read(proc)
+        return scope.status(124), out or b'', err or b''
+    finally:
+        scope.settle()                                   # the caller's scope may outlive the child
+    return (scope.status() if scope.received else proc.returncode), out, err
+
+
 def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **context):
     """Create, check, start and wait for one box of a session; returns (status, stdout, stderr). The box carries the
-    session's label and name (so the reaper finds it), SIGTERM, SIGINT and SIGHUP end it (status 128+n), and the
-    container is removed by name afterwards. For a relayed step (`STEPS[step].egress_step`), a confined Placement 4-D
-    `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`."""
+    session's label and name (so the reaper finds it), and the container is removed by name afterwards. For a relayed step
+    (`STEPS[step].egress_step`), a confined Placement 4-D
+    `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`.
+
+    On the main thread the caller owns the signals (`owned_signals`, entered before the session starts); without that nothing
+    runs. SIGTERM, SIGINT and SIGHUP, whenever they came, end the call with `Stopped` once the box and the relay are gone."""
     spec = with_session(spec, session)
+    scope = SignalScope.current if threading.current_thread() is threading.main_thread() else SignalScope()
+    if scope is None:
+        refuse('refused: a box runs only while its caller owns the signals (box.owned_signals)')
+    refuse_when_stopped()
     step = STEPS.get(spec.step)
+    result = None
     with contextlib.ExitStack() as stack:
         if step is not None and step.egress_step and egress_security is None:
             egress = import_lane('egress')
             relay = stack.enter_context(egress.RelaySession(sys.modules[__name__], step.egress_step, session))
             spec = _prepare_relayed_spec(spec, relay)
             egress_security = (relay.mcs_level, str(relay.dirs.seccomp_path))
-        create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
-        scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
-        try:
-            if scope is None:
-                return run_command(start_command(spec), timeout=timeout)
-            with scope:
-                command = start_command(spec)
-                proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
-                             start_new_session=True)
-                scope.child = proc
-                try:
-                    out, err = proc.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    kill_group(proc)
-                    out, err = proc.communicate()
-                    return 124, out or b'', err or b''
-                if scope.received:
-                    return scope.status(), out, err
-                return proc.returncode, out, err
-        finally:
-            remove_named(spec.name, deadline=time.monotonic() + 15)
+        if not scope.received:
+            create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
+            try:
+                if not scope.received:
+                    proc = spawn(start_command(spec), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 close_fds=True, start_new_session=True)
+                    result = _wait_for_box(proc, timeout, scope, spec)
+            finally:
+                removed = remove_named(spec.name, deadline=time.monotonic() + 15)
+            if not removed:
+                refuse(f'refused: box container {spec.name} teardown was not confirmed')
+    refuse_when_stopped()
+    return result
 
 
 # --------------------------------------------------------------------------------------------------- mcp-cli
@@ -7052,22 +7296,21 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
     out_cap, err_cap = caps or (CLI_STDOUT_CAP, CLI_STDERR_CAP)
     proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
                  start_new_session=True, bufsize=0)
-    scope.child = proc
-
-    def on_cap():
-        kill_group(proc)
-
+    scope.take(proc)
+    on_cap = kill_child_of(proc, scope)
     readers = [CappedStream(proc.stdout, stdout, out_cap, on_cap), CappedStream(proc.stderr, stderr, err_cap, on_cap)]
     for reader in readers:
         reader.start()
     overran = False
     try:
-        proc.wait(timeout=deadline)
+        scope.wait(proc.wait, deadline, scope.FORCE_AFTER_DIRECT)          # mcp-cli and run have no relay
     except subprocess.TimeoutExpired:
         overran = True
-        remove_named(session.name, deadline=time.monotonic() + 10)
-        kill_group(proc)
+        kill_group(proc)                                 # first: a removal that hangs must not hold it up
         proc.wait()
+        remove_named(session.name, deadline=time.monotonic() + 10)
+    finally:
+        scope.settle()
     for reader in readers:
         reader.join(5)
     for pipe in (proc.stdout, proc.stderr):
@@ -7086,9 +7329,12 @@ def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=
 # --------------------------------------------------------------------------------------------------- mcp
 
 
-def kill_child_of(child):
+def kill_child_of(child, scope):
+    """The kill for a thread that reads the child's output. The thread may outlive the command; after settle() this does nothing."""
     def kill():
-        kill_group(child)
+        with scope.retiring:
+            if scope.child is child:
+                kill_group(child)
     return kill
 
 
@@ -7117,11 +7363,12 @@ def cmd_mcp(argv, *, client_in=None, client_out=None):
             command = start_command(spec)
             child = spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, close_fds=True,
                           start_new_session=True)
-            scope.child = child
+            scope.take(child)
             return relay_session(child, client_in, client_out, scope)
         finally:
             if child is not None:
                 terminate(child)
+                scope.settle()
             session.finish()
 
 
@@ -7132,6 +7379,17 @@ def filter_log(text):
         sys.stderr.flush()
 
 
+def ended_status(child):
+    """The status of `child` when it has ended, else None, without collecting it: a process nobody collected keeps its number, so a kill that
+    follows cannot reach another process."""
+    if child.returncode is not None:
+        return child.returncode
+    end = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if end is None:
+        return None
+    return end.si_status if end.si_code == os.CLD_EXITED else -end.si_status
+
+
 def relay_session(child, client_in, client_out, scope):
     mcp_filter = import_lane('mcp_filter')
     outcome = []
@@ -7139,7 +7397,7 @@ def relay_session(child, client_in, client_out, scope):
     def work():
         try:
             outcome.append(mcp_filter.relay(client_in, client_out, child.stdin, child.stdout,
-                                            on_kill=kill_child_of(child), log=filter_log))
+                                            on_kill=kill_child_of(child, scope), log=filter_log))
         except Exception:                                    # the filter promises not to raise; fail closed anyway
             outcome.append(1)
         except BaseException:                                # an exit of the thread: the outcome is still recorded (fail closed), then it goes on
@@ -7151,7 +7409,7 @@ def relay_session(child, client_in, client_out, scope):
     exited_at = None
     while worker.is_alive() and not scope.stop.is_set():
         worker.join(0.2)
-        if child.poll() is not None:
+        if ended_status(child) is not None:              # terminate() collects it, after its signal to the group
             exited_at = exited_at or time.monotonic()
             if time.monotonic() - exited_at > 2.0:
                 break
@@ -7159,13 +7417,13 @@ def relay_session(child, client_in, client_out, scope):
         return scope.status()
     if outcome:
         return int(outcome[0])
-    return child.poll() if child.poll() not in (None, 0) else 1
+    return ended_status(child) or 1
 
 
 def group_alive(proc):
     """True while any process of the child's group (the wrapper shell, host-spawn, Podman) is still running."""
     try:
-        os.killpg(proc.pid, 0)
+        signal_group(proc, 0)
     except ProcessLookupError:
         return False
     except OSError:
@@ -7192,6 +7450,7 @@ def terminate(child, grace=2.0):
         kill_group(child)
         deadline = time.monotonic() + grace
         while group_alive(child) and time.monotonic() < deadline:
+            child.poll()                                 # until it is collected, the killed child itself counts as alive
             time.sleep(0.02)
     with contextlib.suppress(subprocess.TimeoutExpired):
         child.wait(grace)
@@ -7277,7 +7536,12 @@ def _run_relay_canary(image_id, node_root):
 def run_canary(image_id, *, node_root=None):
     """Start the canary box(es) with the exact flags and report what they see. Needs Podman; used by the probes and by hand.
     Runs `canary-none` (no network, overlay isolation) and, when `node_root` is provided, `canary-relay` (confined Placement 4-D
-    `oc_egress` relay with a host CanaryListener proving uniform 403 refusal and zero host hits)."""
+    `oc_egress` relay with a host CanaryListener proving uniform 403 refusal and zero host hits). A signal ends it with `Stopped`."""
+    with owned_signals():
+        return _canary_rows(image_id, node_root)
+
+
+def _canary_rows(image_id, node_root):
     results = {}
     session = Session.start(pathlib.Path(default_persistent()))
     try:
@@ -7471,22 +7735,23 @@ def cmd_image(argv):
             if kind == 'browsers':
                 check_install_tree(REPO_ROOT / 'apps' / 'dashboard', base)
             reap(base)
-            session = Session.start(base)
-            try:
-                with egress.RelaySession(sys.modules[__name__], f'image-build-{kind}', session, with_build_shim=True) as relay:
-                    build_egress = images.BuildEgress(
-                        relay.build_network_arg,
-                        tuple(egress.build_proxy_args(relay.shim_port)),
-                        True,
-                    )
-                    record = images.build(
-                        kind,
-                        host=HostRunner(),
-                        directory=base,
-                        egress=build_egress,
-                    )
-            finally:
-                session.finish()
+            with owned_signals():
+                session = Session.start(base)
+                try:
+                    with egress.RelaySession(sys.modules[__name__], f'image-build-{kind}', session, with_build_shim=True) as relay:
+                        build_egress = images.BuildEgress(
+                            relay.build_network_arg,
+                            tuple(egress.build_proxy_args(relay.shim_port)),
+                            True,
+                        )
+                        record = images.build(
+                            kind,
+                            host=HostRunner(),
+                            directory=base,
+                            egress=build_egress,
+                        )
+                finally:
+                    session.finish()
     except (images.CheckError, BoxError) as exc:
         if isinstance(exc, BoxError):
             raise
@@ -7497,6 +7762,35 @@ def cmd_image(argv):
 
 def find_app_repo():
     refuse_in_sandbox(REPO_ROOT, pathlib.Path(__file__).resolve(), os.getcwd())
+
+
+def cmd_generator_cache(argv):
+    if argv:
+        usage('usage: generator-cache')
+    find_app_repo()
+    toolchain = import_lane('toolchain')
+    egress = import_lane('egress')
+    try:
+        persistent = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+        node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
+    except toolchain.CheckError as exc:
+        refuse(f'refused: {exc}')
+    refuse_in_sandbox(persistent)
+    image_id = verified_image('userspace')
+    reap(persistent)
+    with owned_signals():
+        try:
+            receipt = egress.acquire_generator_cache(
+                sys.modules[__name__],
+                image_id,
+                node_root,
+                egress.GeneratorCacheAcquireOptions(persistent=persistent),
+            )
+        except (OSError, ValueError, toolchain.CheckError) as exc:
+            refuse(f'refused: {exc}')
+        with contextlib.suppress(OSError):                   # the terminal may be gone: the status still says what happened
+            sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
+    return 0
 
 
 def cmd_refresh_docs(argv):
@@ -7523,30 +7817,36 @@ def cmd_clean_scratch(args, stdout=None):
     return 0
 
 
+def _dispatch_command(command, rest):
+    if command == 'mcp':
+        return cmd_mcp(rest)
+    if command == 'mcp-cli':
+        return cmd_mcp_cli(rest)
+    if command == 'image':
+        return cmd_image(rest)
+    if command == 'run':
+        return cmd_run(rest)
+    if command == 'canary':
+        return cmd_canary(rest)
+    if command == STEP_GENERATOR_CACHE:
+        return cmd_generator_cache(rest)
+    if command == 'refresh-docs':
+        return cmd_refresh_docs(rest)
+    if command == 'clean-scratch':
+        return cmd_clean_scratch(rest)
+    usage(f'unknown command {ascii(command)}')
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         if not argv:
-            usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | refresh-docs ... | clean-scratch')
-        command, rest = argv[0], argv[1:]
-        if command == 'mcp':
-            return cmd_mcp(rest)
-        if command == 'mcp-cli':
-            return cmd_mcp_cli(rest)
-        if command == 'image':
-            return cmd_image(rest)
-        if command == 'run':
-            return cmd_run(rest)
-        if command == 'canary':
-            return cmd_canary(rest)
-        if command == 'refresh-docs':
-            return cmd_refresh_docs(rest)
-        if command == 'clean-scratch':
-            return cmd_clean_scratch(rest)
-        usage(f'unknown command {ascii(command)}')
+            usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | generator-cache | refresh-docs ... | clean-scratch')
+        return _dispatch_command(argv[0], argv[1:])
     except BoxError as exc:
-        sys.stderr.write(f'box.py: {exc}\n')
-        sys.stderr.flush()
+        with contextlib.suppress(OSError):                   # the terminal may be gone: the status still says what happened
+            sys.stderr.write(f'box.py: {exc}\n')
+            sys.stderr.flush()
         return exc.code
 
 
