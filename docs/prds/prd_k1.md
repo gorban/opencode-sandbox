@@ -526,11 +526,11 @@ are implemented, with their tests, on `sonar-ci-coverage`.
         the type narrowing. Each is justified in its commit. Compare-and-set misses are forced in
         tests with SQLite TEMP triggers.
       - The measurement receipt grew to about 13.5 KB of the 16 KB `RECEIPT_LIMIT`.
-    - [x] `RECEIPT_LIMIT` rose from 16 KiB to 64 KiB (`sonar-receipt-limit`), before the next
-      package. The receipt and the main baseline record name every measured file with its
-      counters. Naming all 150 production Python files, with wide counters and the longest
-      branch and repository names, takes about 27 KB. A test sizes both records for twice the
-      tree's current production files, so a limit that is too small fails at the change.
+    - [x] `RECEIPT_LIMIT` rose from 16 KiB to 64 KiB (`sonar-receipt-limit`) and
+      later to 128 KiB. The receipt and baseline include per-file counters. Growth tests
+      use twice the file inventory with wide counters and keep a quarter of the limit free.
+      After the trusted reader pins landed, the CI and local publisher limits rose
+      together to 256 KiB with a 192 KiB test ceiling. A rollback needs its own pin stage.
     - [x] `oc_orchestrator` [68%] (`sonar-coverage-oc-orchestrator`). No change to the
       measurement.
       - The proof drives real Podman through `host-spawn` and runs parts of itself inside
@@ -695,6 +695,95 @@ Change this list together with the matching item in
    including the exact-base freshness cases. The ruleset contexts are updated if needed. For K1-A,
    publisher qualification is not a prerequisite.
 7. A separate PR adds `tools/dashboard/` to the measured scope.
+
+### Coverage by area and parallel measurement
+
+Keep one trusted analysis per admitted revision. Separate three questions. Which tests can
+a change affect? Which collector owns each measured file? Which collectors share a runner?
+A shared input can affect every area while each final coverage row has exactly one owner.
+The advisory baseline checks the test merge. The trusted consumer measures the verified
+head against its bound main. Keep those results distinct.
+
+Start with parallel coverage lanes, then separate module dependencies and test ownership.
+Consider selection by area only once an area builds independently. The immediate goal of
+the boundaries is to let teams work independently with fewer collisions.
+
+In a model of the last 60 first-parent PR merges through `4d0bdefb`, the proposed path
+rules predicted full work on all 60, saving **zero minutes**. With separate registrations
+and fixtures for dashboard, workflow, remote and provider tests, nine changes looked local
+enough to consider partial runs. The other 51 still needed everything. Structural changes,
+shared inputs and unknown paths kept the full run. These are projections only.
+
+The most frequent shared blocker was `tests/test_openai_session_broker.py` (15 PRs).
+Four other paths each affected 11 PRs, including `tools/dashboard/gate.py`, `docs/operations.md`,
+`oc_openai/session_broker.py` and `tests/test_mixed_provider_launch.py`. Counts overlap.
+The dashboard gate was the sole blocker on five PRs. Treating the entire gate as local would
+raise the projection to 14 partial runs. Keep repository pins and workflow checks shared
+when separating dashboard validation. Changing ownership alone saves no pin stage.
+
+- [ ] **Prove equivalent reports in one trusted job.** Bind the expected parts, tests,
+      requirements and file inventory to the protected base and exact source. Run untrusted
+      tests in isolation without credentials. Verify complete disjoint ownership, canonical
+      Python and generic report bytes, branch and line counts, and required cases. Keep the
+      [UI test pyramid](prd_m3a3.md#test-pyramid) and the existing coverage thresholds.
+      Only the publisher receives the analysis credential.
+- [ ] **Compare placements on identical inputs.** Freeze the design before the first
+      dispatch. Use the first three valid rounds in at most five attempts. A provisional
+      round occupies its place permanently. Only independently verified external overlap
+      outside the participants’ control can justify a replacement. Never repeat a round
+      because of its result. Stop at three occupied places or when three become impossible.
+      A frozen series or incomplete evidence gives no decision. Keep serial.
+      Start with serial and compare, in order, shared execution on one runner, separate
+      core and dashboard runners, then two core workers alongside the separate dashboard.
+      Change the leading layout only when the challenger beats the same incumbent by at
+      least 120 seconds in each of the three rounds. The two-worker layout must also beat
+      unsplit core with the same dashboard result by that margin in every round.
+      Report all attempts, including failures. Fewer than three valid rounds gives no
+      decision. The comparison can only nominate a candidate for separate review.
+- [ ] **Qualify the candidate separately.** Require at least 120 seconds saved on the
+      last required result in every one of three paired runs for both PR and main.
+      Compare with serial and the displaced layout. Repeat the additional comparison
+      with unsplit core for two workers. Include actual queues, transfers, verification,
+      publication and baseline readiness. Report runner time, retries, failures and
+      time between qualified merges. Keep serial on uncertainty.
+- [ ] **Before any distributed rollout**, use fixed named jobs. Only trusted wrappers may
+      set outputs after untrusted work ends. Bind part and plan, artifact ID and digest, and
+      the current run attempt through direct job outputs. Fetch by ID, verify the digest
+      and forbid overwrites. Require a complete, successful join with proof for every
+      expected part before the scan starts. Perform every blocking input check before
+      submitting the scan. Without a scan the two required Sonar checks stay missing
+      for a new head. A final diagnostic job in the downstream workflow cannot serve
+      as a required PR check. Keep the current required checks unchanged.
+      Reject missing, skipped, failed or canceled work. For any parallel layout,
+      require all workers, validation or join, and scan to use the same run and
+      current attempt. Reject jobs and reports from an earlier attempt even if their
+      IDs and digests match. Never retry the scan alone. On an attempt mismatch,
+      display “Use Re-run all jobs. This attempt needs matching reports.”
+      An authorized retry remeasures every part and repeats validation and scanning.
+      Count all attempts and repeated work in the comparison.
+- [ ] **Separate ownership.** Give each area a public interface, owned fixtures and
+      suite registration. Keep cross-area contracts and their consumers explicit.
+      Retain the complete requirement, line and branch checks through each move.
+- [ ] **Observe after the first separate build exists.** Only then revisit selection.
+      Print affected areas and reasons alongside all current work.
+      Include core, dashboard tools, web and the desktop shell. Treat shared contracts,
+      fixtures, control files, unknown paths and uncertain dependencies conservatively.
+      Include both sides of moves and deletions. A read observed in a pull request can add
+      a dependency. Failure to observe a read there cannot remove one. Only reviewed main
+      runs can provide evidence of absence. No new permission, trusted artifact, required
+      check or skipped test in this step.
+- [ ] **Omitting PR checks (decision needed).** Keep the full measurement for PRs
+      targeting main and for pushes to main. The weekly schedule covers CodeQL alone.
+      Before proposing any omission, compare predictions with a separately verified
+      full run for each of at least 20 representative PRs, including
+      deliberate failures and cross-area changes. Record every dashboard tools, web,
+      desktop and coverage job failure by area, including failures outside the
+      prediction. No misses are acceptable. Missing evidence requires full work.
+      Any omission needs an explicit user decision and protected base approval.
+      Reserve a field in the report for each area's status and reason. A future
+      omitted area must appear
+      by name as “not run” in PR coverage with its last full main result and commit.
+      It earns no current coverage credit.
 
 ### TypeScript coverage dependency order
 
