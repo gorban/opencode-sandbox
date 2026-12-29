@@ -155,7 +155,7 @@ class SessionProtocolTests(unittest.TestCase):
         self.assertNotIn("AUTHENTIC_CIPHER_BLOB", json.dumps(done_json))
         self.assertNotIn("resp_upstream_secret_1", b"".join(out).decode())
 
-        # Before finalize(), the staged handle MUST NOT be replayable!
+        # Before finalize(), the staged handle MUST NOT be replayable: the item is left out, nothing is sent for it.
         replay_body = {
             "model": "gpt-6.2-sol", "stream": True, "store": False,
             "input": [
@@ -163,13 +163,11 @@ class SessionProtocolTests(unittest.TestCase):
                 {"role": "user", "content": "next"},
             ],
         }
-        req_pre = _http_req("POST", "/v1/responses", replay_body)
-        with self.assertRaises(RequestRefused) as pre_err:
-            parse_worker_request(
-                req_pre,
-                expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
-            )
-        self.assertEqual(pre_err.exception.status, 400)
+        early = parse_worker_request(
+            _http_req("POST", "/v1/responses", replay_body),
+            expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
+        )
+        self.assertEqual(early.body["input"], [{"type": "message", "role": "user", "content": "next"}])
 
         # Complete and finalize -> commits handle to ReasoningVault.
         projector.feed({
