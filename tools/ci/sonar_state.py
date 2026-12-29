@@ -12,7 +12,7 @@ from sonar_exec import PublishError
 
 
 BASELINE_NAME = 'main.json'
-BASELINE_LIMIT = 131_072
+BASELINE_LIMIT = 262_144
 
 
 def owner_directory(path, *, private=False):
