@@ -235,7 +235,7 @@ class RequestSanitizerTests(unittest.TestCase):
             ([{**reasoning, 'id': 'bad id'}], 'invalid_request'),
             ([{**reasoning, 'summary': 'x'}], 'invalid_request'),
             ([{**reasoning, 'summary': [{'type': 'other', 'text': 'x'}]}], 'invalid_request'),
-            ([{'type': 'reasoning', 'id': local}], 'invalid_reasoning_handle'),
+            ([{'type': 'reasoning', 'id': 'rs_local_9'}], 'invalid_reasoning_handle'),
             ([{**reasoning, 'status': 'in_progress'}], 'invalid_request'),
         )
         for items, code in cases:
@@ -243,6 +243,97 @@ class RequestSanitizerTests(unittest.TestCase):
                 with self.assertRaises(RequestRefused) as caught:
                     _parse(_raw(_body(input=items)), vault)
                 self.assertEqual(caught.exception.code, code)
+
+
+class InterruptedAnswerTests(unittest.TestCase):
+    """OpenCode keeps the reasoning of an interrupted answer and sends it back with every later question."""
+
+    def setUp(self):
+        self.vault = sp.ReasoningVault()
+
+    def interrupted(self, *, thought_done):
+        projector = sp.SessionStreamProjector(model=MODEL, local_response_id='resp_local', vault=self.vault)
+        item = {'type': 'reasoning', 'id': 'rs_up', 'summary': []}
+        frames = _feed_all(projector, _created(),
+                           {'type': 'response.output_item.added', 'output_index': 0, 'item': item})
+        if thought_done:
+            frames = _feed_all(projector, {'type': 'response.output_item.done', 'output_index': 0,
+                                           'item': {**item, 'encrypted_content': 'cipher', 'status': 'completed'}})
+        sent = json.loads(frames[-1].split(b'data: ', 1)[1])['item']
+        return {'type': 'reasoning', 'id': sent['id'], 'summary': [{'type': 'summary_text', 'text': 'half a thought'}],
+                'encrypted_content': sent.get('encrypted_content')}
+
+    def ask(self, reasoning, **fields):
+        items = [{'role': 'user', 'content': 'first'}, reasoning, {'role': 'assistant', 'content': 'half an answer'},
+                 {'role': 'user', 'content': 'next'}]
+        return _parse(_raw(_body(input=items, **fields)), self.vault).body
+
+    def test_later_questions_leave_the_interrupted_reasoning_out(self):
+        for thought_done in (True, False):
+            with self.subTest(thought_done=thought_done):
+                reasoning = self.interrupted(thought_done=thought_done)
+                self.assertEqual(reasoning['encrypted_content'] is not None, thought_done)
+                for _ in range(2):
+                    body = self.ask(reasoning)
+                    self.assertEqual([item['content'] for item in body['input']], ['first', 'half an answer', 'next'])
+                    self.assertNotIn('half a thought', json.dumps(body))
+                    self.assertNotIn('cipher', json.dumps(body))
+
+    def test_only_the_exact_item_of_this_session_is_left_out(self):
+        done, running = self.interrupted(thought_done=True), self.interrupted(thought_done=False)
+        for changes in ({'encrypted_content': sp.HANDLE_PREFIX + 'x'}, {'encrypted_content': 'cipher'},
+                        {'encrypted_content': 7}, {'id': 'rs_local_9'}, {'id': 'rs_local_9', 'encrypted_content': None},
+                        {'id': running['id']}):
+            with self.subTest(changes=changes), self.assertRaises(RequestRefused) as caught:
+                self.ask({**done, **changes})
+            self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+        with (patch(f'{__name__}.MODELS', MODELS | {'gpt-y'}), self.assertRaises(RequestRefused) as caught):
+            self.ask(done, model='gpt-y')
+        self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+        with self.assertRaises(RequestRefused):
+            _parse(_raw(_body(input=[done])), self.vault)
+
+    def test_another_session_refuses_the_interrupted_reasoning(self):
+        reasoning = self.interrupted(thought_done=True)
+        self.vault = sp.ReasoningVault()
+        with self.assertRaises(RequestRefused) as caught:
+            self.ask(reasoning)
+        self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+
+    def test_an_answer_that_the_host_completed_after_the_interruption(self):
+        # Esc during the thinking, then a tool call: nothing more is written to OpenCode until the answer is complete,
+        # so the host completes it and keeps the key, but OpenCode never saw the handle.
+        projector = sp.SessionStreamProjector(model=MODEL, local_response_id='resp_local', vault=self.vault,
+                                              allowed_tools=frozenset({'read'}))
+        item = {'type': 'reasoning', 'id': 'rs_up', 'summary': []}
+        added = _feed_all(projector, _created(),
+                          {'type': 'response.output_item.added', 'output_index': 0, 'item': item})[-1]
+        done = _feed_all(projector, {'type': 'response.output_item.done', 'output_index': 0,
+                                     'item': {**item, 'encrypted_content': 'cipher', 'status': 'completed'}})[-1]
+        _feed_all(projector, _call(1), _call(1, done=True), _completed({**item, 'type': 'reasoning'}, _tool()))
+        projector.finalize()
+        without, complete = (json.loads(frame.split(b'data: ', 1)[1])['item'] for frame in (added, done))
+        for reasoning in ({'type': 'reasoning', 'id': without['id'], 'encrypted_content': None},
+                          {'type': 'reasoning', 'id': without['id']}):
+            body = self.ask(reasoning)
+            self.assertEqual([entry['content'] for entry in body['input']], ['first', 'half an answer', 'next'])
+        known = {'type': 'reasoning', 'id': complete['id'], 'encrypted_content': complete['encrypted_content']}
+        self.assertEqual(self.ask(known)['input'][1]['encrypted_content'], 'cipher')
+
+    def test_an_item_whose_key_was_dropped_is_left_out(self):
+        self.vault = sp.ReasoningVault(max_entries=1)
+        local, handle = self.vault.store('rs_up', 'cipher', MODEL)
+        reasoning = {'type': 'reasoning', 'id': local, 'encrypted_content': handle}
+        self.assertEqual(self.ask(reasoning)['input'][1]['encrypted_content'], 'cipher')
+        self.vault.store('rs_two', 'cipher2', MODEL)
+        self.assertEqual(len(self.ask(reasoning)['input']), 3)
+
+    def test_the_list_of_items_is_bounded(self):
+        with patch.object(sp, 'MAX_HANDED_OUT_ITEMS', 1):
+            first, second = self.interrupted(thought_done=True), self.interrupted(thought_done=True)
+        self.assertEqual(len(self.ask(second)['input']), 3)
+        with self.assertRaises(RequestRefused):
+            self.ask(first)
 
 
 class SafetyScanTests(unittest.TestCase):
