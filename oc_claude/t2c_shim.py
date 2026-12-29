@@ -25,6 +25,13 @@ _ENV_IGNORE_KEYS = frozenset({
 })
 
 
+# OpenCode shows this text in the conversation.
+STALE_MODEL_MESSAGE = (
+    "route_not_found. This model entry belongs to an earlier session. Open /models and choose the Claude entry "
+    "that ends with your account's name."
+)
+
+
 class ShimError(RuntimeError):
     """Typed sandbox shim error (written as a short line to stderr)."""
 
@@ -58,7 +65,7 @@ def load_route(routes_path: str | Path, model_id: str | None) -> tuple[int, str]
     models = data.get("models")
     entry = models.get(model_id) if (model_id is not None and isinstance(models, dict)) else data.get("default_route")
     if not isinstance(entry, dict):
-        raise ShimError("route_not_found")
+        raise ShimError(STALE_MODEL_MESSAGE)
     port = entry.get("port")
     token = entry.get("worker_token")
     if type(port) is not int or not 1 <= port <= 65535 or type(token) is not str or not token:

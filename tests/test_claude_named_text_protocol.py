@@ -782,9 +782,20 @@ class TestClaudeT2cProtocol(unittest.TestCase):
 
         prim_off = t2c_proto.validate_initialize_request(_t2c_primary_init(with_mcp=False), tools_enabled=False)
         self.assertFalse(prim_off.has_opencode_mcp)
-        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
-            t2c_proto.validate_initialize_request(_t2c_primary_init(with_mcp=True), tools_enabled=False)
-        self.assertEqual(ctx.exception.code, "mcp_disallowed_under_tools_off")
+        self.assertFalse(prim_off.declares_opencode_mcp)
+
+        # OpenCode declares its tools for every model. Without tools the declaration is checked and goes no further.
+        declared = t2c_proto.validate_initialize_request(_t2c_primary_init(with_mcp=True), tools_enabled=False)
+        self.assertEqual(declared.frame, prim_off.frame)
+        self.assertEqual((declared.pre_hook_id, declared.post_hook_id), ("hook_0", "hook_1"))
+        self.assertFalse(declared.has_opencode_mcp)
+        self.assertTrue(declared.declares_opencode_mcp)
+        self.assertIsNone(declared.manifest_tools)
+        foreign = _t2c_primary_init(with_mcp=True)
+        foreign["request"]["sdkMcpServers"] = ["other"]
+        for tools_enabled in (True, False):
+            with self.subTest(tools_enabled=tools_enabled), self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_proto.validate_initialize_request(foreign, tools_enabled=tools_enabled)
 
         side_list = {
             "type": "control_request",
@@ -1270,6 +1281,20 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         self.assertEqual(clean_sys["model"], _T2C_OPAQUE_WORK)
         self.assertEqual(clean_sys["cwd"], "/sandbox")
         self.assertEqual(clean_sys["mcp_servers"], [{"name": "opencode", "status": "connected"}])
+        # Without tools, Claude must report no server and no tool. OpenCode still sees the server it declared.
+        no_tools = {**sys_init, "tools": [], "mcp_servers": []}
+        frame_rules = {
+            "expected_holder_session": _T2C_UUID_B, "session_alias": _T2C_UUID_A,
+            "expected_real_model": _T2C_REAL_SONNET, "opaque_model_id": _T2C_OPAQUE_WORK,
+            "pinned_claude_version": "2.1.257", "expected_tools": frozenset(), "expect_opencode_mcp": False,
+            "derived_cwd": "/sandbox",
+        }
+        shown = t2c_proto.validate_system_frame(no_tools, report_opencode_mcp=True, **frame_rules)
+        self.assertEqual((shown["tools"], shown["mcp_servers"]), ([], [{"name": "opencode", "status": "connected"}]))
+        self.assertEqual(t2c_proto.validate_system_frame(no_tools, **frame_rules)["mcp_servers"], [])
+        for unexpected in (sys_init, {**no_tools, "tools": ["Bash"]}, {**no_tools, "mcp_servers": sys_init["mcp_servers"]}):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_proto.validate_system_frame(unexpected, report_opencode_mcp=True, **frame_rules)
         # terminal_slash_commands: [] is also accepted on system/init
         self.assertEqual(
             t2c_proto.validate_system_frame(

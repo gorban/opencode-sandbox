@@ -59,6 +59,7 @@ from .t2c_protocol import (
     encode_control_error_response,
     encode_error_result_line,
     encode_t2c_line,
+    is_valid_request_id,
     validate_holder_control_request,
     validate_holder_control_response,
     validate_initialize_request,
@@ -674,6 +675,7 @@ class ClaudeT2cHolder:
         self._init_done = False
         self._init_mode: str = ""
         self._expect_opencode_mcp = False
+        self._report_opencode_mcp = False
         self._manifest_tools: frozenset[str] | None = None
         self._registered_hooks: dict[str, str] = {}
         self._discovered_tools: frozenset[str] | None = None
@@ -974,10 +976,14 @@ class ClaudeT2cHolder:
     ) -> None:
         if self._init_req_id is not None or self._init_done:
             raise T2cRefusal("duplicate_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE)
+        # Known before the check, so that a refusal can answer the request instead of only closing the stream.
+        request_id = frame.get(_KEY_REQUEST_ID)
+        self._init_req_id = request_id if is_valid_request_id(request_id) else None
         validated = validate_initialize_request(frame, tools_enabled=self._cfg.tools_enabled)
         self._init_req_id = validated.request_id
         self._init_mode = validated.mode
         self._expect_opencode_mcp = validated.has_opencode_mcp
+        self._report_opencode_mcp = validated.declares_opencode_mcp
         self._manifest_tools = validated.manifest_tools
         if validated.pre_hook_id and validated.post_hook_id:
             self._registered_hooks = {validated.pre_hook_id: "PreToolUse", validated.post_hook_id: "PostToolUse"}
@@ -1697,6 +1703,7 @@ class ClaudeT2cHolder:
             expect_opencode_mcp=self._expect_opencode_mcp,
             derived_cwd=self._cfg.derived_cwd,
             drop_log=self._outcome.dropped_info_types,
+            report_opencode_mcp=self._report_opencode_mcp,
         )
         if clean is None:
             return True
@@ -1731,6 +1738,9 @@ class ClaudeT2cHolder:
             raise T2cRefusal("can_use_tool_refused", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_CAN_USE_TOOL, refusal_class="upstream")
         init_ready = self._init_done and self._correlator.init_predicate_passed
         self._check_child_ctrl_pre_init(req, init_ready=init_ready)
+        if type(req) is dict and req.get(_KEY_SUBTYPE) == _SUB_MCP_MSG and not self._expect_opencode_mcp:
+            # Claude was given no server: not even a request for tool names may reach OpenCode.
+            raise T2cRefusal("mcp_message_without_server", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_MCP_MSG, refusal_class="upstream")
         allowed = (self._correlator.frozen_tools or frozenset()) if init_ready else frozenset()
         req_id, sub, clean = validate_holder_control_request(
             frame,

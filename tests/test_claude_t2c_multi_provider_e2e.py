@@ -455,23 +455,17 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         )
         allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug, "worker"): slug for slug in expected}
         stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
-        sdk = {row["value"]: row for row in t2c_session_adapter._project_sdk_models(allowed_opaque)}
         self.assertEqual(set(stock), set(allowed_opaque))
-        self.assertEqual(set(sdk), set(allowed_opaque))
         for opaque_id, slug in allowed_opaque.items():
             with self.subTest(slug=slug):
                 efforts = expected[slug]
                 self.assertEqual(stock[opaque_id]["variants"], [{"id": level, "settings": {"effort": level}} for level in efforts])
-                self.assertEqual(sdk[opaque_id]["supportedEffortLevels"], list(efforts))
-                self.assertNotIn(slug, json.dumps(sdk[opaque_id]))
 
         missing = "claude-sonnet-4-6"
         opaque_id = t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, missing, "worker")
         with patch.object(t2c_session_adapter, "CLAUDE_MODEL_EFFORTS", {k: v for k, v in expected.items() if k != missing}):
             stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
-            (sdk_row,) = t2c_session_adapter._project_sdk_models({opaque_id: missing})
         self.assertNotIn("variants", stock[opaque_id])
-        self.assertNotIn("supportedEffortLevels", sdk_row)
 
     def test_two_claude_instances_plus_gpt_and_gemini_unified_picker_isolation_and_narrowing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -638,10 +632,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         f["response"]["response"] for f in frames_p
                         if f.get("type") == "control_response" and f["response"].get("request_id") == "init1"
                     ]
-                    self.assertEqual(init_p["models"], [{
-                        "value": oid_p, "displayName": "Claude Sonnet 4.6", "description": "Claude Sonnet 4.6",
-                        "supportedEffortLevels": ["low", "medium", "high", "max"],
-                    }])
+                    # OpenCode would keep an own list, with dead rows in the next session. The configuration has the rows.
+                    self.assertEqual(init_p["models"], [])
                     res_p = [f for f in frames_p if f.get("type") == "result"]
                     self.assertEqual(len(res_p), 1, frames_p)
                     self.assertFalse(res_p[0]["is_error"], frames_p)

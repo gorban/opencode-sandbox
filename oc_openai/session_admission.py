@@ -941,13 +941,18 @@ def _report_prepared_workspace(cwd, checkpoint):
 
 
 @contextmanager
-def _deferred_guard_errors(terminal):
-    errors = []
+def _deferred_guard_messages(terminal):
+    """Hold back every message of the session until the guard is released, then print them in order."""
+    messages = []
+
+    def hold_back(emit):
+        return lambda message: messages.append((emit, message))
+
     try:
-        yield SimpleNamespace(error=errors.append)
+        yield SimpleNamespace(error=hold_back(terminal.error), write=hold_back(terminal.write))
     finally:
-        for message in errors:
-            terminal.error(message)
+        for emit, message in messages:
+            emit(message)
 
 
 @contextmanager
@@ -1368,7 +1373,7 @@ def _run_legacy_admission(intent, channel, terminal, deadline, prepare_route):
     channel.watch_owner()
     with (
         _rollback_disposition(channel, placement) as possible_create,
-        _deferred_guard_errors(terminal) as guarded_terminal,
+        _deferred_guard_messages(terminal) as guarded_terminal,
         ExitStack() as creation,
     ):
         spec, pod_id, pid = _validate_placement(placement)

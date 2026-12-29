@@ -704,6 +704,24 @@ class AdmissionTests(unittest.TestCase):
             )
         self.assertEqual(route.exposure_hold, hold)
 
+    def test_closing_messages_wait_for_the_guard_and_keep_their_order(self):
+        events = []
+        terminal = SimpleNamespace(
+            write=lambda message: events.append(("write", message)),
+            error=lambda message: events.append(("error", message)),
+        )
+        with self.assertRaises(KeyboardInterrupt), admission._deferred_guard_messages(terminal) as held:
+            budget = broker.LaunchBudgetCoordinator(max_total_requests=10)
+            held.write("first")
+            held.error("second")
+            budget._total_warned = True
+            broker._emit_budget_summary(held, budget)
+            self.assertEqual(events, [])
+            raise KeyboardInterrupt
+        self.assertEqual(events[:2], [("write", "first"), ("error", "second")])
+        self.assertEqual([kind for kind, _ in events], ["write", "error", "write"])
+        self.assertTrue(events[2][1].startswith("[budget] Launch total: 0/10"))
+
     def test_two_ack_boundaries_preserve_the_plan_and_release_guard(self):
         with make_channel() as (channel, send, receive):
             placement = {"spec": valid_spec(self.sandbox), "pod_id": POD_ID, "lifecycle_pid": 1234}
@@ -730,9 +748,10 @@ class AdmissionTests(unittest.TestCase):
                     replies.append(os.read(receive, 64))
                 observed.set()
 
-            def create(spec, approved, _adapters, _lock_dir, _terminal, _proof_options, **hooks):
+            def create(spec, approved, _adapters, _lock_dir, session_terminal, _proof_options, **hooks):
                 self.assertIs(approved, plan)
                 self.assertEqual(spec, placement["spec"])
+                session_terminal.write("[budget] fixture line")
                 self.assertEqual(hooks["prepared_pod"], POD_ID)
                 hooks["checkpoint"]()
                 route_checks.append(revalidate.call_count)
@@ -762,6 +781,7 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(observed.wait(3))
             self.assertEqual(replies, [b"ADMITTED\n", b"CREATED\n", b""])
             self.assertEqual(stages, ["guard held", "created", "guard released", "attached"])
+            self.assertIn("[budget] fixture line\n", self.terminal.writer.getvalue())
 
     def test_prepared_owner_opens_only_the_approved_named_text_route(self):
         self._assert_prepared_route_config_binding("8" * 64)

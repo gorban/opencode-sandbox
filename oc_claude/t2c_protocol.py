@@ -772,6 +772,7 @@ class ValidatedInitializeRequest:
     post_hook_id: str | None
     manifest_tools: frozenset[str] | None
     has_opencode_mcp: bool
+    declares_opencode_mcp: bool = False
 
 
 def validate_initialize_request(frame: Mapping[str, object], *, tools_enabled: bool) -> ValidatedInitializeRequest:
@@ -807,14 +808,17 @@ def _validate_primary_init(req_id: str, req: Mapping[str, object], *, tools_enab
     }
     manifest_tools: frozenset[str] | None = None
     has_mcp = keys == with_mcp
+    declares_mcp = has_mcp
     if has_mcp:
-        if not tools_enabled:
-            _refuse("mcp_disallowed_under_tools_off", message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE, field=_KEY_SDK_MCP)
         manifest_clean, manifest_tools = _validate_sdk_mcp_fields(req)
-        body[_KEY_SDK_MCP] = [_KEY_OPENCODE]
-        body[_KEY_SDK_MANIFESTS] = manifest_clean
+        if tools_enabled:
+            body[_KEY_SDK_MCP] = [_KEY_OPENCODE]
+            body[_KEY_SDK_MANIFESTS] = manifest_clean
+        else:
+            # OpenCode declares its tools for every model. A text-only account checks them and passes none on.
+            has_mcp, manifest_tools = False, None
     out = {_KEY_TYPE: _TYPE_CTRL_REQ, _KEY_REQUEST_ID: req_id, _KEY_REQUEST: body}
-    return ValidatedInitializeRequest(req_id, "primary", out, pre_id, post_id, manifest_tools, has_mcp)
+    return ValidatedInitializeRequest(req_id, "primary", out, pre_id, post_id, manifest_tools, has_mcp, declares_mcp)
 
 
 def _validate_sdk_mcp_fields(req: Mapping[str, object]) -> tuple[dict[str, object], frozenset[str]]:
@@ -1127,7 +1131,7 @@ def validate_system_frame(
     frame: Mapping[str, object], *, expected_holder_session: str, session_alias: str,
     expected_real_model: str, opaque_model_id: str, pinned_claude_version: str,
     expected_tools: frozenset[str], expect_opencode_mcp: bool, derived_cwd: str,
-    drop_log: list[str] | None = None,
+    drop_log: list[str] | None = None, report_opencode_mcp: bool = False,
 ) -> dict[str, object] | None:
     sub = frame.get(_KEY_SUBTYPE)
     if type(sub) is not str or not sub:
@@ -1145,7 +1149,9 @@ def validate_system_frame(
         pinned_claude_version=pinned_claude_version, expected_tools=expected_tools,
         expected_servers=expected_incoming_servers,
     )
-    outbound_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if expect_opencode_mcp else []
+    # OpenCode ends a turn when the server it declared is missing here, also when no tool was passed on.
+    show_server = expect_opencode_mcp or report_opencode_mcp
+    outbound_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if show_server else []
     return {
         _KEY_TYPE: _TYPE_SYSTEM, _KEY_SUBTYPE: _SUB_INIT, "uuid": frame["uuid"],
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd,

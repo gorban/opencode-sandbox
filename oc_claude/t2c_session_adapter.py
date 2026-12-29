@@ -177,17 +177,6 @@ def _admitted_models(models: Sequence[str], profile: Sequence[str]) -> bool:
     return _valid_models(profile) and _valid_models(models) and set(models).issubset(profile)
 
 
-def _project_sdk_models(allowed_opaque: Mapping[str, str]) -> tuple[dict[str, object], ...]:
-    rows = []
-    for opaque_id, slug in allowed_opaque.items():
-        name = format_model_name("claude", slug)
-        row: dict[str, object] = {"value": opaque_id, "displayName": name, "description": name}
-        if efforts := CLAUDE_MODEL_EFFORTS.get(slug):
-            row["supportedEffortLevels"] = list(efforts)
-        rows.append(row)
-    return tuple(rows)
-
-
 @dataclass(frozen=True, slots=True)
 class _Reservation:
     model: str
@@ -2986,7 +2975,9 @@ class ClaudeT2cSessionAdapter:
             relay_proof=job.relay_proof,
             worker_token=worker_token,
             allowed_opaque_models=allowed_opaque,
-            projected_models=_project_sdk_models(allowed_opaque),
+            # OpenCode keeps this list for later sessions, where these model IDs lead nowhere. The rows of the
+            # model picker come from the session's own configuration.
+            projected_models=(),
             hold_store=hold_store,
             rolling_ledger=rolling_ledger,
             request_budget=request_budget,
