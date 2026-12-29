@@ -27,6 +27,9 @@ CHECKSUM = re.compile(r'[0-9a-f]{64}', re.ASCII)
 MAX_BINARY = 512 * 1024 * 1024
 INSTALL_DIRNAME = '.opencode'
 BAKED_OPENCODE = '/usr/local/bin/opencode'
+# OpenCode merges this over the user's cli.json. Its key for "Suspend terminal" (Ctrl+Z) turns the screen off and then
+# stops the program until a shell wakes it. Here no shell stands behind it, so the screen would stay off for good.
+CLI_SETTINGS = '{"keybinds":{"terminal.suspend":"none"}}'
 MFD_ALLOW_SEALING = getattr(os, 'MFD_ALLOW_SEALING', 2)
 F_ADD_SEALS = getattr(fcntl, 'F_ADD_SEALS', 1033)
 SEAL_IMMUTABLE = (
@@ -168,6 +171,7 @@ def main():
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, forward)
+    os.environ['OPENCODE_CLI_CONFIG_CONTENT'] = CLI_SETTINGS
     try:
         child = _spawn_opencode(sys.argv[1:])
     except (OSError, ValueError) as exc:
