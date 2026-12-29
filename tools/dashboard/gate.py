@@ -6144,7 +6144,10 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar-project.properties': (('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644'), None),
     'tools/ci/sonar_c.py': (('739cd128412daa40cc0f71ee896a1bfbad9e70e5d537b28e58f3ab9f692e6c6b', '100644'), None),
     'tools/ci/sonar_checkout.py': (('eaa5497d26702e10fa2045496207a0b27a407979c06f19ae96a31bbe35608264', '100644'), None),
-    'tools/ci/sonar_ci.py': (('61b8bc73a8fe7825f16a1a5f48c3c172d5e18678378df588e798fffbf3befb08', '100644'), None),
+    'tools/ci/sonar_ci.py': (
+        ('61b8bc73a8fe7825f16a1a5f48c3c172d5e18678378df588e798fffbf3befb08', '100644'),
+        ('41b20aa70fcb4a82c17e9f10c9aea0c9885c2ba0c434f68f90b460c96f6d3a37', '100644'),
+    ),
     'tools/ci/sonar_cloud.py': (('59b4753dcbdd24d9f3b810ab3d0209caf5123eecd38a6e43fc571d54a43e9d76', '100644'), None),
     'tools/ci/sonar_coverage.py': (('0e1b53151307caadd00702d3176663bb7dc786bd8ea3ccaab30f1a95999bfebc', '100644'), None),
     'tools/ci/sonar_exec.py': (('7567bdd066185c1337d150746269974ad5f4f5eddfec2b2e01cdd8bc562702c1', '100644'), None),
@@ -6157,7 +6160,10 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_r5_source.py': (('fd51aaea1d563adfd924fad9c197eecfb52443de124852f6b6c4385e628a0cd1', '100644'), None),
     'tools/ci/sonar_r5_stage.py': (('f116a53797f19f566c6b9397f1aefa69eae2c3c7255b6bfe61df8b51fdafb78f', '100644'), None),
     'tools/ci/sonar_sandbox.py': (('ae58ae560c86cf47dceaec42fc10bfd7a5be5bdbc5fb26a8f15715b8d8f6588b', '100644'), None),
-    'tools/ci/sonar_state.py': (('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'), None),
+    'tools/ci/sonar_state.py': (
+        ('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'),
+        ('0c5489dd94f636449dc2d795dbcb5bcb32d01b29f5b7a5ff49861bdd0694373c', '100644'),
+    ),
 }
 MIRROR_CODE_PINS = {
     'tools/ci_image_mirror.py': (None, ('69730d31636fbce75304ddb2a5cff8126813784aef1ec84df3cf3837771f3895', '100644')),
