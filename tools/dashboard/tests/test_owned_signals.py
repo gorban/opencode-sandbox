@@ -17,7 +17,7 @@ from tools.dashboard import box, egress, generate as gen, images, svelte_docs as
 from tools.dashboard.tests import svelte_docs_support as docs_support, test_generate
 from tools.dashboard.tests.box_support import IMAGE, BoundedTestCase, Scratch
 from tools.dashboard.tests.test_box import refused
-from tools.dashboard.tests.test_box_hardening import SLEEPING_PODMAN, sigterm_blocked, wait_dead
+from tools.dashboard.tests.test_box_hardening import SLEEPING_PID, SLEEPING_PODMAN, sigterm_blocked, wait_dead
 
 
 class Gone(io.StringIO):
@@ -308,15 +308,16 @@ class ImageBuild(SignalCase):
     def test_a_signal_ends_a_running_build_and_the_cleanup_after_it_still_runs(self):
         for number, blocked, status in ((signal.SIGTERM, False, None), (signal.SIGHUP, False, None), (signal.SIGTERM, True, 124)):
             with self.subTest(signal=number, blocked=blocked):
-                pidfile = self.s.root / f'pid-{number}-{blocked}'
-                self.s.podman.write_text(SLEEPING_PODMAN.replace('@PID@', str(pidfile)))
+                started_in = self.s.root / f'build-{number}-{blocked}'
+                started_in.mkdir()
+                self.s.podman.write_text(SLEEPING_PODMAN)
                 timer = threading.Timer(1.0, os.kill, (os.getpid(), number))
                 self.addCleanup(timer.cancel)
                 begun = time.monotonic()
                 with self.assertRaises(box.Stopped) as stopped, box.owned_signals():
                     with sigterm_blocked() if blocked else contextlib.nullcontext():
                         timer.start()
-                        result = box.HostRunner().podman(self.build_args(), timeout=60)
+                        result = box.HostRunner().podman(self.build_args(), timeout=60, cwd=started_in)
                     self.assertLess(time.monotonic() - begun, box.SignalScope.FORCE_AFTER + 6)          # the sleep is 30 seconds
                     self.assertNotEqual(result.status, 0)
                     if status is not None:
@@ -325,7 +326,7 @@ class ImageBuild(SignalCase):
                     self.s.write_podman()
                     self.assertEqual(box.HostRunner().podman(['image', 'exists', 'a' * 64], timeout=20).status, 0)
                 self.assertEqual(stopped.exception.status, 128 + number)
-                self.assertTrue(wait_dead(int(pidfile.read_text())))
+                self.assertTrue(wait_dead(int((started_in / SLEEPING_PID).read_text())))
 
     def examine(self, mount_hook):
         """images.examine of a built image over the real host runner's tree hasher; returns (what Podman was asked, the stop)."""
@@ -342,18 +343,18 @@ class ImageBuild(SignalCase):
         return asked, stopped.exception
 
     def test_a_signal_ends_the_listing_of_a_built_image_and_unmounts_it(self):
-        pidfile = self.s.root / 'pid-listing'
-        self.s.podman.write_text(SLEEPING_PODMAN.replace('@PID@', str(pidfile)))
+        self.s.podman.write_text(SLEEPING_PODMAN)
         timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
         self.addCleanup(timer.cancel)
         begun = time.monotonic()
-        with mock.patch.object(images, 'cat_mounted', return_value=b''), mock.patch.object(images, 'check_build_record', return_value={'package_set_sha256': 'x'}), \
+        with contextlib.chdir(self.s.root), mock.patch.object(images, 'cat_mounted', return_value=b''), \
+                mock.patch.object(images, 'check_build_record', return_value={'package_set_sha256': 'x'}), \
                 mock.patch.object(images, 'package_set_hash', return_value='x'), mock.patch.object(images, '_unowned_check'):
             asked, stop = self.examine(timer.start)
         self.assertLess(time.monotonic() - begun, 8)                      # the listing would take 30 seconds
         self.assertEqual((asked, stop.status), (['mount', 'unmount'], 128 + signal.SIGTERM))
         self.assertIn('tree listing failed', str(stop))
-        self.assertTrue(wait_dead(int(pidfile.read_text())))
+        self.assertTrue(wait_dead(int((self.s.root / SLEEPING_PID).read_text())))
 
     def test_a_signal_during_the_mount_starts_no_reading_and_unmounts(self):
         asked, stop = self.examine(lambda: signal.raise_signal(signal.SIGTERM))

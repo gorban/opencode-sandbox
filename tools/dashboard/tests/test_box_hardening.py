@@ -25,7 +25,10 @@ from tools.dashboard.tests.box_support import FAKE_WRAPPER, IMAGE, Scratch, mcp_
 from tools.dashboard.tests.test_box import refused
 from tools.dashboard.tests.test_box_launch import mcp_run, start_mcp_cli
 
-SLEEPING_PODMAN = '#!/bin/sh\n# oc-dashboard-fake-host\nsleep 30 & echo $! > @PID@; wait\n'          # a Podman that starts a child and waits
+# A Podman that starts a child and waits. The child's process ID goes to the file `@P@` of the directory it is started in, so no path is written into the
+# script; box.py's pin of this fake (FAKE_TEMPLATES) is the checksum of exactly this text.
+SLEEPING_PODMAN = '#!/bin/sh\n# oc-dashboard-fake-host\nsleep 30 & echo $! > @P@; wait\n'
+SLEEPING_PID = '@P@'
 STDIN_WRAPPER = '#!/bin/sh\n# oc-dashboard-fake-host\nread answer < /dev/stdin; echo "[$answer]" >> @MARKER@\nexec "$@"\n'
 NOEXEC_WRAPPER = '#!/bin/sh\n# oc-dashboard-fake-host\n"$@"\nexit $?\n'          # like distrobox-host-exec: the command is a child of the shell
 
@@ -286,7 +289,7 @@ class ProcessGroups(BoundedTestCase):
                         command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
                         patch = mock.patch.object(os, 'pidfd_open', interrupt) if owner is os else mock.patch.object(box, 'hold_group', interrupt)
                         with patch, self.assertRaises(KeyboardInterrupt):
-                            box.run_command(command, timeout=20)
+                            box.run_command(command, timeout=20, cwd=os.path.dirname(pidfile))
                     grandchild = int(open(pidfile).read())
                     self.addCleanup(lambda pid=grandchild: os.kill(pid, signal.SIGKILL) if alive(pid) else None)
                     self.assertTrue(wait_dead(grandchild))
@@ -299,11 +302,11 @@ class ProcessGroups(BoundedTestCase):
             box.run_command(box.git_command('/', ['--version']), timeout=5, cwd=Folder())
 
     def sleeping_host(self, wrapper_text):
-        """(program, wrapper, pid file) of a fake host whose Podman starts a child and waits."""
+        """(program, wrapper, pid file) of a fake host whose Podman, started in the directory of the pid file, starts a child and waits."""
         top = box.make_scratch_dir('oc-box-scratch-')
         self.addCleanup(shutil.rmtree, top, True)
-        program, wrapper, pidfile = (os.path.join(top, name) for name in ('podman', 'distrobox-host-exec', 'pid'))
-        for name, text in ((program, SLEEPING_PODMAN.replace('@PID@', pidfile)), (wrapper, wrapper_text)):
+        program, wrapper, pidfile = (os.path.join(top, name) for name in ('podman', 'distrobox-host-exec', SLEEPING_PID))
+        for name, text in ((program, SLEEPING_PODMAN), (wrapper, wrapper_text)):
             with open(name, 'w') as stream:
                 stream.write(text)
             os.chmod(name, 0o755)
@@ -314,7 +317,7 @@ class ProcessGroups(BoundedTestCase):
             program, wrapper, pidfile = self.sleeping_host('#!/bin/sh\n# oc-dashboard-fake-host\nexec "$@"\n')
             with box.fake_host(wrapper, program), mock.patch.object(box, 'hold_group', wraps=box.hold_group) as hold:
                 command = box.host_command([box.PODMAN, 'ps'], wrapper=True)
-                status, _, _ = box.run_command(command, timeout=1.0)
+                status, _, _ = box.run_command(command, timeout=1.0, cwd=os.path.dirname(pidfile))
             self.assertEqual(status, 124)
             self.assertIsNone(hold.call_args.args[0].group_fd)                     # given back, although no scope did it
             grandchild = int(open(pidfile).read())
