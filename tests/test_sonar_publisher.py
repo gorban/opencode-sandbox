@@ -1987,15 +1987,15 @@ class TestBaselineLimit(unittest.TestCase):
                     'merge_base': BASE, 'report_sha256': 'd' * 64, 'generic_report_sha256': 'e' * 64, 'new_coverable': None,
                     'phase': 'published', 'policy': policy, 'previous_check_id': None, 'result': result}
         self.record(document)
-        self.assertLessEqual(self.target.stat().st_size, 98_304)
+        self.assertLessEqual(self.target.stat().st_size, 196_608)
         self.assertEqual(self.read(), document)
 
     def test_exact_limit_and_one_byte_over_preserves_prior(self):
-        self.assertEqual(state.BASELINE_LIMIT, 131_072)
-        value = 'x' * (131_072 - len(b'{"x":""}\n'))
+        self.assertEqual(state.BASELINE_LIMIT, 262_144)
+        value = 'x' * (262_144 - len(b'{"x":""}\n'))
         exact = {'x': value}
         self.record(exact)
-        self.assertEqual(self.target.stat().st_size, 131_072)
+        self.assertEqual(self.target.stat().st_size, 262_144)
         self.assertEqual(self.read(), exact)
         with patch.object(state, 'secrets') as secrets:
             with self.assertRaisesRegex(PublishError, 'exceeds the size limit'):

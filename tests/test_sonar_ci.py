@@ -1763,6 +1763,20 @@ class ReceiptTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b'{"label":"one field","schema":1}\n')
             self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, set(value)), value)
 
+    def test_receipt_reader_accepts_exact_limit_and_rejects_one_byte_more(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'receipt.json'
+            value = {'schema': 1, 'label': ''}
+            value['label'] = 'x' * (ci.RECEIPT_LIMIT - len(ci.json_bytes(value)))
+            ci.write_json(path, value)
+            self.assertEqual(path.stat().st_size, ci.RECEIPT_LIMIT)
+            self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, set(value)), value)
+            value['label'] += 'x'
+            ci.write_json(path, value)
+            self.assertEqual(path.stat().st_size, ci.RECEIPT_LIMIT + 1)
+            with self.assertRaisesRegex(PublishError, 'within 262144 bytes'):
+                ci.read_json(path, ci.RECEIPT_LIMIT, set(value))
+
     def test_the_limit_holds_twice_every_production_file_with_wide_counters(self):
         measured, empty = wheel.measured_files(REPO)
         self.assertIn('oc_controller.py', measured)
@@ -1770,7 +1784,7 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(len(active), 3)
         self.assertEqual(len(coverage.generic_paths()), 19)
         self.assertEqual(len(coverage.generic_asset_digests()), 7)
-        self.assertEqual(ci.RECEIPT_LIMIT, 131_072)
+        self.assertEqual(ci.RECEIPT_LIMIT, 262_144)
         wide = dict.fromkeys(CORE_COUNTS, 99_999)
         policy = {'gate': '1', 'conditions': [['new_coverage', 'LT', '100'], ['new_violations', 'GT', '0']],
                   'settings': [{'key': 'sonar.leak.period', 'value': 'previous_version'}]}
@@ -1795,7 +1809,7 @@ class ReceiptTest(unittest.TestCase):
                 if registry:
                     self.assertEqual(loaded['coverage_inputs']['assets'], coverage.generic_asset_digests())
                     self.assertEqual(loaded['generic_report_sha256'], sha256(generic).hexdigest())
-                self.assertLessEqual((artifact / ci.RECEIPT).stat().st_size, 98_304)
+                self.assertLessEqual((artifact / ci.RECEIPT).stat().st_size, 196_608)
 
                 identity = ci.identity(MAIN)
                 baseline_path = root / ci.BASELINE
@@ -1803,7 +1817,7 @@ class ReceiptTest(unittest.TestCase):
                           'task': 't' * 64, 'analysis': 'a' * 64, 'date': '2026-12-02T00:00:00+00:00',
                           'measures': counts}
                 ci.write_json(baseline_path, record)
-                self.assertLessEqual(baseline_path.stat().st_size, 98_304)
+                self.assertLessEqual(baseline_path.stat().st_size, 196_608)
                 self.assertEqual(ci.read_json(baseline_path, ci.RECEIPT_LIMIT, ci.BASELINE_KEYS), record)
 
                 opts = SimpleNamespace(input=artifact, work=root / 'prepared', trusted=REPO)
@@ -1815,7 +1829,7 @@ class ReceiptTest(unittest.TestCase):
                         patch.object(checkout, 'checkout', return_value=(None, None, OLD)):
                     ci.prepare(opts)
                 state_path = opts.work / ci.STATE
-                self.assertLessEqual(state_path.stat().st_size, 98_304)
+                self.assertLessEqual(state_path.stat().st_size, 196_608)
                 prepared = ci.read_json(state_path, ci.RECEIPT_LIMIT, ci.state_keys())
                 expected = {'schema': 1, 'run_id': run['id'], 'base': MAIN, 'identity': identity,
                             'policy': policy, 'baseline_run': 10 ** 12, 'baseline': None}
