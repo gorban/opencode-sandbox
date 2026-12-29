@@ -3477,11 +3477,8 @@ class RemoteSessionTests(unittest.TestCase):
                 plain_frames = tool_outcome[0]["plain_frames"]
                 assert isinstance(mcp_frames, list) and isinstance(plain_frames, list)
                 self.assertFalse(any(f.get("type") == "control_request" for f in mcp_frames))
-                self.assertFalse(any(f.get("type") == "result" for f in mcp_frames), msg=f"mcp_frames={mcp_frames}")
-                err_frames = [f for f in mcp_frames if f.get("type") == "holder_error"]
                 self.assertEqual(
-                    [f.get("code") for f in err_frames],
-                    ["mcp_disallowed_under_tools_off"],
+                    [f.get("result") for f in mcp_frames if f.get("type") == "result"], ["plain_text_ok"],
                     msg=f"mcp_frames={mcp_frames}",
                 )
                 self.assertFalse(any(f.get("type") == "control_request" for f in plain_frames))

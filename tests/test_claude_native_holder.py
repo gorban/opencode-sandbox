@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 import errno
 import importlib.util
+import itertools
 import json
 import os
 import select
@@ -2773,6 +2774,105 @@ class TestClaudeT2cHolder(unittest.TestCase):
         self.assertEqual(parked_settles, [False])
         self.assertFalse(h_park._turn_claim_open)
 
+    def test_text_only_account_answers_when_opencode_declares_its_tools(self):
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+        to_child, to_sandbox = [], []
+        channels = {"write_child": to_child.append, "write_sandbox": to_sandbox.append}
+        holder.process_sandbox_line(_c2_init_req(), **channels)
+        request = json.loads(to_child[0])["request"]
+        self.assertNotIn("sdkMcpServers", request)
+        self.assertNotIn("sdkMcpServerManifests", request)
+        holder.process_child_line(_c2_init_resp(), **channels)
+        holder.process_sandbox_line(_c2_user_line("hello"), **channels)
+        started = {
+            "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+            "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET, "permissionMode": "default",
+            "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+        }
+        holder.process_child_line(t2c_protocol.encode_t2c_line(started), **channels)
+        shown = json.loads(to_sandbox[-1])
+        self.assertEqual((shown["tools"], shown["mcp_servers"]), ([], [{"name": "opencode", "status": "connected"}]))
+        # Claude itself never got the server, so a call to it is refused.
+        call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "read"}}
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            holder.process_child_line(t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "m1",
+                "request": {"subtype": "mcp_message", "server_name": "opencode", "message": call},
+            }), **channels)
+
+    def test_claude_without_a_server_never_reaches_the_one_of_opencode(self):
+        hooks = json.loads(_c2_init_req())["request"]["hooks"]
+        side_call = {"subtype": "initialize", "hooks": hooks, "systemPrompt": "Write a title", "skills": []}
+        probe = {"subtype": "initialize", "systemPrompt": [""], "skills": []}
+
+        def frame(request):
+            return t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "init_1", "request": request})
+
+        starts = {
+            "text only": (False, _c2_init_req()),
+            "nothing declared": (True, _c2_init_req(with_mcp=False)),
+            "side call": (True, frame(side_call)),
+            "probe": (True, frame(probe)),
+            "with tools": (True, _c2_init_req()),
+        }
+        messages = {
+            "initialize": {"id": 5, "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "2.1.257"},
+            }},
+            "notifications/initialized": {},
+            "tools/list": {"id": 5},
+            "ping": {"id": 5},
+        }
+        for (name, (tools_enabled, start)), (method, rest), started in itertools.product(
+            starts.items(), messages.items(), (False, True),
+        ):
+            if name == "with tools" and started and method == "tools/list":
+                continue  # A list after the start is refused for every account.
+            with self.subTest(start=name, method=method, started=started):
+                holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=tools_enabled))
+                to_child, to_sandbox = [], []
+                channels = {"write_child": to_child.append, "write_sandbox": to_sandbox.append}
+                holder.process_sandbox_line(start, **channels)
+                holder.process_child_line(_c2_init_resp(), **channels)
+                if started:
+                    holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+                to_child.clear()
+                to_sandbox.clear()
+                request = t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "m1",
+                    "request": {
+                        "subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "method": method, **rest},
+                    },
+                })
+                if name == "with tools":
+                    holder.process_child_line(request, **channels)
+                    self.assertEqual(json.loads(to_sandbox[0])["request"]["message"]["method"], method)
+                    continue
+                with self.assertRaises(t2c_launch.T2cRefusal) as caught:
+                    holder.process_child_line(request, **channels)
+                self.assertEqual(caught.exception.code, "mcp_message_without_server")
+                tools = {"tools": [{"name": "read", "description": "Read a file", "inputSchema": {"type": "object"}}]}
+                reply = {"jsonrpc": "2.0", "id": 5, "result": tools}
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    holder.process_sandbox_line(t2c_protocol.encode_t2c_line({
+                        "type": "control_response",
+                        "response": {"subtype": "success", "request_id": "m1", "response": {"mcp_response": reply}},
+                    }), **channels)
+                self.assertEqual((to_child, to_sandbox), ([], []))
+
+    def test_refused_initialize_without_a_usable_id_gets_no_answer(self):
+        for request_id in (None, 7, "", "x" * 5000):
+            holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config())
+            frame = {**json.loads(_c2_init_req()), "request_id": request_id}
+            with self.subTest(request_id=str(request_id)[:8]), self.assertRaises(t2c_launch.T2cRefusal) as caught:
+                holder.process_sandbox_line(
+                    t2c_protocol.encode_t2c_line(frame), write_child=self.fail, write_sandbox=self.fail,
+                )
+            lines = []
+            holder.handle_refusal(caught.exception, kill_child=lambda: None, write_sandbox=lines.append)
+            self.assertEqual([json.loads(line)["type"] for line in lines], ["holder_error"])
+
     def test_real_subprocess_fake_claude_replay_and_refusal_and_timeout(self):
         fake_script = f"""
 import json, sys
@@ -2857,7 +2957,8 @@ for line in sys.stdin:
         self.assertIn(b"HOST_STDERR_SECRET_MARKER", h.stderr_snapshot)
         self.assertNotIn(b"HOST_STDERR_SECRET_MARKER", sandbox_received)
 
-        # 2. Refusal on sandbox violation while call in flight -> kills child, settles ambiguous, emits typed error
+        # 2. Refusal on sandbox violation while call in flight -> kills child, settles ambiguous, answers the
+        #    initialize request (OpenCode shows that text) and emits the typed error
         s_in_r, s_in_w = os.pipe()
         s_out_r, s_out_w = os.pipe()
         proc2 = subprocess.Popen(
@@ -2866,7 +2967,9 @@ for line in sys.stdin:
         )
         killed, settled = [], []
         try:
-            os.write(s_in_w, _c2_init_req(with_mcp=True))
+            refused_init = json.loads(_c2_init_req(with_mcp=True))
+            refused_init["request"]["skills"] = ["unexpected"]
+            os.write(s_in_w, t2c_protocol.encode_t2c_line(refused_init))
             h2 = t2c_holder.ClaudeT2cHolder(
                 _c2_holder_config(tools_enabled=False),
                 on_turn_settle=lambda res, ok: settled.append(ok),
@@ -2885,7 +2988,10 @@ for line in sys.stdin:
         self.assertEqual(out2.exit_reason, "refused")
         self.assertEqual(killed, [True])
         self.assertEqual(settled, [False])
-        self.assertIn(b"mcp_disallowed_under_tools_off", err_bytes)
+        answer, typed = (json.loads(line) for line in err_bytes.splitlines())
+        self.assertEqual((answer["response"]["subtype"], answer["response"]["request_id"]), ("error", "init_1"))
+        self.assertIn("disallowed_skills", answer["response"]["error"])
+        self.assertEqual((typed["type"], typed["code"]), ("holder_error", "disallowed_skills"))
 
         # 3. Child crash while call in flight -> child_exited settles ambiguous cleanly
         s_in_r, s_in_w = os.pipe()
@@ -6782,7 +6888,7 @@ for line in sys.stdin:
                 on_turn_settle=lambda res, ok: tw_settles.append((dict(res), ok)),
                 query_egress_snapshot=_tw_snap,
             )
-            h_tw._init_done = True
+            h_tw._init_done = h_tw._expect_opencode_mcp = True
             h_tw._correlator.mark_init_predicate_passed(tools=frozenset({"read"}), manifest_tools=None)
             out_tw = h_tw.run_subprocess_session(proc_tw, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w)
             os.close(s_out_w)

@@ -1853,7 +1853,7 @@ class TestClaudeTurnReservations(_ModelFixture):
         self.holder._clock = lambda: 1.0
         if wire is not None:
             self.holder._running_subprocess = True
-        self.holder._init_done = True
+        self.holder._init_done = self.holder._expect_opencode_mcp = True
         self.holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
         self.io = t2c_holder._LoopIO(-1, -1, -1, -1, -1, 1.0, 1.0)
         self.writes = []
@@ -6965,7 +6965,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             }), encoding="ascii")
             self.assertEqual(t2c_shim.load_route(rt, "m1"), (8401, "tok1"))
             self.assertEqual(t2c_shim.load_route(rt, None), (8402, "tok2"))
-            with self.assertRaises(t2c_shim.ShimError):
+            with self.assertRaisesRegex(t2c_shim.ShimError, "belongs to an earlier session. Open /models"):
                 t2c_shim.load_route(rt, "unknown")
             with self.assertRaises(t2c_shim.ShimError):
                 t2c_shim.load_route(rt, "bad")
