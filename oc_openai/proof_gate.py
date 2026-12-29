@@ -297,20 +297,14 @@ def canonical_proof_body(approved_model: str) -> dict[str, object]:
 
 
 def _write_fd_fsync(fd: int, raw: bytes) -> None:
-    fd_owned = True
     try:
         os.fchmod(fd, 0o600)
-        stream = os.fdopen(fd, "wb")
-        fd_owned = False
-        with stream:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(raw)
             stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        if fd_owned:
-            with _suppress_oserror():
-                os.close(fd)
-        raise
+            os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _atomic_fsync_json(path: Path, payload: dict[str, object], *, exclusive: bool = False) -> None:

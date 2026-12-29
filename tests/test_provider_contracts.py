@@ -1,18 +1,24 @@
 """Tests for the shared metadata-only oc_providers contract and openai verify."""
 
+import ast
 from dataclasses import FrozenInstanceError
 import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import warnings
 from unittest.mock import patch
 
+from oc_egress import shim
+from oc_openai import proof_gate, shell_cleanup_owner
 from oc_openai.cli import Reason, RouteUnavailable, run
 from oc_providers import (
     ActiveBinding,
@@ -24,6 +30,8 @@ from oc_providers import (
 )
 from oc_providers.contracts import ProviderSessionAdapter, sanitize_display_text, scoped_provider_id
 from oc_providers import seccomp as seccomp_mod
+from oc_remote import bundle, image_builder, image_ledger, templates
+from oc_workflow import statechart_v2
 
 
 class _Terminal:
@@ -123,7 +131,183 @@ _SAMPLE_DEFAULT_PROFILE = {
 }
 
 
-class SeccompHelperTests(unittest.TestCase):
+class _ClosesOnce:
+    """Checks for everything that opens a file from its number. `_users_of_the_open_file` gives the calls by name."""
+
+    def _open_files(self):
+        """The number and the file behind it, for each open file of this process."""
+        found = {}
+        for number in map(int, os.listdir("/proc/self/fd")):
+            try:
+                info = os.fstat(number)
+            except OSError:  # the one that listdir itself used
+                continue
+            found[number] = (info.st_dev, info.st_ino)
+        return found
+
+    def test_an_interrupt_while_the_file_is_opened_stays_an_interrupt(self):
+        """The signal comes when Python has made the file object, but has not given it to us yet."""
+        fdopen = os.fdopen
+
+        def interrupted(*args, **options):
+            return fdopen(*args, **options), signal.raise_signal(signal.SIGINT)
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        users = self._users_of_the_open_file()
+        for name, use in users.items():
+            before = self._open_files()
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore", ResourceWarning)
+                with patch.object(os, "fdopen", interrupted), self.assertRaises(KeyboardInterrupt):
+                    use()
+                self.assertEqual(self._open_files(), before)
+
+    def test_a_file_with_the_same_number_is_never_closed(self):
+        """os.fdopen closes its file and fails. Before we can do anything, somebody else opens a file of their own."""
+        fdopen, others = os.fdopen, []
+        other = self.root / "of-somebody-else"
+        other.write_text("of somebody else")
+
+        def taken(*args, **options):
+            fdopen(*args, **options).close()
+            others.append(os.open(other, os.O_RDONLY))
+            raise KeyboardInterrupt
+
+        users = self._users_of_the_open_file()
+        for name, use in users.items():
+            before = self._open_files()
+            with self.subTest(name):
+                with patch.object(os, "fdopen", taken), self.assertRaises(KeyboardInterrupt):
+                    use()
+                info = other.stat()
+                self.assertEqual(self._open_files(), before | {others[-1]: (info.st_dev, info.st_ino)})
+                os.close(others[-1])
+
+    def test_the_file_is_closed_once_when_all_goes_well(self):
+        users = self._users_of_the_open_file()
+        for name, use in users.items():
+            before = self._open_files()
+            with self.subTest(name):
+                use()
+                self.assertEqual(self._open_files(), before)
+
+
+class OpenedByNumberTests(_ClosesOnce, unittest.TestCase):
+    """The same checks for the other modules. Each has the form in its own code: few imports are allowed there."""
+
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.root.chmod(0o700)
+
+    def _users_of_the_open_file(self):
+        folder, target = self.root / "folder", self.root / "target"
+        cache, build = folder / image_builder._OMZ_DIR_NAME, folder / "build"
+        for path in (folder, target, cache, build):
+            path.mkdir(mode=0o700)
+        image = "sha256:" + "a" * 64
+        for path, text in ((folder / "file", "text"), (folder / "ledger", "{}"), (build / "relay.iid", image),
+                           (cache / image_builder._OMZ_RECEIPT_NAME, "{}")):
+            path.write_text(text)
+            path.chmod(0o600)
+        source = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, source)
+        copies = iter(range(9))
+
+        def copy_entry():
+            fresh = target / f"copy-{next(copies)}"
+            fresh.mkdir()
+            destination = os.open(fresh, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                image_builder._copy_regular_entry(source, destination, "file")
+            finally:
+                os.close(destination)
+            self.assertEqual((fresh / "file").read_text(), "text")
+
+        def copy_for_merge():
+            budget = statechart_v2._CopyBudget(9, 99)
+            statechart_v2._copy_regular_file_nofollow(source, "file", target / "merge", "x", budget)
+            self.assertEqual((target / "merge").read_text(), "text")
+
+        def write_ready():
+            shim._write_ready_file(target, 18080)
+            self.assertEqual((target / "ready").read_text(), "18080\n")
+
+        def write_evidence():
+            path = target / f"evidence-{next(copies)}"
+            proof_gate._write_fd_fsync(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), b"text")
+            self.assertEqual(path.read_text(), "text")
+
+        def write_journal():
+            shell_cleanup_owner._atomic_fsync_write(target / "journal", b"text")
+            self.assertEqual((target / "journal").read_text(), "text")
+
+        def reads(expected, function, *words, **options):
+            return lambda: self.assertEqual(function(*words, **options), expected)
+
+        return {
+            "bundle source": reads(b"text", bundle._read_regular_rel_fd, source, "file"),
+            "bundle file": reads(b"text", bundle._read_private_regular_fd, source, "file"),
+            "helper": reads(b"text", templates._read_regular_in_dir, source, "file"),
+            "ledger": reads({}, image_ledger.RemoteImageLedger(folder / "ledger").load),
+            "cache file": reads(
+                b"text", image_builder._read_verified_file_bytes, source, "file", rel="file", euid=os.geteuid()),
+            "cache receipt": reads(False, image_builder._verify_omz_cache, source, "another one"),
+            "image ID": reads("a" * 64, image_builder._parse_iid_file, source, "build", "relay"),
+            "copy for an image": copy_entry,
+            "copy for a merge": copy_for_merge,
+            "ready file": write_ready,
+            "evidence": write_evidence,
+            "journal": write_journal,
+        }
+
+
+class ClosingRuleTests(unittest.TestCase):
+    """Only one side may own a file number: os.fdopen or os.close."""
+
+    ROOT = Path(__file__).resolve().parents[1]
+    # Here os.close gets another number, and only the variable has the same name.
+    OTHER_NUMBER = {("oc-opencode-update.py", "read_old"), ("oc-opencode-update.py", "promote"),
+                    ("tools/dashboard/generate.py", "_write_file_at")}
+
+    @staticmethod
+    def _closes_twice(function):
+        """Whether a function closes a number itself that it also gives to os.fdopen without closefd=False."""
+        given, closed = set(), set()
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            name, number = ast.unparse(node.func), ast.unparse(node.args[0])
+            if name == "os.close":
+                closed.add(number)
+            elif name == "os.fdopen" and "closefd=False" not in map(ast.unparse, node.keywords):
+                given.add(number)
+        return bool(given & closed)
+
+    def _functions(self, source):
+        kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+        return [node for node in ast.walk(ast.parse(source)) if isinstance(node, kinds)]
+
+    def test_no_function_closes_a_number_that_a_stream_owns(self):
+        paths = [path for pattern in ("*.py", "oc_*/**/*.py", "tools/**/*.py") for path in self.ROOT.glob(pattern)]
+        self.assertIn(self.ROOT / "oc_providers/seccomp.py", paths)
+        sources = {path: text for path in paths if "os.fdopen(" in (text := path.read_text(encoding="utf-8"))}
+        found = {(str(path.relative_to(self.ROOT)), function.name) for path, text in sources.items()
+                 for function in self._functions(text) if self._closes_twice(function)}
+        self.assertEqual(found, self.OTHER_NUMBER)
+
+    def test_the_rule_sees_the_wrong_form_and_accepts_the_right_one(self):
+        wrong = "def f(fd):\n try:\n  with os.fdopen(fd, 'rb') as s:\n   fd = -1\n finally:\n  os.close(fd)\n"
+        for source, expected in ((wrong, True), (wrong.replace("'rb'", "'rb', closefd=True"), True),
+                                 (wrong.replace("'rb'", "'rb', closefd=False"), False),
+                                 (wrong.replace("os.close(fd)", "os.close(other)"), False),
+                                 (wrong.replace("def f", "async def f"), True)):
+            with self.subTest(source):
+                self.assertEqual([self._closes_twice(function) for function in self._functions(source)], [expected])
+
+
+class SeccompHelperTests(_ClosesOnce, unittest.TestCase):
     def setUp(self):
         scratch = TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -210,14 +394,54 @@ class SeccompHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(seccomp_mod.SeccompProfileError, "size limit"):
             seccomp_mod.read_checked_source_file(big)
 
-        # _fdopen_checked closes raw fd if os.fdopen fails
+        # stream_closed_once closes raw fd if os.fdopen fails
         r_fd, w_fd = os.pipe()
         os.close(w_fd)
         with patch.object(seccomp_mod.os, "fdopen", side_effect=RuntimeError("boom")), \
                 patch.object(seccomp_mod.os, "close", wraps=os.close) as close_spy:
             with self.assertRaisesRegex(RuntimeError, "boom"):
-                seccomp_mod._fdopen_checked(r_fd, "rb")
+                with seccomp_mod.stream_closed_once(r_fd, "rb"):
+                    self.fail("there is no open file")
         close_spy.assert_called_once_with(r_fd)
+
+    def _users_of_the_open_file(self):
+        """Everything in this module that opens a file, ready to be called."""
+        source = self.root / "default.json"
+        source.write_bytes(self.raw)
+        source.chmod(0o644)
+        body, digest = seccomp_mod.derive_seccomp_profile(self.raw)
+        run_dir, fresh = self.root / "run", self.root / "fresh"
+        for folder in (run_dir, fresh):
+            folder.mkdir(mode=0o700)
+        profile = seccomp_mod.write_profile_atomic(run_dir, body, digest)
+
+        def host_text():
+            output = io.TextIOWrapper(io.BytesIO())
+            with patch.object(sys, "argv", ["-c", str(source)]), patch.object(sys, "stdout", output):
+                exec(compile(seccomp_mod.HOST_READ_DEFAULT_PROFILE_PY, "host text", "exec"), {})
+            self.assertEqual(output.buffer.getvalue(), self.raw)
+
+        return {
+            "host text": host_text,
+            "read": lambda: seccomp_mod.read_checked_source_file(source),
+            "verify": lambda: seccomp_mod.verify_profile_file(profile, digest),
+            "write": lambda: seccomp_mod.write_profile_atomic(fresh, body, digest),
+        }
+
+    def test_an_interrupted_write_leaves_no_file(self):
+        body, digest = seccomp_mod.derive_seccomp_profile(self.raw)
+        run_dir = self.root / "run"
+        run_dir.mkdir(mode=0o700)
+        with patch.object(os, "fdopen", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            seccomp_mod.write_profile_atomic(run_dir, body, digest)
+        self.assertEqual(list(run_dir.iterdir()), [])
+
+    def test_what_was_written_is_in_the_file_before_it_is_closed(self):
+        target = self.root / "written"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with seccomp_mod.stream_closed_once(fd, "wb") as stream:
+            stream.write(b"short")  # stays in the stream's own memory until then
+        self.assertEqual(target.read_bytes(), b"short")
 
     def test_write_verify_prepare_and_hardening_verification_fail_closed(self):
         body, digest = seccomp_mod.derive_seccomp_profile(self.raw)
