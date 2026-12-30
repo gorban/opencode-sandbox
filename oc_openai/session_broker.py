@@ -72,7 +72,7 @@ from oc_providers.prepared_route import PreparedRouteGrant, build_prepared_worke
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
 from .connection import ConnectionError
-from .connection_state import decode_json
+from .connection_state import CONTEXT_TOO_LONG, decode_json
 from .exposure import ExposureError, ExposureLedger
 from .live import make_backend
 from .profiles import ProfileError
@@ -99,6 +99,7 @@ from .managed.runtime import (
 )
 from .responses import INTERACTIVE_STREAM_LIMITS, StreamFailure
 from .session_protocol import (
+    CONTEXT_TOO_LONG_MESSAGE,
     MAX_INTERACTIVE_BODY,
     MAX_INTERACTIVE_HEADER,
     ReasoningVault,
@@ -187,6 +188,7 @@ _ERROR_MAP = {
         "request_too_large",
         "Request exceeds the sandbox size limit after reasoning expansion. Run /compact or start a new session to shorten the conversation.",
     ),
+    "chatgpt_context_too_long": (400, CONTEXT_TOO_LONG, CONTEXT_TOO_LONG_MESSAGE),
     "chatgpt_usage_unavailable": (503, "usage_unavailable", "ChatGPT usage service is unavailable."),
     "chatgpt_unavailable": (503, "provider_unavailable", "OpenAI is temporarily unavailable."),
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
@@ -1157,6 +1159,13 @@ class SessionBroker:
 
         return before_write
 
+    def _project_event(self, projector: SessionStreamProjector, event: dict) -> list[bytes]:
+        with self._vault_lock:
+            frames = projector.feed(event)
+        if projector.context_too_long and self._proof_gate is not None:
+            raise StreamAborted("provider_response_failed")
+        return frames
+
     def _pump_upstream_events(
         self, peer: socket.socket, upstream_events, projector: SessionStreamProjector,
         state: dict, claim: object,
@@ -1168,10 +1177,10 @@ class SessionBroker:
         self._send_fenced(peer, headers)
         for event in upstream_events:
             self._require_turn_active()
-            with self._vault_lock:
-                frames = projector.feed(event)
-            for frame in frames:
+            for frame in self._project_event(projector, event):
                 self._send_fenced(peer, encode_chunk(frame))
+            if projector.context_too_long:
+                break  # Nothing after a failure is of use, so the connection to OpenAI ends here.
         self._require_turn_active()
         with self._vault_lock:
             tail = projector.finalize()
@@ -1251,7 +1260,8 @@ class SessionBroker:
                             streamed_text=projector.streamed_assistant_text,
                             tool_calls=projector.tool_calls,
                         )
-                    return "completed", projector.usage
+                    outcome = "chatgpt_context_too_long" if projector.context_too_long else "completed"
+                    return outcome, projector.usage
             except (ConnectionError, ProfileError) as error:
                 self._record_turn_error_flags(error, attempt_state, state, requested_effort)
                 raise

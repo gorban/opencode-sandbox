@@ -27,6 +27,8 @@ class ConnectionError(RuntimeError):
 CREATE_FLAGS = os.O_CLOEXEC | os.O_NOFOLLOW
 MAX_STATE = 128 * 1024
 MAX_WORKER_LEASES = 16
+# How OpenAI says that a conversation is too long, and how OpenCode wants to hear it.
+CONTEXT_TOO_LONG = "context_length_exceeded"
 LOCK_SECONDS = 0.6
 
 

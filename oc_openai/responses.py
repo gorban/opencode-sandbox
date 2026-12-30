@@ -12,7 +12,7 @@ import ssl
 import threading
 import time
 
-from .connection_state import ConnectionError, decode_json
+from .connection_state import CONTEXT_TOO_LONG, ConnectionError, decode_json
 
 AUTH_HOST = "auth.openai.com"
 API_HOST = "api.openai.com"
@@ -890,5 +890,7 @@ def response_error(status, body, *, requested_effort: str | None = None):
         }
         if isinstance(code, str) and code in known:
             return known[code]
+        if status == 400 and code == CONTEXT_TOO_LONG:
+            return "chatgpt_context_too_long"
     return {401: "chatgpt_auth_rejected", 403: "chatgpt_access_refused", 503: "chatgpt_unavailable"}.get(
                 status, "provider_response_failed")

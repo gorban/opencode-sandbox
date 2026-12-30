@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 
-from .connection_state import decode_json
+from .connection_state import CONTEXT_TOO_LONG, decode_json
 
 from oc_providers.contracts import VALID_REASONING_EFFORTS
 from oc_providers.launch_limits import (
@@ -66,6 +66,9 @@ _ALLOWED_TEXT_PART_TYPES = frozenset({"input_text", "output_text", "refusal"})
 _ALLOWED_ROLES = frozenset({"user", "assistant", "developer", "system"})
 
 _EVENT_CREATED = "response.created"
+_EVENT_FAILED = "response.failed"
+_EVENT_IN_PROGRESS = "response.in_progress"
+_EVENT_QUEUED = "response.queued"
 _EVENT_ITEM_ADDED = "response.output_item.added"
 _EVENT_TEXT_DELTA = "response.output_text.delta"
 _EVENT_TEXT_DONE = "response.output_text.done"
@@ -73,7 +76,7 @@ _EVENT_COMPLETED = "response.completed"
 _DELTA_SUFFIX = ".delta"
 
 _ALLOWED_STREAM_EVENTS = frozenset({
-    _EVENT_CREATED, "response.in_progress", "response.queued",
+    _EVENT_CREATED, _EVENT_IN_PROGRESS, _EVENT_QUEUED,
     _EVENT_ITEM_ADDED, "response.output_item.done",
     "response.content_part.added", "response.content_part.done",
     _EVENT_TEXT_DELTA, _EVENT_TEXT_DONE,
@@ -98,6 +101,10 @@ _MODERATION_ENTRY_KEYS = frozenset({
 })
 _MODERATION_CLASSIFIER_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z", re.ASCII)
 MAX_BUFFERED_TOOL_BYTES = 2 * 1024 * 1024
+CONTEXT_TOO_LONG_MESSAGE = "The conversation is too long for this model. Run /compact or start a new session."
+_BEFORE_AN_ANSWER = frozenset({
+    _EVENT_CREATED, _EVENT_IN_PROGRESS, _EVENT_QUEUED, "response.metadata", "ping", "keepalive",
+})
 
 
 class RequestRefused(ValueError):
@@ -862,6 +869,8 @@ class SessionStreamProjector:
         self._non_tool_indices: set[int] = set()
         self._saw_refusal = False
         self._completed_seen = False
+        self._answer_begun = False
+        self.context_too_long = False
         self.tool_calls = 0
         self._streamed_text_deltas: list[str] = []
         self.completed_assistant_text: str | None = None
@@ -1243,7 +1252,7 @@ class SessionStreamProjector:
         return kind
 
     def _feed_lifecycle(self, kind: str, event: dict) -> list[bytes] | None:
-        if kind in ("response.in_progress", "response.queued"):
+        if kind in (_EVENT_IN_PROGRESS, _EVENT_QUEUED):
             return self._feed_progress(kind, event)
         if kind == _EVENT_ITEM_ADDED:
             return self._feed_output_item(kind, event, allow_vault=False)
@@ -1253,16 +1262,44 @@ class SessionStreamProjector:
             return self._feed_completed(event)
         return None
 
+    def _is_context_too_long(self, event) -> bool:
+        """True only for OpenAI's own word that the conversation is too long, before anything of an answer.
+
+        The scan for safety signs refuses every error. This one is laid beside the response instead of in it, so that
+        all of the event is still scanned, in one run and within the same limits.
+        """
+        response = event.get("response") if type(event) is dict and event.get("type") == _EVENT_FAILED else None
+        error = response.get("error") if type(response) is dict else None
+        if type(error) is not dict or error.get("code") != CONTEXT_TOO_LONG or self._answer_begun:
+            return False
+        if (self.upstream_response_id is None or response.get("id") != self.upstream_response_id
+                or response.get("status") != "failed" or response.get("output", []) != []):
+            return False
+        _scan_global_safety({**event, "response": [{**response, "error": None}, error]})
+        return True
+
+    def _note_answer_begun(self, kind: str, event: dict) -> None:
+        response = event.get("response")
+        if kind not in _BEFORE_AN_ANSWER or (type(response) is dict and response.get("output", []) != []):
+            self._answer_begun = True
+
     def feed(self, event: dict) -> list[bytes]:
         """Process one upstream event; return SSE frame bytes safe to emit immediately."""
+        if self._is_context_too_long(event):
+            # A failure of its own, never a completion: OpenCode shortens the conversation when it hears this code.
+            self.context_too_long = True
+            return [sse_frame(_EVENT_FAILED, {"type": _EVENT_FAILED, "response": {
+                "id": self.local_response_id, "object": "response", "status": "failed", "output": [],
+                "error": {"code": CONTEXT_TOO_LONG, "message": CONTEXT_TOO_LONG_MESSAGE}}})]
         kind = self._validate_event_kind(event)
+        self._note_answer_begun(kind, event)
         if kind in ("ping", "keepalive"):
             return []
         if kind == "response.metadata":
             _validate_metadata_event(event, self.upstream_response_id)
             self.metadata_checked += 1
             return []
-        if kind in ("response.failed", "response.incomplete", "error"):
+        if kind in (_EVENT_FAILED, "response.incomplete", "error"):
             raise StreamAborted(f"provider_{kind.replace('.', '_')}")
         if kind.startswith(_UNSUPPORTED_EVENT_PREFIXES) or kind not in _ALLOWED_STREAM_EVENTS:
             raise StreamAborted("unsupported_event")
@@ -1366,6 +1403,8 @@ class SessionStreamProjector:
         self._verify_tool_id_consistency()
 
     def finalize(self) -> list[bytes]:
+        if self.context_too_long:
+            return []
         if not self._completed_seen:
             raise StreamAborted("missing_completed")
         self._verify_buffered_tools()
