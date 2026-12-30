@@ -300,6 +300,19 @@ def _matches_receipt(stored, expected):
     )
 
 
+def _take_lock(lock, wait, cancelled):
+    """Try once, and then again until the wait is over or the start is cancelled."""
+    deadline = time.monotonic() + max(0.0, wait)
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline or (cancelled is not None and cancelled.is_set()):
+                raise ExposureError("exposure_lock_busy") from None
+            time.sleep(0.01)
+
+
 class ExposureLedger:
     """The caller provides an owner-only directory verified by the connection store.
 
@@ -310,7 +323,7 @@ class ExposureLedger:
         self._state_dir = state_dir
 
     @contextmanager
-    def _locked(self, *, wait: float = 0.0):
+    def _locked(self, *, wait: float = 0.0, cancelled=None):
         directory = lock = None
         try:
             directory = os.open(self._state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -322,15 +335,13 @@ class ExposureLedger:
             )
             if not _private_file(os.fstat(lock)):
                 raise ExposureError("untrusted_exposure_store")
-            deadline = time.monotonic() + max(0.0, wait)
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise ExposureError("exposure_lock_busy") from None
-                    time.sleep(0.01)
+            _take_lock(lock, wait, cancelled)
+            # The name may have changed during the wait. A lock on another file would protect nothing.
+            info = os.fstat(lock)
+            if not _private_file(info) or not os.path.samestat(
+                info, os.stat(_LOCK, dir_fd=directory, follow_symlinks=False)
+            ):
+                raise ExposureError("untrusted_exposure_store")
             yield directory
         except OSError:
             raise ExposureError("exposure_store_unavailable") from None
@@ -507,9 +518,9 @@ class ExposureLedger:
             return ExposureHold(blocked=False, file_count=0, unsettled_count=0, digest="")
         return ExposureHold(blocked=True, file_count=present, unsettled_count=unsettled, digest=hasher.hexdigest())
 
-    def inspect_hold(self) -> ExposureHold:
+    def inspect_hold(self, *, wait: float = 0.0, cancelled=None) -> ExposureHold:
         """Read-only inspection of whether an I4a/canary exposure hold blocks ordinary sends."""
-        with self._locked() as directory:
+        with self._locked(wait=wait, cancelled=cancelled) as directory:
             return self._inspect_locked(directory)
 
     @contextmanager
