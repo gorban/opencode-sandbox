@@ -39,6 +39,17 @@ new project dependencies can point.
 | Core, root service | `tools/oc_dns_route.py`, installed as `/usr/local/bin/oc-sandbox-dns-route` | Runs as root throughout. Standard library only. Keep the DNS responder unprivileged. |
 | Core, host helpers | `tools/oc_pg_migrate.py` and DNS, network and trust setup under `tools/` | Migration runs as the user with standard-library imports only. Preserve the checked sibling elevation helper and shared host tool validation. No product package imports. |
 
+Keep `oc_providers/contracts.py` usable without loading any provider implementation.
+For the Providers row above, check both the contract and `oc_providers/__init__.py`,
+which Python loads first. Use absolute standard library imports with explicit names
+in both files. Only the initializer may also use `from .contracts import` with named
+members. Move implementation dependencies into adapters or callers.
+
+The check covers static import statements in every scope and checks the top-level
+module name. Reviewers still check dynamic imports through `importlib` or `__import__`,
+actual module origins and deployment restrictions. Any future test selection must
+include `tests/test_ci.py` for changes to either file.
+
 ### Isolated processes
 
 | Owner and location | Boundary | Direction for new code |

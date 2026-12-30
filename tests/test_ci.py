@@ -3037,6 +3037,109 @@ class PlanBoundaryTests(unittest.TestCase):
             git.remaining()
 
 
+class ContractImportTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+    guide = 'See “Host and remote execution” in docs/architecture.md.'
+
+    def check_contract(self, root, *, file="contracts.py", refusal=None):
+        command = (sys.executable, '-IBS', str(self.root / 'tests/contract_imports.py'))
+        result = subprocess.run(command, cwd=root, env={}, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5, check=False)
+        message = result.stderr.decode('utf-8')
+        self.assertEqual(result.stdout, b'')
+        if refusal is None:
+            self.assertEqual(result.returncode, 0, message)
+            self.assertEqual(message, '')
+        else:
+            self.assertEqual(result.returncode, 1, message)
+            self.assertTrue(message.startswith(f'oc_providers/{file}:{refusal}: '), message)
+            self.assertTrue(message.endswith(self.guide + '\n'), message)
+            self.assertEqual(len(message.splitlines()), 1)
+
+    def test_shared_provider_contract(self):
+        self.assertIn('tests/contract_imports.py', ci.PYTHON_FILES)
+        self.assertIn('test_ci.py', core_coverage.SUITES)
+        self.assertIn('### Host and remote execution', (self.root / 'docs/architecture.md').read_text(encoding='utf-8'))
+        self.check_contract(self.root)
+
+    def test_import_statements_in_the_contract(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'oc_providers/contracts.py'
+            source.parent.mkdir()
+            source.with_name('__init__.py').touch()
+            source.write_bytes(b'import re as r\nfrom typing import Protocol as P\nraise RuntimeError\n')
+            self.check_contract(work)
+            for line, statement in (
+                (2, 'import oc_google'),
+                (2, 'import oc_claude as c'),
+                (2, 'import re, oc_openai'),
+                (2, 'from oc_remote import worker'),
+                (2, 'from . import catalog'),
+                (2, 'from .contracts import X'),
+                (2, 'from typing import *'),
+                (3, 'if False:\n    import oc_openai'),
+                (3, 'def f():\n    from oc_egress import config'),
+                (2, 'import third_party'),
+            ):
+                with self.subTest(statement=statement):
+                    source.write_text(f'# example\n{statement}\n', encoding='utf-8')
+                    self.check_contract(work, refusal=f'{line}: contract-import')
+
+    def test_initializer_can_reexport_named_contracts_only(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'oc_providers/__init__.py'
+            source.parent.mkdir()
+            source.with_name('contracts.py').write_bytes(b'import re\n')
+            self.check_contract(work, file=source.name, refusal='1: contract-source')
+            source.write_bytes(b'import re\nfrom .contracts import ProviderId as Id\n')
+            self.check_contract(work)
+            for statement in (
+                'from oc_claude import X',
+                'import oc_google as vendor',
+                'from .catalog import X',
+                'from .contracts import *',
+                'from ..contracts import X',
+                'from .contracts.private import X',
+                'from oc_providers.contracts import X',
+                'from typing import *',
+            ):
+                with self.subTest(statement=statement):
+                    source.write_text(f'# example\n{statement}\n', encoding='utf-8')
+                    self.check_contract(work, file=source.name, refusal='2: contract-import')
+
+    def test_unreadable_contract_source(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'oc_providers/contracts.py'
+            source.parent.mkdir()
+            self.check_contract(work, refusal='1: contract-source')
+            for name, data in (
+                ('syntax', b'from :'),
+                ('encoding', b'# coding: notknown\n'),
+                ('deep expression', b'-' * 200_000 + b'1'),
+                ('oversize', b'#' * 2_000_001),
+            ):
+                with self.subTest(name=name):
+                    source.write_bytes(data)
+                    self.check_contract(work, refusal='1: contract-source')
+
+    def test_contract_requires_regular_file_and_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / 'other'
+            target.mkdir()
+            (target / '__init__.py').touch()
+            (target / 'contracts.py').write_bytes(b'import re\n')
+            source = Path(work) / 'oc_providers/contracts.py'
+            source.parent.symlink_to(target)
+            self.check_contract(work, refusal='1: contract-source')
+            source.parent.unlink()
+            source.parent.mkdir()
+            source.symlink_to(target / 'contracts.py')
+            self.check_contract(work, refusal='1: contract-source')
+            source.unlink()
+            os.mkfifo(source)
+            self.check_contract(work, refusal='1: contract-source')
+
+
 class QualityTests(unittest.TestCase):
     def test_scope_and_shellcheck_invocation(self):
         def fake_tools(command, env, timeout, supervisor, *, scratch, print_output=True):

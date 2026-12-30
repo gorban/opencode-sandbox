@@ -557,6 +557,7 @@ PYTHON_FILES = (
     'tests/claude_picker_fixture.py',
     'tests/claude_picker_guest.py',
     'tests/bridge-staging-isolated.py',
+    'tests/contract_imports.py',
     'tests/coverage/c_native_namespace.py',
     'tests/coverage/test_c_native_namespace.py',
     'tests/test_bridge_script.py',
