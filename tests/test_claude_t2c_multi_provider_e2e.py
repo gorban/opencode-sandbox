@@ -453,7 +453,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             home_dir=Path(self.enterContext(tempfile.TemporaryDirectory())),
             runner_factory=lambda **_kw: self.fail("unexpected spawn"),
         )
-        allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug, "worker"): slug for slug in expected}
+        allowed_opaque = {t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, slug): slug for slug in expected}
         stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
         self.assertEqual(set(stock), set(allowed_opaque))
         for opaque_id, slug in allowed_opaque.items():
@@ -462,7 +462,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertEqual(stock[opaque_id]["variants"], [{"id": level, "settings": {"effort": level}} for level in efforts])
 
         missing = "claude-sonnet-4-6"
-        opaque_id = t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, missing, "worker")
+        opaque_id = t2c_session_adapter.claude_opaque_model_id(spec.scoped_id, missing)
         with patch.object(t2c_session_adapter, "CLAUDE_MODEL_EFFORTS", {k: v for k, v in expected.items() if k != missing}):
             stock = adapter.provider_config_entry(preflight, port=8401, worker_token="worker")["models"]
         self.assertNotIn("variants", stock[opaque_id])
@@ -616,8 +616,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     ports = {"openai--main": 8401, "google--main": 8402, "claude--personal": bound_p[0], "claude--work": bound_w[0]}
                     tokens = {"openai--main": "tok-oa", "google--main": "tok-gg", "claude--personal": tok_p, "claude--work": tok_w}
                     oc_cfg = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
-                    oid_p = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", tok_p)
-                    oid_w = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-opus-4-6", tok_w)
+                    oid_p = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6")
+                    oid_w = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-opus-4-6")
                     self.assertEqual(set(oc_cfg["providers"]), {"openai--main", "google--main", "claude-agent"})
                     self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["name"], "Claude Sonnet 4.6 - personal")
                     self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_w]["name"], "Claude Opus 4.6 - work")
@@ -1873,7 +1873,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             # 3. Real-entry Broker concurrency serialization on refresh.lock (same-broker + symlink refusal + wait-then-run)
             proof = secrets.token_bytes(32)
             tok = "tok-p10"
-            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             holder1_started = threading.Event()
             release_holder1 = threading.Event()
             spawn_count = [0]
@@ -2487,7 +2487,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             leak_tok = "sk-ant-oat01-LEAKEDCANARY0123456789"
             proof = secrets.token_bytes(32)
             wtok = "tok-p13"
-            oid = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", wtok)
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6")
             for surface in ("assistant", "thinking", "tool_arg", "result_err", "stderr_split", "stderr_preserves_stdout_tail"):
                 hs_dir = base / f"holds-s-{surface}"
                 hs_dir.mkdir(mode=0o700)
@@ -2630,7 +2630,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             config_dir=rec.config_dir,
         )
         tok = "tok-p12-prespawn"
-        oid = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", tok)
+        oid = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6")
         proof = secrets.token_bytes(32)
         sock_path = base / f"p12-drift-{secrets.token_hex(4)}.sock"
         spawned_n = [0]
@@ -2747,7 +2747,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         refresh_lock_timeout_s: float = 0.25,
     ) -> tuple[list[dict], int]:
         tok = f"tok-{snap.label}-{secrets.token_hex(3)}"
-        oid = t2c_session_adapter.claude_opaque_model_id(f"claude--{snap.label}", "claude-sonnet-4-6", tok)
+        oid = t2c_session_adapter.claude_opaque_model_id(f"claude--{snap.label}", "claude-sonnet-4-6")
         proof = secrets.token_bytes(32)
         sock_path = base / f"brk-{snap.label}-{secrets.token_hex(4)}.sock"
         spawned_n = [0]
@@ -2906,7 +2906,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 "    ready_marker.write_text(str(os.getpid()), encoding='ascii')\n"
                 "    return t2c_session_adapter.SpawnedClaudeProcess(proc=p, kill_fn=lambda: p.kill() if p.poll() is None else None, namespace_plan=None)\n"
                 "tok = 'tok-proc1'\n"
-                "oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6', tok)\n"
+                "oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6')\n"
                 "proof = secrets.token_bytes(32)\n"
                 "sock_path = base / 'proc1.sock'\n"
                 "brk = t2c_session_adapter.ClaudeT2cBroker(\n"
@@ -3116,7 +3116,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 "    plan = t2c_namespace.T2cNamespacePlan(unit='oc-claude-t2c-' + 'a'*24 + '.service', description='t', argv=(), workspace_dir=private_root / 'empty-cwd', managed_settings_dir=private_root / 'managed-settings', etc_dir=private_root, scratch_dir=private_root / 'home', config_lock_path=state_root / 'locks' / 'work.refresh.lock', post_execve_dumpable_note='t')\n"
                 "    return t2c_session_adapter.SpawnedClaudeProcess(proc=p, kill_fn=_fail_kill, namespace_plan=plan)\n"
                 "from oc_claude import t2c_namespace\n"
-                "tok = 'tok-u1'; oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6', tok); proof = secrets.token_bytes(32); sp = base / 'u1.sock'\n"
+                "tok = 'tok-u1'; oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6'); proof = secrets.token_bytes(32); sp = base / 'u1.sock'\n"
                 "brk = t2c_session_adapter.ClaudeT2cBroker(snapshot=snap, socket_path=sp, relay_proof=proof, worker_token=tok, allowed_opaque_models={oid: 'claude-sonnet-4-6'}, projected_models=(), hold_store=hs, rolling_ledger=t2c_accounting.DurableRollingLedger(base / 'led-u1'), request_budget=None, tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(derived_cwd='/sandbox/app', runner_factory=_unconf_runner, work_root=base, host_home=base, profile_dir=state_root / 'profiles' / 'work', locks_dir=state_root / 'locks', sandbox_root=sbox, version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r))))\n"
                 "brk.start()\n"
                 "try:\n"
@@ -3180,7 +3180,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             fcntl.flock(lfd, fcntl.LOCK_EX)
             try:
                 tok_r = "tok-rev"
-                oid_r = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_r)
+                oid_r = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
                 proof_r = secrets.token_bytes(32)
                 sp_r = base / "rev.sock"
                 rev_spawns = [0]
@@ -3214,7 +3214,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
                 # 3. P1-1: Installation / feature-flag drift while waiting on lock -> refused after lock acquired, 0 spawns!
                 tok_d = "tok-drift"
-                oid_d = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_d)
+                oid_d = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
                 proof_d = secrets.token_bytes(32)
                 sp_d = base / "drift.sock"
                 drift_spawns = [0]
@@ -3295,7 +3295,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         killed_after_err = [False]
         closed_ctl = [False]
         tok_e = "tok-err"
-        oid_e = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_e)
+        oid_e = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         proof_e = secrets.token_bytes(32)
         sp_e = base / "post-spawn-err.sock"
 
@@ -3333,7 +3333,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         # (c) Unconfirmed termination + hold write OSError -> .run-open marker STAYS across broker.close() ->
         #     next start refuses with previous_run_not_finished (0 spawns)!
         tok_k = "tok-ret"
-        oid_k = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_k)
+        oid_k = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         proof_k = secrets.token_bytes(32)
         sp_k = base / "retain.sock"
         marker_path = mgr.locks_root / t2c_namespace.profile_run_open_marker_filename("work")
@@ -3398,7 +3398,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         # (c2) Credential-leak hold persistence failure (even when reap & scan are clean!) leaves .run-open marker ->
         #      broker closes -> next start refuses (0 spawns)!
         tok_lk = "tok-leakm"
-        oid_lk = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_lk)
+        oid_lk = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         proof_lk = secrets.token_bytes(32)
         sp_lk = base / "leakm.sock"
         ws_lk = base / "ws-lk"
@@ -3485,7 +3485,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             "rec = next(r for r in mgr.load_records() if r.label == 'work')\n"
             "hs = OrdinaryHoldStore(state_root / 'holds', 'claude', require_scope_key=True, sandbox_root=sbox)\n"
             "snap = t2c_session_adapter.ClaudeProfileSnapshot(label='work', account_hold_key=rec.account_hold_key, install_root=rec.install_root, config_dir=rec.config_dir, binary_pin=rec.binary_pin, observed_claude_version=rec.observed_claude_version, models=rec.models)\n"
-            "tok = 'tok-sigk'; oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6', tok); proof = secrets.token_bytes(32); sp = base / 'sigk.sock'\n"
+            "tok = 'tok-sigk'; oid = t2c_session_adapter.claude_opaque_model_id('claude--work', 'claude-sonnet-4-6'); proof = secrets.token_bytes(32); sp = base / 'sigk.sock'\n"
             "def _runner(**_kw):\n"
             "    p = subprocess.Popen([sys.executable, '-c', 'import sys; sys.exit(0)'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
             "    p.wait()\n"
@@ -3563,7 +3563,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             ("seccomp_memfd_failed", "holder launch refused (seccomp_memfd_failed)"),
         ):
             tok_n = f"tok-{ref_code[:4]}"
-            oid_n = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_n)
+            oid_n = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             proof_n = secrets.token_bytes(32)
             sp_n = base / f"narrow-{ref_code[:4]}.sock"
             brk_n = t2c_session_adapter.ClaudeT2cBroker(
@@ -3613,7 +3613,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         locked_parent.chmod(0o500)
         pending: list[Path] = []
         tok_c = "tok-retryc"
-        oid_c = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_c)
+        oid_c = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         proof_c = secrets.token_bytes(32)
         sp_c = base / "retryc.sock"
         brk_c = t2c_session_adapter.ClaudeT2cBroker(
@@ -3694,7 +3694,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
         ext_lim.acquire()
         try:
             tok_ex = "tok-extlim"
-            oid_ex = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_ex)
+            oid_ex = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             proof_ex = secrets.token_bytes(32)
             sp_ex = base / "extlim.sock"
             lease_ok = [True]
@@ -4748,7 +4748,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             ledger.reserve("crash-leftover-op", 1024)
             self.assertTrue(ledger.has_reservations())
             hold_store = OrdinaryHoldStore(state_dir / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
-            opaque = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", "tok-fa47")
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6")
             brk_reconcile = t2c_session_adapter.ClaudeT2cBroker(
                 snapshot=snap, socket_path=base / "reconcile.sock", relay_proof=b"a" * 32, worker_token="tok-fa47",
                 allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
@@ -5188,7 +5188,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             pf = adapter.preflight_instance(ProviderInstanceSpec("claude", "work", True, "subscription"))
             self.assertEqual(pf.readiness, ReadinessState.READY)
             tok = "tok-silence"
-            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
             revoked: list[int] = []
             with (
@@ -5399,7 +5399,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertFalse(adapter._multi_instance)
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
             tok = "tok-oneslot"
-            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             slot_root = base / "slot0"
             slot_root.mkdir(mode=0o700)
 
@@ -5974,7 +5974,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                             slot_ports={scoped: bound[0]},
                             slot_tokens={scoped: tok},
                         )
-                        opaque_sonnet = t2c_session_adapter.claude_opaque_model_id(scoped, "claude-sonnet-4-6", tok)
+                        opaque_sonnet = t2c_session_adapter.claude_opaque_model_id(scoped, "claude-sonnet-4-6")
                         run_fn(mounts.routes_path, opaque_sonnet)
                     finally:
                         rel_stop.set()
@@ -6301,7 +6301,7 @@ for raw in sys.stdin:
                     mounts = t2c_session_adapter.prepare_claude_agent_mounts(
                         base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
                     )
-                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
 
                     def _drive_shim(first_prompt: str, *, interrupt_on_tool: bool = False) -> list[dict]:
                         in_r, in_w = os.pipe()
@@ -6590,7 +6590,7 @@ for raw in sys.stdin:
                     mounts = t2c_session_adapter.prepare_claude_agent_mounts(
                         base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
                     )
-                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
                     tool_calls_seen: list[dict] = []
 
                     def _run_turn(prompt_text: str, *, include_partial: bool = True) -> list[dict]:
@@ -6868,7 +6868,7 @@ for raw in sys.stdin:
                     mounts = t2c_session_adapter.prepare_claude_agent_mounts(
                         base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
                     )
-                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
 
                     def _run_turn() -> list[dict]:
                         in_r, in_w = os.pipe()
@@ -7188,7 +7188,7 @@ for raw in sys.stdin:
             budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
             tok = "tok_" + "b" * 32
             proof = b"\x55" * 32
-            opaque = claude_opaque_model_id("claude/work", "claude-sonnet-4-6", tok)
+            opaque = claude_opaque_model_id("claude/work", "claude-sonnet-4-6")
             sock_path = base / "broker.sock"
 
             fake_claude_code = (

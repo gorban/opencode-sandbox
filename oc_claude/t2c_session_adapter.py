@@ -430,6 +430,7 @@ def build_claude_routes_payload(
 ) -> dict[str, object] | None:
     """Build the routes.json payload mapping opaque Claude model IDs to loopback port + worker_token."""
     models_map: dict[str, dict[str, object]] = {}
+    owners: dict[str, tuple[str, str]] = {}
     default_route: dict[str, object] | None = None
     for item in plan.admitted:
         if item.spec.kind != "claude":
@@ -439,7 +440,9 @@ def build_claude_routes_payload(
         if default_route is None or sid == plan.initial_provider_id:
             default_route = route_entry
         for slug in item.models:
-            opaque_id = claude_opaque_model_id(sid, slug, slot_tokens[sid])
+            opaque_id = claude_opaque_model_id(sid, slug)
+            if owners.setdefault(opaque_id, (sid, slug)) != (sid, slug):
+                raise ProviderIntegrityError(_ERR_INVALID_SLOT, "Two Claude models have the same model ID.")
             models_map[opaque_id] = route_entry
     if not models_map:
         return None
@@ -2874,7 +2877,7 @@ class ClaudeT2cSessionAdapter:
         worker_token: str,
         display_label: str | None = None,
     ) -> dict:
-        del port
+        del port, worker_token
         if preflight.readiness != ReadinessState.READY:
             raise ProviderIntegrityError("route_unqualified", f"Claude route '{preflight.spec.scoped_id}' is not ready.")
         if not _valid_models(preflight.models):
@@ -2882,7 +2885,7 @@ class ClaudeT2cSessionAdapter:
         label = display_label or preflight.spec.label
         models_block: dict[str, dict[str, object]] = {}
         for slug in preflight.models:
-            opaque_id = claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token)
+            opaque_id = claude_opaque_model_id(preflight.spec.scoped_id, slug)
             ctx_window, max_out = claude_display_limits(slug)
             models_block[opaque_id] = {
                 "name": f"{format_model_name('claude', slug)} - {label}",
@@ -2965,7 +2968,7 @@ class ClaudeT2cSessionAdapter:
         _write_private_file(job.source_dir / "t2c_relay.py", _RELAY_SOURCE_PATH.read_bytes(), mode=0o444)
 
         allowed_opaque = {
-            claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): slug
+            claude_opaque_model_id(preflight.spec.scoped_id, slug): slug
             for slug in preflight.models
         }
         release = _SlotReleaseGate()
@@ -2975,8 +2978,8 @@ class ClaudeT2cSessionAdapter:
             relay_proof=job.relay_proof,
             worker_token=worker_token,
             allowed_opaque_models=allowed_opaque,
-            # OpenCode keeps this list for later sessions, where these model IDs lead nowhere. The rows of the
-            # model picker come from the session's own configuration.
+            # OpenCode keeps this list for later sessions. They may offer other accounts and models, so the rows of
+            # the model picker come only from the session's own configuration.
             projected_models=(),
             hold_store=hold_store,
             rolling_ledger=rolling_ledger,

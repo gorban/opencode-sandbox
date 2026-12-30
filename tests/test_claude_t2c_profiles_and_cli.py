@@ -3045,7 +3045,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         from tests.test_claude_t2c_multi_provider_e2e import _fake_runner_factory
 
         tok = "tok-p14"
-        oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+        oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         sock_path = base / f"brk-{secrets.token_hex(4)}.sock"
         proof = secrets.token_bytes(32)
         brk = t2c_session_adapter.ClaudeT2cBroker(

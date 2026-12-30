@@ -2480,7 +2480,6 @@ class RemoteSessionTests(unittest.TestCase):
         sess_mod._configure_remote_claude_context(
             type("P", (), {"admitted": (type("I", (), {"spec": ProviderInstanceSpec(kind="claude", label="w", enabled=True, auth_mode="subscription"), "models": ("claude-sonnet-4-6",)})(),)})(),
             {"claude": object()},  # type: ignore[dict-item]
-            {"claude--w": "tok"},
             derived_cwd="/sandbox",
         )
         # _claude_unit_paths_for_plan includes non-claude skip and ClaudeProfileSnapshot install_root/config_dir
@@ -3443,15 +3442,14 @@ class RemoteSessionTests(unittest.TestCase):
 
             self.assertEqual(rc, 0, msg=f"tools={tools_mode} err={err_lines}")
             self.assertEqual(configure_claude.call_count, 1)
-            launch_plan, _live_adapters, tokens = configure_claude.call_args.args
-            self.assertEqual(set(tokens), {item.spec.scoped_id for item in launch_plan.admitted})
+            launch_plan, _live_adapters = configure_claude.call_args.args
             self.assertEqual(configure_claude.call_args.kwargs["derived_cwd"], "/sandbox")
             self.assertEqual(verify_pre.call_count, 1)
             self.assertEqual(verify_post.call_count, 1)
             for verifier in (verify_pre, verify_post):
                 self.assertTrue(verifier.call_args.kwargs["expect_claude"])
                 self.assertEqual(verifier.call_args.kwargs["expected_shim_sha256"], sess_mod._bundle_claude_shim_sha256(bundle_with_shim))
-                self.assertEqual(len(verifier.call_args.kwargs["relay_mcs_levels"]), len(tokens))
+                self.assertEqual(len(verifier.call_args.kwargs["relay_mcs_levels"]), len(launch_plan.admitted))
             self.assertEqual(out_lines.count(cleanup_notice), int(tools_mode == "on"))
             self.assertFalse(any("was stopped because its route was revoked" in line for line in out_lines))
             self.assertFalse(any("SSH connection lost" in line for line in out_lines))
@@ -3507,7 +3505,7 @@ class RemoteSessionTests(unittest.TestCase):
             provider_config=cfg_multi,
             terminal=_FakeTerminal(),
         )
-        sess_mod._configure_remote_claude_context(plan_m, {"claude": ad_multi_rem}, toks_m, derived_cwd="/sandbox/sub/dir")
+        sess_mod._configure_remote_claude_context(plan_m, {"claude": ad_multi_rem}, derived_cwd="/sandbox/sub/dir")
         self.assertTrue(ad_multi_rem._multi_instance)
         self.assertEqual(ad_multi_rem._derived_cwd, "/sandbox/sub/dir")
         self.assertEqual(len(ad_multi_rem._foreign_labels), 2)

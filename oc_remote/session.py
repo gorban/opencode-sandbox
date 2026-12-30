@@ -1806,7 +1806,6 @@ class _RemoteDisclosureTerminal(LaunchTerminal):
 def _configure_remote_claude_context(
     plan,
     adapters: Mapping[str, ProviderSessionAdapter],
-    slot_tokens: Mapping[str, str],
     *,
     derived_cwd: str,
 ) -> None:
@@ -1817,7 +1816,7 @@ def _configure_remote_claude_context(
     configure = getattr(adapter, "configure_launch_context", None)
     if callable(configure):
         foreign_labels = {
-            claude_opaque_model_id(item.spec.scoped_id, slug, slot_tokens[item.spec.scoped_id]): item.spec.label
+            claude_opaque_model_id(item.spec.scoped_id, slug): item.spec.label
             for item in claude_items
             for slug in item.models
         }
@@ -3289,9 +3288,7 @@ def _execute_remote_launch(
         else:
             _install_bundle_if_needed(conn.ssh, conn.bundle)
         planned.verify_snapshot()
-        _configure_remote_claude_context(
-            planned.plan, planned.active_adapters, planned.slot_tokens, derived_cwd=planned.derived_cwd,
-        )
+        _configure_remote_claude_context(planned.plan, planned.active_adapters, derived_cwd=planned.derived_cwd)
         launch_defaults = _remote_launch_defaults(planned.plan)
         budget_coord = LaunchBudgetCoordinator(
             max_total_requests=launch_defaults.max_total_requests_per_launch,

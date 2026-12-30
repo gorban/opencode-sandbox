@@ -4439,7 +4439,7 @@ def _prepare_claude_session_mounts(root: Path, spec: dict, plan, adapters: dict,
     configure = getattr(adapter, "configure_launch_context", None)
     if callable(configure):
         foreign_labels = {
-            claude_opaque_model_id(item.spec.scoped_id, slug, slot_tokens[item.spec.scoped_id]): item.spec.label
+            claude_opaque_model_id(item.spec.scoped_id, slug): item.spec.label
             for item in claude_items
             for slug in item.models
         }
