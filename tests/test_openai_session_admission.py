@@ -698,7 +698,7 @@ class AdmissionTests(unittest.TestCase):
             return ("choice",), {}
 
         connection.models_with_metadata.side_effect = discover
-        with patch.object(adapter, "_inspect_shared_exposure", side_effect=lambda _backend: observed_hold):
+        with patch.object(adapter, "_inspect_shared_exposure", side_effect=lambda _backend, **_: observed_hold):
             route = adapter.preflight_for_admission(
                 provider, deadline=time.monotonic() + 1, cancelled=threading.Event(),
             )

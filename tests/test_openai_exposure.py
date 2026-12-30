@@ -1,8 +1,12 @@
+import fcntl
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from oc_openai.exposure import ExposureError, ExposureLedger, Phase, Slot, binding_digest
@@ -221,6 +225,108 @@ os._exit(91)
         with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
             self.ledger.reserve_diagnostic(ticket)
         self.assertFalse((self.root / "diagnostic-stream.json").exists())
+
+
+class HoldInspectionWaitTests(unittest.TestCase):
+    """Reading the hold while another command, or the watcher of a running session, has the lock."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.lock = self.root / "exposure.lock"
+        self.record = self.root / "exposure.json"
+        self.ledger = ExposureLedger(self.root)
+        self.assertFalse(self.ledger.inspect_hold().blocked)  # creates the lock file
+        self.holder = os.open(self.lock, os.O_RDWR | os.O_CLOEXEC)
+        self.addCleanup(os.close, self.holder)
+        fcntl.flock(self.holder, fcntl.LOCK_EX)
+
+    def release_after(self, seconds, first=lambda: None):
+        def release():
+            first()
+            fcntl.flock(self.holder, fcntl.LOCK_UN)
+        timer = threading.Timer(seconds, release)
+        self.addCleanup(timer.join)
+        timer.start()
+
+    def refused(self, code, **options):
+        started = time.monotonic()
+        with self.assertRaises(ExposureError) as caught:
+            self.ledger.inspect_hold(**options)
+        self.assertEqual(caught.exception.args, (code,))
+        return time.monotonic() - started
+
+    def test_a_lock_that_is_released_in_time_is_no_refusal(self):
+        self.release_after(0.3)
+        self.assertFalse(self.ledger.inspect_hold(wait=2.0).blocked)
+
+    def test_the_watcher_of_a_session_still_does_not_wait(self):
+        self.assertLess(self.refused("exposure_lock_busy"), 0.9)
+
+    def test_the_wait_has_an_end(self):
+        self.assertGreaterEqual(self.refused("exposure_lock_busy", wait=0.2), 0.2)
+
+    def test_a_cancelled_start_stops_waiting(self):
+        cancelled = threading.Event()
+        timer = threading.Timer(0.1, cancelled.set)
+        self.addCleanup(timer.join)
+        timer.start()
+        self.assertLess(self.refused("exposure_lock_busy", wait=30.0, cancelled=cancelled), 5.0)
+
+    def test_records_that_change_during_the_wait_are_read_after_it(self):
+        def private(text):
+            self.record.write_text(text, encoding="ascii")
+            self.record.chmod(0o600)
+
+        def linked():
+            private("[]")
+            (self.root / "second-name").hardlink_to(self.record)
+
+        for change, code in ((lambda: private("{"), "invalid_exposure_record"), (linked, "untrusted_exposure_store")):
+            with self.subTest(code=code):
+                fcntl.flock(self.holder, fcntl.LOCK_EX)
+                self.release_after(0.1, change)
+                self.refused(code, wait=2.0)
+
+    def test_a_reservation_made_during_the_wait_blocks(self):
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        ExposureLedger(other).reserve(Slot("b" * 32, "c" * 64, Phase.ORCHESTRATOR))
+        self.release_after(0.1, lambda: (other / "exposure.json").rename(self.record))
+        hold = self.ledger.inspect_hold(wait=2.0)
+        self.assertEqual((hold.blocked, hold.unsettled_count), (True, 1))
+
+    def test_a_lock_file_that_is_replaced_during_the_wait_is_refused(self):
+        def replaced():
+            self.lock.rename(self.root / "aside")
+            self.lock.touch(mode=0o600)
+
+        def removed():
+            self.lock.rename(self.root / "aside")
+
+        for change, code in ((replaced, "untrusted_exposure_store"), (removed, "exposure_store_unavailable"),
+                             (lambda: self.lock.chmod(0o644), "untrusted_exposure_store")):
+            with self.subTest(code=code):
+                self.lock.unlink(missing_ok=True)
+                (self.root / "aside").unlink(missing_ok=True)
+                self.lock.touch(mode=0o600)
+                holder = os.open(self.lock, os.O_RDWR | os.O_CLOEXEC)
+                self.addCleanup(os.close, holder)
+                fcntl.flock(holder, fcntl.LOCK_EX)
+
+                def finish(change=change, holder=holder):
+                    change()
+                    fcntl.flock(holder, fcntl.LOCK_UN)
+
+                timer = threading.Timer(0.1, finish)
+                self.addCleanup(timer.join)
+                timer.start()
+                self.refused(code, wait=2.0)
+
+    def test_an_unsafe_lock_file_is_refused_without_waiting(self):
+        self.lock.chmod(0o644)
+        self.assertLess(self.refused("untrusted_exposure_store", wait=30.0), 5.0)
 
 
 if __name__ == "__main__":

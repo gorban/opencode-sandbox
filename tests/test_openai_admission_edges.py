@@ -4,9 +4,11 @@ Nothing here reaches Podman or the host bridge. Host evidence comes from scripte
 in private scratch directories.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import ctypes
 from dataclasses import replace
+import fcntl
 from hashlib import sha256
 import gc
 import io
@@ -574,6 +576,102 @@ class SessionAdapterTests(unittest.TestCase):
                 with self.assertRaises(ProviderIntegrityError) as caught:
                     adapter._inspect_shared_exposure(adapter._backend)
                 self.assertEqual(caught.exception.code, code)
+
+    def exposure_store(self):
+        """An adapter with a real exposure store, and a descriptor that holds its lock like another command."""
+        backend = ScriptedBackend()
+        backend._state = _scratch(self)
+        adapter = self.adapter(backend)
+        self.assertIsNone(adapter._inspect_shared_exposure(backend))
+        holder = os.open(backend._state / 'exposure.lock', os.O_RDWR | os.O_CLOEXEC)
+        self.addCleanup(os.close, holder)
+        return adapter, backend, holder
+
+    def test_a_start_waits_for_a_busy_exposure_lock(self):
+        adapter, backend, holder = self.exposure_store()
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timer = threading.Timer(0.3, fcntl.flock, (holder, fcntl.LOCK_UN))
+        self.addCleanup(timer.join)
+        timer.start()
+        self.assertIsNone(adapter._inspect_shared_exposure(backend))
+
+    def test_a_lock_that_stays_busy_has_its_own_sentence(self):
+        adapter, backend, holder = self.exposure_store()
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        cancelled = threading.Event()
+        cancelled.set()
+        for options, shortest, longest in (({}, 2.0, 10.0), ({'deadline': time.monotonic()}, 0.0, 1.9),
+                                           ({'deadline': time.monotonic() + 60, 'cancelled': cancelled}, 0.0, 1.9)):
+            with self.subTest(options=options):
+                started = time.monotonic()
+                with self.assertRaises(ProviderIntegrityError) as caught:
+                    adapter._inspect_shared_exposure(backend, **options)
+                self.assertEqual(caught.exception.code, 'exposure_lock_busy')
+                self.assertEqual(str(caught.exception), 'Another oc-sandbox command is using the OpenAI request records. '
+                                                        'Try again in a moment.')
+                self.assertTrue(shortest <= time.monotonic() - started < longest)
+
+    def test_both_looks_of_a_start_end_with_its_deadline_and_its_cancellation(self):
+        for busy_from in ('the beginning', 'the model list'):
+            for ends_by in ('deadline', 'cancellation'):
+                with self.subTest(busy_from=busy_from, ends_by=ends_by):
+                    adapter, backend, holder = self.exposure_store()
+                    cancelled = threading.Event()
+
+                    def models(binding, holder=holder, **_):
+                        fcntl.flock(holder, fcntl.LOCK_EX)
+                        return ('model',), {}
+
+                    connection = types.SimpleNamespace(models_with_metadata=models)
+                    backend.profile_connection = lambda label, connection=connection: (_profile(label), connection, 'binding')
+                    if busy_from == 'the beginning':
+                        fcntl.flock(holder, fcntl.LOCK_EX)
+                    if ends_by == 'cancellation':
+                        cancelled.set()
+                    started = time.monotonic()
+                    deadline = started + (0.2 if ends_by == 'deadline' else 60)
+                    with self.assertRaises(ProviderIntegrityError) as caught:
+                        adapter.preflight_for_admission(self.instance, deadline=deadline, cancelled=cancelled)
+                    self.assertEqual(caught.exception.code, 'exposure_lock_busy')
+                    self.assertLess(time.monotonic() - started, 1.9)
+
+    def test_a_broken_record_keeps_the_integrity_sentence(self):
+        adapter, backend, _ = self.exposure_store()
+        record = backend._state / 'exposure.json'
+        record.write_text('{', encoding='ascii')
+        record.chmod(0o600)
+        with self.assertRaisesRegex(ProviderIntegrityError, r'failed integrity checks \(invalid_exposure_record\)'):
+            adapter._inspect_shared_exposure(backend)
+
+    def test_two_starts_at_once_beside_the_watcher_of_a_running_session(self):
+        adapter, backend, _ = self.exposure_store()
+        connection = types.SimpleNamespace(models_with_metadata=lambda binding, **_: (('model',), {}))
+        backend.profile_connection = lambda label: (_profile(label), connection, 'binding')
+        inspect, together = session_adapter.ExposureLedger._inspect_locked, threading.Barrier(2, timeout=10)
+
+        def slow(ledger, directory):
+            time.sleep(0.1)
+            return inspect(ledger, directory)
+
+        def start():
+            together.wait()
+            return adapter.preflight_for_admission(self.instance, deadline=time.monotonic() + 60, cancelled=threading.Event())
+
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(0.05):
+                with contextlib.suppress(ExposureError):
+                    session_adapter.ExposureLedger(backend._state).inspect_hold()
+
+        with patch.object(session_adapter.ExposureLedger, '_inspect_locked', slow), ThreadPoolExecutor(3) as pool:
+            watcher = pool.submit(watch)
+            try:
+                results = [result.result(timeout=30) for result in (pool.submit(start), pool.submit(start))]
+            finally:
+                done.set()
+            watcher.result(timeout=30)
+        self.assertEqual([result.readiness for result in results], [ReadinessState.READY] * 2)
 
     def test_model_discovery_failures_are_integrity_errors_only_for_the_store(self):
         adapter = self.adapter(ScriptedBackend())

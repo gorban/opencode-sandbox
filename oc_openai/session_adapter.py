@@ -46,6 +46,9 @@ from .session_broker import (
 
 _ERR_PROFILE_INTEGRITY = "OpenAI profile registry failed integrity checks."
 _ERR_STORE_INTEGRITY = "OpenAI credential store failed integrity checks."
+_ERR_EXPOSURE_BUSY = "Another oc-sandbox command is using the OpenAI request records. Try again in a moment."
+# Every running session reads these records several times a second, so a start can meet a held lock.
+_EXPOSURE_WAIT_SECONDS = 2.0
 _FALLBACK_LABEL = "<label>"
 _EXPIRED_SIGNIN_TEMPLATE = "Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect {label}"
 
@@ -383,13 +386,18 @@ class OpenAISessionAdapter:
             )
         return tuple(discovered)
 
-    def _inspect_shared_exposure(self, backend) -> ExposureHoldSummary | None:
+    def _inspect_shared_exposure(self, backend, *, deadline=None, cancelled=None) -> ExposureHoldSummary | None:
+        wait = _EXPOSURE_WAIT_SECONDS
+        if deadline is not None:
+            wait = min(wait, deadline - time.monotonic())
         try:
-            hold = ExposureLedger(backend._state).inspect_hold()
+            hold = ExposureLedger(backend._state).inspect_hold(wait=wait, cancelled=cancelled)
         except ExposureError as exc:
             code = exc.args[0] if exc.args and type(exc.args[0]) is str else "exposure_store_unavailable"
             raise ProviderIntegrityError(
-                code, f"OpenAI exposure ledger failed integrity checks ({code})."
+                code,
+                _ERR_EXPOSURE_BUSY if code == "exposure_lock_busy"
+                else f"OpenAI exposure ledger failed integrity checks ({code}).",
             ) from None
         if not hold.blocked:
             return None
@@ -555,7 +563,7 @@ class OpenAISessionAdapter:
         if held_before is not None:
             return held_before
 
-        exposure_hold = self._inspect_shared_exposure(backend)
+        exposure_hold = self._inspect_shared_exposure(backend, deadline=deadline, cancelled=cancelled)
         models, model_metadata, model_error = self._preflight_models(
             conn, binding, deadline=deadline, cancelled=cancelled,
         )
@@ -568,7 +576,7 @@ class OpenAISessionAdapter:
             )
         if deadline is not None:
             # A hold can change while authenticated model discovery is in flight.
-            exposure_hold = self._inspect_shared_exposure(backend)
+            exposure_hold = self._inspect_shared_exposure(backend, deadline=deadline, cancelled=cancelled)
             held_after = self._inspect_ordinary_hold(backend, instance, account_key)
             if held_after is not None:
                 return held_after
