@@ -153,7 +153,9 @@ configuration and policy. One provider can reach this milestone while the others
   model or the other instance's valid token. Earlier conversation text may follow
   a switch. Remove another instance's reasoning, encrypted content, signatures and response
   identifiers from that history before sending. Refuse with zero bytes another instance's token,
-  model or continuation reference, and never resolve another instance's vault handle. Test this
+  model or continuation reference, and never resolve another instance's vault handle. One
+  exception: a reasoning item whose local handle this instance does not keep, from another
+  instance or an earlier start, is left out as a whole, and the rest is sent. Test this
   between two instances of one provider as well as across providers. Test that a launch cannot
   widen its placement or `--provider` narrowing.
 

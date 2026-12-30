@@ -235,7 +235,7 @@ class RequestSanitizerTests(unittest.TestCase):
             ([{**reasoning, 'id': 'bad id'}], 'invalid_request'),
             ([{**reasoning, 'summary': 'x'}], 'invalid_request'),
             ([{**reasoning, 'summary': [{'type': 'other', 'text': 'x'}]}], 'invalid_request'),
-            ([{'type': 'reasoning', 'id': 'rs_local_9'}], 'invalid_reasoning_handle'),
+            ([{**reasoning, 'encrypted_content': 'x'}], 'invalid_reasoning_handle'),
             ([{**reasoning, 'status': 'in_progress'}], 'invalid_request'),
         )
         for items, code in cases:
@@ -279,26 +279,21 @@ class InterruptedAnswerTests(unittest.TestCase):
                     self.assertNotIn('half a thought', json.dumps(body))
                     self.assertNotIn('cipher', json.dumps(body))
 
-    def test_only_the_exact_item_of_this_session_is_left_out(self):
-        done, running = self.interrupted(thought_done=True), self.interrupted(thought_done=False)
-        for changes in ({'encrypted_content': sp.HANDLE_PREFIX + 'x'}, {'encrypted_content': 'cipher'},
-                        {'encrypted_content': 7}, {'id': 'rs_local_9'}, {'id': 'rs_local_9', 'encrypted_content': None},
-                        {'id': running['id']}):
-            with self.subTest(changes=changes), self.assertRaises(RequestRefused) as caught:
-                self.ask({**done, **changes})
+    def test_a_handle_of_a_wrong_form_is_refused(self):
+        done = self.interrupted(thought_done=True)
+        for handle in (sp.HANDLE_PREFIX + 'x', 'cipher', '', 7):
+            with self.subTest(handle=handle), self.assertRaises(RequestRefused) as caught:
+                self.ask({**done, 'encrypted_content': handle})
             self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
-        with (patch(f'{__name__}.MODELS', MODELS | {'gpt-y'}), self.assertRaises(RequestRefused) as caught):
-            self.ask(done, model='gpt-y')
-        self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
         with self.assertRaises(RequestRefused):
             _parse(_raw(_body(input=[done])), self.vault)
 
-    def test_another_session_refuses_the_interrupted_reasoning(self):
-        reasoning = self.interrupted(thought_done=True)
-        self.vault = sp.ReasoningVault()
-        with self.assertRaises(RequestRefused) as caught:
-            self.ask(reasoning)
-        self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+    def test_another_session_leaves_the_interrupted_reasoning_out(self):
+        for thought_done in (True, False):
+            with self.subTest(thought_done=thought_done):
+                reasoning = self.interrupted(thought_done=thought_done)
+                self.vault = sp.ReasoningVault()
+                self.assertEqual(len(self.ask(reasoning)['input']), 3)
 
     def test_an_answer_that_the_host_completed_after_the_interruption(self):
         # Esc during the thinking, then a tool call: nothing more is written to OpenCode until the answer is complete,
@@ -328,12 +323,189 @@ class InterruptedAnswerTests(unittest.TestCase):
         self.vault.store('rs_two', 'cipher2', MODEL)
         self.assertEqual(len(self.ask(reasoning)['input']), 3)
 
-    def test_the_list_of_items_is_bounded(self):
-        with patch.object(sp, 'MAX_HANDED_OUT_ITEMS', 1):
-            first, second = self.interrupted(thought_done=True), self.interrupted(thought_done=True)
-        self.assertEqual(len(self.ask(second)['input']), 3)
+
+OPENCODE_IMAGE = ('ghcr.io/anomalyco/opencode:2.3.0'
+                  '@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652')
+# How the real OpenCode of that image sends a conversation to us, recorded with our own configuration.
+# Only kinds and fields.
+OPENCODE_ITEMS = {
+    'user': {'role': 'user', 'content': [{'type': 'input_text'}]},
+    'answer': {'type': 'message', 'role': 'assistant', 'id': 'msg_local_1', 'status': 'completed',
+               'content': [{'type': 'output_text'}]},
+    'thought': {'type': 'reasoning', 'summary': []},
+    'seen thought': {'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': 'half a thought'}]},
+    'call': {'type': 'function_call', 'id': 'fc_local_2', 'call_id': ..., 'name': 'read', 'arguments': '{}'},
+    'result': {'type': 'function_call_output', 'call_id': ..., 'output': ...},
+}
+# The same after a change of model or account, or after Esc: then OpenCode leaves out our name of the item.
+OPENCODE_ITEMS |= {f'{kind} without a name': {key: value for key, value in OPENCODE_ITEMS[kind].items() if key != 'id'}
+                   for kind in ('answer', 'call')}
+TOOL_TURN = 'user, old thought, call, result, old thought, answer'
+# What OpenCode sends after a new start of oc-sandbox. "old" is a thought of an earlier start, "new" one of this start.
+CONTINUED = {
+    'the first question': f'{TOOL_TURN}, user',
+    'the next question': f'{TOOL_TURN}, user, new thought, answer, user',
+    '/compact': f'{TOOL_TURN}, user, user',
+    'after Esc in an answer': 'user, old seen thought, answer without a name, user',
+    'after Esc in a thought': f'{TOOL_TURN}, user, user',
+    'after another GPT model': 'user, old thought, answer, user, answer without a name, user',
+    'another GPT model first, then back':
+        'user, old thought, answer, user, answer without a name, user, new thought, answer, user',
+    'a long task in the earlier start':
+        'user' + ', old thought, call, result' * 100 + ', answer, user, new thought, answer, user',
+    'thoughts of two earlier starts':
+        'user, old thought, answer, user, older thought, answer, user, new thought, answer, user',
+}
+
+
+class ContinuedConversationTests(unittest.TestCase):
+    """OpenCode keeps a conversation when oc-sandbox ends, with our handles in it.
+
+    The host then no longer has what they stand for.
+    """
+
+    def setUp(self):
+        self.vaults = {'older': sp.ReasoningVault(), 'old': sp.ReasoningVault(), 'new': sp.ReasoningVault()}
+        self.calls = 0
+
+    def item(self, words, place):
+        """One item in OpenCode's form, with a text of its own, so that a lost or moved one is noticed."""
+        start, _, kind = words.partition(' ')
+        vault = self.vaults.get(start)
+        item = json.loads(json.dumps(OPENCODE_ITEMS[kind if vault else words], default=lambda _: f'text {place}'))
+        if vault:
+            item['id'], item['encrypted_content'] = vault.store(
+                f'rs_up_{start}_{place}', f'cipher_{start}_{place}', MODEL)
+        elif 'content' in item:
+            item['content'][0]['text'] = f'text {place}'
+        elif 'call_id' in item:
+            self.calls += item['type'] == 'function_call'
+            item['call_id'] = f'call_{self.calls}'
+        return item
+
+    def conversation(self, history):
+        return [self.item(words, place) for place, words in enumerate(history.split(', '))]
+
+    def sent(self, items, vault=None):
+        parsed = _parse(_raw(_body(input=items)), vault or self.vaults['new'])
+        self.assertEqual(parsed.reasoning_left_out, len(items) - len(parsed.body['input']))
+        return parsed.body['input']
+
+    def expected(self, items):
+        """All items in their order without the thoughts of earlier starts, and without our own names."""
+        known = {}
+        for handle, entry in self.vaults['new']._entries.items():
+            known[handle] = {'type': 'reasoning', 'id': entry.upstream_item_id, 'encrypted_content': entry.ciphertext}
+        for item in items:
+            if item.get('type') != 'reasoning':
+                yield {'type': 'message', **{key: value for key, value in item.items() if key != 'id'}}
+            elif item['encrypted_content'] in known:
+                yield {**known[item['encrypted_content']], 'summary': item['summary']}
+
+    def test_the_forms_are_those_of_the_opencode_that_we_start(self):
+        """If this fails, record the forms again with the new OpenCode before you change the name here."""
+        templates = Path(__file__).resolve().parents[1] / 'oc_remote' / 'templates.py'
+        self.assertIn(OPENCODE_IMAGE, templates.read_text(encoding='utf-8'))
+
+    def test_a_conversation_goes_on_after_a_new_start(self):
+        for name, history in CONTINUED.items():
+            with self.subTest(name):
+                self.setUp()
+                items = self.conversation(history)
+                sent = self.sent(items)
+                self.assertEqual(sent, list(self.expected(items)))
+                self.assertEqual(sum(item['type'] == 'reasoning' for item in sent), history.count('new thought'))
+                for trace in (sp.HANDLE_PREFIX, 'cipher_old', 'rs_up_old', 'rs_local', 'half a thought'):
+                    self.assertNotIn(trace, json.dumps(sent))
+
+    def test_within_one_start_every_kept_thought_is_sent(self):
+        for name, history in CONTINUED.items():
+            with self.subTest(name):
+                self.setUp()
+                history = history.replace('older ', 'new ').replace('old ', 'new ')
+                items = self.conversation(history)
+                sent = self.sent(items)
+                self.assertEqual(sent, list(self.expected(items)))
+                self.assertEqual(sum(item['type'] == 'reasoning' for item in sent), history.count('thought'))
+
+    def test_an_old_thought_that_never_got_a_handle_is_left_out(self):
+        items = self.conversation('user, old thought, answer, user')
+        for field in ({'encrypted_content': None}, {}):
+            with self.subTest(field=field):
+                items[1] = {key: value for key, value in items[1].items() if key != 'encrypted_content'} | field
+                self.assertEqual(self.sent(items), list(self.expected([items[0], *items[2:]])))
+
+    def test_a_thought_of_another_account_is_left_out_and_never_looked_up(self):
+        """Each account of a start has a store of its own. OpenCode leaves these out itself, so this is invented."""
+        items = self.conversation('user, new thought, answer, user')
+        for account in ('old', 'older'):
+            self.assertEqual(self.sent(items, self.vaults[account]), list(self.expected([items[0], *items[2:]])))
+
+    def test_an_old_and_a_new_thought_may_have_the_same_name(self):
+        items = self.conversation('user, old thought, answer, user, new thought, answer, user')
+        self.assertEqual(items[1]['id'], items[4]['id'])
+        self.assertEqual([item.get('encrypted_content') for item in self.sent(items)],
+                         [None, None, None, 'cipher_new_4', None, None])
+
+    def test_only_the_oldest_thought_is_left_out_when_the_store_is_full(self):
+        items = self.conversation('user' + ', new thought' * (sp.MAX_VAULT_ENTRIES + 1) + ', answer, user')
+        self.assertEqual(self.sent(items), list(self.expected(items)))
+        self.assertEqual([item.get('encrypted_content') for item in self.sent(items)][:2], [None, 'cipher_new_2'])
+        self.assertEqual(len(self.sent(items)), len(items) - 1)
+
+    def test_a_thought_that_was_cut_off_is_left_out_in_every_state(self):
+        items = self.conversation('user, old seen thought, answer, user')
+        for fields in ({'status': None}, {'status': 'in_progress'}, {'status': 'incomplete'}, {'status': 'completed'},
+                       {'content': [{'type': 'reasoning_text', 'text': 'half a thought'}]}):
+            with self.subTest(fields=fields):
+                sent = self.sent([items[0], {**items[1], **fields}, *items[2:]])
+                self.assertEqual(sent, list(self.expected([items[0], *items[2:]])))
+
+    def test_size_and_number_are_checked_before_anything_is_left_out(self):
+        user, thought = {'role': 'user', 'content': 'hi'}, {'type': 'reasoning', 'id': 'rs_local_1'}
+        self.assertEqual(len(self.sent([thought] * (sp.MAX_INPUT_ITEMS - 1) + [user])), 1)
         with self.assertRaises(RequestRefused):
-            self.ask(first)
+            self.sent([thought] * sp.MAX_INPUT_ITEMS + [user])
+        part = {'type': 'summary_text', 'text': ''}
+        self.assertEqual(len(self.sent([{**thought, 'summary': [part] * sp.MAX_CONTENT_PARTS}, user])), 1)
+        with self.assertRaises(RequestRefused):
+            self.sent([{**thought, 'summary': [part] * (sp.MAX_CONTENT_PARTS + 1)}, user])
+
+        def padded(size):
+            return [{**thought, 'summary': [{**part, 'text': 'x' * size}]}, user]
+        room = sp.MAX_INTERACTIVE_BODY - len(json.dumps(_body(input=padded(0))).encode())
+        self.assertEqual(len(_parse(_raw(json.dumps(_body(input=padded(room))).encode())).body['input']), 1)
+        with self.assertRaises(RequestRefused) as caught:
+            _parse(_raw(json.dumps(_body(input=padded(room + 1))).encode()))
+        self.assertEqual(caught.exception.code, 'request_too_large')
+
+    def test_an_old_thought_is_checked_like_every_other_before_it_is_left_out(self):
+        items = self.conversation('user, old thought, answer, user')
+        wrong_fields = ({'extra': 1}, {'id': 'bad id'}, {'id': None}, {'summary': 'x'}, {'status': 'other'},
+                        {'status': ['completed']}, {'summary': [{'type': 'other', 'text': 'x'}]})
+        wrong_handles = (7, '', 'cipher', *(sp.HANDLE_PREFIX + rest for rest in (
+            '', 'x' * 31, 'x' * 33, 'x' * 32 + '\n', 'x' * 31 + '.')))
+        cases = [(changes, 'invalid_request') for changes in wrong_fields]
+        cases += [({'encrypted_content': handle}, 'invalid_reasoning_handle') for handle in wrong_handles]
+        for changes, code in cases:
+            with self.subTest(changes=changes), self.assertRaises(RequestRefused) as caught:
+                self.sent([items[0], {**items[1], **changes}, *items[2:]])
+            self.assertEqual(caught.exception.code, code)
+
+    def test_a_kept_thought_goes_only_with_its_own_name_and_model(self):
+        items = self.conversation('user, new thought, answer, user, new thought, answer, user')
+        for changes in ({'id': items[4]['id']}, {'id': 'rs_local_9'},
+                        {'encrypted_content': items[4]['encrypted_content']}):
+            with self.subTest(changes=changes), self.assertRaises(RequestRefused) as caught:
+                self.sent([items[0], {**items[1], **changes}, *items[2:]])
+            self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+        with patch(f'{__name__}.MODELS', MODELS | {'gpt-y'}), self.assertRaises(RequestRefused) as caught:
+            _parse(_raw(_body(input=items, model='gpt-y')), self.vaults['new'])
+        self.assertEqual(caught.exception.code, 'invalid_reasoning_handle')
+
+    def test_a_conversation_with_nothing_else_in_it_is_refused(self):
+        with self.assertRaises(RequestRefused):
+            self.sent(self.conversation('old thought'))
 
 
 class SafetyScanTests(unittest.TestCase):

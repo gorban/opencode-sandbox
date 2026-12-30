@@ -1605,15 +1605,15 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                             self.assertEqual(a5_msg["content"][0]["text"], "routed-via-work-after-text-only-5")
                             self.assertEqual(len(fake_net.responses_calls), 4)
 
-                            # 5. Verify HTTP 400 error text reaches the worker cleanly (e.g., foreign reasoning handle sent to B)
+                            # 5. Verify HTTP 400 error text reaches the worker cleanly (e.g., a cut reasoning handle)
                             #    with zero upstream call, plus cross-slot worker token 401 isolation.
-                            foreign_hist = [
+                            cut_hist = [
                                 user1,
                                 {"type": "reasoning", "id": a1_reasoning["id"], "summary": a1_reasoning["summary"],
-                                 "encrypted_content": a1_reasoning["encrypted_content"]},
+                                 "encrypted_content": a1_reasoning["encrypted_content"][:-1]},
                                 user2,
                             ]
-                            st_400, hdr_400, body_400 = client_personal.post_responses_raw(foreign_hist)
+                            st_400, hdr_400, body_400 = client_personal.post_responses_raw(cut_hist)
                             self.assertEqual(st_400, 400)
                             self.assertEqual(hdr_400.get("content-type"), "application/json")
                             err_400 = json.loads(body_400.decode("utf-8"))

@@ -239,7 +239,7 @@ class BrokerRefusalTests(unittest.TestCase):
 
         self._assert_original_peer_refusal(actions)
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="exposure_hold_changed", usage=None,
+            model=self.model, outcome="exposure_hold_changed", usage=None, reasoning_left_out=0,
         )
         self.connect.assert_called_once()
 
@@ -306,7 +306,7 @@ class BrokerRefusalTests(unittest.TestCase):
             self.broker._handle_peer(self.peer)
 
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="exposure_hold_active", usage=None,
+            model=self.model, outcome="exposure_hold_active", usage=None, reasoning_left_out=0,
         )
         self.peer.close.assert_called_once()
         self.sock.send.assert_not_called()
@@ -585,7 +585,7 @@ class BrokerRefusalTests(unittest.TestCase):
         self.broker._send_fenced.assert_not_called()
         self.peer.sendall.assert_not_called()
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="openai_operation_cancelled", usage=None,
+            model=self.model, outcome="openai_operation_cancelled", usage=None, reasoning_left_out=0,
         )
         self.assertEqual(before_retirement, [(True, 1)])
         self.assertEqual(self.peer.shutdown.call_count, 2)
@@ -2145,6 +2145,7 @@ class SessionBrokerTests(unittest.TestCase):
 
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
         writes_by_dir: dict[Path, int] = {}
+        sent_by_dir: dict[Path, list] = {}
         shared_verifier = FixtureVerifier()
 
         def _make_conn(directory: Path):
@@ -2155,6 +2156,8 @@ class SessionBrokerTests(unittest.TestCase):
 
             @contextlib.contextmanager
             def fake_responses(body, access, cancellation, dispatch, **kwargs):
+                sent_by_dir.setdefault(directory, []).append(body["input"])
+
                 def write():
                     writes_by_dir[directory] = writes_by_dir.get(directory, 0) + 1
                     return "ok"
@@ -2244,7 +2247,8 @@ class SessionBrokerTests(unittest.TestCase):
                 self.assertIn(b"401 Unauthorized", replay_resp)
                 self.assertEqual(writes_by_dir, {})
 
-                # 2. Both slots serve isolated turns; vault handle from slot A is rejected by slot B.
+                # 2. Both slots serve isolated turns; slot B never looks up a vault handle of slot A,
+                #    it leaves the item out.
                 resp_a = _send_via_relay(handle_a.job.provider_socket, handle_a.job.lease, handle_a.job.relay_proof, req_a)
                 self.assertIn(b"response.completed", resp_a)
                 marker = b'"encrypted_content":"oc_rs_'
@@ -2264,7 +2268,13 @@ class SessionBrokerTests(unittest.TestCase):
                     f"Content-Length: {len(cross_vault_body)}\r\n\r\n"
                 ).encode("ascii") + cross_vault_body
                 resp_cross = _send_via_relay(handle_b.job.provider_socket, handle_b.job.lease, handle_b.job.relay_proof, req_cross)
-                self.assertIn(b"400 Bad Request", resp_cross)
+                self.assertIn(b"response.completed", resp_cross)
+                self.assertEqual(list(sent_by_dir.values())[1:],
+                                 [[[{"type": "message", "role": "user", "content": "continue"}]]])
+                record = (prof_dir / "session_usage.jsonl").read_text()
+                self.assertEqual([json.loads(line)["reasoning_left_out"] for line in record.splitlines()], [0, 1])
+                for secret in (handle_from_a, "rs_local", "enc_"):
+                    self.assertNotIn(secret, record)
 
                 # 3. select() refused while active leases exist.
                 with self.assertRaises(RouteUnavailable):
@@ -6938,6 +6948,78 @@ class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
         self.assertTrue(resp_other.startswith("HTTP/1.1 400 Bad Request\r\n"))
         self.assertEqual(budget._uncertain_charges, 1)
         self.assertEqual(len(calls), 3)
+
+    def test_a_conversation_goes_on_with_the_broker_of_a_new_start(self):
+        """All but the reasoning of the earlier start goes on to OpenAI, in its order and once per question."""
+        sent, history = [], []
+
+        class _Conn:
+            """A made-up OpenAI: it thinks and calls a tool, and after the result it thinks and answers."""
+
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, **_kwargs):
+                sent.append(body["input"])
+                number, told = len(sent), body["input"][-1]["type"] == "function_call_output"
+                with (write_fence or contextlib.nullcontext)():
+                    before_send()
+                text = {"type": "output_text", "text": f"answer {number}"}
+                output = [
+                    {"type": "reasoning", "id": f"rs_{number}", "summary": [], "encrypted_content": f"cipher_{number}"},
+                    {"type": "message", "id": f"msg_{number}", "role": "assistant", "content": [text]} if told else
+                    {"type": "function_call", "id": f"fc_{number}", "call_id": f"call_{number}", "name": "read",
+                     "arguments": f'{{"file":{number}}}'}]
+                about = {"id": f"resp_{number}", "status": "in_progress"}
+                yield iter([
+                    {"type": "response.created", "response": about},
+                    *({"type": f"response.output_item.{kind}", "output_index": place, "item": item}
+                      for place, item in enumerate(output) for kind in ("added", "done")),
+                    {"type": "response.completed", "response": {
+                        **about, "status": "completed", "output": output,
+                        "usage": {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10}}}])
+
+        def ask(start, item):
+            """One question or tool result in OpenCode's form; the answer joins the history as OpenCode keeps it."""
+            broker, sock_path, _usage, _holds, proof, token, lease, _status, _budget = start
+            history.append(item)
+            raw = self._raw_post(token, {
+                "model": "gpt-6-luna", "stream": True, "store": False, "input": history,
+                "tools": [{"type": "function", "name": "read", "parameters": {}}]})
+            answer = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+            _wait_broker_idle(broker)
+            line = answer.split("event: response.completed\ndata: ", 1)[1].split("\n", 1)[0]
+            history.extend(json.loads(line)["response"]["output"])
+            return [entry["type"] for entry in history[-2:]]
+
+        records = []
+        for name in ("first", "second"):  # each start has a broker and a store of its own
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            root.chmod(0o700)
+            start = self._make_live_broker(root, _Conn())
+            question = {"role": "user", "content": [{"type": "input_text", "text": f"question of the {name} start"}]}
+            self.assertEqual(ask(start, question), ["reasoning", "function_call"])
+            result = {"type": "function_call_output", "call_id": history[-1]["call_id"], "output": f"file {name}"}
+            self.assertEqual(ask(start, result), ["reasoning", "message"])
+            records += [json.loads(line) for line in (start[2] / "session_usage.jsonl").read_text().splitlines()]
+
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(history[1]["id"], history[7]["id"])  # both starts count from one
+        first, second = (
+            {"type": "reasoning", "id": f"rs_{number}", "summary": [], "encrypted_content": f"cipher_{number}"}
+            for number in (1, 3))
+        self.assertEqual([item for item in sent[1] if item["type"] == "reasoning"], [first])
+        self.assertEqual([item for item in sent[3] if item["type"] == "reasoning"], [second])
+        self.assertEqual([item.get("call_id") or item.get("role") or item["id"] for item in sent[3]],
+                         ["user", "call_1", "call_1", "assistant", "user", "rs_3", "call_3", "call_3"])
+        self.assertEqual([item["output"] for item in sent[3] if "output" in item], ["file first", "file second"])
+        self.assertNotIn("oc_rs_", json.dumps(sent))
+        self.assertEqual([record["reasoning_left_out"] for record in records], [0, 0, 2, 2])
 
     def test_high_effort_turn_timeout_600s_clamped_by_lease_and_relay_630s(self):
         from oc_openai import session_relay

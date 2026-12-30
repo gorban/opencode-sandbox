@@ -681,7 +681,8 @@ class SessionBroker:
                     break
                 self._dispatch_accepted_peer(peer, arrival)
 
-    def _record_usage(self, *, model: str | None, outcome: str, usage: tuple[int, int, int] | None = None) -> None:
+    def _record_usage(self, *, model: str | None, outcome: str, usage: tuple[int, int, int] | None = None,
+                      reasoning_left_out: int = 0) -> None:
         if self._usage_dir is None:
             return
         entry = {
@@ -691,6 +692,7 @@ class SessionBroker:
             "outcome": outcome,
             "input_tokens": usage[0] if usage else None,
             "output_tokens": usage[1] if usage else None,
+            "reasoning_left_out": reasoning_left_out,
         }
         append_session_usage(self._usage_dir, entry)
 
@@ -1395,11 +1397,12 @@ class SessionBroker:
 
     def _cleanup_peer(
         self, peer: socket.socket, cancel: threading.Event,
-        model: str | None, outcome: str, usage: tuple[int, int, int] | None,
+        model: str | None, outcome: str, usage: tuple[int, int, int] | None, reasoning_left_out: int = 0,
     ) -> None:
         if model is not None:
             with suppress(Exception):
-                self._record_usage(model=model, outcome=outcome, usage=usage)
+                self._record_usage(
+                    model=model, outcome=outcome, usage=usage, reasoning_left_out=reasoning_left_out)
         with self._lock:
             self._cancels.pop(cancel, None)
             self._possible_send_peers.discard(peer)
@@ -1415,7 +1418,7 @@ class SessionBroker:
         with self._lock:
             arrival = self._client_arrivals.pop(peer, None)
             self._register_peer_cancel(cancel)
-        state = {"headers_sent": False, "outcome": "error"}
+        state = {"headers_sent": False, "outcome": "error", "reasoning_left_out": 0}
         model: str | None = None
         usage = None
         try:
@@ -1440,6 +1443,7 @@ class SessionBroker:
                 state["outcome"] = "models_ok"
                 return
             model = parsed.model
+            state["reasoning_left_out"] = parsed.reasoning_left_out
             state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
         except (
             BudgetExceededError, OrdinaryHoldError, ProviderIntegrityError, RequestRefused, StreamAborted,
@@ -1447,7 +1451,7 @@ class SessionBroker:
         ) as error:
             self._handle_peer_exception(peer, cancel, state, error)
         finally:
-            self._cleanup_peer(peer, cancel, model, state["outcome"], usage)
+            self._cleanup_peer(peer, cancel, model, state["outcome"], usage, state["reasoning_left_out"])
 
     def _close_wake_pipe(self) -> None:
         for attr in ("_wake_r", "_wake_w"):

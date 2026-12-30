@@ -27,11 +27,11 @@ MAX_INPUT_ITEMS = 512
 MAX_CONTENT_PARTS = 64
 MAX_TOOLS = 128
 MAX_VAULT_ENTRIES = 256
-MAX_HANDED_OUT_ITEMS = 4096
 MAX_SCAN_DEPTH = 32
 MAX_SCAN_NODES = 16_384
 
 HANDLE_PREFIX = "oc_rs_"
+_HANDLE_RE = re.compile(HANDLE_PREFIX + r"[A-Za-z0-9_-]{32}\Z")
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _EVENT_LABEL = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){0,4}\Z")
 _HEADER_NAME_BYTES = (
@@ -125,6 +125,7 @@ class ParsedRequest:
     model: str | None = None
     allowed_tools: frozenset[str] = frozenset()
     raw_body: bytes = b""
+    reasoning_left_out: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,8 +142,6 @@ class ReasoningVault:
     def __init__(self, *, max_entries: int = MAX_VAULT_ENTRIES):
         self._max_entries = max_entries
         self._entries: OrderedDict[str, _VaultEntry] = OrderedDict()
-        # Every item this session gave to the worker, with or without its key: local id -> (model, handle).
-        self._handed_out: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
         self._counter = 0
 
     def next_local_id(self) -> str:
@@ -152,17 +151,13 @@ class ReasoningVault:
     def make_handle(self) -> str:
         return HANDLE_PREFIX + secrets.token_urlsafe(24)
 
-    def note_handed_out(self, local_item_id: str, model: str, handle: str | None = None) -> None:
-        self._handed_out[local_item_id] = (model, handle)
-        self._handed_out.move_to_end(local_item_id)
-        while len(self._handed_out) > MAX_HANDED_OUT_ITEMS:
-            self._handed_out.popitem(last=False)
-
-    def is_keyless(self, local_item_id: str, model: str, handle: object) -> bool:
-        """True only for an item of this session and model that comes back without a key, or whose key is not kept."""
-        noted = self._handed_out.get(local_item_id)
-        return (noted is not None and noted[0] == model
-                and (handle is None or (handle == noted[1] and handle not in self._entries)))
+    def keeps(self, handle: object) -> bool:
+        """Whether this session still has what the handle stands for. A handle of a wrong form is refused."""
+        if handle is None:
+            return False
+        if type(handle) is not str or not _HANDLE_RE.fullmatch(handle):
+            raise RequestRefused(400, "invalid_reasoning_handle", "Invalid reasoning replay handle.")
+        return handle in self._entries
 
     def commit(self, local_item_id: str, upstream_item_id: str, handle: str,
                ciphertext: str, model: str) -> None:
@@ -174,10 +169,8 @@ class ReasoningVault:
             raise StreamAborted("invalid_reasoning_ciphertext")
         self._entries[handle] = _VaultEntry(ciphertext, upstream_item_id, local_item_id, model)
         self._entries.move_to_end(handle)
-        self.note_handed_out(local_item_id, model, handle)
         while len(self._entries) > self._max_entries:
-            dropped_handle, dropped = self._entries.popitem(last=False)
-            self.note_handed_out(dropped.local_item_id, dropped.model, dropped_handle)
+            self._entries.popitem(last=False)
 
     def store(self, upstream_item_id: str, ciphertext: str, model: str) -> tuple[str, str]:
         local_item_id = self.next_local_id()
@@ -275,18 +268,19 @@ def _sanitize_reasoning_item(raw: dict, model: str, vault: ReasoningVault) -> di
     for part in summary:
         _require_req(type(part) is dict and set(part) <= {"type", "text"}
                      and part.get("type") == "summary_text" and type(part.get("text")) is str)
+    status = raw.get("status")
+    _require_req(status in (None, "in_progress", "completed", "incomplete"))
     encrypted = raw.get("encrypted_content")
-    if vault.is_keyless(local_id, model, encrypted):
-        # An answer that was interrupted leaves its reasoning in OpenCode's history. The host has nothing to
-        # send for it, so the item is left out; refusing it would refuse every later question as well.
+    if not vault.keeps(encrypted):
+        # OpenCode keeps a conversation longer than this session keeps its reasoning: after an interrupted answer,
+        # a new start of oc-sandbox, or many answers. The host has nothing to send for such an item, so all of it
+        # is left out; refusing it would refuse every later question as well.
         return None
-    _require_req(encrypted is not None, 400, "invalid_reasoning_handle",
-                 "Reasoning replay requires an authenticated host handle.")
     upstream_id, ciphertext = vault.resolve(encrypted, local_id, model)
     item = {"type": "reasoning", "id": upstream_id, "summary": summary, "encrypted_content": ciphertext}
-    if "status" in raw and raw["status"] is not None:
-        _require_req(raw["status"] in ("completed",))
-        item["status"] = raw["status"]
+    if status is not None:
+        _require_req(status == "completed")
+        item["status"] = status
     return item
 
 
@@ -638,7 +632,9 @@ def parse_worker_request(raw: bytes, *, expected_token: str, allowed_models: fro
     _apply_optional_scalars(data, sanitized)
     _apply_optional_structures(data, sanitized)
     allowed_tools = _resolve_allowed_tools(sanitized)
-    return ParsedRequest(route="responses", body=sanitized, model=model, allowed_tools=allowed_tools, raw_body=body)
+    return ParsedRequest(route="responses", body=sanitized, model=model, allowed_tools=allowed_tools, raw_body=body,
+                         # Nothing but reasoning is ever left out.
+                         reasoning_left_out=len(data["input"]) - len(sanitized["input"]))
 
 
 def _check_moderation_or_metadata(low: str, value) -> None:
@@ -893,7 +889,6 @@ class SessionStreamProjector:
         if existing is not None:
             return existing
         local = self.vault.next_local_id()
-        self.vault.note_handed_out(local, self.model)
         self._reasoning_ids[upstream_id] = local
         self._item_ids[upstream_id] = local
         return local
@@ -910,7 +905,6 @@ class SessionStreamProjector:
                 raise StreamAborted("reasoning_ciphertext_mismatch")
             return prev_local, prev_handle
         handle = self.vault.make_handle()
-        self.vault.note_handed_out(local_id, self.model, handle)
         self._staged_vault[upstream_id] = (local_id, handle, ciphertext)
         return local_id, handle
 
