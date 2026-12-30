@@ -226,12 +226,10 @@ def _read_regular_in_dir(dir_fd: int, name: str) -> bytes:
             raise ValueError(f"not a regular file: {name}")
         if info.st_size > MAX_HELPER_BYTES:
             raise ValueError(f"helper exceeds size limit: {name}")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(MAX_HELPER_BYTES + 1)
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
     if len(data) > MAX_HELPER_BYTES:
         raise ValueError(f"helper exceeds size limit: {name}")
     return data

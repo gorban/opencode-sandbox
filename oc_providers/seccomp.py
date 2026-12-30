@@ -1,7 +1,7 @@
 """Shared seccomp profile derivation, storage, and container hardening verification."""
 
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
-from typing import Any
+from typing import IO, Any
 
 DENIED_SYSCALLS: tuple[str, ...] = ("add_key", "keyctl", "request_key")
 DENIED_ERRNO = 38  # ENOSYS, matches oc-sandbox SECCOMP_PY
@@ -25,16 +25,14 @@ HARDENING_LABEL_KEY = "oc.hardening"
 HOST_READ_DEFAULT_PROFILE_PY = (
     "import os, stat, sys\n"
     "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)\n"
-    "try:\n"
-    "    stream = os.fdopen(fd, 'rb')\n"
-    "except BaseException:\n"
+    "try:\n"  # the same form as stream_closed_once, which this text cannot import
+    "    with os.fdopen(fd, 'rb', closefd=False) as stream:\n"
+    "        st = os.fstat(stream.fileno())\n"
+    "        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022):\n"
+    "            raise SystemExit(1)\n"
+    f"        data = stream.read({MAX_PROFILE_BYTES + 1})\n"
+    "finally:\n"
     "    os.close(fd)\n"
-    "    raise\n"
-    "with stream:\n"
-    "    st = os.fstat(stream.fileno())\n"
-    "    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022):\n"
-    "        raise SystemExit(1)\n"
-    f"    data = stream.read({MAX_PROFILE_BYTES + 1})\n"
     f"if not data or len(data) > {MAX_PROFILE_BYTES}:\n"
     "    raise SystemExit(1)\n"
     "sys.stdout.buffer.write(data)\n"
@@ -55,12 +53,18 @@ class SeccompProfileError(ValueError):
     """Fail-closed error when deriving, storing, or verifying a seccomp profile."""
 
 
-def _fdopen_checked(fd: int, mode: str):
+@contextmanager
+def stream_closed_once(fd: int, mode: str) -> Iterator[IO[Any]]:
+    """Give a stream for this open file, write out what is left in it, and close the file here, exactly once.
+
+    If os.fdopen owned the file and were interrupted, nobody could know whether it is closed already. A second
+    close would hide the interrupt, or close a file of another thread that got the same number in between.
+    """
     try:
-        return os.fdopen(fd, mode)
-    except BaseException:
+        with os.fdopen(fd, mode, closefd=False) as stream:
+            yield stream
+    finally:
         os.close(fd)
-        raise
 
 
 def _filter_seccomp_rule(rule: object) -> dict[str, Any] | None:
@@ -98,7 +102,7 @@ def derive_seccomp_profile(raw_bytes: bytes) -> tuple[bytes, str]:
 def read_checked_source_file(path: Path) -> bytes:
     """Read a host default seccomp profile directly with O_NOFOLLOW and ownership/mode checks."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with _fdopen_checked(fd, "rb") as stream:
+    with stream_closed_once(fd, "rb") as stream:
         st = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(st.st_mode)
@@ -140,7 +144,7 @@ def verify_profile_file(path: Path, expected_digest: str) -> os.stat_result:
         )
     finally:
         os.close(dir_fd)
-    with _fdopen_checked(file_fd, "rb") as stream:
+    with stream_closed_once(file_fd, "rb") as stream:
         st = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(st.st_mode)
@@ -172,7 +176,7 @@ def write_profile_atomic(run_dir: Path, body: bytes, digest: str) -> Path:
             dir_fd=dir_fd,
         )
         try:
-            with _fdopen_checked(fd, "wb") as out:
+            with stream_closed_once(fd, "wb") as out:
                 os.fchmod(out.fileno(), 0o600)
                 out.write(body)
                 out.flush()

@@ -3071,9 +3071,7 @@ def _copy_regular_file_nofollow(
             )
         budget.consume_bytes(st.st_size, label)
         total_read = 0
-        src_f = os.fdopen(fd, "rb")
-        fd = -1
-        with src_f, dst_path.open("wb") as dst_f:
+        with os.fdopen(fd, "rb", closefd=False) as src_f, dst_path.open("wb") as dst_f:
             while True:
                 chunk = src_f.read(_COPY_CHUNK_BYTES)
                 if not chunk:
@@ -3085,8 +3083,7 @@ def _copy_regular_file_nofollow(
                     )
                 dst_f.write(chunk)
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
 
 
 def _list_dir_entries_bounded(src_dir_fd: int, label: str, budget: _CopyBudget) -> list[str]:

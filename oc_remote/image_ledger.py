@@ -146,8 +146,7 @@ class RemoteImageLedger:
             _require(info.st_nlink == 1, _ERR_LEDGER_CORRUPT, "hardlinked ledger refused")
             _require(stat.S_IMODE(info.st_mode) == 0o600, _ERR_LEDGER_CORRUPT, "ledger must be mode 0600")
             _require(info.st_size <= MAX_LEDGER_BYTES, _ERR_LEDGER_CORRUPT, _MSG_LEDGER_CAP)
-            with os.fdopen(fd, "rb") as handle:
-                fd = -1
+            with os.fdopen(fd, "rb", closefd=False) as handle:
                 data = handle.read(MAX_LEDGER_BYTES + 1)
             _require(len(data) <= MAX_LEDGER_BYTES, _ERR_LEDGER_CORRUPT, _MSG_LEDGER_CAP)
         except OSError as exc:

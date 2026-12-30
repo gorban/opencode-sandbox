@@ -102,6 +102,12 @@ is older than `OC_IMAGE_MAX_AGE_DAYS` (default `14`, bounded `1..3650`) or has a
 timestamp, setup warns on `stderr` to run `oc-sandbox -r` for fresh distro security updates (especially
 for `oc-chromium`, which runs without its inner sandbox).
 
+### Ctrl+Z
+
+OpenCode's key for suspending the terminal is off in every session that `oc-sandbox` starts, because no
+shell in the sandbox could wake OpenCode again. A key you set for it in `cli.json` has no effect there.
+In a shell opened with `oc-sandbox -x`, an `opencode` you start yourself keeps the key.
+
 ### Claude dialog repair
 
 Full Claude sessions use a repair for continuation after a closed dialog or Esc during a

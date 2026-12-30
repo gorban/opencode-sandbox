@@ -562,12 +562,10 @@ def _read_verified_file_bytes(dfd: int, name: str, *, rel: str, euid: int) -> by
             "unsafe_omz_cache",
             f"unsafe file: {rel}",
         )
-        with os.fdopen(rfd, "rb") as fh:
-            rfd = -1
+        with os.fdopen(rfd, "rb", closefd=False) as fh:
             return fh.read()
     finally:
-        if rfd >= 0:
-            os.close(rfd)
+        os.close(rfd)
 
 
 def _walk_and_hash_tree(root_fd: int, *, skip_root_file: str | None = None) -> str:
@@ -606,28 +604,26 @@ def _verify_omz_cache(root_fd: int, expected_receipt: str) -> bool:
     except ImageBuildError:
         return False
     try:
-        rfd = -1
         try:
             rfd = os.open(_OMZ_RECEIPT_NAME, _REG_OPEN_FLAGS, dir_fd=omz_fd)
-            rst = os.fstat(rfd)
-            if (
-                not stat.S_ISREG(rst.st_mode)
-                or rst.st_uid != os.geteuid()
-                or rst.st_nlink != 1
-                or stat.S_IMODE(rst.st_mode) != 0o600
-                or rst.st_size > _MAX_OMZ_RECEIPT_BYTES
-            ):
-                return False
-            with os.fdopen(rfd, "rb") as fh:
-                rfd = -1
-                raw = fh.read(_MAX_OMZ_RECEIPT_BYTES + 1)
-            if len(raw) > _MAX_OMZ_RECEIPT_BYTES:
-                return False
+            try:
+                rst = os.fstat(rfd)
+                if (
+                    not stat.S_ISREG(rst.st_mode)
+                    or rst.st_uid != os.geteuid()
+                    or rst.st_nlink != 1
+                    or stat.S_IMODE(rst.st_mode) != 0o600
+                    or rst.st_size > _MAX_OMZ_RECEIPT_BYTES
+                ):
+                    return False
+                with os.fdopen(rfd, "rb", closefd=False) as fh:
+                    raw = fh.read(_MAX_OMZ_RECEIPT_BYTES + 1)
+                if len(raw) > _MAX_OMZ_RECEIPT_BYTES:
+                    return False
+            finally:
+                os.close(rfd)
         except OSError:
             return False
-        finally:
-            if rfd >= 0:
-                os.close(rfd)
         try:
             doc = json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -812,12 +808,10 @@ def _copy_regular_entry(sfd: int, dfd: int, name: str) -> None:
             f"unsafe file during copy: {name}",
         )
         is_exec = bool(stat.S_IMODE(st.st_mode) & 0o100)
-        with os.fdopen(rfd, "rb") as rf:
-            rfd = -1
+        with os.fdopen(rfd, "rb", closefd=False) as rf:
             data = rf.read()
     finally:
-        if rfd >= 0:
-            os.close(rfd)
+        os.close(rfd)
     wfd = os.open(name, _WRITE_OPEN_FLAGS, 0o700 if is_exec else 0o600, dir_fd=dfd)
     with os.fdopen(wfd, "wb") as wf:
         wf.write(data)
@@ -914,12 +908,10 @@ def _parse_iid_file(root_fd: int, build_name: str, role: str) -> str:
                 "image_build_failed",
                 f"unsafe or oversized iidfile for {role}",
             )
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
+            with os.fdopen(fd, "rb", closefd=False) as fh:
                 raw_bytes = fh.read(_MAX_IID_BYTES + 1)
         finally:
-            if fd >= 0:
-                os.close(fd)
+            os.close(fd)
     finally:
         os.close(bfd)
     _require(len(raw_bytes) <= _MAX_IID_BYTES, "image_build_failed", f"oversized iidfile for {role}")

@@ -152,8 +152,7 @@ def _read_regular_rel_fd(root_fd: int, relpath: str) -> bytes:
         info = os.fstat(fd)
         _require(stat.S_ISREG(info.st_mode), f"expected regular file: {relpath}")
         _require(info.st_size <= MAX_BUNDLE_BYTES, f"source file exceeds size limit: {relpath}")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(MAX_BUNDLE_BYTES + 1)
         _require(len(data) <= MAX_BUNDLE_BYTES, f"source file exceeds size limit: {relpath}")
         return data
@@ -274,8 +273,7 @@ def _read_private_regular_fd(dir_fd: int, name: str) -> bytes:
         _require(info.st_nlink == 1, f"hardlinked file refused: {name}")
         _require((stat.S_IMODE(info.st_mode) & 0o077) == 0, f"non-private file mode: {name}")
         _require(info.st_size <= MAX_BUNDLE_BYTES, f"file exceeds size limit: {name}")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(MAX_BUNDLE_BYTES + 1)
         _require(len(data) <= MAX_BUNDLE_BYTES, f"file exceeds size limit: {name}")
         return data

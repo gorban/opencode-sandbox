@@ -160,21 +160,18 @@ def _fsync_dir(directory: Path) -> None:
 def _atomic_fsync_write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    fd_owned = True
     try:
-        os.fchmod(fd, 0o600)
-        stream = os.fdopen(fd, "wb")
-        fd_owned = False
-        with stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
         _fsync_dir(path.parent)
     except BaseException:
-        if fd_owned:
-            with suppress(OSError):
-                os.close(fd)
         with suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise

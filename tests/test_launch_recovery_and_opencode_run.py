@@ -4,6 +4,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 from hashlib import sha256
 from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import runpy
@@ -507,7 +508,8 @@ class RunnerTest(unittest.TestCase):
                 wait = Mock(side_effect=lambda *_args: next(records)())
                 opened, closed, converted, reap = Mock(return_value=82), Mock(), Mock(return_value=rc), Mock()
                 self.namespace.update(
-                    os=SimpleNamespace(pidfd_open=opened, waitpid=wait, waitstatus_to_exitcode=converted, close=closed),
+                    os=SimpleNamespace(environ=self.environment, pidfd_open=opened, waitpid=wait,
+                                       waitstatus_to_exitcode=converted, close=closed),
                     _spawn_opencode=start, reap_exited_children=reap,
                 )
                 self.assertEqual(self.namespace['main'](), expected)
@@ -518,6 +520,20 @@ class RunnerTest(unittest.TestCase):
                 converted.assert_called_once_with(25)
                 closed.assert_called_once_with(82)
                 reap.assert_called_once_with()
+
+    def test_opencode_starts_without_its_key_that_suspends_the_terminal(self):
+        """A setting from outside doesn't bring the key back. The three ways to choose the program share this start."""
+        setting = 'OPENCODE_CLI_CONFIG_CONTENT'
+        self.fake_signal_calls(Mock(), Mock())
+        self.environment[setting] = '{"keybinds":{"terminal.suspend":"ctrl+z"}}'
+        seen = []
+
+        def start(_argv):
+            seen.append(json.loads(self.environment[setting]))
+            raise OSError('unavailable')
+        self.namespace['_spawn_opencode'] = start
+        self.assertEqual(self.namespace['main'](), 127)
+        self.assertEqual(seen, [{'keybinds': {'terminal.suspend': 'none'}}])
 
     def test_main_reports_spawn_failure_without_a_pidfd_or_wait(self):
         self.fake_signal_calls(Mock(), Mock())
