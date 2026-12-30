@@ -50,6 +50,16 @@ If a legacy host `~/.oh-my-zsh` directory is present, setup stages it inside an 
 exists through a symlink). Hosts that manage Oh My Zsh plugins through symlinks should use the
 pinned upstream path instead by keeping `~/.oh-my-zsh` absent from the sandbox host home.
 
+### Continuing a GPT conversation
+
+OpenCode keeps your conversations when you exit, and you can go on with them after the next start. Your messages,
+the answers, the tool calls and their results are sent again. GPT's earlier reasoning is not: the workstation keeps
+it only in memory, up to 256 items per account, and only until the session ends. The first answer after a new start
+may therefore be a little weaker and count more fresh tokens. In a remote sandbox conversations end with the session.
+
+A conversation can have up to 512 entries: messages, reasoning items, tool calls and their results. Beyond that every
+GPT question in it is refused, before and after a new start, and so is `/compact`. Start a new session then.
+
 ### OpenAI local acceptance
 
 This preview uses Sign in with ChatGPT from the trusted devbox terminal. The
