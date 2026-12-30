@@ -947,6 +947,82 @@
       ],
       "additionalProperties": false
     },
+    "authored_replay_summary_or": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "x-oc-max-bytes": 8192
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "operator",
+            "orchestrator"
+          ],
+          "x-oc-authority": true
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "source",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "authored_replay_summary_or_w": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/authored_replay_summary_or"
+        },
+        {
+          "$ref": "#/$defs/Withheld"
+        }
+      ]
+    },
+    "authored_rubric_or": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "x-oc-max-bytes": 4096
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "operator",
+            "orchestrator"
+          ],
+          "x-oc-authority": true
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "source",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "authored_rubric_or_w": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/authored_rubric_or"
+        },
+        {
+          "$ref": "#/$defs/Withheld"
+        }
+      ]
+    },
     "authored_summary_bors_md": {
       "type": "object",
       "properties": {

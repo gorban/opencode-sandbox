@@ -355,7 +355,7 @@ describe('crew projection is consistent', () => {
     const refs = new Set(def.stages.map((st: O) => st['node_ref']));
     for (const t of def.transitions) { expect(refs.has(t['from_ref'])).toBe(true); expect(refs.has(t['to_ref'])).toBe(true); }
     const card = data('pl-lease-pending', 'query.approval.get:apr-pl-01').kind_body;
-    expect([card.max_nudges, card.max_decisions, card.max_blind_checks]).toEqual([0, 0, 0]);
+    expect([card.max_nudges, card.max_decisions_spend_microusd, card.max_blind_check_spend_microusd]).toEqual([0, 0, 0]);
   });
 
   it('puts the lease inputs on the card as the vector says, with the brief cases (LF, TAB, backtick, quote, backslash, ZWJ emoji, astral)', () => {
@@ -436,7 +436,7 @@ describe('crew projection is consistent', () => {
   it('keeps the -o lease distinct: owner and source are the orchestrator', () => {
     const c = data('pl-lease-pending-o', 'query.approval.get:apr-pl-01');
     expect(c).toMatchObject({ requester_role: 'orchestrator' });
-    expect(c.kind_body).toMatchObject({ owner_role: 'orchestrator', requested_by: 'orchestrator' });
+    expect(c.kind_body).toMatchObject({ owner_role: 'orchestrator', requested_by: 'workflow_orch' });
     expect(c.kind_body.inputs.task_title.source).toBe('orchestrator');
     expect(data('pl-lease-pending-o', 'query.workspace.header').orchestrator.status).toBe('running');
   });
@@ -444,7 +444,7 @@ describe('crew projection is consistent', () => {
   it('shows the whole resume batch, held-apart runs apart, and fences with the card', () => {
     const c = data('pl-restart-paused', 'query.approval.get:apr-pl-02').kind_body;
     expect(c.runs.map((r: O) => [r['run_id'], r['grant_generation']])).toEqual([['run-pl-01', 7], ['run-pl-05', 8]]);
-    expect(c.held_apart.map((r: O) => [r['run_id'], r['reason']])).toEqual([['run-pl-02', 'needs_reconcile'], ['run-pl-04', 'digest_mismatch']]);
+    expect(c.held_apart.map((r: O) => [r['run_id'], r['exclusion_reasons']])).toEqual([['run-pl-02', ['needs_reconcile']], ['run-pl-04', ['digest_mismatch']]]);
     const lim = (r: O): number[] => ['max_turns', 'max_review_rounds', 'max_spawns'].map((k) => r['remaining_limits'].find((l: O) => l['code'] === k).value);
     expect(c.runs.map(lim)).toEqual([[8, 2, 3], [10, 2, 3]]);
     const tw = data('pl-restart-twice', 'query.approval.get:apr-pl-03').kind_body;
@@ -455,7 +455,7 @@ describe('crew projection is consistent', () => {
     const re = data('pl-restart-reissued', 'query.approval.get:apr-pl-05').kind_body;
     expect(re.runs).toHaveLength(1);
     expect(re.runs[0].grant_generation).toBe(9);
-    expect(re.held_apart[0]).toMatchObject({ run_id: 'run-pl-05', reason: 'operator_paused' });
+    expect(re.held_apart[0]).toMatchObject({ run_id: 'run-pl-05', exclusion_reasons: ['operator_paused'] });
   });
 });
 

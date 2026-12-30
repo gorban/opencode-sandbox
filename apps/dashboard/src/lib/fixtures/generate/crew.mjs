@@ -1,6 +1,6 @@
 // World `crew` (origin m3.6-new): scenario states, projection to frames (one file per scenario), gap marks.
 import { ok, err, putFile, placeholder, authored, t, G, pick, schemaKeys } from './lib.mjs';
-import { model, E1, E2, E3, pageCursor, describeFrame } from './common.mjs';
+import { approvalPreview, model, E1, E2, E3, pageCursor, describeFrame } from './common.mjs';
 import * as P from './crew-parts.mjs';
 import * as V from './crew-views.mjs';
 
@@ -126,7 +126,7 @@ const batchRuns = (g1, g5) => [
   { run_id: 'run-pl-01', instance_name: 'crew-ship-01', generation: g1, turns: 8, state_version: 4, last_event_seq: 2 },
   { run_id: 'run-pl-05', instance_name: 'crew-ship-02', generation: g5, turns: 10, state_version: 3, last_event_seq: 2 }
 ];
-const HELD = [{ run_id: 'run-pl-02', reason: 'needs_reconcile' }, { run_id: 'run-pl-04', reason: 'digest_mismatch' }];
+const HELD = [{ run_id: 'run-pl-02', reason: 'needs_reconcile', state_version: 2 }, { run_id: 'run-pl-04', reason: 'digest_mismatch', state_version: 2 }];
 const resume2 = (o = {}) => P.resumeCard({ id: 'apr-pl-02', runs: batchRuns(7, 8), held: HELD, epoch: E2, expires: t('16:11:30'), ...o });
 const R = (o) => ({ sandboxes: restartSandboxes(), inbox: [], restart: true, ...o });
 const opPause = { r5: { state_version: 4, log: [...rlog(t('15:34:10')), L(3, t('15:42:40'), 0, 'run_paused', 'ok')] } };
@@ -135,7 +135,7 @@ def('pl-restart-degraded', 'pl-restart-paused', 301, t('15:42:30'), 1, 'STORE_DE
 def('pl-restart-recovered', 'pl-restart-degraded', 302, t('15:43:00'), 1, 'after confirm_recovery(): same card, approvable', R({ approvals: [resume2()], runs: restartRuns(), epoch: E2 }));
 def('pl-restart-changed', 'pl-restart-paused', 303, t('15:42:50'), 1, 'the operator paused run-pl-05 after the card was shown', R({ approvals: [resume2()], epoch: E2, runs: restartRuns(opPause) }));
 def('pl-restart-reissued', 'pl-restart-changed', 304, t('15:43:30'), 1, 'fresh card N = 1', R({
-  approvals: [resume2({ status: 'stale' }), P.resumeCard({ id: 'apr-pl-05', runs: [batchRuns(9, 8)[0]], held: [{ run_id: 'run-pl-05', reason: 'operator_paused' }, ...HELD], epoch: E2, expires: t('16:13:30') })], epoch: E2, runs: restartRuns(opPause)
+  approvals: [resume2({ status: 'stale' }), P.resumeCard({ id: 'apr-pl-05', runs: [batchRuns(9, 8)[0]], held: [{ run_id: 'run-pl-05', reason: 'operator_paused', state_version: 4 }, ...HELD], epoch: E2, expires: t('16:13:30') })], epoch: E2, runs: restartRuns(opPause)
 }));
 const resumedRun = (o, a) => ({ status: 'running', lease_state: 'active', ...o, log: [...rlog(a), L(3, t('15:43:10'), 0, 'run_resumed', 'ok')] });
 def('pl-resumed', 'pl-restart-recovered', 305, t('15:44'), 1, 'approved 15:43:10: both running, card consumed', R({
@@ -178,7 +178,9 @@ def('pl-gate-open-advisory', 'pl-gate-open', 510, t('15:58'), 2, 'T8, overlays',
   inbox: [P.gateLeaf(), P.advisoryLeaf()], orchestrator: ORCH, w2list: true, overlay: true, runs: [gateRun({ owners: ['workflow_default', 'orchestrator_overlay'], surface_count: 3 })]
 }));
 const changeCard = () => P.cardOf({
-  request_id: 'apr-pl-04', kind: 'config_propose_revision', role: 'orchestrator', operation: 'propose_config_revision', capability: 'config_revision', alias: WF_DOCS, target: WF_DOCS,
+  request_id: 'apr-pl-04', kind: 'config_propose_revision', role: 'orchestrator', operation: 'propose_config_revision', capability: 'config_revision', alias: 'config_store',
+  pinRevision: placeholder('crew/change/store_revision', 'PRD L SHA-256 of the store revision string'),
+  scope: { workflow_id: WF_DOCS, before_revision: 3, after_revision: 4 },
   intent: 'Propose revision 4 of user/docs-lint', expires_at_ms: t('16:50'),
   body: {
     config_kind: 'workflow', workflow_id: WF_DOCS, before_revision: 3, after_revision: 4, proposer_role: 'orchestrator',
@@ -216,8 +218,7 @@ function addWorkspace(F, st, okS) {
 
 function addApprovals(F, st, okS) {
   const approvals = st.approvals ?? [];
-  const head = schemaKeys('queries', 'approval_head');
-  F['query.approvals.list'] = okS({ approvals: approvals.map((a) => pick(a, head)) });
+  F['query.approvals.list'] = okS({ approvals: approvals.map(approvalPreview) });
   for (const a of approvals) F[`query.approval.get:${a.request_id}`] = okS(a);
 }
 

@@ -202,6 +202,26 @@
       "x-oc-authority": true,
       "$comment": "1.3 (working names)."
     },
+    "address_pin": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "common.schema.json#/$defs/Addr"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "alias_generation": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "target",
+        "revision",
+        "alias_generation"
+      ],
+      "additionalProperties": false
+    },
     "advisory_action": {
       "$comment": "WORKING. An advisory post carries no approving action (1.3: dismiss only clears an advisory item; reject is never advisory).",
       "oneOf": [
@@ -320,7 +340,7 @@
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_calibration_replay_grant": {
-      "$comment": "1.3 (prd_n T12): the exact outbound rubric and choices are Authored.",
+      "$comment": "Workflow adapter projection. The controller binds scope and body digest.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -346,102 +366,39 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_subject"
         },
         "intent": {
-          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+          "type": "string",
+          "const": "apply_once"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "replay_calibration"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "workflow_lease_engine"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/calibration_replay_grant_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "calibration_replay"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "ref_workflow_apply"
         },
         "expires_at_ms": {
           "$ref": "common.schema.json#/$defs/HostTime"
@@ -453,7 +410,7 @@
           "$ref": "common.schema.json#/$defs/ControllerInstance"
         },
         "operator_session": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/controller_id"
         },
         "requester_role": {
           "$ref": "#/$defs/role"
@@ -461,11 +418,27 @@
         "kind_body": {
           "type": "object",
           "properties": {
+            "semantics_version": {
+              "type": "string",
+              "const": "wave3-calibration-replay-v1"
+            },
             "requesting_principal": {
+              "$ref": "#/$defs/controller_id"
+            },
+            "owner_role": {
               "$ref": "#/$defs/role"
             },
             "run_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
+              "$ref": "#/$defs/workflow_subject_id"
+            },
+            "workflow_id": {
+              "$ref": "#/$defs/workflow_name"
+            },
+            "active_spec_digest": {
+              "$ref": "common.schema.json#/$defs/HostDigest"
+            },
+            "active_rubric_digest": {
+              "$ref": "common.schema.json#/$defs/HostDigest"
             },
             "candidate_spec_digest": {
               "$ref": "common.schema.json#/$defs/HostDigest"
@@ -473,54 +446,200 @@
             "candidate_rubric_digest": {
               "$ref": "common.schema.json#/$defs/HostDigest"
             },
-            "sample_scope": {
-              "$ref": "#/$defs/sample_scope"
+            "authorized_sample_scope": {
+              "type": "object",
+              "properties": {
+                "sample_ids": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/workflow_subject_id"
+                  },
+                  "maxItems": 200,
+                  "minItems": 1
+                },
+                "sample_set_digest": {
+                  "$ref": "common.schema.json#/$defs/HostDigest"
+                }
+              },
+              "required": [
+                "sample_ids",
+                "sample_set_digest"
+              ],
+              "additionalProperties": false
             },
             "route_kind": {
               "$ref": "#/$defs/route_kind"
             },
-            "model": {
-              "$ref": "common.schema.json#/$defs/HostId"
+            "grant_id": {
+              "$ref": "#/$defs/replay_grant_id"
             },
-            "disclosure_policy": {
-              "$ref": "#/$defs/disclosure_policy"
+            "approved_decisions_route": {
+              "$ref": "#/$defs/decisions_route"
             },
-            "max_calls": {
-              "$ref": "common.schema.json#/$defs/HostNum"
+            "approved_model_effort": {
+              "$ref": "#/$defs/replay_effort"
             },
             "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5000000
+            },
+            "excerpt_disclosure": {
+              "$ref": "#/$defs/replay_disclosure"
+            },
+            "max_calls": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 400
+            },
+            "max_replay_samples": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
             },
             "grant_expires_at_ms": {
               "$ref": "common.schema.json#/$defs/HostTime"
             },
+            "decision_type": {
+              "type": "string",
+              "enum": [
+                "choice",
+                "noul",
+                "score"
+              ],
+              "x-oc-authority": true
+            },
             "rubric": {
-              "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+              "$ref": "common.schema.json#/$defs/authored_rubric_or_w"
             },
             "choices": {
               "type": "array",
               "items": {
-                "$ref": "common.schema.json#/$defs/authored_title_ors_w"
+                "type": "object",
+                "properties": {
+                  "choice": {
+                    "$ref": "#/$defs/replay_choice"
+                  },
+                  "choice_class": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "check",
+                      "escalate"
+                    ],
+                    "x-oc-authority": true
+                  }
+                },
+                "required": [
+                  "choice",
+                  "choice_class"
+                ],
+                "additionalProperties": false
               },
-              "maxItems": 8
+              "maxItems": 12,
+              "minItems": 2
+            },
+            "healthy_choice": {
+              "$ref": "#/$defs/replay_choice"
+            },
+            "framing_template_id": {
+              "type": "string",
+              "enum": [
+                "system1_lane_health_v1",
+                "blind_lane_health_v1"
+              ],
+              "x-oc-authority": true
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "canary_enabled": {
+              "type": "boolean"
+            },
+            "diff_flags": {
+              "type": "object",
+              "properties": {
+                "rubric_changed": {
+                  "type": "boolean"
+                },
+                "choices_changed": {
+                  "type": "boolean"
+                },
+                "choice_class_changed": {
+                  "type": "boolean"
+                },
+                "healthy_choice_changed": {
+                  "type": "boolean"
+                },
+                "canary_changed": {
+                  "type": "boolean"
+                },
+                "excerpt_disclosure_changed": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "rubric_changed",
+                "choices_changed",
+                "choice_class_changed",
+                "healthy_choice_changed",
+                "canary_changed",
+                "excerpt_disclosure_changed"
+              ],
+              "additionalProperties": false
+            },
+            "display_summary": {
+              "$ref": "common.schema.json#/$defs/authored_replay_summary_or_w"
+            },
+            "display_summary_sha256": {
+              "$ref": "common.schema.json#/$defs/HostDigest"
             }
           },
           "required": [
+            "semantics_version",
             "requesting_principal",
+            "owner_role",
             "run_id",
+            "workflow_id",
+            "active_spec_digest",
+            "active_rubric_digest",
             "candidate_spec_digest",
             "candidate_rubric_digest",
-            "sample_scope",
+            "authorized_sample_scope",
             "route_kind",
-            "model",
-            "disclosure_policy",
-            "max_calls",
+            "grant_id",
+            "approved_decisions_route",
+            "approved_model_effort",
             "max_spend_microusd",
+            "excerpt_disclosure",
+            "max_calls",
+            "max_replay_samples",
             "grant_expires_at_ms",
+            "decision_type",
             "rubric",
-            "choices"
+            "choices",
+            "healthy_choice",
+            "framing_template_id",
+            "max_output_tokens",
+            "canary_enabled",
+            "diff_flags",
+            "display_summary",
+            "display_summary_sha256"
           ],
           "additionalProperties": false
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
         }
       },
       "required": [
@@ -543,7 +662,10 @@
         "incarnation",
         "operator_session",
         "requester_role",
-        "kind_body"
+        "kind_body",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
       ],
       "additionalProperties": false,
       "x-oc-digest-covers": {
@@ -561,31 +683,60 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
+          "/scope/controller_scope",
+          "/scope/grant_id",
+          "/scope/approved_decisions_route",
+          "/scope/approved_model_effort",
           "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
           "/capability",
           "/reference",
           "/expires_at_ms",
           "/expires_at",
           "/incarnation",
           "/operator_session",
+          "/kind_body/semantics_version",
           "/kind_body/requesting_principal",
+          "/kind_body/owner_role",
           "/kind_body/run_id",
+          "/kind_body/workflow_id",
+          "/kind_body/active_spec_digest",
+          "/kind_body/active_rubric_digest",
           "/kind_body/candidate_spec_digest",
           "/kind_body/candidate_rubric_digest",
-          "/kind_body/sample_scope",
+          "/kind_body/authorized_sample_scope/sample_ids",
+          "/kind_body/authorized_sample_scope/sample_set_digest",
           "/kind_body/route_kind",
-          "/kind_body/model",
-          "/kind_body/disclosure_policy",
-          "/kind_body/max_calls",
+          "/kind_body/grant_id",
+          "/kind_body/approved_decisions_route",
+          "/kind_body/approved_model_effort",
           "/kind_body/max_spend_microusd",
+          "/kind_body/excerpt_disclosure/mode",
+          "/kind_body/excerpt_disclosure/sources",
+          "/kind_body/excerpt_disclosure/allowed_routes",
+          "/kind_body/excerpt_disclosure/permitted_uses",
+          "/kind_body/excerpt_disclosure/max_bytes",
+          "/kind_body/max_calls",
+          "/kind_body/max_replay_samples",
           "/kind_body/grant_expires_at_ms",
+          "/kind_body/decision_type",
           "/kind_body/rubric",
-          "/kind_body/choices"
+          "/kind_body/choices/*/choice",
+          "/kind_body/choices/*/choice_class",
+          "/kind_body/healthy_choice",
+          "/kind_body/framing_template_id",
+          "/kind_body/max_output_tokens",
+          "/kind_body/canary_enabled",
+          "/kind_body/diff_flags/rubric_changed",
+          "/kind_body/diff_flags/choices_changed",
+          "/kind_body/diff_flags/choice_class_changed",
+          "/kind_body/diff_flags/healthy_choice_changed",
+          "/kind_body/diff_flags/canary_changed",
+          "/kind_body/diff_flags/excerpt_disclosure_changed",
+          "/kind_body/display_summary",
+          "/kind_body/display_summary_sha256",
+          "/controller_operation",
+          "/controller_capability",
+          "/body_digest"
         ]
       },
       "x-oc-must-display": [
@@ -601,28 +752,57 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
+        "/scope/controller_scope",
+        "/scope/grant_id",
+        "/scope/approved_decisions_route",
+        "/scope/approved_model_effort",
         "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
+        "/kind_body/semantics_version",
         "/kind_body/requesting_principal",
+        "/kind_body/owner_role",
         "/kind_body/run_id",
+        "/kind_body/workflow_id",
+        "/kind_body/active_spec_digest",
+        "/kind_body/active_rubric_digest",
         "/kind_body/candidate_spec_digest",
         "/kind_body/candidate_rubric_digest",
-        "/kind_body/sample_scope",
+        "/kind_body/authorized_sample_scope/sample_ids",
+        "/kind_body/authorized_sample_scope/sample_set_digest",
         "/kind_body/route_kind",
-        "/kind_body/model",
-        "/kind_body/disclosure_policy",
-        "/kind_body/max_calls",
+        "/kind_body/grant_id",
+        "/kind_body/approved_decisions_route",
+        "/kind_body/approved_model_effort",
         "/kind_body/max_spend_microusd",
+        "/kind_body/excerpt_disclosure/mode",
+        "/kind_body/excerpt_disclosure/sources",
+        "/kind_body/excerpt_disclosure/allowed_routes",
+        "/kind_body/excerpt_disclosure/permitted_uses",
+        "/kind_body/excerpt_disclosure/max_bytes",
+        "/kind_body/max_calls",
+        "/kind_body/max_replay_samples",
         "/kind_body/grant_expires_at_ms",
+        "/kind_body/decision_type",
         "/kind_body/rubric",
-        "/kind_body/choices"
+        "/kind_body/choices/*/choice",
+        "/kind_body/choices/*/choice_class",
+        "/kind_body/healthy_choice",
+        "/kind_body/framing_template_id",
+        "/kind_body/max_output_tokens",
+        "/kind_body/canary_enabled",
+        "/kind_body/diff_flags/rubric_changed",
+        "/kind_body/diff_flags/choices_changed",
+        "/kind_body/diff_flags/choice_class_changed",
+        "/kind_body/diff_flags/healthy_choice_changed",
+        "/kind_body/diff_flags/canary_changed",
+        "/kind_body/diff_flags/excerpt_disclosure_changed",
+        "/kind_body/display_summary",
+        "/kind_body/display_summary_sha256",
+        "/controller_operation",
+        "/controller_capability",
+        "/body_digest"
       ],
       "x-oc-covered-not-shown": [
         {
@@ -644,7 +824,7 @@
         {
           "path": "/reference",
           "reason": "indirection",
-          "resolves_to": "/capability"
+          "resolves_to": "/controller_capability"
         },
         {
           "path": "/expires_at",
@@ -677,7 +857,7 @@
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_config_propose_revision": {
-      "$comment": "1.3 (prd_n3 section 4). Before and after diagrams are drawn from workflow.definition, not carried here.",
+      "$comment": "Draft projection pending owner confirmation.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -703,102 +883,38 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/approval_subject"
         },
         "intent": {
           "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "propose_config_revision"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "config_store"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/store_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/config_propose_revision_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "config_revision"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "config_store_apply"
         },
         "expires_at_ms": {
           "$ref": "common.schema.json#/$defs/HostTime"
@@ -858,7 +974,8 @@
               "items": {
                 "$ref": "#/$defs/change_row"
               },
-              "maxItems": 8
+              "maxItems": 8,
+              "minItems": 1
             }
           },
           "required": [
@@ -914,12 +1031,9 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
-          "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
+          "/scope/workflow_id",
+          "/scope/before_revision",
+          "/scope/after_revision",
           "/capability",
           "/reference",
           "/expires_at_ms",
@@ -939,8 +1053,8 @@
           "/kind_body/changes/*/path/*/code",
           "/kind_body/changes/*/path/*/key",
           "/kind_body/changes/*/op",
-          "/kind_body/changes/*/before",
-          "/kind_body/changes/*/after"
+          "/kind_body/changes/*/after",
+          "/kind_body/changes/*/before"
         ]
       },
       "x-oc-must-display": [
@@ -956,12 +1070,9 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
-        "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
+        "/scope/workflow_id",
+        "/scope/before_revision",
+        "/scope/after_revision",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
@@ -978,8 +1089,8 @@
         "/kind_body/changes/*/path/*/code",
         "/kind_body/changes/*/path/*/key",
         "/kind_body/changes/*/op",
-        "/kind_body/changes/*/before",
-        "/kind_body/changes/*/after"
+        "/kind_body/changes/*/after",
+        "/kind_body/changes/*/before"
       ],
       "x-oc-covered-not-shown": [
         {
@@ -1010,7 +1121,32 @@
       ]
     },
     "approval_head": {
-      "$comment": "Card head without the kind's body fields (approvals.list rows). Not a bound view.",
+      "$comment": "Whole v2 previews. Copy every detail field except format_version and kind_body.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/approval_head_sandbox_launch_plan"
+        },
+        {
+          "$ref": "#/$defs/approval_head_paid_fallback_grant"
+        },
+        {
+          "$ref": "#/$defs/approval_head_workflow_run_lease"
+        },
+        {
+          "$ref": "#/$defs/approval_head_calibration_replay_grant"
+        },
+        {
+          "$ref": "#/$defs/approval_head_config_propose_revision"
+        },
+        {
+          "$ref": "#/$defs/approval_head_input_lease"
+        },
+        {
+          "$ref": "#/$defs/approval_head_workflow_resume_batch"
+        }
+      ]
+    },
+    "approval_head_calibration_replay_grant": {
       "type": "object",
       "properties": {
         "request_id": {
@@ -1023,31 +1159,415 @@
           "$ref": "common.schema.json#/$defs/HostDigest"
         },
         "kind": {
-          "$ref": "#/$defs/approval_kind"
+          "type": "string",
+          "const": "calibration_replay_grant"
         },
         "status": {
           "$ref": "#/$defs/approval_status"
         },
         "subject": {
-          "$ref": "#/$defs/subject"
+          "$ref": "#/$defs/workflow_subject"
+        },
+        "intent": {
+          "type": "string",
+          "const": "apply_once"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "replay_calibration"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "type": "string",
+          "const": "workflow_lease_engine"
+        },
+        "pin": {
+          "$ref": "#/$defs/workflow_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/calibration_replay_grant_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "calibration_replay"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "type": "string",
+          "const": "ref_workflow_apply"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "#/$defs/controller_id"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
+      ],
+      "additionalProperties": false
+    },
+    "approval_head_config_propose_revision": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "config_propose_revision"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/approval_subject"
         },
         "intent": {
           "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "propose_config_revision"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "type": "string",
+          "const": "config_store"
+        },
+        "pin": {
+          "$ref": "#/$defs/store_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/config_propose_revision_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "config_revision"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "type": "string",
+          "const": "config_store_apply"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role"
+      ],
+      "additionalProperties": false
+    },
+    "approval_head_input_lease": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "input_lease"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/approval_subject"
+        },
+        "intent": {
+          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "take_input_lease"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
           "$ref": "common.schema.json#/$defs/HostId"
         },
         "pin": {
-          "$ref": "#/$defs/pin"
+          "$ref": "#/$defs/address_pin"
         },
         "scope": {
-          "$ref": "#/$defs/scope"
+          "$ref": "#/$defs/input_lease_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "input_lease"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role"
+      ],
+      "additionalProperties": false
+    },
+    "approval_head_paid_fallback_grant": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "paid_fallback_grant"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/approval_subject"
+        },
+        "intent": {
+          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "grant_paid_fallback"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "pin": {
+          "$ref": "#/$defs/address_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/paid_fallback_grant_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "llm_paid_route"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role"
+      ],
+      "additionalProperties": false
+    },
+    "approval_head_sandbox_launch_plan": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "sandbox_launch_plan"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/approval_subject"
+        },
+        "intent": {
+          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "launch_sandbox"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "pin": {
+          "$ref": "#/$defs/address_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/sandbox_launch_plan_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "sandbox_launch"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
           "$ref": "common.schema.json#/$defs/HostId"
@@ -1140,6 +1660,218 @@
         }
       ]
     },
+    "approval_head_workflow_resume_batch": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "workflow_resume_batch"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/workflow_subject"
+        },
+        "intent": {
+          "type": "string",
+          "const": "apply_once"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "resume_workflows"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "type": "string",
+          "const": "workflow_lease_engine"
+        },
+        "pin": {
+          "$ref": "#/$defs/workflow_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/workflow_resume_batch_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "workflow_resume"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "type": "string",
+          "const": "ref_workflow_apply"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "#/$defs/controller_id"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
+      ],
+      "additionalProperties": false
+    },
+    "approval_head_workflow_run_lease": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        },
+        "kind": {
+          "type": "string",
+          "const": "workflow_run_lease"
+        },
+        "status": {
+          "$ref": "#/$defs/approval_status"
+        },
+        "subject": {
+          "$ref": "#/$defs/workflow_subject"
+        },
+        "intent": {
+          "type": "string",
+          "const": "apply_once"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "start_workflow"
+          ],
+          "x-oc-authority": true
+        },
+        "alias": {
+          "type": "string",
+          "const": "workflow_lease_engine"
+        },
+        "pin": {
+          "$ref": "#/$defs/workflow_pin"
+        },
+        "scope": {
+          "$ref": "#/$defs/workflow_run_lease_scope"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "workflow_run"
+          ],
+          "x-oc-authority": true
+        },
+        "reference": {
+          "type": "string",
+          "const": "ref_workflow_apply"
+        },
+        "expires_at_ms": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "expires_at": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "incarnation": {
+          "$ref": "common.schema.json#/$defs/ControllerInstance"
+        },
+        "operator_session": {
+          "$ref": "#/$defs/controller_id"
+        },
+        "requester_role": {
+          "$ref": "#/$defs/role"
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
+        }
+      },
+      "required": [
+        "request_id",
+        "revision",
+        "digest",
+        "kind",
+        "status",
+        "subject",
+        "intent",
+        "operation",
+        "alias",
+        "pin",
+        "scope",
+        "capability",
+        "reference",
+        "expires_at_ms",
+        "expires_at",
+        "incarnation",
+        "operator_session",
+        "requester_role",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
+      ],
+      "additionalProperties": false
+    },
     "approval_input_lease": {
       "type": "object",
       "properties": {
@@ -1166,99 +1898,33 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/approval_subject"
         },
         "intent": {
           "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "take_input_lease"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
           "$ref": "common.schema.json#/$defs/HostId"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/address_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/input_lease_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "input_lease"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
           "$ref": "common.schema.json#/$defs/HostId"
@@ -1345,12 +2011,7 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
-          "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
+          "/scope/connection_id",
           "/capability",
           "/reference",
           "/expires_at_ms",
@@ -1377,12 +2038,7 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
-        "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
+        "/scope/connection_id",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
@@ -1421,7 +2077,8 @@
           "path": "/kind_body/generation",
           "reason": "fence"
         }
-      ]
+      ],
+      "$comment": "Draft projection pending owner confirmation."
     },
     "approval_kind": {
       "type": "string",
@@ -1452,7 +2109,7 @@
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
     },
     "approval_paid_fallback_grant": {
-      "$comment": "1.3 (prd_m1): the credential's id, never the secret. security_delta: the design card prints new paid route and spend up to $15.00 (merge-map approval_inbox row: new_paid_route, spend_cap).",
+      "$comment": "Draft projection pending owner confirmation.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -1478,99 +2135,33 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/approval_subject"
         },
         "intent": {
           "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "grant_paid_fallback"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
           "$ref": "common.schema.json#/$defs/HostId"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/address_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/paid_fallback_grant_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "llm_paid_route"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
           "$ref": "common.schema.json#/$defs/HostId"
@@ -1610,13 +2201,16 @@
               "items": {
                 "$ref": "common.schema.json#/$defs/HostId"
               },
-              "maxItems": 4
+              "maxItems": 4,
+              "minItems": 1
             },
             "max_spend_microusd": {
               "$ref": "common.schema.json#/$defs/HostNum"
             },
             "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
             },
             "grant_expires_at_ms": {
               "$ref": "common.schema.json#/$defs/HostTime"
@@ -1624,9 +2218,10 @@
             "security_delta": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/security_delta"
+                "$ref": "#/$defs/paid_security_delta"
               },
-              "maxItems": 4
+              "maxItems": 2,
+              "minItems": 1
             }
           },
           "required": [
@@ -1684,9 +2279,6 @@
           "/scope/allowed_models",
           "/scope/max_spend_microusd",
           "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
           "/capability",
           "/reference",
           "/expires_at_ms",
@@ -1702,11 +2294,6 @@
           "/kind_body/max_concurrent",
           "/kind_body/grant_expires_at_ms",
           "/kind_body/security_delta/*/code",
-          "/kind_body/security_delta/*/server",
-          "/kind_body/security_delta/*/endpoint",
-          "/kind_body/security_delta/*/image_digest",
-          "/kind_body/security_delta/*/route",
-          "/kind_body/security_delta/*/mode",
           "/kind_body/security_delta/*/max_spend_microusd"
         ]
       },
@@ -1726,9 +2313,6 @@
         "/scope/allowed_models",
         "/scope/max_spend_microusd",
         "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
@@ -1741,11 +2325,6 @@
         "/kind_body/max_concurrent",
         "/kind_body/grant_expires_at_ms",
         "/kind_body/security_delta/*/code",
-        "/kind_body/security_delta/*/server",
-        "/kind_body/security_delta/*/endpoint",
-        "/kind_body/security_delta/*/image_digest",
-        "/kind_body/security_delta/*/route",
-        "/kind_body/security_delta/*/mode",
         "/kind_body/security_delta/*/max_spend_microusd"
       ],
       "x-oc-covered-not-shown": [
@@ -1777,7 +2356,7 @@
       ]
     },
     "approval_sandbox_launch_plan": {
-      "$comment": "1.3: plan_digest, each security_delta code with its parameters, the sandbox addr (an assumption in the design).",
+      "$comment": "Draft projection pending owner confirmation.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -1803,99 +2382,33 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/approval_subject"
         },
         "intent": {
           "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "launch_sandbox"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
           "$ref": "common.schema.json#/$defs/HostId"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/address_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/sandbox_launch_plan_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "sandbox_launch"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
           "$ref": "common.schema.json#/$defs/HostId"
@@ -1927,7 +2440,7 @@
             "security_delta": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/security_delta"
+                "$ref": "#/$defs/launch_security_delta"
               },
               "maxItems": 4
             }
@@ -1978,9 +2491,6 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
-          "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
           "/scope/capabilities",
           "/scope/model/alias",
           "/scope/model/variant",
@@ -1997,8 +2507,7 @@
           "/kind_body/security_delta/*/endpoint",
           "/kind_body/security_delta/*/image_digest",
           "/kind_body/security_delta/*/route",
-          "/kind_body/security_delta/*/mode",
-          "/kind_body/security_delta/*/max_spend_microusd"
+          "/kind_body/security_delta/*/mode"
         ]
       },
       "x-oc-must-display": [
@@ -2014,9 +2523,6 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
-        "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
         "/scope/capabilities",
         "/scope/model/alias",
         "/scope/model/variant",
@@ -2030,8 +2536,7 @@
         "/kind_body/security_delta/*/endpoint",
         "/kind_body/security_delta/*/image_digest",
         "/kind_body/security_delta/*/route",
-        "/kind_body/security_delta/*/mode",
-        "/kind_body/security_delta/*/max_spend_microusd"
+        "/kind_body/security_delta/*/mode"
       ],
       "x-oc-covered-not-shown": [
         {
@@ -2061,6 +2566,17 @@
         }
       ]
     },
+    "approval_signal": {
+      "type": "string",
+      "enum": [
+        "wake_lane_stalled",
+        "wake_broker_fault",
+        "wake_workspace_churn",
+        "wake_canary_security",
+        "wake_classifier_drift"
+      ],
+      "x-oc-authority": true
+    },
     "approval_status": {
       "type": "string",
       "enum": [
@@ -2076,6 +2592,26 @@
       ],
       "x-oc-authority": true,
       "$comment": "oc_controller.State, as Status.state returns it (oc_controller.py lines 34-44). commands.schema.json approval_decide_status is the subset a decide can return."
+    },
+    "approval_subject": {
+      "type": "object",
+      "properties": {
+        "worker_enrollment": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "job_incarnation": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "channel": {
+          "$ref": "#/$defs/approval_channel"
+        }
+      },
+      "required": [
+        "worker_enrollment",
+        "job_incarnation",
+        "channel"
+      ],
+      "additionalProperties": false
     },
     "approval_view": {
       "$comment": "Tier A bound view (approval.get): a nested tagged oneOf (L12): outer on format_version (1: head only; 2: the kind union), inner on kind. Every leaf carries format_version, and the format_version 2 leaves carry kind, as required consts.",
@@ -2114,7 +2650,7 @@
       ]
     },
     "approval_workflow_resume_batch": {
-      "$comment": "Closed view of every run in the batch (at most 16). The per-run fence omissions use the path segment '*' for any array index (open question: not RFC 6901).",
+      "$comment": "Workflow adapter projection. The controller binds scope and body digest.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -2140,102 +2676,39 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_subject"
         },
         "intent": {
-          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+          "type": "string",
+          "const": "apply_once"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "resume_workflows"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "workflow_lease_engine"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_resume_batch_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "workflow_resume"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "ref_workflow_apply"
         },
         "expires_at_ms": {
           "$ref": "common.schema.json#/$defs/HostTime"
@@ -2247,7 +2720,7 @@
           "$ref": "common.schema.json#/$defs/ControllerInstance"
         },
         "operator_session": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/controller_id"
         },
         "requester_role": {
           "$ref": "#/$defs/role"
@@ -2271,15 +2744,42 @@
               "items": {
                 "$ref": "#/$defs/held_run"
               },
-              "maxItems": 8
+              "maxItems": 16
+            },
+            "card_id": {
+              "$ref": "#/$defs/workflow_subject_id"
+            },
+            "card_digest": {
+              "$ref": "common.schema.json#/$defs/HostDigest"
+            },
+            "operator_session_id": {
+              "$ref": "#/$defs/workflow_subject_id"
+            },
+            "card_expires_at_us": {
+              "$ref": "#/$defs/host_time_us"
             }
           },
           "required": [
             "daemon_incarnation",
             "runs",
-            "held_apart"
+            "held_apart",
+            "card_id",
+            "card_digest",
+            "operator_session_id",
+            "card_expires_at_us"
           ],
           "additionalProperties": false
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
         }
       },
       "required": [
@@ -2302,7 +2802,10 @@
         "incarnation",
         "operator_session",
         "requester_role",
-        "kind_body"
+        "kind_body",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
       ],
       "additionalProperties": false,
       "x-oc-digest-covers": {
@@ -2320,12 +2823,9 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
-          "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
+          "/scope/controller_scope",
+          "/scope/card_id",
+          "/scope/run_ids",
           "/capability",
           "/reference",
           "/expires_at_ms",
@@ -2335,25 +2835,39 @@
           "/kind_body/daemon_incarnation",
           "/kind_body/runs/*/run_id",
           "/kind_body/runs/*/workflow_id",
-          "/kind_body/runs/*/instance_name",
           "/kind_body/runs/*/spec_digest",
           "/kind_body/runs/*/workflow_plan_digest",
           "/kind_body/runs/*/route_kind",
-          "/kind_body/runs/*/reachable_effects",
           "/kind_body/runs/*/owner_role",
           "/kind_body/runs/*/autonomy",
+          "/kind_body/runs/*/target_scope/target_selector",
+          "/kind_body/runs/*/target_scope/allow_remote_workers",
+          "/kind_body/runs/*/target_scope/bound_targets/*/kind",
+          "/kind_body/runs/*/target_scope/bound_targets/*/instance",
+          "/kind_body/runs/*/target_scope/bound_targets/*/worker",
+          "/kind_body/runs/*/allowed_orchestrator_signals",
+          "/kind_body/runs/*/reachable_effects",
+          "/kind_body/runs/*/instance_name",
           "/kind_body/runs/*/remaining_limits/*/code",
           "/kind_body/runs/*/remaining_limits/*/value",
+          "/kind_body/runs/*/usage/*/code",
+          "/kind_body/runs/*/usage/*/value",
           "/kind_body/runs/*/grant_generation",
-          "/kind_body/runs/*/target_scope",
-          "/kind_body/runs/*/allowed_orchestrator_signals",
-          "/kind_body/runs/*/lease_expires_at_ms",
+          "/kind_body/runs/*/fresh_lease_expires_at_us",
           "/kind_body/runs/*/state_version",
           "/kind_body/runs/*/last_event_seq",
           "/kind_body/runs/*/head_hash",
           "/kind_body/held_apart/*/run_id",
           "/kind_body/held_apart/*/workflow_id",
-          "/kind_body/held_apart/*/reason"
+          "/kind_body/held_apart/*/exclusion_reasons",
+          "/kind_body/held_apart/*/state_version",
+          "/kind_body/card_id",
+          "/kind_body/card_digest",
+          "/kind_body/operator_session_id",
+          "/kind_body/card_expires_at_us",
+          "/controller_operation",
+          "/controller_capability",
+          "/body_digest"
         ]
       },
       "x-oc-must-display": [
@@ -2369,33 +2883,44 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
-        "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
+        "/scope/controller_scope",
+        "/scope/card_id",
+        "/scope/run_ids",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
+        "/kind_body/daemon_incarnation",
         "/kind_body/runs/*/run_id",
         "/kind_body/runs/*/workflow_id",
-        "/kind_body/runs/*/instance_name",
         "/kind_body/runs/*/spec_digest",
         "/kind_body/runs/*/workflow_plan_digest",
         "/kind_body/runs/*/route_kind",
-        "/kind_body/runs/*/reachable_effects",
         "/kind_body/runs/*/owner_role",
         "/kind_body/runs/*/autonomy",
+        "/kind_body/runs/*/target_scope/target_selector",
+        "/kind_body/runs/*/target_scope/allow_remote_workers",
+        "/kind_body/runs/*/target_scope/bound_targets/*/kind",
+        "/kind_body/runs/*/target_scope/bound_targets/*/instance",
+        "/kind_body/runs/*/target_scope/bound_targets/*/worker",
+        "/kind_body/runs/*/allowed_orchestrator_signals",
+        "/kind_body/runs/*/reachable_effects",
+        "/kind_body/runs/*/instance_name",
         "/kind_body/runs/*/remaining_limits/*/code",
         "/kind_body/runs/*/remaining_limits/*/value",
+        "/kind_body/runs/*/usage/*/code",
+        "/kind_body/runs/*/usage/*/value",
         "/kind_body/runs/*/grant_generation",
-        "/kind_body/runs/*/target_scope",
-        "/kind_body/runs/*/allowed_orchestrator_signals",
-        "/kind_body/runs/*/lease_expires_at_ms",
+        "/kind_body/runs/*/fresh_lease_expires_at_us",
         "/kind_body/held_apart/*/run_id",
         "/kind_body/held_apart/*/workflow_id",
-        "/kind_body/held_apart/*/reason"
+        "/kind_body/held_apart/*/exclusion_reasons",
+        "/kind_body/card_id",
+        "/kind_body/card_digest",
+        "/kind_body/operator_session_id",
+        "/kind_body/card_expires_at_us",
+        "/controller_operation",
+        "/controller_capability",
+        "/body_digest"
       ],
       "x-oc-covered-not-shown": [
         {
@@ -2417,14 +2942,10 @@
         {
           "path": "/reference",
           "reason": "indirection",
-          "resolves_to": "/capability"
+          "resolves_to": "/controller_capability"
         },
         {
           "path": "/expires_at",
-          "reason": "fence"
-        },
-        {
-          "path": "/kind_body/daemon_incarnation",
           "reason": "fence"
         },
         {
@@ -2438,11 +2959,15 @@
         {
           "path": "/kind_body/runs/*/head_hash",
           "reason": "fence"
+        },
+        {
+          "path": "/kind_body/held_apart/*/state_version",
+          "reason": "fence"
         }
       ]
     },
     "approval_workflow_run_lease": {
-      "$comment": "1.3 workflow_run_lease row. inputs are the five fields the card shows: OperatorIdent for instance_name and repo_id, GitOid (git_sha1) for the commit, Authored (source: the proposer's role) for the two text fields. allowed_orchestrator_signals uses effect_code until PRD N names its own list (open question).",
+      "$comment": "Workflow adapter projection. The controller binds scope and body digest.",
       "type": "object",
       "properties": {
         "request_id": {
@@ -2468,102 +2993,39 @@
           "maximum": 2
         },
         "subject": {
-          "type": "object",
-          "properties": {
-            "worker_enrollment": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "job_incarnation": {
-              "$ref": "common.schema.json#/$defs/HostId"
-            },
-            "channel": {
-              "$ref": "#/$defs/approval_channel"
-            }
-          },
-          "required": [
-            "worker_enrollment",
-            "job_incarnation",
-            "channel"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_subject"
         },
         "intent": {
-          "$ref": "common.schema.json#/$defs/authored_desc_ors_w"
+          "type": "string",
+          "const": "apply_once"
         },
         "operation": {
-          "$ref": "#/$defs/approval_operation"
+          "type": "string",
+          "enum": [
+            "start_workflow"
+          ],
+          "x-oc-authority": true
         },
         "alias": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "workflow_lease_engine"
         },
         "pin": {
-          "type": "object",
-          "properties": {
-            "target": {
-              "$ref": "common.schema.json#/$defs/Addr"
-            },
-            "revision": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "alias_generation": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            }
-          },
-          "required": [
-            "target",
-            "revision",
-            "alias_generation"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_pin"
         },
         "scope": {
-          "type": "object",
-          "properties": {
-            "allowed_models": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 4
-            },
-            "max_spend_microusd": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_concurrent": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "capabilities": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/HostId"
-              },
-              "maxItems": 8
-            },
-            "model": {
-              "type": "object",
-              "properties": {
-                "alias": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                },
-                "variant": {
-                  "$ref": "common.schema.json#/$defs/HostId"
-                }
-              },
-              "required": [
-                "alias",
-                "variant"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+          "$ref": "#/$defs/workflow_run_lease_scope"
         },
         "capability": {
-          "$ref": "#/$defs/approval_capability"
+          "type": "string",
+          "enum": [
+            "workflow_run"
+          ],
+          "x-oc-authority": true
         },
         "reference": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "type": "string",
+          "const": "ref_workflow_apply"
         },
         "expires_at_ms": {
           "$ref": "common.schema.json#/$defs/HostTime"
@@ -2575,7 +3037,7 @@
           "$ref": "common.schema.json#/$defs/ControllerInstance"
         },
         "operator_session": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/controller_id"
         },
         "requester_role": {
           "$ref": "#/$defs/role"
@@ -2584,7 +3046,7 @@
           "type": "object",
           "properties": {
             "requested_by": {
-              "$ref": "#/$defs/role"
+              "$ref": "#/$defs/controller_id"
             },
             "inputs": {
               "type": "object",
@@ -2615,10 +3077,10 @@
               "additionalProperties": false
             },
             "run_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
+              "$ref": "#/$defs/workflow_subject_id"
             },
             "workflow_id": {
-              "$ref": "common.schema.json#/$defs/HostId"
+              "$ref": "#/$defs/workflow_name"
             },
             "spec_digest": {
               "$ref": "common.schema.json#/$defs/HostDigest"
@@ -2636,16 +3098,12 @@
               "$ref": "#/$defs/autonomy"
             },
             "target_scope": {
-              "type": "array",
-              "items": {
-                "$ref": "common.schema.json#/$defs/Addr"
-              },
-              "maxItems": 16
+              "$ref": "#/$defs/workflow_target_scope"
             },
             "allowed_orchestrator_signals": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/effect_code"
+                "$ref": "#/$defs/approval_signal"
               },
               "maxItems": 16
             },
@@ -2679,12 +3137,6 @@
             "max_nudges": {
               "$ref": "common.schema.json#/$defs/HostNum"
             },
-            "max_decisions": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
-            "max_blind_checks": {
-              "$ref": "common.schema.json#/$defs/HostNum"
-            },
             "lease_expires_at_ms": {
               "$ref": "common.schema.json#/$defs/HostTime"
             },
@@ -2699,6 +3151,15 @@
             "resume_from_run_id": {
               "type": "null",
               "const": null
+            },
+            "max_decisions_spend_microusd": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "max_blind_check_spend_microusd": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            },
+            "max_nudges_per_target_per_hour": {
+              "$ref": "common.schema.json#/$defs/HostNum"
             }
           },
           "required": [
@@ -2716,14 +3177,25 @@
             "reachable_effects",
             "lane_caps",
             "max_nudges",
-            "max_decisions",
-            "max_blind_checks",
             "lease_expires_at_ms",
             "semantics_version",
             "is_resume_batch",
-            "resume_from_run_id"
+            "resume_from_run_id",
+            "max_decisions_spend_microusd",
+            "max_blind_check_spend_microusd"
           ],
           "additionalProperties": false
+        },
+        "controller_operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "controller_capability": {
+          "type": "string",
+          "const": "cap_workflow_apply"
+        },
+        "body_digest": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
         }
       },
       "required": [
@@ -2746,7 +3218,10 @@
         "incarnation",
         "operator_session",
         "requester_role",
-        "kind_body"
+        "kind_body",
+        "controller_operation",
+        "controller_capability",
+        "body_digest"
       ],
       "additionalProperties": false,
       "x-oc-digest-covers": {
@@ -2764,12 +3239,8 @@
           "/pin/target",
           "/pin/revision",
           "/pin/alias_generation",
-          "/scope/allowed_models",
-          "/scope/max_spend_microusd",
-          "/scope/max_concurrent",
-          "/scope/capabilities",
-          "/scope/model/alias",
-          "/scope/model/variant",
+          "/scope/controller_scope",
+          "/scope/run_id",
           "/capability",
           "/reference",
           "/expires_at_ms",
@@ -2789,19 +3260,27 @@
           "/kind_body/route_kind",
           "/kind_body/owner_role",
           "/kind_body/autonomy",
-          "/kind_body/target_scope",
+          "/kind_body/target_scope/target_selector",
+          "/kind_body/target_scope/allow_remote_workers",
+          "/kind_body/target_scope/bound_targets/*/kind",
+          "/kind_body/target_scope/bound_targets/*/instance",
+          "/kind_body/target_scope/bound_targets/*/worker",
           "/kind_body/allowed_orchestrator_signals",
           "/kind_body/reachable_effects",
           "/kind_body/lane_caps/max_turns",
           "/kind_body/lane_caps/max_review_rounds",
           "/kind_body/lane_caps/max_spawns",
           "/kind_body/max_nudges",
-          "/kind_body/max_decisions",
-          "/kind_body/max_blind_checks",
           "/kind_body/lease_expires_at_ms",
           "/kind_body/semantics_version",
           "/kind_body/is_resume_batch",
-          "/kind_body/resume_from_run_id"
+          "/kind_body/resume_from_run_id",
+          "/kind_body/max_decisions_spend_microusd",
+          "/kind_body/max_blind_check_spend_microusd",
+          "/kind_body/max_nudges_per_target_per_hour",
+          "/controller_operation",
+          "/controller_capability",
+          "/body_digest"
         ]
       },
       "x-oc-must-display": [
@@ -2817,12 +3296,8 @@
         "/alias",
         "/pin/target",
         "/pin/revision",
-        "/scope/allowed_models",
-        "/scope/max_spend_microusd",
-        "/scope/max_concurrent",
-        "/scope/capabilities",
-        "/scope/model/alias",
-        "/scope/model/variant",
+        "/scope/controller_scope",
+        "/scope/run_id",
         "/capability",
         "/expires_at_ms",
         "/requester_role",
@@ -2839,16 +3314,24 @@
         "/kind_body/route_kind",
         "/kind_body/owner_role",
         "/kind_body/autonomy",
-        "/kind_body/target_scope",
+        "/kind_body/target_scope/target_selector",
+        "/kind_body/target_scope/allow_remote_workers",
+        "/kind_body/target_scope/bound_targets/*/kind",
+        "/kind_body/target_scope/bound_targets/*/instance",
+        "/kind_body/target_scope/bound_targets/*/worker",
         "/kind_body/allowed_orchestrator_signals",
         "/kind_body/reachable_effects",
         "/kind_body/lane_caps/max_turns",
         "/kind_body/lane_caps/max_review_rounds",
         "/kind_body/lane_caps/max_spawns",
         "/kind_body/max_nudges",
-        "/kind_body/max_decisions",
-        "/kind_body/max_blind_checks",
-        "/kind_body/lease_expires_at_ms"
+        "/kind_body/lease_expires_at_ms",
+        "/kind_body/max_decisions_spend_microusd",
+        "/kind_body/max_blind_check_spend_microusd",
+        "/kind_body/max_nudges_per_target_per_hour",
+        "/controller_operation",
+        "/controller_capability",
+        "/body_digest"
       ],
       "x-oc-covered-not-shown": [
         {
@@ -2870,7 +3353,7 @@
         {
           "path": "/reference",
           "reason": "indirection",
-          "resolves_to": "/capability"
+          "resolves_to": "/controller_capability"
         },
         {
           "path": "/expires_at",
@@ -2914,6 +3397,36 @@
       ],
       "x-oc-authority": true,
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Design badge set plus the [Workflow: <workflow_id>] badge (DP-39)."
+    },
+    "calibration_replay_grant_scope": {
+      "type": "object",
+      "properties": {
+        "controller_scope": {
+          "$ref": "#/$defs/controller_scope"
+        },
+        "grant_id": {
+          "$ref": "#/$defs/replay_grant_id"
+        },
+        "approved_decisions_route": {
+          "$ref": "#/$defs/decisions_route"
+        },
+        "approved_model_effort": {
+          "$ref": "#/$defs/replay_effort"
+        },
+        "max_spend_microusd": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000000
+        }
+      },
+      "required": [
+        "controller_scope",
+        "grant_id",
+        "approved_decisions_route",
+        "approved_model_effort",
+        "max_spend_microusd"
+      ],
+      "additionalProperties": false
     },
     "change_op": {
       "type": "string",
@@ -2965,31 +3478,90 @@
       ]
     },
     "change_row": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/change_path_elem"
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/change_path_elem"
+              },
+              "maxItems": 4,
+              "minItems": 1
+            },
+            "op": {
+              "type": "string",
+              "const": "add"
+            },
+            "after": {
+              "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
+            }
           },
-          "maxItems": 4,
-          "minItems": 1
+          "required": [
+            "path",
+            "op",
+            "after"
+          ],
+          "additionalProperties": false
         },
-        "op": {
-          "$ref": "#/$defs/change_op"
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/change_path_elem"
+              },
+              "maxItems": 4,
+              "minItems": 1
+            },
+            "op": {
+              "type": "string",
+              "const": "remove"
+            },
+            "before": {
+              "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
+            }
+          },
+          "required": [
+            "path",
+            "op",
+            "before"
+          ],
+          "additionalProperties": false
         },
-        "before": {
-          "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
-        },
-        "after": {
-          "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/change_path_elem"
+              },
+              "maxItems": 4,
+              "minItems": 1
+            },
+            "op": {
+              "type": "string",
+              "const": "replace"
+            },
+            "before": {
+              "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
+            },
+            "after": {
+              "$ref": "common.schema.json#/$defs/authored_detail_bor_w"
+            }
+          },
+          "required": [
+            "path",
+            "op",
+            "before",
+            "after"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "path",
-        "op"
-      ],
-      "additionalProperties": false
+      ]
     },
     "chip_owner": {
       "type": "string",
@@ -3080,6 +3652,40 @@
       ],
       "x-oc-authority": true,
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
+    },
+    "config_propose_revision_scope": {
+      "type": "object",
+      "properties": {
+        "workflow_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "before_revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "after_revision": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "workflow_id",
+        "before_revision",
+        "after_revision"
+      ],
+      "additionalProperties": false
+    },
+    "controller_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "x-oc-max-bytes": 64,
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "controller_scope": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 150,
+      "x-oc-max-bytes": 150,
+      "pattern": "^[A-Za-z0-9._:-]{1,150}$"
     },
     "credential_mode": {
       "type": "string",
@@ -3655,14 +4261,19 @@
       ],
       "additionalProperties": false
     },
-    "disclosure_policy": {
+    "decisions_route": {
       "type": "string",
-      "enum": [
-        "none",
-        "excerpt"
-      ],
-      "x-oc-authority": true,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
+      "minLength": 11,
+      "maxLength": 74,
+      "x-oc-max-bytes": 74,
+      "pattern": "^[a-z0-9:._-]{11,74}$"
+    },
+    "disclosure_route": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 96,
+      "x-oc-max-bytes": 96,
+      "pattern": "^[a-z0-9:._-]{4,96}$"
     },
     "edge": {
       "type": "object",
@@ -3714,10 +4325,12 @@
         "terminal_complete",
         "terminal_fail",
         "terminal_reject",
-        "terminal_cancel"
+        "terminal_cancel",
+        "read_metrics",
+        "update_health_projection",
+        "post_advisory_inbox"
       ],
-      "x-oc-authority": true,
-      "$comment": "The Wave 1 closed set of eight effect codes, terminal_cancel included (3.4 (a), lines 2038-2041; the builtin pipeline reaches seven). Wave 2 adds codes by a minor change that needs security review (DP-02)."
+      "x-oc-authority": true
     },
     "enabled_op": {
       "type": "string",
@@ -3900,28 +4513,41 @@
       "enum": [
         "needs_reconcile",
         "digest_mismatch",
-        "operator_paused"
+        "operator_paused",
+        "supervision_dispatch_reconcile",
+        "lease_expired",
+        "created_at_out_of_range",
+        "operator_unchecked",
+        "not_reconfirm_paused"
       ],
-      "x-oc-authority": true,
-      "$comment": "1.3: closed reason codes of a held-apart run."
+      "x-oc-authority": true
     },
     "held_run": {
       "type": "object",
       "properties": {
         "run_id": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/workflow_subject_id"
         },
         "workflow_id": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/workflow_name"
         },
-        "reason": {
-          "$ref": "#/$defs/held_reason"
+        "exclusion_reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/held_reason"
+          },
+          "maxItems": 8,
+          "minItems": 1
+        },
+        "state_version": {
+          "$ref": "common.schema.json#/$defs/HostNum"
         }
       },
       "required": [
         "run_id",
         "workflow_id",
-        "reason"
+        "exclusion_reasons",
+        "state_version"
       ],
       "additionalProperties": false
     },
@@ -3944,6 +4570,11 @@
       ],
       "x-oc-authority": true,
       "$comment": "1.2 contract.describe host."
+    },
+    "host_time_us": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
     },
     "inbox_closed_status": {
       "type": "string",
@@ -5027,6 +5658,18 @@
         }
       ]
     },
+    "input_lease_scope": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        }
+      },
+      "required": [
+        "connection_id"
+      ],
+      "additionalProperties": false
+    },
     "lane": {
       "type": "object",
       "properties": {
@@ -5055,6 +5698,116 @@
       ],
       "x-oc-authority": true,
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report). Fixture workflow_surfaces lane_health_matrix."
+    },
+    "launch_security_delta": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "remote_write_granted"
+            },
+            "server": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "endpoint": {
+              "$ref": "common.schema.json#/$defs/HostUrl"
+            }
+          },
+          "required": [
+            "code",
+            "server",
+            "endpoint"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "mcp_tool_surface_widened"
+            },
+            "server": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "endpoint": {
+              "$ref": "common.schema.json#/$defs/HostUrl"
+            }
+          },
+          "required": [
+            "code",
+            "server",
+            "endpoint"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "service_image_changed"
+            },
+            "image_digest": {
+              "$ref": "common.schema.json#/$defs/HostDigest"
+            }
+          },
+          "required": [
+            "code",
+            "image_digest"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "credential_route"
+            },
+            "route": {
+              "$ref": "common.schema.json#/$defs/HostId"
+            },
+            "mode": {
+              "$ref": "#/$defs/credential_mode"
+            }
+          },
+          "required": [
+            "code",
+            "route",
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "new_sandbox"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "browser_capability"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "lease_state": {
       "type": "string",
@@ -5276,6 +6029,67 @@
       ],
       "x-oc-authority": false,
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
+    },
+    "paid_fallback_grant_scope": {
+      "type": "object",
+      "properties": {
+        "allowed_models": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/HostId"
+          },
+          "maxItems": 4,
+          "minItems": 1
+        },
+        "max_spend_microusd": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "allowed_models",
+        "max_spend_microusd",
+        "max_concurrent"
+      ],
+      "additionalProperties": false
+    },
+    "paid_security_delta": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "new_paid_route"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "spend_cap"
+            },
+            "max_spend_microusd": {
+              "$ref": "common.schema.json#/$defs/HostNum"
+            }
+          },
+          "required": [
+            "code",
+            "max_spend_microusd"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "params_approval_get": {
       "type": "object",
@@ -5500,26 +6314,6 @@
       "required": [],
       "additionalProperties": false
     },
-    "pin": {
-      "type": "object",
-      "properties": {
-        "target": {
-          "$ref": "common.schema.json#/$defs/Addr"
-        },
-        "revision": {
-          "$ref": "common.schema.json#/$defs/HostNum"
-        },
-        "alias_generation": {
-          "$ref": "common.schema.json#/$defs/HostNum"
-        }
-      },
-      "required": [
-        "target",
-        "revision",
-        "alias_generation"
-      ],
-      "additionalProperties": false
-    },
     "project": {
       "type": "object",
       "properties": {
@@ -5599,6 +6393,89 @@
         "label"
       ],
       "additionalProperties": false
+    },
+    "replay_choice": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 48,
+      "x-oc-max-bytes": 48,
+      "pattern": "^[a-z0-9_]{2,48}$"
+    },
+    "replay_disclosure": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "none",
+            "error_excerpt"
+          ],
+          "x-oc-authority": true
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "broker_error_body",
+              "safe_run_stderr"
+            ],
+            "x-oc-authority": true
+          },
+          "maxItems": 2
+        },
+        "allowed_routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/disclosure_route"
+          },
+          "maxItems": 16
+        },
+        "permitted_uses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "live",
+              "replay",
+              "orchestrator_wake"
+            ],
+            "x-oc-authority": true
+          },
+          "maxItems": 3
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 512
+        }
+      },
+      "required": [
+        "mode",
+        "sources",
+        "allowed_routes",
+        "permitted_uses",
+        "max_bytes"
+      ],
+      "additionalProperties": false
+    },
+    "replay_effort": {
+      "type": "string",
+      "enum": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "x-oc-authority": true
+    },
+    "replay_grant_id": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 100,
+      "x-oc-max-bytes": 100,
+      "pattern": "^[a-zA-Z0-9_-]{12,100}$"
     },
     "req_approval_get": {
       "type": "object",
@@ -6926,17 +7803,43 @@
       ],
       "additionalProperties": false
     },
+    "resume_limit": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/resume_limit_code"
+        },
+        "value": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "code",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "resume_limit_code": {
+      "type": "string",
+      "enum": [
+        "max_turns",
+        "max_review_rounds",
+        "max_spawns",
+        "max_total_nudges_per_run",
+        "max_decisions_spend_microusd",
+        "max_blind_check_spend_microusd",
+        "max_nudges_per_target_per_hour"
+      ],
+      "x-oc-authority": true
+    },
     "resume_run": {
       "type": "object",
       "properties": {
         "run_id": {
-          "$ref": "common.schema.json#/$defs/HostId"
+          "$ref": "#/$defs/workflow_subject_id"
         },
         "workflow_id": {
-          "$ref": "common.schema.json#/$defs/HostId"
-        },
-        "instance_name": {
-          "$ref": "common.schema.json#/$defs/ident_instance_name"
+          "$ref": "#/$defs/workflow_name"
         },
         "spec_digest": {
           "$ref": "common.schema.json#/$defs/HostDigest"
@@ -6947,6 +7850,22 @@
         "route_kind": {
           "$ref": "#/$defs/route_kind"
         },
+        "owner_role": {
+          "$ref": "#/$defs/role"
+        },
+        "autonomy": {
+          "$ref": "#/$defs/autonomy"
+        },
+        "target_scope": {
+          "$ref": "#/$defs/workflow_target_scope"
+        },
+        "allowed_orchestrator_signals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/approval_signal"
+          },
+          "maxItems": 16
+        },
         "reachable_effects": {
           "type": "array",
           "items": {
@@ -6954,38 +7873,42 @@
           },
           "maxItems": 16
         },
-        "owner_role": {
-          "$ref": "#/$defs/role"
-        },
-        "autonomy": {
-          "$ref": "#/$defs/autonomy"
+        "instance_name": {
+          "$ref": "common.schema.json#/$defs/ident_instance_name"
         },
         "remaining_limits": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/limits"
+            "$ref": "#/$defs/resume_limit"
           },
-          "maxItems": 8
+          "maxItems": 7,
+          "minItems": 6
+        },
+        "usage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "$ref": "common.schema.json#/$defs/HostId"
+              },
+              "value": {
+                "$ref": "common.schema.json#/$defs/HostNum"
+              }
+            },
+            "required": [
+              "code",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
         },
         "grant_generation": {
           "$ref": "common.schema.json#/$defs/HostNum"
         },
-        "target_scope": {
-          "type": "array",
-          "items": {
-            "$ref": "common.schema.json#/$defs/Addr"
-          },
-          "maxItems": 4
-        },
-        "allowed_orchestrator_signals": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/effect_code"
-          },
-          "maxItems": 8
-        },
-        "lease_expires_at_ms": {
-          "$ref": "common.schema.json#/$defs/HostTime"
+        "fresh_lease_expires_at_us": {
+          "$ref": "#/$defs/host_time_us"
         },
         "state_version": {
           "$ref": "common.schema.json#/$defs/HostNum"
@@ -7000,18 +7923,19 @@
       "required": [
         "run_id",
         "workflow_id",
-        "instance_name",
         "spec_digest",
         "workflow_plan_digest",
         "route_kind",
-        "reachable_effects",
         "owner_role",
         "autonomy",
-        "remaining_limits",
-        "grant_generation",
         "target_scope",
         "allowed_orchestrator_signals",
-        "lease_expires_at_ms",
+        "reachable_effects",
+        "instance_name",
+        "remaining_limits",
+        "usage",
+        "grant_generation",
+        "fresh_lease_expires_at_us",
         "state_version",
         "last_event_seq",
         "head_hash"
@@ -7164,7 +8088,7 @@
         "orchestrator"
       ],
       "x-oc-authority": true,
-      "$comment": "owner_role, started_by_role, requested_by, proposer role."
+      "$comment": "Owner, starter, requester or proposer role. Principal identifiers are separate fields."
     },
     "route_kind": {
       "type": "string",
@@ -7232,14 +8156,25 @@
       ],
       "additionalProperties": false
     },
-    "sample_scope": {
-      "type": "string",
-      "enum": [
-        "run",
-        "step"
+    "sandbox_launch_plan_scope": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/HostId"
+          },
+          "maxItems": 8
+        },
+        "model": {
+          "$ref": "#/$defs/model_ref"
+        }
+      },
+      "required": [
+        "capabilities",
+        "model"
       ],
-      "x-oc-authority": false,
-      "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
+      "additionalProperties": false
     },
     "sandbox_status": {
       "type": "string",
@@ -7320,37 +8255,6 @@
         "last_meaningful_change",
         "threads"
       ],
-      "additionalProperties": false
-    },
-    "scope": {
-      "$comment": "Typed scope keys (merge-map); every key optional because the keys differ per kind.",
-      "type": "object",
-      "properties": {
-        "allowed_models": {
-          "type": "array",
-          "items": {
-            "$ref": "common.schema.json#/$defs/HostId"
-          },
-          "maxItems": 4
-        },
-        "max_spend_microusd": {
-          "$ref": "common.schema.json#/$defs/HostNum"
-        },
-        "max_concurrent": {
-          "$ref": "common.schema.json#/$defs/HostNum"
-        },
-        "capabilities": {
-          "type": "array",
-          "items": {
-            "$ref": "common.schema.json#/$defs/HostId"
-          },
-          "maxItems": 8
-        },
-        "model": {
-          "$ref": "#/$defs/model_ref"
-        }
-      },
-      "required": [],
       "additionalProperties": false
     },
     "security_delta": {
@@ -7638,23 +8542,24 @@
         }
       ]
     },
-    "subject": {
+    "store_pin": {
       "type": "object",
       "properties": {
-        "worker_enrollment": {
-          "$ref": "common.schema.json#/$defs/HostId"
+        "target": {
+          "type": "string",
+          "const": "config_store_target"
         },
-        "job_incarnation": {
-          "$ref": "common.schema.json#/$defs/HostId"
+        "revision": {
+          "$ref": "common.schema.json#/$defs/HostDigest"
         },
-        "channel": {
-          "$ref": "#/$defs/approval_channel"
+        "alias_generation": {
+          "$ref": "common.schema.json#/$defs/HostNum"
         }
       },
       "required": [
-        "worker_enrollment",
-        "job_incarnation",
-        "channel"
+        "target",
+        "revision",
+        "alias_generation"
       ],
       "additionalProperties": false
     },
@@ -7666,6 +8571,13 @@
       ],
       "x-oc-authority": true,
       "$comment": "Working vocabulary: values come from the walkthrough, its fixtures or the PRDs named in the comment where one exists; the host owners complete it (open question in the S1 report)."
+    },
+    "target_instance": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "x-oc-max-bytes": 24,
+      "pattern": "^[a-z0-9-]{1,24}$"
     },
     "target_row": {
       "type": "object",
@@ -7685,6 +8597,13 @@
         "kind"
       ],
       "additionalProperties": false
+    },
+    "target_worker": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "x-oc-max-bytes": 32,
+      "pattern": "^[a-z0-9-]{1,32}$"
     },
     "thread_entry": {
       "$comment": "4.1 Mailbox message and thread entry (line 2472), a nested tagged union: outer on badge, then on provenance_anomaly inside each badge (L12; every leaf carries both required consts). A verified operator or orchestrator entry has a body of the badge's own source, untrusted_content false and provenance_anomaly false. An unverified one has a sandbox body, untrusted_content true, provenance_anomaly true and a required anomaly_reason; sandbox badges and tool_call always have untrusted_content true. A tool call has a tool and a summary (Authored, sandbox) and a collapsed flag and no body or msg_kind (merge-map thread_example row). The workflow badge keeps operator or orchestrator as its verified body source until the workflow-entry-body-source gap is decided. A peer is identified by badge and sender.",
@@ -8760,6 +9679,13 @@
       "x-oc-authority": false,
       "$comment": "prd_n1: closed enum statechart | fleet_supervisor."
     },
+    "workflow_name": {
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 72,
+      "x-oc-max-bytes": 72,
+      "pattern": "^[a-z0-9/-]{6,72}$"
+    },
     "workflow_origin": {
       "type": "string",
       "enum": [
@@ -8768,6 +9694,98 @@
         "orchestrator"
       ],
       "x-oc-authority": true
+    },
+    "workflow_pin": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "const": "workflow_lease_engine"
+        },
+        "revision": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "alias_generation": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "target",
+        "revision",
+        "alias_generation"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_resume_batch_scope": {
+      "type": "object",
+      "properties": {
+        "controller_scope": {
+          "$ref": "#/$defs/controller_scope"
+        },
+        "card_id": {
+          "$ref": "#/$defs/workflow_subject_id"
+        },
+        "run_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflow_subject_id"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "controller_scope",
+        "card_id",
+        "run_ids"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_run_lease_scope": {
+      "type": "object",
+      "properties": {
+        "controller_scope": {
+          "$ref": "#/$defs/controller_scope"
+        },
+        "run_id": {
+          "$ref": "#/$defs/workflow_subject_id"
+        }
+      },
+      "required": [
+        "controller_scope",
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_subject": {
+      "type": "object",
+      "properties": {
+        "worker_enrollment": {
+          "type": "string",
+          "const": "workflow_host"
+        },
+        "job_incarnation": {
+          "type": "string",
+          "const": "workflow_job_1"
+        },
+        "channel": {
+          "type": "string",
+          "const": "workflow_proposer"
+        }
+      },
+      "required": [
+        "worker_enrollment",
+        "job_incarnation",
+        "channel"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_subject_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-oc-max-bytes": 128,
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
     },
     "workflow_summary": {
       "type": "object",
@@ -8806,6 +9824,77 @@
         "mode",
         "autonomy",
         "name"
+      ],
+      "additionalProperties": false
+    },
+    "workflow_target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "local"
+            },
+            "instance": {
+              "$ref": "#/$defs/target_instance"
+            }
+          },
+          "required": [
+            "kind",
+            "instance"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "remote"
+            },
+            "worker": {
+              "$ref": "#/$defs/target_worker"
+            },
+            "instance": {
+              "$ref": "#/$defs/target_instance"
+            }
+          },
+          "required": [
+            "kind",
+            "worker",
+            "instance"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "workflow_target_scope": {
+      "type": "object",
+      "properties": {
+        "target_selector": {
+          "type": "string",
+          "enum": [
+            "launched_targets",
+            "bound_targets"
+          ],
+          "x-oc-authority": true
+        },
+        "allow_remote_workers": {
+          "type": "boolean"
+        },
+        "bound_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/workflow_target"
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "target_selector",
+        "allow_remote_workers",
+        "bound_targets"
       ],
       "additionalProperties": false
     }

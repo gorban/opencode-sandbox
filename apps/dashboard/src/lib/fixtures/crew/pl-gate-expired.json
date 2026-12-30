@@ -263,25 +263,27 @@
             "kind": "workflow_run_lease",
             "status": "approved",
             "subject": {
-              "worker_enrollment": "local",
-              "job_incarnation": "inc-pl-dashboard",
-              "channel": "operator"
+              "worker_enrollment": "workflow_host",
+              "job_incarnation": "workflow_job_1",
+              "channel": "workflow_proposer"
             },
-            "intent": {
-              "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
-              "source": "operator",
-              "truncated": false
-            },
+            "intent": "apply_once",
             "operation": "start_workflow",
-            "alias": "run-pl-01",
+            "alias": "workflow_lease_engine",
             "pin": {
-              "target": "run-pl-01",
-              "revision": 1,
+              "target": "workflow_lease_engine",
+              "revision": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
               "alias_generation": 1
             },
-            "scope": {},
+            "scope": {
+              "controller_scope": "workflow_run_lease:run-pl-01",
+              "run_id": "run-pl-01"
+            },
             "capability": "workflow_run",
-            "reference": "ref-apr-pl-01",
+            "reference": "ref_workflow_apply",
+            "controller_operation": "apply",
+            "controller_capability": "cap_workflow_apply",
+            "body_digest": "00000000000000009aff5a0d81d1e34c477c371f80b141ded3ef75cd764e038c",
             "expires_at_ms": 1795644000000,
             "expires_at": 1,
             "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
@@ -310,32 +312,34 @@
         "status": "approved",
         "format_version": 2,
         "subject": {
-          "worker_enrollment": "local",
-          "job_incarnation": "inc-pl-dashboard",
-          "channel": "operator"
+          "worker_enrollment": "workflow_host",
+          "job_incarnation": "workflow_job_1",
+          "channel": "workflow_proposer"
         },
-        "intent": {
-          "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
-          "source": "operator",
-          "truncated": false
-        },
+        "intent": "apply_once",
         "operation": "start_workflow",
-        "alias": "run-pl-01",
+        "alias": "workflow_lease_engine",
         "pin": {
-          "target": "run-pl-01",
-          "revision": 1,
+          "target": "workflow_lease_engine",
+          "revision": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
           "alias_generation": 1
         },
-        "scope": {},
+        "scope": {
+          "controller_scope": "workflow_run_lease:run-pl-01",
+          "run_id": "run-pl-01"
+        },
         "capability": "workflow_run",
-        "reference": "ref-apr-pl-01",
+        "reference": "ref_workflow_apply",
+        "controller_operation": "apply",
+        "controller_capability": "cap_workflow_apply",
+        "body_digest": "00000000000000009aff5a0d81d1e34c477c371f80b141ded3ef75cd764e038c",
         "expires_at_ms": 1795644000000,
         "expires_at": 1,
         "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
         "operator_session": "op-session-pl-01",
         "requester_role": "operator",
         "kind_body": {
-          "requested_by": "operator",
+          "requested_by": "op-session-pl-01",
           "inputs": {
             "instance_name": "crew-ship-01",
             "repo_id": "oc-sandbox",
@@ -358,7 +362,11 @@
           "route_kind": "synthetic",
           "owner_role": "operator",
           "autonomy": "nudge_bounded",
-          "target_scope": [],
+          "target_scope": {
+            "target_selector": "launched_targets",
+            "allow_remote_workers": false,
+            "bound_targets": []
+          },
           "allowed_orchestrator_signals": [],
           "reachable_effects": [
             "acquire_lane_lease",
@@ -375,8 +383,8 @@
             "max_spawns": 4
           },
           "max_nudges": 0,
-          "max_decisions": 0,
-          "max_blind_checks": 0,
+          "max_decisions_spend_microusd": 0,
+          "max_blind_check_spend_microusd": 0,
           "lease_expires_at_ms": 1795649400000,
           "semantics_version": "wave1-statechart-v1",
           "is_resume_batch": false,
@@ -1006,8 +1014,16 @@
       "label": "crew/approval/apr-pl-01/r1/digest"
     },
     {
+      "path": "/frames/query.approvals.list/data/approvals/0/body_digest",
+      "label": "crew/approval/apr-pl-01/body"
+    },
+    {
       "path": "/frames/query.approval.get:apr-pl-01/data/digest",
       "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/body_digest",
+      "label": "crew/approval/apr-pl-01/body"
     },
     {
       "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/spec_digest",

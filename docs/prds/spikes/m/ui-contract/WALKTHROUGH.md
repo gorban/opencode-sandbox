@@ -320,7 +320,8 @@ request id embeds the incarnation, and a rebind makes the card `STALE`; `incarna
 controller's per-start id, a `ControllerInstance` ([4.1](#41-field-provenance)), fresh at every
 controller start and the id the operation record's `instance` holds, so a request from an earlier
 start is unknown, and it is never the daemon's `DaemonEpoch`), `operator_session` (`viewer`),
-`reference` (`indirection` to `capability`) and the tick `expires_at` (`fence`, once the controller
+`reference` (`indirection` to `controller_capability` for the three workflow kinds and to
+`capability` on the four drafts) and the tick `expires_at` (`fence`, once the controller
 enforces both deadlines, below). The kind a card names must be a covered `Payload` field (DP-47), so
 a card never names a kind its digest does not bind. Kind-specific fields, from the PRDs, are carried
 in the covered body (DP-47):
@@ -329,11 +330,53 @@ in the covered body (DP-47):
 |---|---|---|
 | `sandbox_launch_plan` | `plan_digest`, each `security_delta` code with its parameters (below), the sandbox `addr` (**assumption**: prd_m3 names only `security_delta`, `plan_digest` and the binding; PRD M3 and PRD L to confirm) | [prd_m3](../../../prd_m3.md), [prd_l](../../../prd_l.md) |
 | `paid_fallback_grant` | `grant_id`, `source_bucket_id`, `target_api_route_id`, the `api_key` credential's id (never the secret), `allowed_models[]`, `max_spend_microusd`, `max_concurrent`, the grant's `expires_at_ms` | [prd_m1](../../../prd_m1.md) |
-| `workflow_run_lease` | `requested_by` (the dashboard principal), `inputs` (whole: the five fields of [1.3](#13-commands-writes), `instance_name` and `repo_id` as `OperatorIdent` (bare strings, labelled with `owner_role`), `task_title` and `task_brief_md` as `Authored` (source: the proposer's authenticated role, `operator` for a dashboard start, never read from the request), `base_commit_sha` as `GitOid`; the same bytes as the request and as `run_parameters_digest`, which the controller compares in canonical form), `run_id`, `workflow_id`, `spec_digest`, `workflow_plan_digest`, `route_kind` (`synthetic` or `live`: whether the run may reach a live provider), `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals[]`, `reachable_effects[]` (every effect code the plan can reach: sorted, distinct, at most 16, each a `HostCode`), `lane_caps` (`max_turns`, `max_review_rounds`, `max_spawns`), nudge, decisions and blind-check caps, the lease's own `expires_at_ms` (apart from the card's). It has no `grant_generation`: that is minted at invoke, after approval, so the proposal card cannot show it (the Run view and the resume card do). The body also fixes `semantics_version` (`const`, `wave1-statechart-v1` in Wave 1, bound by `workflow_plan_digest`), `is_resume_batch: false` and `resume_from_run_id: null` as schema `const`s, all three `format` omissions; a request that sets `is_resume_batch` or a `resume_from_run_id` has no body that validates, so no lease card (unsupported request: Deny only) | [prd_n1 §5](../../../prd_n1.md) |
-| `calibration_replay_grant` | `requesting_principal`, `run_id`, `candidate_spec_digest`, `candidate_rubric_digest`, `sample_scope`, route and model, disclosure policy, call and spend caps, the grant's `expires_at_ms`, the exact outbound `rubric` and `choices` (`Authored`) | [prd_n](../../../prd_n.md) T12 |
+| `workflow_run_lease` | `requested_by` (the dashboard principal), `inputs` (whole: the five fields of [1.3](#13-commands-writes), `instance_name` and `repo_id` as `OperatorIdent` (bare strings, labelled with `owner_role`), `task_title` and `task_brief_md` as `Authored` (source: the proposer's authenticated role, `operator` for a dashboard start, never read from the request), `base_commit_sha` as `GitOid`; the same bytes as the request and as `run_parameters_digest`, which the controller compares in canonical form), `run_id`, `workflow_id`, `spec_digest`, `workflow_plan_digest`, `route_kind` (`synthetic` or `live`: whether the run may reach a live provider), `owner_role`, `autonomy`, `target_scope`, `allowed_orchestrator_signals[]`, `reachable_effects[]` (every effect code the plan can reach: sorted, distinct, at most 16, each a `HostCode`), `lane_caps` (`max_turns`, `max_review_rounds`, `max_spawns`), nudge, decisions and blind-check caps, the lease's own `lease_expires_at_ms` (the body's `expires_at_ms`, separate from the card's). It has no `grant_generation`: that is minted at invoke, after approval, so the proposal card cannot show it (the Run view and the resume card do). The body also fixes `semantics_version` (`const`, `wave1-statechart-v1` in Wave 1, bound by `workflow_plan_digest`), `is_resume_batch: false` and `resume_from_run_id: null` as schema `const`s, all three `format` omissions; a request that sets `is_resume_batch` or a `resume_from_run_id` has no body that validates, so no lease card (unsupported request: Deny only) | [prd_n1 §5](../../../prd_n1.md) |
+| `calibration_replay_grant` | Principal ID and role, grant, run and workflow IDs, active and candidate digests, exact sample IDs and digest, Route (`approved_decisions_route`), Effort (`approved_model_effort`), route kind, full excerpt policy, sample, call and spend caps, grant expiry, rubric, ordered choices with their classes, output policy, diff flags and the verified summary | [prd_n2](../../../prd_n2.md) line 327 requires a model, which the current grant does not bind. Only synthetic replays are supported. |
 | `config_propose_revision` | config `kind`, workflow id with `before` and `after` revision, proposer role, `before_sha256`, `after_sha256`, trigger codes, the change | [prd_n3 §4](../../../prd_n3.md) |
 | `input_lease` | `target_addr`, `sandbox_incarnation`, `surface_kind`, `connection_id` (it decides whose keystrokes are accepted), `generation` is a `fence` | [prd_m](../../../prd_m.md) |
 | `workflow_resume_batch` | below | [prd_n1](../../../prd_n1.md) |
+
+**Closed scopes and pins.** In each row only the listed keys are allowed and all are required.
+Compare every repeated value exactly, including list order, before showing one copy. A preview
+drops only `format_version` and `kind_body`. Never infer authority from a preview. A partial
+list or a mismatched preview cannot stand in for the whole card. Launch, paid, configuration and
+input are draft projections pending owner confirmation. The controller has no typed bodies for them.
+
+| Kind | Dashboard operation / capability | Scope keys | Pin target and revision |
+|---|---|---|---|
+| Launch | launch_sandbox / sandbox_launch | capabilities, model (scope only) | addr, integer |
+| Paid | grant_paid_fallback / llm_paid_route | allowed_models, max_spend_microusd, max_concurrent | resolved address, integer |
+| Run | start_workflow / workflow_run | controller_scope, run_id | workflow_lease_engine, DaemonEpoch |
+| Replay | replay_calibration / calibration_replay | controller_scope, grant_id, approved_decisions_route, approved_model_effort, max_spend_microusd | workflow_lease_engine, DaemonEpoch |
+| Configuration | propose_config_revision / config_revision | workflow_id, before_revision, after_revision | config_store_target, SHA-256 of store revision |
+| Input | take_input_lease / input_lease | connection_id | target_addr, integer |
+| Resume | resume_workflows / workflow_resume | controller_scope, card_id, run_ids (eligible only) | workflow_lease_engine, DaemonEpoch |
+
+The three workflow kinds use the same fixed alias and target. Show the subject ID and keep the
+daemon start ID in technical details. The controller binds the exact `kind:id` scope, technical
+operation `apply`, capability `cap_workflow_apply` and body digest in Payload.digest(). The
+dashboard operation and capability are labels derived from kind. Preserve principal IDs separately
+from roles. The store alias is `config_store` and its reference is `config_store_apply` (PRD L).
+Configuration changes require after alone for add, before alone for remove and both for replace.
+
+For replay the route must match `^decisions:[a-z0-9][a-z0-9._-]{0,63}$` in ASCII. Effort is
+`none`, `low`, `medium`, `high` or `max`. Compare both copies. Never label either as Model.
+A synthetic route uses no network and requires zero spend. A live replay is unsupported
+(`unsupported_live_replay`) until the grant binds a model ID and execution checks it.
+
+For paid grants require 1–4 distinct models, positive concurrency and exactly one `spend_cap`
+equal to both copies of the amount. Zero permits no spending. Only `new_paid_route` may accompany it.
+Launch allows only `new_sandbox`, `browser_capability`, `remote_write_granted`,
+`mcp_tool_surface_widened`, `service_image_changed` and `credential_route`. Require
+`browser_capability` exactly for `cap:browser.chromium@1.0`. Each code occurs once at most,
+except distinct servers or routes for a parameterized code. Never truncate to fit four entries.
+
+Launch, run and resume show “This request does not state an overall spending limit.” Check both
+`max_decisions_spend_microusd` and `max_blind_check_spend_microusd` on a lease and on **every**
+resumed run. A positive amount makes the request unsupported (`unsupported_lease_spend`).
+A missing or malformed required amount is invalid. Unknown limits, effects, signals, reasons and
+out-of-range lists are unsupported. Preserve all values or decline the whole projection. In either
+case leave approval unavailable. Until approval.decide is enabled, denial is through the CLI only.
 
 `security_delta` is a closed set of bare codes in prd_l, which is too little to approve. Parameters
 the card must show per code: `remote_write_granted` and `mcp_tool_surface_widened`, the server name
@@ -361,6 +404,31 @@ enforced one (PRD N accepted this for the lease). **Wave 1 depends on this** and
 engine's lease expiry (DP-47). The schema keeps a head-only branch for `format_version` 1 (a tagged
 `oneOf` on `format_version`), so that payload renders "unsupported request" with Deny, not "data
 unavailable"; any other format is `FRAME_INVALID`.
+
+**Reproducing the workflow fixtures.** The four entries in
+[approval-captures.json](../../../../../apps/dashboard/src/lib/contract/approval-captures.json)
+pair a controller view with its projected detail and preview. Use Python 3.12 and revision
+`6000f8867982023f0e47316166f25e89ada31aad`, temporary stores, fake clocks and test principals.
+Keep each raw view. Check the controller payload and body digests before projecting it.
+Request IDs, controller incarnations and grant IDs can change on each run.
+
+1. In the setup of `tests/test_oc_workflow_controller_adapter.py`, build a pipeline lease
+   with `_make_lease_request`. Bind `lane-alpha` and `runner-b / lane-alpha`, allow remote
+   workers and call `propose_run_lease`. Capture the operator's `controller.view`.
+2. Admit two separate restartable test runs with `_approve_flow_a_run`. Mark both running in
+   the test store, shut down and call `_start_restarted_daemon`. Use `build_resume_batch_card`
+   with only the first ID selected. Capture `propose_resume_batch` through the operator view.
+   Require both an eligible run and a held-apart run.
+3. Use the sample setup in `tests/test_oc_workflow_supervision_runtime.py` for
+   `build_calibration_replay_grant_body`. For the synthetic case use two samples,
+   `decisions:local-rules-v1`, effort `none`, no disclosure and zero spend. For the refusal
+   case use three samples, `decisions:haiku-fast`, effort `low`, error excerpts and a
+   50,000 micro-USD cap. Submit each with `propose_calibration_replay_grant` and capture the
+   view. Both use a test catalogue. Stop before approval, consumption or any provider call.
+
+Use the mappings above to project the views. The controller capture checks in
+`schema-core.spec.ts` reconstruct the source payload and body from the projections and
+compare both, including every target, limit, sample ID and held-apart reason.
 
 **The oracle lives outside the schema.** The list above is the design. In code it is
 `contract/oracle/approval-material.json`: per Tier A kind and per `inbox.get` leaf (`gate_kind` and,
@@ -752,31 +820,45 @@ request": Deny stays, Approve is disabled, and the host refuses an approve for t
 Until DP-50 lands, `approval.decide` is not in `enabled_ops`, so the card shows no Deny either; the
 operator denies from the CLI.
 
-**`workflow_resume_batch`.** Closed view: for every run in the batch, with no cap, `run_id`,
-`workflow_id`, `instance_name` (`OperatorIdent`, labelled with `owner_role`), `spec_digest`,
-`workflow_plan_digest`, `route_kind`, `reachable_effects[]` (as on the lease card), `owner_role`,
-`autonomy`, `remaining_limits` (one `HostNum` per cap the lease body names, the three `lane_caps`
-included), fresh `grant_generation` (reserved from the host's one monotonic sequence when the card
-is minted) and, because they decide what the resumed run may touch, `target_scope`,
-`allowed_orchestrator_signals[]` and the lease `expires_at_ms` (added to the PRD's list; PRD N
-accepted these three, and `reachable_effects[]` and `instance_name` are requested in
-[5](#5-requests-to-other-lanes), both accepted). The list is bounded by the host's maximum of 16
-active runs, or the host refuses to create the card. Runs held apart (changed digests, unsettled
-effects, an operator pause) are shown separately with `run_id`, `workflow_id` and a closed reason
-code (`needs_reconcile`, `digest_mismatch`, `operator_paused`). `STORE_DEGRADED` while
-`.coord_degraded` is set.
+Only an operator can request a run lease or resume batch. A lease's `requested_by` identifies
+the actor. Treat the card as unsupported if this differs from the controller operator. The
+resume session ID has its own namespace. For replay, compare `requesting_principal` with
+`operator_session` for the operator and with `workflow_orch` for the orchestrator.
+The role must match the body's owner role. A mismatch makes the request unsupported.
 
-**Restart fence.** `daemon_incarnation` (a `DaemonEpoch`) and the head's `incarnation` (a
-`ControllerInstance`, [4.1](#41-field-provenance)) are `fence` omissions shown nowhere; either
-restart gives `CARD_SUPERSEDED` or an unknown request, even if the displayed runs are identical.
+**`workflow_resume_batch`.** Before projecting a resume entry, the host must check every key
+in the captured entry. If even one entry contains a key the card cannot represent, the **whole
+batch is unsupported**. The host must never copy only the known keys or omit the affected run.
+In particular, any `semantics_version` key is unsupported in this version of the card, even
+when the six required limit names match. The host change must include a refusal test with an
+otherwise valid batch whose second entry adds `semantics_version: "wave2-statechart-v1"`.
+It must refuse the entire batch before display, including when the first entry is supported.
 
-**What the digest covers.** `card_digest` covers the batch and the held-apart runs. Per batch run,
-`state_version`, `last_event_seq` and `head_hash` are bound by the digest and shown nowhere; each
-is an oracle allowed omission with reason `fence`, and a batch run that moves after display gives
-`CARD_SUPERSEDED`. A held-apart run's `state_version` is covered host-side and **not projected**:
-it becomes a projected `fence` omission only in the same change in which PRD N's
-`approve_resume_batch` re-reads each held-apart run's `state_version` and pause reasons in its
-transaction (request (2) in [5](#5-requests-to-other-lanes)), because a `fence` reason must be true.
+Show card ID, digest, operator session ID, expiry in microseconds
+and 1–16 eligible runs in order. Each has run and workflow IDs, instance name, spec and plan
+digests, route kind, all reachable effects, starter role, autonomy, remaining limits, separate
+usage, reserved generation, target selector, remote permission, bound targets, signals and fresh
+lease expiry in microseconds. Both lease and resume allow 16 targets and 16 signals per run.
+The host projects local targets as `{kind: local, instance}` and remote ones as
+`{kind: remote, worker, instance}`. Show Worker (Local or its exact name) and Instance as
+separate labels on the card itself. Follow oc_controller.py lines 365–372 and
+[oc_address.py](../oc_address.py) lines 30–31 and 193–207. Atoms use lower-case ASCII letters,
+digits and interior hyphens, at most 32 characters for a worker and 24 for an instance. Reject
+reserved names. The Wave 1 controller accepts additional strings at lines 658–668. The host
+must call the equivalent of `projectApprovalTargets` before display and require the instance
+or `worker + " / " + instance` to match the captured bytes exactly. Otherwise the entire
+request is unsupported. The original captured string remains the digest and binding input.
+
+Carry up to 16 held-apart runs separately with both IDs and **all** exclusion reasons in sorted
+order. The reasons are `needs_reconcile`, `digest_mismatch`, `operator_paused`,
+`supervision_dispatch_reconcile`, `lease_expired`, `created_at_out_of_range`,
+`operator_unchecked` and `not_reconfirm_paused`. Preserve `STORE_DEGRADED` during recovery.
+
+**Restart fence.** `daemon_incarnation` must equal pin.revision. Show it once as “Daemon start ID”
+under technical details. The separate controller incarnation stays hidden. The card digest covers
+eligible and held-apart runs. Their state versions and eligible runs' sequence and head hash are
+hidden fences. Restart rechecks held runs and their reasons in the consuming transaction, excluding
+the selection marker `operator_unchecked` from the live comparison. A change supersedes the card.
 
 **Dependencies on PRD N.** Requests (1) to (5) of the resume and lease cards item in
 [5](#5-requests-to-other-lanes) (`reachable_effects[]` on each entry, which the adapter fills only
@@ -2180,12 +2262,12 @@ written out in [fixtures.md](fixtures.md#restart-runs-scenarios-and-pairs); ever
 `dmn-pl-0N` labels.
 
 `apr-pl-02`, `kind: workflow_resume_batch`, revision 1, its own `digest`, bound to
-`daemon_incarnation: E2` (a `fence` omission, not displayed), lists **the whole batch**, never
+`daemon_incarnation: E2` (shown once as Daemon start ID in technical details), lists **the whole batch**, never
 capped or paged: per run `run_id`, `workflow_id`, `instance_name`, `spec_digest`,
 `workflow_plan_digest`, `route_kind`, `reachable_effects`, `owner_role`, `autonomy`,
 `remaining_limits` (the cap fields, all 0, and the lane caps left: `run-pl-01` 8, 2 and 3,
 `run-pl-05` 10, 2 and 3), the fresh `grant_generation`, `target_scope`,
-`allowed_orchestrator_signals` and the lease `expires_at_ms`. Held-apart runs are listed separately
+`allowed_orchestrator_signals` and `fresh_lease_expires_at_us`. Held-apart runs are listed separately
 with their reasons, and the digest covers them and the per-run fences the card does not show.
 
 Generations come from one monotonic sequence per world, allocated in mint order; every allocation,
@@ -2426,7 +2508,7 @@ exactly one of:
 | `HostUrl` | an endpoint URL the host canonicalised: ASCII only, at most 2,048 characters, lower-case scheme and host, the host in IDNA A-label (punycode) form, percent-encoded path, no userinfo; checked by a semantic rule, not a schema `pattern` | host | monospace text, the whole URL, never a link |
 | `GitOid` | git object id, `^[0-9a-f]{40,64}$` plus a semantic length rule (40 or 64), or the def `git_sha1` (`^[0-9a-f]{40}$`, one class) for `base_commit_sha`, which takes 40 only in Wave 1, a subset of PRD N's 40 or 64; not one of our digests | host | monospace text |
 | `HostDigest`, `HostNum`, `HostTime` | bare lower-case 64-hex sha256 (`^[0-9a-f]{64}$`, no prefix; field names per [1.1](#11-envelope)), safe integer, epoch ms. No floats | host | client formatting |
-| `DaemonEpoch` | `epoch`, `daemon_incarnation`: `^[0-9a-f]{64}$`, 256 CSPRNG bits minted at daemon start and never restored; not a digest ([1.1](#11-envelope)) | host | never rendered; a `fence` omission or a stream field |
+| `DaemonEpoch` | `epoch`, `daemon_incarnation`: `^[0-9a-f]{64}$`, 256 CSPRNG bits minted at daemon start and never restored; not a digest ([1.1](#11-envelope)) | host | show the approval pin revision once as Daemon start ID in technical details. Omit other copies and stream epochs |
 | `ControllerInstance` | `Payload.incarnation`: `^[0-9a-f]{32}$`, 128 CSPRNG bits minted at every controller start (the `ping` id, the operation record's `instance`); a controller restart inside one daemon life mints a new one. A different value and type from `DaemonEpoch` | host | never rendered; a `fence` omission |
 | `Authored` | `{text, source, truncated}` | the host, from the write path. Never the author | escaped plain text in the bounded untrusted container with a text source label |
 | `Withheld` | `{placeholder: "WITHHELD", reason_code}`, shape and reasons in [1.1](#11-envelope) | host | host-voice "text withheld" with the client's text for the code. Only where an `Authored` could not be projected (below) |
@@ -3397,11 +3479,10 @@ entries for the daemon's proof key K and the controller's lock file, checked as 
 - Resume and lease cards. (1) Add `reachable_effects[]` (sorted codes from the pinned plan snapshot)
   and `instance_name` (`OperatorIdent`) to each `WorkflowResumeBatchEntry`
   (`prdn-resume-reachable-effects`); until it lands,
-  `workflow_resume_batch` is an unsupported request (Deny only). (2) In `approve_resume_batch`,
-  re-read each held-apart run's `state_version` and pause reasons in the same `BEGIN IMMEDIATE` and
-  refuse with `CARD_SUPERSEDED` on any difference from its `ExcludedPausedRun`; until it lands, no
-  held-apart `state_version` is projected and the pair `.held-apart-changed` is skipped with
-  `PENDING(prdn-held-apart-reread)`, which fails CI once the dependency is `done`. (3) The
+  `workflow_resume_batch` is an unsupported request (Deny only). (2) The consuming transaction
+  rechecks each held-apart run's state version and pause reasons. Project its `state_version` as a
+  hidden fence. Keep `.held-apart-changed` tagged `PENDING(prdn-held-apart-reread)` until the
+  command lane proves the `CARD_SUPERSEDED` mapping. (3) The
   `workflow_run_lease` body carries `spec_digest`, `route_kind`, `lane_caps` and
   `reachable_effects[]` beside `requested_by` and `inputs` (DP-47), with `semantics_version`,
   `is_resume_batch` and `resume_from_run_id` as schema `const`s (`prdn-lease-body`); until it lands,

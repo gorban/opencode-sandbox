@@ -3,6 +3,8 @@
 // built from the files, with no retriever. Also checks the portable subset (2.2) over those files,
 // the bound-view annotations (L10), the size budget (L9) and index.json against the files.
 import { readFileSync } from 'node:fs';
+import { approvalPreviewMatches, approvalUnsupportedReason, checkSemanticAfterSchema, projectApprovalTargets } from './semantic';
+import { parseFrame } from './parse';
 import { listJsonFiles, readFixture } from '../fixtures/load';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
@@ -359,20 +361,48 @@ const inboxAnomaly = () => ({ item_id: 'hi-1', item_revision: 3, content_digest:
   summary_md: A('s', 'sandbox'), actions: [action('reject', 'reject')] });
 const inboxClosed = () => ({ item_id: 'hi-1', item_revision: 3, source_kind: 'host_workflow_engine', gate_kind: 'code_review', pin_state: 'closed', status: 'resolved', pin_anomaly: false,
   pin_verified: false, review_ready: false, title: A('t', 'sandbox'), summary_md: A('s', 'sandbox'), actions: [] });
-const head = () => ({ request_id: 'apr-pl-01', revision: 1, digest: H64, kind: 'workflow_run_lease', status: 'pending', format_version: 2,
-  subject: { worker_enrollment: 'we-1', job_incarnation: 'ji-1', channel: 'operator' }, intent: A('Start the pipeline'), operation: 'start_workflow',
-  alias: 'crew-ship-01', pin: { target: 'crew-ship-01', revision: 1, alias_generation: 0 }, scope: {}, capability: 'workflow_run', reference: 'ref-1',
-  expires_at_ms: T, expires_at: 99, incarnation: 'a'.repeat(32), operator_session: 'op-1', requester_role: 'operator' });
-const lease = () => ({ ...head(), kind_body: { requested_by: 'operator',
+const draft = (kind: string, operation: string, capability: string, scope: Json) => ({
+  request_id: 'apr-pl-01', revision: 1, digest: H64, kind, status: 'pending', format_version: 2,
+  subject: { worker_enrollment: 'we-1', job_incarnation: 'ji-1', channel: 'operator' }, intent: A('Request'),
+  alias: 'feat-dashboard', pin: { target: 'feat-dashboard', revision: 1, alias_generation: 0 }, reference: 'ref-1',
+  operation, capability, scope, expires_at_ms: T, expires_at: 99, incarnation: 'a'.repeat(32), operator_session: 'op-1', requester_role: 'operator'
+});
+const workflowHead = (kind: string, operation: string, capability: string, scope: Json) => ({
+  ...draft(kind, operation, capability, scope), request_id: H64, body_digest: H64,
+  subject: { worker_enrollment: 'workflow_host', job_incarnation: 'workflow_job_1', channel: 'workflow_proposer' },
+  controller_operation: 'apply', controller_capability: 'cap_workflow_apply', intent: 'apply_once', alias: 'workflow_lease_engine',
+  pin: { target: 'workflow_lease_engine', revision: EPOCH, alias_generation: 1 }, reference: 'ref_workflow_apply'
+});
+const head = () => workflowHead('workflow_run_lease', 'start_workflow', 'workflow_run',
+  { controller_scope: 'workflow_run_lease:run-pl-01', run_id: 'run-pl-01' });
+const targets = () => ({ target_selector: 'launched_targets', allow_remote_workers: false, bound_targets: [] });
+const batchId = 'wfbatch_0123456789abcdef0123456789abcdef';
+const remaining = () => ['max_turns', 'max_review_rounds', 'max_spawns', 'max_total_nudges_per_run',
+  'max_decisions_spend_microusd', 'max_blind_check_spend_microusd'].map((code) => ({ code, value: 0 }));
+const replayScope = () => ({ grant_id: 'crg_12345678', approved_decisions_route: 'decisions:local', approved_model_effort: 'low', max_spend_microusd: 0 });
+const replayCard = () => ({
+  ...workflowHead('calibration_replay_grant', 'replay_calibration', 'calibration_replay',
+    { controller_scope: 'calibration_replay_grant:crg_12345678', ...replayScope() }),
+  kind_body: { ...replayScope(), semantics_version: 'wave3-calibration-replay-v1', requesting_principal: 'op-1', owner_role: 'operator',
+    run_id: 'run-pl-01', workflow_id: 'user/docs-lint', active_spec_digest: H64, active_rubric_digest: H64,
+    candidate_spec_digest: H64, candidate_rubric_digest: H64, authorized_sample_scope: { sample_ids: ['sample-1'], sample_set_digest: H64 },
+    route_kind: 'synthetic', excerpt_disclosure: { mode: 'none', sources: [], allowed_routes: [], permitted_uses: [], max_bytes: 0 },
+    max_calls: 1, max_replay_samples: 1, grant_expires_at_ms: T, rubric: A('Check the selected sample'), decision_type: 'choice',
+    choices: [{ choice: 'ok', choice_class: 'none' }, { choice: 'inspect', choice_class: 'check' }], healthy_choice: 'ok',
+    framing_template_id: 'blind_lane_health_v1', max_output_tokens: 32, canary_enabled: false,
+    diff_flags: { rubric_changed: true, choices_changed: false, choice_class_changed: false, healthy_choice_changed: false,
+      canary_changed: false, excerpt_disclosure_changed: false }, display_summary: A('Summary'), display_summary_sha256: H64 }
+});
+const lease = () => ({ ...head(), kind_body: { requested_by: 'op-1',
   inputs: { instance_name: 'crew-ship-01', repo_id: 'oc-sandbox', base_commit_sha: '0'.repeat(40), task_title: A('Ship Wave 1 gate'), task_brief_md: A('Brief') },
   run_id: 'run-pl-01', workflow_id: 'builtin/prd-delivery-pipeline', spec_digest: H64, workflow_plan_digest: H64, route_kind: 'synthetic',
-  owner_role: 'operator', autonomy: 'nudge_bounded', target_scope: ['crew-ship-01'], allowed_orchestrator_signals: [], reachable_effects: ['spawn_lane'],
-  lane_caps: { max_turns: 8, max_review_rounds: 2, max_spawns: 3 }, max_nudges: 0, max_decisions: 0, max_blind_checks: 0, lease_expires_at_ms: T,
+  owner_role: 'operator', autonomy: 'nudge_bounded', target_scope: targets(), allowed_orchestrator_signals: [], reachable_effects: ['spawn_lane'],
+  lane_caps: { max_turns: 8, max_review_rounds: 2, max_spawns: 3 }, max_nudges: 0, max_decisions_spend_microusd: 0, max_blind_check_spend_microusd: 0, lease_expires_at_ms: T,
   semantics_version: 'wave1-statechart-v1', is_resume_batch: false, resume_from_run_id: null } });
 const runEntry = () => ({ run_id: 'run-pl-01', workflow_id: 'builtin/prd-delivery-pipeline', instance_name: 'crew-ship-01', spec_digest: H64,
   workflow_plan_digest: H64, route_kind: 'synthetic', reachable_effects: [], owner_role: 'operator', autonomy: 'nudge_bounded',
-  remaining_limits: [{ code: 'max_turns', value: 8 }], grant_generation: 2, target_scope: [], allowed_orchestrator_signals: [],
-  lease_expires_at_ms: T, state_version: 5, last_event_seq: 9, head_hash: H64 });
+  remaining_limits: remaining(), usage: [], grant_generation: 2, target_scope: targets(), allowed_orchestrator_signals: [],
+  fresh_lease_expires_at_us: T * 1000, state_version: 5, last_event_seq: 9, head_hash: H64 });
 const surfaceDefault = () => ({ surface_id: 's1', owner_kind: 'workflow_default', priority: 1, title: A('Pipeline', 'builtin'), kind: 'status_card',
   status: 'running', detail: A('Lane 2 of 3', 'builtin') });
 
@@ -447,20 +477,27 @@ const VALID: Record<string, Json> = {
   'events/ev_thread_entries': evFrame('thread.entries', 'payload', { sandbox_addr: 'feat-dashboard', thread_id: 'main', incarnation_id: 'inc-1', first_entry_seq: 5, entries: [entry()] }, CURSOR),
   'envelope/error_response': { kind: 'response', contract: 'oc.dashboard@1', minor: 0, id: 'req-1', ok: false, session: SESSION, error: { code: 'START_INPUTS_INVALID', field: 'task_title', reason: 'blank' } },
   'queries/approval_workflow_run_lease': lease(),
-  'queries/approval_workflow_resume_batch': { ...head(), kind: 'workflow_resume_batch', kind_body: { daemon_incarnation: EPOCH, runs: [runEntry()], held_apart: [{ run_id: 'run-pl-05', workflow_id: 'builtin/prd-delivery-pipeline', reason: 'operator_paused' }] } },
-  'queries/approval_sandbox_launch_plan': { ...head(), kind: 'sandbox_launch_plan', kind_body: { plan_digest: H64, addr: 'feat-dashboard',
-    security_delta: [{ code: 'remote_write_granted', server: 'git-remote', endpoint: 'https://example.invalid/mcp' }, { code: 'spend_cap', max_spend_microusd: 15000000 },
+  'queries/approval_workflow_resume_batch': {
+    ...workflowHead('workflow_resume_batch', 'resume_workflows', 'workflow_resume',
+      { controller_scope: 'workflow_resume_batch:' + batchId, card_id: batchId, run_ids: ['run-pl-01'] }),
+    kind_body: { daemon_incarnation: EPOCH, card_id: batchId, card_digest: H64, operator_session_id: 'session-1', card_expires_at_us: T * 1000,
+      runs: [runEntry()], held_apart: [{ run_id: 'run-pl-05', workflow_id: 'builtin/prd-delivery-pipeline', exclusion_reasons: ['operator_paused'], state_version: 1 }] }
+  },
+  'queries/approval_sandbox_launch_plan': { ...draft('sandbox_launch_plan', 'launch_sandbox', 'sandbox_launch',
+    { capabilities: ['cap:postgres'], model: { alias: 'test', variant: 'low' } }), kind_body: { plan_digest: H64, addr: 'feat-dashboard',
+    security_delta: [{ code: 'remote_write_granted', server: 'git-remote', endpoint: 'https://example.invalid/mcp' }, { code: 'new_sandbox' },
       { code: 'service_image_changed', image_digest: H64 }, { code: 'credential_route', route: 'r1', mode: 'raw_container_mount' }] } },
-  'queries/approval_paid_fallback_grant': { ...head(), kind: 'paid_fallback_grant', kind_body: { grant_id: 'g1', source_bucket_id: 'b1', target_api_route_id: 'r1', api_key_id: 'k1',
+  'queries/approval_paid_fallback_grant': { ...draft('paid_fallback_grant', 'grant_paid_fallback', 'llm_paid_route',
+    { allowed_models: ['claude-fable'], max_spend_microusd: 15000000, max_concurrent: 2 }), kind_body: { grant_id: 'g1', source_bucket_id: 'b1', target_api_route_id: 'r1', api_key_id: 'k1',
     allowed_models: ['claude-fable'], max_spend_microusd: 15000000, max_concurrent: 2, grant_expires_at_ms: T,
     security_delta: [{ code: 'new_paid_route' }, { code: 'spend_cap', max_spend_microusd: 15000000 }] } },
-  'queries/approval_calibration_replay_grant': { ...head(), kind: 'calibration_replay_grant', kind_body: { requesting_principal: 'orchestrator', run_id: 'run-pl-01', candidate_spec_digest: H64,
-    candidate_rubric_digest: H64, sample_scope: 'run', route_kind: 'synthetic', model: 'm1', disclosure_policy: 'none', max_calls: 4, max_spend_microusd: 0, grant_expires_at_ms: T,
-    rubric: A('rubric', 'orchestrator'), choices: [A('A', 'orchestrator')] } },
-  'queries/approval_config_propose_revision': { ...head(), kind: 'config_propose_revision', kind_body: { config_kind: 'workflow', workflow_id: 'user/docs-lint', before_revision: 3, after_revision: 4,
+  'queries/approval_calibration_replay_grant': replayCard(),
+  'queries/approval_config_propose_revision': { ...draft('config_propose_revision', 'propose_config_revision', 'config_revision',
+    { workflow_id: 'user/docs-lint', before_revision: 3, after_revision: 4 }), requester_role: 'orchestrator',
+    alias: 'config_store', reference: 'config_store_apply', pin: { target: 'config_store_target', revision: H64, alias_generation: 1 }, kind_body: { config_kind: 'workflow', workflow_id: 'user/docs-lint', before_revision: 3, after_revision: 4,
     proposer_role: 'orchestrator', before_sha256: H64, after_sha256: H64, trigger_codes: ['workflow_autonomy_widened'], effect_diff: ['spawn_lane'],
     changes: [{ path: [{ kind: 'schema_field', code: 'spawn_lane' }, { kind: 'authored_key', key: A('stage', 'operator') }], op: 'add', after: A('x', 'orchestrator') }] } },
-  'queries/approval_input_lease': { ...head(), kind: 'input_lease', kind_body: { target_addr: 'feat-dashboard', sandbox_incarnation: 'inc-1', surface_kind: 'pty', connection_id: 'c1', generation: 3 } },
+  'queries/approval_input_lease': { ...draft('input_lease', 'take_input_lease', 'input_lease', { connection_id: 'c1' }), kind_body: { target_addr: 'feat-dashboard', sandbox_incarnation: 'inc-1', surface_kind: 'pty', connection_id: 'c1', generation: 3 } },
   'queries/approval_head_v1': { format_version: 1, request_id: 'apr-1', revision: 1, digest: H64, status: 'pending' },
   'queries/inbox_get_decision': inboxDecision(),
   'queries/inbox_get_code_review_normal': inboxNormal(),
@@ -1057,15 +1094,20 @@ describe('bound-view annotations (L10 shape)', () => {
     const lease = cns('approval_workflow_run_lease');
     expect(lease).toMatchObject({ '/format_version': 'format', '/incarnation': 'fence', '/pin/alias_generation': 'fence', '/operator_session': 'viewer', '/reference': 'indirection',
       '/expires_at': 'fence', '/kind_body/semantics_version': 'format', '/kind_body/is_resume_batch': 'format', '/kind_body/resume_from_run_id': 'format' });
-    expect(qdefs['approval_workflow_run_lease']!['x-oc-covered-not-shown'].find((e: Json) => e.path === '/reference').resolves_to).toBe('/capability');
+    const controlled = ['workflow_run_lease', 'workflow_resume_batch', 'calibration_replay_grant'];
+    for (const kind of qdefs['approval_kind']!.enum as string[]) {
+      const omitted = qdefs['approval_' + kind]!['x-oc-covered-not-shown'];
+      const resolves = omitted.find((e: Json) => e.path === '/reference').resolves_to;
+      expect(resolves).toBe(controlled.includes(kind) ? '/controller_capability' : '/capability');
+    }
     const resume = cns('approval_workflow_resume_batch');
-    expect(resume).toMatchObject({ '/kind_body/runs/*/state_version': 'fence', '/kind_body/runs/*/last_event_seq': 'fence', '/kind_body/runs/*/head_hash': 'fence', '/kind_body/daemon_incarnation': 'fence' });
+    expect(resume).toMatchObject({ '/kind_body/runs/*/state_version': 'fence', '/kind_body/runs/*/last_event_seq': 'fence', '/kind_body/runs/*/head_hash': 'fence', '/kind_body/held_apart/*/state_version': 'fence' });
     const must = qdefs['approval_workflow_resume_batch']!['x-oc-must-display'] as string[];
     for (const p of ['run_id', 'workflow_id', 'instance_name', 'spec_digest', 'workflow_plan_digest', 'route_kind', 'reachable_effects', 'owner_role', 'autonomy', 'remaining_limits/*/code',
-      'grant_generation', 'target_scope', 'allowed_orchestrator_signals', 'lease_expires_at_ms']) expect(must).toContain(`/kind_body/runs/*/${p}`);
-    expect(must).toContain('/kind_body/held_apart/*/reason');
+       'grant_generation', 'target_scope/bound_targets/*/kind', 'target_scope/bound_targets/*/worker', 'target_scope/bound_targets/*/instance', 'allowed_orchestrator_signals', 'fresh_lease_expires_at_us']) expect(must).toContain(`/kind_body/runs/*/${p}`);
+    expect(must).toContain('/kind_body/held_apart/*/exclusion_reasons');
     const sd = qdefs['approval_sandbox_launch_plan']!['x-oc-must-display'] as string[];
-    for (const p of ['code', 'server', 'endpoint', 'image_digest', 'route', 'mode', 'max_spend_microusd']) expect(sd).toContain(`/kind_body/security_delta/*/${p}`);
+    for (const p of ['code', 'server', 'endpoint', 'image_digest', 'route', 'mode']) expect(sd).toContain(`/kind_body/security_delta/*/${p}`);
     expect(sd).not.toContain('/kind_body/security_delta');
     const normal = cns('inbox_get_code_review_normal');
     expect(normal).toEqual({ '/expected_lane_seq': 'fence', '/evidence_artifact/page_bytes': 'format' });
@@ -1255,7 +1297,7 @@ describe('nested oneOf unions', () => {
 describe('design vocabularies the fixtures need (schema-gaps)', () => {
   const en = (n: string): string[] => qdefs[n]!.enum;
   it('uses the Wave 1 effect codes of 3.4 (a): eight, terminal_cancel included', () => {
-    expect(en('effect_code')).toEqual(['acquire_lane_lease', 'post_human_gate', 'run_safe_verify', 'spawn_lane', 'terminal_complete', 'terminal_fail', 'terminal_reject', 'terminal_cancel']);
+    expect(en('effect_code')).toEqual(['acquire_lane_lease', 'post_human_gate', 'run_safe_verify', 'spawn_lane', 'terminal_complete', 'terminal_fail', 'terminal_reject', 'terminal_cancel', 'read_metrics', 'update_health_projection', 'post_advisory_inbox']);
     expect(qdefs['effect_code']!['x-oc-authority']).toBe(true);
   });
   it('holds revoked as a run status but not needs_reconcile, which is a pause reason (prd_n1 line 241)', () => {
@@ -1410,7 +1452,7 @@ describe('design vocabularies the fixtures need (schema-gaps)', () => {
     expect([...new Set(kinds)].sort()).toEqual([...en('badge')].sort());
   });
   it('types scope keys capabilities and model, and gives the paid grant a security_delta', () => {
-    const scope = (x: Json) => check('queries', 'scope', x);
+    const scope = (x: Json) => check('queries', 'approval_view', { ...VALID['queries/approval_sandbox_launch_plan'], scope: x });
     expect(scope({ capabilities: ['cap:postgres', 'cap:browser.chromium@1.0'], model: { alias: 'claude-fable', variant: 'medium' } })).toBe(true);
     expect(scope({ capabilities: Array(9).fill('cap:x') })).toBe(false);
     expect(scope({ model: 'claude-fable' })).toBe(false);
@@ -1460,7 +1502,7 @@ describe('authority flags and source subsets (4.1)', () => {
     const table: [string, string, string][] = [
       ['step_line', 'detail', 'brs'], ['quota_row', 'label', 'o'], ['project', 'label', 'or'], ['sandbox_summary', 'branch', 's'], ['thread_node', 'title', 'ors'],
       ['mailbox_row', 'body', 'ors'], ['workflow_summary', 'name', 'bor'], ['stage', 'name', 'bor'], ['stage', 'authored_key', 'bor'], ['stage', 'guard', 'bor'],
-      ['approval_head', 'intent', 'ors'], ['inbox_get_decision', 'title', 'bors'], ['inbox_get_decision', 'summary_md', 'bors'], ['inbox_get_advisory', 'title', 'r'],
+      ['approval_head_sandbox_launch_plan', 'intent', 'ors'], ['inbox_get_decision', 'title', 'bors'], ['inbox_get_decision', 'summary_md', 'bors'], ['inbox_get_advisory', 'title', 'r'],
       ['inbox_get_advisory', 'summary_md', 'r'], ['inbox_row_advisory', 'title', 'r']];
     for (const [def, prop, want] of table) expect(letters((qdefs[def]!.properties ? qdefs[def]! : qdefs[def]!.oneOf[0]).properties[prop].$ref), `${def}.${prop}`).toBe(want);
     const lease = qdefs['approval_workflow_run_lease']!.properties.kind_body.properties.inputs.properties;
@@ -1484,6 +1526,382 @@ describe('authority flags and source subsets (4.1)', () => {
     // the guard bites: a read-side file does use some of these names, so it is the commands file that is held to it
     const readSide = JSON.stringify(files['queries.schema.json']);
     expect(readSide).toContain('"role"');
+  });
+});
+
+// Offline controller captures from 6000f886. Reconstruct the body in the opposite direction
+// from the capture script so an omitted, invented or renamed field cannot pass unnoticed.
+const captures: Record<string, Json> = JSON.parse(readFileSync(new URL('./approval-captures.json', import.meta.url), 'utf8'));
+function restoreTargets(scope: Json, original: Json) {
+  expect(scope.bound_targets).toEqual(projectApprovalTargets(original.bound_targets));
+  return { ...scope, bound_targets: scope.bound_targets.map((t: Json) => t.kind === 'remote' ? t.worker + ' / ' + t.instance : t.instance) };
+}
+function restoreLease(body: Json, source: Json) {
+  const { inputs, target_scope, max_nudges, max_nudges_per_target_per_hour, max_decisions_spend_microusd,
+    max_blind_check_spend_microusd, lease_expires_at_ms, ...rest } = body;
+  return { ...rest, inputs: { ...inputs, task_title: inputs.task_title.text, task_brief_md: inputs.task_brief_md.text },
+    target_scope: restoreTargets(target_scope, source.target_scope), expires_at_ms: lease_expires_at_ms,
+    nudge_caps: { max_total: max_nudges, ...(max_nudges_per_target_per_hour === undefined ? {} : { max_per_target_per_hour: max_nudges_per_target_per_hour }) },
+    decisions_caps: { max_spend_microusd: max_decisions_spend_microusd }, blind_check_caps: { max_spend_microusd: max_blind_check_spend_microusd } };
+}
+function restoreResume(body: Json, source: Json) {
+  const { runs, held_apart, ...rest } = body;
+  const unpack = (rows: Json[]) => Object.fromEntries(rows.map(({ code, value }) => [code, value]));
+  const eligible_entries = runs.map((entry: Json, i: number) => {
+    const { remaining_limits, usage, grant_generation, owner_role, target_scope, ...fields } = entry;
+    const raw = source.eligible_entries[i];
+    const text = raw.remaining_limits_json;
+    const parsed = parseFrame(new TextEncoder().encode(text), index.limits.response_bytes);
+    expect(parsed).toEqual({ ok: true, value: { remaining: unpack(remaining_limits), usage: unpack(usage) } });
+    return { ...fields, remaining_limits_json: text, target_scope: restoreTargets(target_scope, raw.target_scope),
+      started_by_role: owner_role, reserved_grant_generation: grant_generation };
+  });
+  return { ...rest, eligible_entries, excluded_runs_with_reasons: held_apart };
+}
+function restoreReplay(body: Json) {
+  const { max_calls, max_spend_microusd, grant_expires_at_ms, display_summary, rubric, choices, decision_type, healthy_choice,
+    framing_template_id, max_output_tokens, canary_enabled, ...rest } = body;
+  return { ...rest, max_replay_calls: max_calls, max_replay_spend_microusd: max_spend_microusd, expires_at_ms: grant_expires_at_ms,
+    display_summary: display_summary.text, outbound_rubric_params: { rubric: rubric.text, decision_type, healthy_choice, framing_template_id,
+      max_output_tokens, canary_enabled, choices: choices.map((c: Json) => c.choice),
+      choice_class: Object.fromEntries(choices.map((c: Json) => [c.choice, c.choice_class])) } };
+}
+describe('controller proposal captures', () => {
+  for (const name of ['lease', 'resume', 'synthetic', 'live']) {
+    it(name + ' reproduces the original controller payload and body', () => {
+      const { detail, preview, source } = captures[name];
+      const { kind_body, digest, status, scope, requester_role, operation, capability, controller_operation, controller_capability, ...payload } = detail;
+      expect(source.status.request_id).toBe(payload.request_id);
+      expect(source.status.target).toBe(payload.pin.target);
+      expect(payload.request_id).toMatch(/^[0-9a-f]{64}$/);
+      expect(status).toBe(source.status.state);
+      expect(digest).toBe(source.digest);
+      expect(requester_role).toBe(source.body.owner_role ?? 'operator');
+      expect({ ...payload, operation: controller_operation, capability: controller_capability, scope: scope.controller_scope }).toEqual(source.payload);
+      const restored = name === 'lease' ? restoreLease(kind_body, source.body) :
+        name === 'resume' ? restoreResume(kind_body, source.body) : restoreReplay(kind_body);
+      expect(restored).toEqual(source.body);
+      expect(approvalPreviewMatches(preview, detail)).toBe(true);
+      expect(approvalUnsupportedReason(detail)).toBe(name === 'live' ? 'unsupported_live_replay' : null);
+      for (const [def, data] of [['approval_view', detail], ['approval_head', preview]] as const) {
+        expect(check('queries', def, data)).toBe(true);
+        expect(checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, data)).toEqual({ ok: true });
+        expect(check('queries', def, { ...data, pin: { ...data.pin, revision: 3 } })).toBe(false);
+        const wrong = { ...data, scope: { ...data.scope, controller_scope: 'workflow_run_lease:other' } };
+        expect(checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, wrong).ok).toBe(false);
+      }
+      for (const key of ['request_id', 'requester_role', 'operator_session', 'operation', 'capability']) {
+        expect(approvalPreviewMatches({ ...preview, [key]: 'other' }, detail)).toBe(false);
+      }
+      expect(operation).toBe(preview.operation);
+      expect(capability).toBe(preview.capability);
+      expect(approvalPreviewMatches({ ...preview, pin: { ...preview.pin, revision: H64 } }, detail)).toBe(false);
+    });
+  }
+});
+
+// Start from a valid projection. Each negative must still pass the schema, then fail at the named semantic check alone.
+describe('isolated approval guards', () => {
+  const read = (value: Json, def = 'approval_view') => {
+    expect(check('queries', def, value)).toBe(true);
+    return checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, value);
+  };
+  const detail = (name: string) => {
+    const value = clone(captures[name].detail);
+    expect(read(value)).toEqual({ ok: true });
+    return value;
+  };
+  const reject = (value: Json, path: string, def = 'approval_view') => {
+    expect(read(value, def)).toEqual({ ok: false, rule: 'semantic.approval', path, code: 'FRAME_INVALID' });
+  };
+
+  it('rejects a second decisions amount even with all six required names present', () => {
+    const d = detail('resume');
+    const limits = d.kind_body.runs[0].remaining_limits;
+    const code = 'max_decisions_spend_microusd';
+    expect(limits).toHaveLength(6);
+    limits.find((row: Json) => row.code === code).value = 5;
+    expect(read(d)).toEqual({ ok: true });
+    expect(approvalUnsupportedReason(d)).toBe('unsupported_lease_spend');
+    limits.push({ code, value: 0 });
+    reject(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('rejects a missing required limit even with six distinct names', () => {
+    const d = detail('resume');
+    const limits = d.kind_body.runs[0].remaining_limits;
+    limits.find((row: Json) => row.code === 'max_turns').code = 'max_nudges_per_target_per_hour';
+    reject(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('rejects a repeated usage name', () => {
+    const d = detail('resume');
+    d.kind_body.runs[0].usage = [{ code: 'turns_used', value: 2 }, { code: 'turns_used', value: 0 }];
+    reject(d, '/kind_body/runs/0/usage/1/code');
+  });
+  for (const name of ['resume', 'lease']) {
+    it('rejects out-of-order signals on ' + name, () => {
+      const d = detail(name);
+      const run = name === 'resume' ? d.kind_body.runs[0] : d.kind_body;
+      run.allowed_orchestrator_signals = ['wake_broker_fault', 'wake_lane_stalled'];
+      expect(read(d)).toEqual({ ok: true });
+      run.allowed_orchestrator_signals.reverse();
+      reject(d, name === 'resume' ? '/kind_body/runs/0/allowed_orchestrator_signals' : '/kind_body/allowed_orchestrator_signals');
+    });
+  }
+  it('rejects reversed sample ids with the original count', () => {
+    const d = detail('synthetic');
+    d.kind_body.authorized_sample_scope.sample_ids.reverse();
+    reject(d, '/kind_body/authorized_sample_scope');
+  });
+
+  it('rejects an incorrect sample count with the original order', () => {
+    const d = detail('synthetic');
+    d.kind_body.max_replay_samples = 1;
+    reject(d, '/kind_body/authorized_sample_scope');
+  });
+
+  const disclosures = [
+    ['synthetic', 'sources', ['broker_error_body']],
+    ['synthetic', 'allowed_routes', ['decisions:local-rules-v1']],
+    ['synthetic', 'permitted_uses', ['replay']],
+    ['synthetic', 'max_bytes', 1],
+    ['live', 'sources', []],
+    ['live', 'allowed_routes', ['decisions:other']],
+    ['live', 'permitted_uses', ['live']],
+    ['live', 'max_bytes', 0]
+  ] as const;
+  for (const [name, field, value] of disclosures) {
+    it('rejects invalid ' + field + ' for ' + name + ' disclosure', () => {
+      const d = detail(name);
+      d.kind_body.excerpt_disclosure[field] = value;
+      reject(d, '/kind_body/excerpt_disclosure');
+    });
+  }
+  for (const field of ['sources', 'allowed_routes', 'permitted_uses']) {
+    it('rejects unordered excerpt ' + field, () => {
+      const d = detail('live');
+      const disc = d.kind_body.excerpt_disclosure;
+      disc.allowed_routes.push('decisions:other');
+      expect(read(d)).toEqual({ ok: true });
+      disc[field].reverse();
+      reject(d, '/kind_body/excerpt_disclosure');
+    });
+  }
+
+  it('rejects a duplicate non-healthy choice with its class unchanged', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices.push(clone(d.kind_body.choices[1]));
+    reject(d, '/kind_body/choices');
+  });
+  it('requires the healthy label to occur even when every listed choice has a non-healthy class', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[0] = { choice: 'unwell', choice_class: 'check' };
+    reject(d, '/kind_body/choices');
+  });
+  it('requires the healthy choice to have class none', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[0].choice_class = 'check';
+    reject(d, '/kind_body/choices');
+  });
+  it('forbids class none on any other choice', () => {
+    const d = detail('synthetic');
+    d.kind_body.choices[1].choice_class = 'none';
+    reject(d, '/kind_body/choices');
+  });
+
+  it('rejects repeated launch capabilities', () => {
+    const d = clone(VALID['queries/approval_sandbox_launch_plan']);
+    expect(read(d)).toEqual({ ok: true });
+    d.scope.capabilities.push(d.scope.capabilities[0]);
+    reject(d, '/scope/capabilities');
+  });
+  it('rejects repeated run ids in a preview without the detail', () => {
+    const row = clone(captures['resume'].preview);
+    expect(read(row, 'approval_head')).toEqual({ ok: true });
+    row.scope.run_ids.push(row.scope.run_ids[0]);
+    reject(row, '/scope/run_ids', 'approval_head');
+  });
+});
+
+describe('approval projections', () => {
+  const valid = (def: string, value: Json) => check('queries', def, value);
+  const card = (kind: string) => clone(VALID['queries/approval_' + kind]);
+  const preview = (detail: Json) => {
+    const row = clone(detail);
+    delete row.format_version;
+    delete row.kind_body;
+    return row;
+  };
+  for (const kind of files['queries.schema.json'].$defs.approval_kind.enum as string[]) {
+    it(kind + ' binds the same scope, pin and authority in the preview and detail', () => {
+      const detail = card(kind);
+      const row = preview(detail);
+      expect(approvalPreviewMatches(row, detail)).toBe(true);
+      const changed = clone(row);
+      changed.scope[Object.keys(row.scope)[0]!] = null;
+      expect(approvalPreviewMatches(changed, detail)).toBe(false);
+      for (const [def, x] of [['approval_head', row], ['approval_view', detail]] as const) {
+        expect(valid(def, x)).toBe(true);
+        expect(checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, x)).toEqual({ ok: true });
+        for (const key of Object.keys(x.scope)) {
+          const changed = clone(x);
+          delete changed.scope[key];
+          expect(valid(def, changed), key).toBe(false);
+        }
+        expect(valid(def, { ...x, scope: { ...x.scope, unused: 1 } })).toBe(false);
+        expect(valid(def, { ...x, operation: x.operation === 'launch_sandbox' ? 'start_workflow' : 'launch_sandbox' })).toBe(false);
+        expect(valid(def, { ...x, capability: x.capability === 'workflow_run' ? 'input_lease' : 'workflow_run' })).toBe(false);
+        const revision = typeof x.pin.revision === 'string' ? 1 : H64;
+        expect(valid(def, { ...x, pin: { ...x.pin, revision } })).toBe(false);
+        if (typeof x.pin.revision === 'string') {
+          for (const target of ['run-pl-01', x.request_id, 'crg_12345678']) {
+            expect(valid(def, { ...x, pin: { ...x.pin, target } })).toBe(false);
+          }
+        }
+      }
+    });
+  }
+  it('keeps paid, launch and config fields disjoint and change operands exact', () => {
+    const paid = card('paid_fallback_grant');
+    const launch = card('sandbox_launch_plan');
+    const cfg = card('config_propose_revision');
+    for (const side of [paid.scope, paid.kind_body]) {
+      for (const models of [[], Array(5).fill('a')]) {
+        side.allowed_models = models;
+        expect(valid('approval_view', paid)).toBe(false);
+      }
+      side.allowed_models = ['claude-fable'];
+      side.max_concurrent = 0;
+      expect(valid('approval_view', paid)).toBe(false);
+      side.max_concurrent = 2;
+    }
+    for (const delta of paid.kind_body.security_delta) {
+      launch.kind_body.security_delta = [delta];
+      expect(valid('approval_view', launch)).toBe(false);
+    }
+    const path = cfg.kind_body.changes[0].path;
+    for (const op of ['add', 'remove', 'replace']) {
+      for (const before of [false, true]) for (const after of [false, true]) {
+        cfg.kind_body.changes = [{ path, op, ...(before && { before: A('old') }), ...(after && { after: A('new') }) }];
+        expect(valid('approval_view', cfg)).toBe(before === (op !== 'add') && after === (op !== 'remove'));
+      }
+    }
+    for (const n of [0, 8, 9]) {
+      cfg.kind_body.changes = Array(n).fill({ path, op: 'add', after: A('new') });
+      expect(valid('approval_view', cfg)).toBe(n === 8);
+    }
+  });
+  it('preserves the full card id in the controller scope and separates deadlines from it', () => {
+    const d = card('workflow_resume_batch');
+    const body = d.kind_body;
+    for (const n of [128, 129]) {
+      body.card_id = d.scope.card_id = 'wfbatch_' + 'x'.repeat(n - 8);
+      d.scope.controller_scope = 'workflow_resume_batch:' + body.card_id;
+      for (const [def, value] of [['approval_view', d], ['approval_head', preview(d)]] as const) {
+        expect(valid(def, value)).toBe(n === 128);
+        if (n === 128) expect(checkSemanticAfterSchema('queries.schema.json#/$defs/' + def, value)).toEqual({ ok: true });
+      }
+    }
+    for (const key of ['card_expires_at_us', 'fresh_lease_expires_at_us']) {
+      const x = card('workflow_resume_batch');
+      const row = key === 'card_expires_at_us' ? x.kind_body : x.kind_body.runs[0];
+      for (const bad of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+        row[key] = bad;
+        expect(valid('approval_view', x)).toBe(false);
+      }
+      row[key.replace('_us', '_ms')] = T;
+      delete row[key];
+      expect(valid('approval_view', x)).toBe(false);
+    }
+  });
+  it('requires integer spend, complete resume terms and known effect, signal and reason codes', () => {
+    for (const key of ['max_decisions_spend_microusd', 'max_blind_check_spend_microusd']) {
+      const d = card('workflow_run_lease');
+      for (const bad of [-1, 0.5, null, '0', Number.MAX_SAFE_INTEGER + 1]) {
+        d.kind_body[key] = bad;
+        expect(valid('approval_view', d)).toBe(false);
+      }
+      delete d.kind_body[key];
+      expect(valid('approval_view', d)).toBe(false);
+    }
+    for (const key of ['reachable_effects', 'allowed_orchestrator_signals']) {
+      const d = card('workflow_run_lease');
+      d.kind_body[key] = ['unknown'];
+      expect(valid('approval_view', d)).toBe(false);
+    }
+    const d = card('workflow_resume_batch');
+    const body = d.kind_body;
+    const limits = body.runs[0].remaining_limits;
+    for (const row of [{ code: 'unknown', value: 0 }, { code: 'max_turns', value: -1 }]) {
+      limits[0] = row;
+      expect(valid('approval_view', d)).toBe(false);
+    }
+    limits[0] = { code: 'max_turns', value: 0 };
+    expect(valid('approval_view', d)).toBe(true);
+    for (const reasons of [[], ['unknown'], Array(9).fill('lease_expired')]) {
+      body.held_apart[0].exclusion_reasons = reasons;
+      expect(valid('approval_view', d)).toBe(false);
+    }
+  });
+  it('uses the exact replay effort and decisions route on both surfaces', () => {
+    const d = card('calibration_replay_grant');
+    for (const effort of ['none', 'low', 'medium', 'high', 'max', 'auto', 'MAX', '']) {
+      d.kind_body.approved_model_effort = d.scope.approved_model_effort = effort;
+      const allowed = ['none', 'low', 'medium', 'high', 'max'].includes(effort);
+      expect(valid('approval_view', d)).toBe(allowed);
+      expect(valid('approval_head', preview(d))).toBe(allowed);
+    }
+    for (const route of ['decisions:', 'decisions:A', 'decisions:a b', 'decisions:' + 'a'.repeat(65)]) {
+      expect(valid('decisions_route', route)).toBe(false);
+    }
+    for (const n of [0, 1, 200, 201]) {
+      const x = card('calibration_replay_grant');
+      x.kind_body.authorized_sample_scope.sample_ids = Array.from({ length: n }, (_, i) => 's' + String(i).padStart(3, '0'));
+      x.kind_body.max_calls = x.kind_body.max_replay_samples = n;
+      expect(valid('approval_view', x)).toBe(n === 1 || n === 200);
+    }
+  });
+  it('retains every exclusion reason, all targets and full-length remote atoms under L9', () => {
+    const d = card('workflow_resume_batch');
+    const b = d.kind_body;
+    const held = b.held_apart[0];
+    held.exclusion_reasons = ['digest_mismatch', 'lease_expired'];
+    for (const n of [0, 9, 16, 17]) {
+      b.held_apart = Array.from({ length: n }, (_, i) => ({ ...held, run_id: 'excluded-' + i }));
+      expect(valid('approval_view', d)).toBe(n <= 16);
+    }
+    b.held_apart.pop();
+    const local = { kind: 'local', instance: 'build' };
+    const remote = { kind: 'remote', worker: 'host', instance: 'build' };
+    for (const target of [local, remote]) {
+      expect(valid('workflow_target', target)).toBe(true);
+      const changed = { ...target, kind: target.kind === 'local' ? 'remote' : 'local' };
+      expect(valid('workflow_target', changed)).toBe(false);
+    }
+    const targets = Array.from({ length: 16 }, (_, i) => ({
+      kind: 'remote', worker: 'w'.repeat(32), instance: String(i).padStart(24, 'i')
+    }));
+    b.runs = Array.from({ length: 16 }, (_, i) => ({ ...runEntry(), run_id: 'run-' + i,
+      target_scope: { target_selector: 'bound_targets', allow_remote_workers: true, bound_targets: targets } }));
+    d.scope.run_ids = b.runs.map((r: Json) => r.run_id);
+    // Compact ASCII JSON. One 32-character worker and 24-character instance occupy 99 bytes with their tags.
+    const targetBytes = worst({ $ref: '#/$defs/workflow_target' }, 'queries.schema.json');
+    expect(targetBytes).toBe(43 + 32 + 24);
+    expect(JSON.stringify(targets).length).toBe(16 * targetBytes + 15 + 2);
+    expect(projectApprovalTargets(targets.map((t) => t.worker + ' / ' + t.instance))).toEqual(targets);
+    expect(valid('approval_view', d)).toBe(true);
+    expect(checkSemanticAfterSchema('queries.schema.json#/$defs/approval_view', d)).toEqual({ ok: true });
+    expect(worst({ $ref: '#/$defs/approval_workflow_resume_batch' }, 'queries.schema.json')).toBeLessThanOrEqual(index.limits.bound_view_bytes);
+    targets.push(targets[0]!);
+    expect(valid('approval_view', d)).toBe(false);
+    for (const n of [16, 17]) {
+      const entry: Json = runEntry();
+      entry.allowed_orchestrator_signals = Array(n).fill('wake_broker_fault');
+      expect(valid('resume_run', entry)).toBe(n === 16);
+    }
+    for (const bad of [{ kind: 'remote', worker: 'x / y', instance: 'a' }, { kind: 'local', instance: 'a b' },
+      { kind: 'local', worker: 'w', instance: 'a' }, { kind: 'remote', instance: 'a' }]) {
+      expect(valid('workflow_target', bad)).toBe(false);
+    }
   });
 });
 
@@ -1595,10 +2013,10 @@ describe('size budget (L9, 1.1 limits)', () => {
     expect(b('project', 'sandboxes')).toBe(6);
     expect(b('sandbox_summary', 'threads')).toBe(4);
     expect(b('data_approvals_list', 'approvals')).toBe(16);
-    expect(b('scope', 'allowed_models')).toBe(4);
-    expect(b('resume_run', 'target_scope')).toBe(4);
-    expect(b('resume_run', 'allowed_orchestrator_signals')).toBe(8);
-    expect(qdefs['approval_workflow_resume_batch']!.properties.kind_body.properties.held_apart.maxItems).toBe(8);
+    expect(b('paid_fallback_grant_scope', 'allowed_models')).toBe(4);
+    expect(b('workflow_target_scope', 'bound_targets')).toBe(16);
+    expect(b('resume_run', 'allowed_orchestrator_signals')).toBe(16);
+    expect(qdefs['approval_workflow_resume_batch']!.properties.kind_body.properties.held_apart.maxItems).toBe(16);
     expect(qdefs['approval_sandbox_launch_plan']!.properties.kind_body.properties.security_delta.maxItems).toBe(4);
     expect(qdefs['inbox_get_advisory']!.properties.evidence.maxItems).toBe(4);
   });

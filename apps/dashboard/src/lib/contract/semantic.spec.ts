@@ -18,6 +18,10 @@ import {
   OWN_BYTE_RULE,
   RULE,
   RULE_TABLE,
+  approvalPreviewMatches,
+  approvalUnsupportedReason,
+  validatedApprovalTargets,
+  projectApprovalTargets,
   SCHEMA_FILES,
   START_FIELDS,
   UNCHECKED_RULE,
@@ -100,6 +104,221 @@ const START = 'command.workflow.start';
 const utf8Bytes = (text: string): number => new TextEncoder().encode(text).byteLength;
 const violation = (rule: string, path: string, code = 'FRAME_INVALID'): O => ({ ok: false, rule, path, code });
 const ok = { ok: true };
+
+describe('Tier A projection consistency and support', () => {
+  const paid = () => frame('design-triage', 'query.approval.get:apr-7f3c')['data'];
+  const config = () => frame('pl-change-review', 'query.approval.get:apr-pl-04')['data'];
+  const read = (detail: O) => checkSemanticAfterSchema('queries.schema.json#/$defs/approval_view', detail);
+  const broken = (detail: O, path: string) => expect(read(detail)).toEqual(violation(RULE.approval, path));
+  const capture = (name: string) => JSON.parse(readFileSync(new URL('./approval-captures.json', import.meta.url), 'utf8'))[name].detail;
+  it('registers all seven kinds for both views', () => {
+    for (const kind of ['sandbox_launch_plan', 'paid_fallback_grant', 'workflow_run_lease', 'calibration_replay_grant',
+      'config_propose_revision', 'input_lease', 'workflow_resume_batch']) {
+      for (const prefix of ['approval_', 'approval_head_']) expect(RULE_TABLE.has('queries.schema.json#/$defs/' + prefix + kind)).toBe(true);
+    }
+  });
+  it('compares each copy, including the third spend value and the whole preview', () => {
+    for (const [key, value] of [['allowed_models', ['another']], ['max_spend_microusd', 0], ['max_concurrent', 2]] as const) {
+      const d = paid();
+      d.scope[key] = value;
+      broken(d, '/scope/' + key);
+    }
+    for (const key of ['workflow_id', 'before_revision', 'after_revision']) {
+      const d = config();
+      d.scope[key] = key === 'workflow_id' ? 'user/other' : 42;
+      broken(d, '/scope/' + key);
+    }
+    const d = paid();
+    d.kind_body.security_delta.pop();
+    broken(d, '/kind_body/security_delta');
+    d.kind_body.security_delta.push({ code: 'spend_cap', max_spend_microusd: 0 });
+    broken(d, '/kind_body/security_delta');
+    d.kind_body.max_spend_microusd = d.scope.max_spend_microusd = 0;
+    expect(read(d)).toEqual(ok);
+    expect(approvalUnsupportedReason(d)).toBeNull();
+    expect(approvalUnsupportedReason(config())).toBeNull();
+    d.kind_body.allowed_models = d.scope.allowed_models = ['a', 'a'];
+    broken(d, '/scope/allowed_models');
+    const r = resume()['data'];
+    const row = structuredClone(r);
+    delete row.format_version;
+    delete row.kind_body;
+    expect(approvalPreviewMatches(row, r)).toBe(true);
+    expect(approvalUnsupportedReason(row)).toBe('unsupported_request');
+    row.scope.run_ids.pop();
+    expect(approvalPreviewMatches(row, r)).toBe(false);
+    expect(approvalPreviewMatches(row, row)).toBe(false);
+    expect(approvalUnsupportedReason({ ...r, kind: 'unknown' })).toBe('unsupported_request');
+    for (const [request, field] of [[lease()['data'], 'run_id'], [resume()['data'], 'card_id']] as const) {
+      request.kind_body[field] = 'other';
+      broken(request, '/scope/' + field);
+    }
+  });
+  it('ties an input lease to the named connection and the resolved address', () => {
+    const d = paid();
+    d.kind = d.capability = 'input_lease';
+    d.operation = 'take_input_lease';
+    d.scope = { connection_id: 'connection-a' };
+    d.kind_body = { target_addr: d.pin.target, sandbox_incarnation: 'inc-1', surface_kind: 'pty',
+      connection_id: 'connection-a', generation: 3 };
+    expect(read(d)).toEqual(ok);
+    expect(approvalUnsupportedReason(d)).toBeNull();
+    d.kind_body.connection_id = 'connection-b';
+    broken(d, '/scope/connection_id');
+    d.kind_body.connection_id = d.scope.connection_id;
+    d.kind_body.target_addr = 'other';
+    broken(d, '/pin/target');
+  });
+  it('refuses launch authority mismatches and allows distinct servers only', () => {
+    const d = launch()['data'];
+    expect(approvalUnsupportedReason(d)).toBe('unsupported_launch');
+    d.pin.target = 'wrong';
+    broken(d, '/pin/target');
+    d.pin.target = d.kind_body.addr;
+    d.kind_body.security_delta.pop();
+    broken(d, '/kind_body/security_delta');
+    d.scope.capabilities = ['cap:browser.other'];
+    broken(d, '/scope/capabilities');
+    d.scope.capabilities = [];
+    const remote = { code: 'remote_write_granted', server: 'a', endpoint: 'https://example.invalid/mcp' };
+    d.kind_body.security_delta = [remote, { ...remote, server: 'b' }];
+    expect(read(d)).toEqual(ok);
+    d.kind_body.security_delta.push(remote);
+    broken(d, '/kind_body/security_delta');
+    d.kind_body.security_delta = [{ code: 'browser_capability' }];
+    broken(d, '/kind_body/security_delta');
+  });
+  it('round-trips local and worker-qualified names with no trimming or relabelling', () => {
+    const rows = projectApprovalTargets(['build', 'host / build'])!;
+    expect(rows).toEqual([{ kind: 'local', instance: 'build' }, { kind: 'remote', worker: 'host', instance: 'build' }]);
+    expect(validatedApprovalTargets(['build', 'other / build'], rows)).toBeNull();
+    expect(validatedApprovalTargets(['build'], rows)).toBeNull();
+    expect(validatedApprovalTargets(['host / build'], [rows[0]!])).toBeNull();
+    expect(validatedApprovalTargets(['build'], [rows[1]!])).toBeNull();
+    expect(validatedApprovalTargets(Array(17).fill('build'), Array(17).fill(rows[0]))).toBeNull();
+    for (const row of [
+      { kind: 'local', instance: 'a b' }, { kind: 'local', worker: 'w', instance: 'build' },
+      { kind: 'remote', instance: 'build' }, { kind: 'remote', worker: 'a / b', instance: 'build' },
+      { kind: 'peer', instance: 'build' }
+    ]) expect(validatedApprovalTargets(['build'], [row as never])).toBeNull();
+    for (const raw of [' host / build', 'host / build ', 'host / w / build', '@peer', 'build/host', 'a b', 'local / build']) {
+      expect(projectApprovalTargets([raw])).toBeNull();
+    }
+    expect(projectApprovalTargets(Array(17).fill('build'))).toBeNull();
+  });
+  it('compares controller principals without treating the restart session as an actor', () => {
+    const l = lease()['data'];
+    l.kind_body.requested_by = 'other';
+    expect(approvalUnsupportedReason(l)).toBe('unsupported_request');
+    const r = resume()['data'];
+    r.kind_body.operator_session_id = 'different-session';
+    expect(approvalUnsupportedReason(r)).toBeNull();
+    const other = frame('pl-lease-pending-o', 'query.approval.get:apr-pl-01')['data'];
+    other.operator_session = other.kind_body.requested_by;
+    expect(read(other)).toEqual(ok);
+    expect(approvalUnsupportedReason(other)).toBe('unsupported_request');
+    r.requester_role = 'orchestrator';
+    expect(approvalUnsupportedReason(r)).toBe('unsupported_request');
+    const replay = capture('synthetic');
+    for (const role of ['operator', 'orchestrator']) {
+      replay.kind_body.owner_role = replay.requester_role = role;
+      replay.kind_body.requesting_principal = 'other';
+      expect(approvalUnsupportedReason(replay)).toBe('unsupported_request');
+      replay.kind_body.requesting_principal = role === 'operator' ? replay.operator_session : 'workflow_orch';
+      expect(approvalUnsupportedReason(replay)).toBeNull();
+    }
+  });
+  it('checks the grant, effort, exact route grammar, disclosure, choices and sample limits', () => {
+    for (const key of ['grant_id', 'approved_model_effort', 'approved_decisions_route', 'max_spend_microusd'] as const) {
+      const d = capture('synthetic');
+      d.kind_body[key] = { grant_id: 'crg_12345678', approved_model_effort: 'low',
+        approved_decisions_route: 'decisions:another', max_spend_microusd: 1 }[key];
+      broken(d, '/scope/' + key);
+    }
+    for (const route of ['other:hello', 'decisions:-x', 'decisions:abc.def:bad']) {
+      const d = capture('synthetic');
+      d.scope.approved_decisions_route = d.kind_body.approved_decisions_route = route;
+      broken(d, '/scope/approved_decisions_route');
+    }
+    const d = capture('synthetic');
+    const b = d.kind_body;
+    b.approved_decisions_route = d.scope.approved_decisions_route = 'decisions:' + 'x'.repeat(64);
+    expect(read(d)).toEqual(ok);
+    b.max_spend_microusd = d.scope.max_spend_microusd = 1;
+    broken(d, '/kind_body/max_spend_microusd');
+    b.max_spend_microusd = d.scope.max_spend_microusd = 0;
+    b.choices.push(structuredClone(b.choices[1]));
+    broken(d, '/kind_body/choices');
+    b.choices.pop();
+    b.max_calls++;
+    broken(d, '/kind_body/max_calls');
+    b.max_calls--;
+    b.excerpt_disclosure.max_bytes = 1;
+    broken(d, '/kind_body/excerpt_disclosure');
+    b.excerpt_disclosure.max_bytes = 0;
+    b.max_replay_samples++;
+    broken(d, '/kind_body/authorized_sample_scope');
+    const live = capture('live');
+    expect(approvalUnsupportedReason(live)).toBe('unsupported_live_replay');
+    live.kind_body.excerpt_disclosure.allowed_routes = [];
+    broken(live, '/kind_body/excerpt_disclosure');
+  });
+  it('requires matching subjects, ordered eligible runs and separate held runs', () => {
+    const l = lease()['data'];
+    l.requester_role = 'orchestrator';
+    broken(l, '/requester_role');
+    l.requester_role = 'operator';
+    for (const key of ['task_title', 'task_brief_md']) {
+      l.kind_body.inputs[key].source = 'orchestrator';
+      broken(l, '/kind_body/inputs/' + key + '/source');
+      l.kind_body.inputs[key] = { placeholder: 'WITHHELD', reason_code: 'too_large' };
+      expect(read(l)).toEqual(ok);
+    }
+    const stale = resume()['data'];
+    stale.pin.revision = '0'.repeat(64);
+    broken(stale, '/kind_body/daemon_incarnation');
+    const reordered = resume()['data'];
+    reordered.scope.run_ids.reverse();
+    broken(reordered, '/scope/run_ids');
+    const overlap = resume()['data'];
+    overlap.kind_body.held_apart[0].run_id = overlap.scope.run_ids[0];
+    broken(overlap, '/kind_body/held_apart');
+    const held = resume()['data'];
+    held.kind_body.held_apart[0].exclusion_reasons = ['operator_paused', 'lease_expired'];
+    broken(held, '/kind_body/held_apart/0/exclusion_reasons');
+  });
+  it('rejects a missing blind-check cap with six distinct limit names', () => {
+    const d = resume()['data'];
+    const limits = d.kind_body.runs[0].remaining_limits;
+    limits.find((row: O) => row.code === 'max_blind_check_spend_microusd').code = 'max_nudges_per_target_per_hour';
+    broken(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('rejects a second max_spawns row alongside all six required limits', () => {
+    const d = resume()['data'];
+    const limits = d.kind_body.runs[0].remaining_limits;
+    expect(limits).toHaveLength(6);
+    expect(read(d)).toEqual(ok);
+    limits.push({ code: 'max_spawns', value: 0 });
+    expect(limits).toHaveLength(7);
+    broken(d, '/kind_body/runs/0/remaining_limits');
+  });
+  it('checks both micro-USD amounts including on the last resumed run', () => {
+    for (const [decisions, blind] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const l = lease()['data'];
+      const r = resume()['data'];
+      const limits = r.kind_body.runs[1].remaining_limits;
+      const amounts = { max_decisions_spend_microusd: decisions, max_blind_check_spend_microusd: blind };
+      Object.assign(l.kind_body, amounts);
+      for (const [key, amount] of Object.entries(amounts)) limits.find((row: O) => row['code'] === key).value = amount;
+      for (const detail of [l, r]) {
+        expect(read(detail)).toEqual(ok);
+        expect(approvalUnsupportedReason(detail)).toBe(decisions || blind ? 'unsupported_lease_spend' : null);
+      }
+      limits.push({ code: 'unknown', value: 0 });
+      expect(approvalUnsupportedReason(r)).toBe('unsupported_resume_limit');
+    }
+  });
+});
 
 describe('Addr (4.1, host question 8; the grammar of oc_address.py parse_canonical_addr)', () => {
   const accepted = ['a', '0', 'a1', 'crew-impl', 'synthetic-sandbox-1', 'a--b', 'a'.repeat(24), 'local', 'peer', 'fleet-a / crew-impl', `${'r'.repeat(32)} / x`, '@peer-1', '@peer', `@${'a'.repeat(24)}`, 'workstation'];
@@ -436,8 +655,8 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
     t['data'].projects[0].sandboxes[0].addr = 'Bad Name';
     expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
     const r = resume();
-    r['data'].kind_body.runs[0].target_scope = ['crew-impl', 'local / x'];
-    expect(checkSemanticAfterSchema(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.addr, '/data/kind_body/runs/0/target_scope/1'));
+    r['data'].kind_body.runs[0].target_scope.bound_targets = [{ kind: 'local', instance: 'crew-impl' }, { kind: 'remote', worker: 'local', instance: 'x' }];
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.addr, '/data/kind_body/runs/0/target_scope/bound_targets/1/worker'));
     expect(checkSemanticAfterSchema(REQ['query.sandbox.status']!, request('query.sandbox.status', { sandbox_addr: 'a\u202eb' }))).toEqual(violation(RULE.addr, '/params/sandbox_addr'));
     expect(checkSemanticAfterSchema(REQ['query.sandbox.status']!, request('query.sandbox.status', { sandbox_addr: 'crew-impl' }))).toEqual(ok);
   });

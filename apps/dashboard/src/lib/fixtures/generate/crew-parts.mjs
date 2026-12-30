@@ -1,5 +1,6 @@
 // World `crew` (origin m3.6-new): cards and leaves. Every value is hand-chosen and deterministic (3.3).
 import { createHash } from 'node:crypto';
+import { E1 } from './common.mjs';
 import { placeholder, gitId, authored, t } from './lib.mjs';
 
 export const WF = 'builtin/prd-delivery-pipeline';
@@ -39,13 +40,22 @@ export const LEASE_INPUTS_RAW = { instance_name: 'crew-ship-01', repo_id: REPO, 
 const INCARNATION = 'c0ffee00c0ffee00c0ffee00c0ffee01';
 export function cardOf(o) {
   const rev = o.revision ?? 1;
+  const workflow = o.kind !== 'config_propose_revision';
+  const role = o.role ?? 'operator';
   return {
     request_id: o.request_id, revision: rev,
-    digest: placeholder(`crew/approval/${o.request_id}/r${rev}/${o.digest_tag ?? 'digest'}`, 'Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed'),
+    digest: placeholder(`crew/approval/${o.request_id}/r${rev}/${o.digest_tag ?? 'digest'}`, 'synthetic request digest, replaced by Payload.digest() on host projection'),
     kind: o.kind, status: o.status ?? 'pending', format_version: 2,
-    subject: { worker_enrollment: 'local', job_incarnation: 'inc-pl-dashboard', channel: o.role ?? 'operator' },
-    intent: authored(o.intent, o.role ?? 'operator'), operation: o.operation, alias: o.alias,
-    pin: { target: o.target, revision: rev, alias_generation: 1 }, scope: o.scope ?? {}, capability: o.capability, reference: `ref-${o.request_id}`,
+    subject: workflow
+      ? { worker_enrollment: 'workflow_host', job_incarnation: 'workflow_job_1', channel: 'workflow_proposer' }
+      : { worker_enrollment: 'local', job_incarnation: 'inc-pl-dashboard', channel: role },
+    intent: workflow ? 'apply_once' : authored(o.intent, role), operation: o.operation, alias: o.alias,
+    pin: { target: o.alias === 'config_store' ? 'config_store_target' : o.alias, revision: o.pinRevision, alias_generation: 1 },
+    scope: o.scope, capability: o.capability, reference: workflow ? 'ref_workflow_apply' : 'config_store_apply',
+    ...(workflow ? {
+      controller_operation: 'apply', controller_capability: 'cap_workflow_apply',
+      body_digest: placeholder(`crew/approval/${o.request_id}/body`, 'controller digest of kind and canonical body')
+    } : {}),
     expires_at_ms: o.expires_at_ms, expires_at: 1, incarnation: INCARNATION, operator_session: 'op-session-pl-01', requester_role: o.role ?? 'operator', kind_body: o.body
   };
 }
@@ -53,31 +63,43 @@ export function cardOf(o) {
 export function leaseCard({ id = 'apr-pl-01', runId = 'run-pl-01', instance = 'crew-ship-01', inputsOverride = {}, role = 'operator', status = 'pending', card_expires = t('16:00'), lease_expires = t('17:30'), wf = WF, revision = 1, digest_tag = 'digest' } = {}) {
   const inputs = { ...LEASE_INPUTS_RAW, instance_name: instance, ...inputsOverride };
   return cardOf({
-    request_id: id, revision, kind: 'workflow_run_lease', status, role, operation: 'start_workflow', capability: 'workflow_run', alias: runId, target: runId,
-    intent: `Start ${wf} as ${inputs.instance_name}`, expires_at_ms: card_expires, digest_tag,
+    request_id: id, revision, kind: 'workflow_run_lease', status, role, operation: 'start_workflow', capability: 'workflow_run', alias: 'workflow_lease_engine', pinRevision: E1,
+    scope: { controller_scope: `workflow_run_lease:${runId}`, run_id: runId }, expires_at_ms: card_expires, digest_tag,
     body: {
-      requested_by: role,
+      requested_by: role === 'operator' ? 'op-session-pl-01' : 'workflow_orch',
       inputs: { instance_name: inputs.instance_name, repo_id: inputs.repo_id, base_commit_sha: inputs.base_commit_sha, task_title: authored(inputs.task_title, role), task_brief_md: authored(inputs.task_brief_md, role) },
       run_id: runId, workflow_id: wf, spec_digest: spec(wf), workflow_plan_digest: plan(wf), route_kind: 'synthetic', owner_role: role, autonomy: 'nudge_bounded',
-      target_scope: [], allowed_orchestrator_signals: [], reachable_effects: EFFECTS, lane_caps: LANE_CAPS, max_nudges: 0, max_decisions: 0, max_blind_checks: 0,
+      target_scope: { target_selector: 'launched_targets', allow_remote_workers: false, bound_targets: [] },
+      allowed_orchestrator_signals: [], reachable_effects: EFFECTS, lane_caps: LANE_CAPS, max_nudges: 0,
+      max_decisions_spend_microusd: 0, max_blind_check_spend_microusd: 0,
       lease_expires_at_ms: lease_expires, semantics_version: 'wave1-statechart-v1', is_resume_batch: false, resume_from_run_id: null
     }
   });
 }
 
 export function resumeCard({ id, revision = 1, runs, held = [], epoch, status = 'pending', expires, digest_tag = 'digest' }) {
+  const card_id = 'wfbatch_' + createHash('sha256').update(id).digest('hex').slice(0, 32);
   return cardOf({
-    request_id: id, revision, kind: 'workflow_resume_batch', status, operation: 'resume_workflows', capability: 'workflow_resume', alias: id, target: id,
-    intent: `Resume ${runs.length} paused workflow${runs.length === 1 ? '' : 's'}`, expires_at_ms: expires, digest_tag,
+    request_id: id, revision, kind: 'workflow_resume_batch', status, operation: 'resume_workflows', capability: 'workflow_resume',
+    alias: 'workflow_lease_engine', pinRevision: epoch, expires_at_ms: expires, digest_tag,
+    scope: { controller_scope: `workflow_resume_batch:${card_id}`, card_id, run_ids: runs.map((r) => r.run_id) },
     body: {
+      card_id, card_digest: placeholder(`crew/resume/${id}/card`, 'restart card digest over eligible and excluded runs'),
+      operator_session_id: 'restart-session-01', card_expires_at_us: expires * 1000,
       daemon_incarnation: epoch,
       runs: runs.map((r) => ({
         run_id: r.run_id, workflow_id: WF, instance_name: r.instance_name, spec_digest: spec(WF), workflow_plan_digest: plan(WF), route_kind: 'synthetic',
-        reachable_effects: EFFECTS, owner_role: 'operator', autonomy: 'nudge_bounded', remaining_limits: limitsRows(r.turns, 2, 3), grant_generation: r.generation,
-        target_scope: [], allowed_orchestrator_signals: [], lease_expires_at_ms: t('17:30'), state_version: r.state_version, last_event_seq: r.last_event_seq,
+        reachable_effects: EFFECTS, owner_role: 'operator', autonomy: 'nudge_bounded', grant_generation: r.generation,
+        remaining_limits: [
+          ...limitsRows(r.turns, 2, 3).slice(0, 3), { code: 'max_total_nudges_per_run', value: 0 },
+          { code: 'max_decisions_spend_microusd', value: 0 }, { code: 'max_blind_check_spend_microusd', value: 0 }
+        ],
+        usage: [{ code: 'turns_used', value: LANE_CAPS.max_turns - r.turns }],
+        target_scope: { target_selector: 'launched_targets', allow_remote_workers: false, bound_targets: [] },
+        allowed_orchestrator_signals: [], fresh_lease_expires_at_us: t('17:30') * 1000, state_version: r.state_version, last_event_seq: r.last_event_seq,
         head_hash: placeholder(`crew/resume/${r.run_id}/head_hash`, 'event chain head hash, owned by PRD N')
       })),
-      held_apart: held.map((h) => ({ run_id: h.run_id, workflow_id: WF, reason: h.reason }))
+      held_apart: held.map((h) => ({ run_id: h.run_id, workflow_id: WF, state_version: h.state_version, exclusion_reasons: [h.reason] }))
     }
   });
 }
