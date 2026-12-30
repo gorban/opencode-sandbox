@@ -1,0 +1,267 @@
+{
+  "contract": "oc.dashboard@1",
+  "minor": 0,
+  "dialect": "https://json-schema.org/draft/2020-12/schema",
+  "files": [
+    {
+      "path": "commands.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/commands.schema.json",
+      "sha256": "2258647bbf05b3e5a9c229ea0592ed1f3b622e5e4f09ecf53a70dc97e6307de8"
+    },
+    {
+      "path": "common.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/common.schema.json",
+      "sha256": "4e638b80b95bc376493092b79130cc8eed949bef2bfa90e82fde9fdd9e82732f"
+    },
+    {
+      "path": "envelope.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/envelope.schema.json",
+      "sha256": "a50bceaec9f3bf421091db108ead2257b032a722e80e6a680130fdc45577a24f"
+    },
+    {
+      "path": "events.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/events.schema.json",
+      "sha256": "caa7a4988642ae590f173ec982200d9e765e741a6398fed0e54ea8d5ee5654e7"
+    },
+    {
+      "path": "queries.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
+      "sha256": "cc2558ee31d372ce201c78ee90584783de9a03c7a9686a5079e51b201a4178de"
+    },
+    {
+      "path": "surface.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/surface.schema.json",
+      "sha256": "5df4f3b7039622662d3f9c184d1bd4bc2c4de1fde5ced8887a41a8186ca1c3b2"
+    },
+    {
+      "path": "unicode-policy.json",
+      "id": null,
+      "sha256": "746e638a4f8c6658182ccb534f20cc5e29ab9108966b4116e6563af9b2f0c918"
+    }
+  ],
+  "dispatch": {
+    "requests": {
+      "command.approval.decide": "commands.schema.json#/$defs/command_approval_decide_request",
+      "command.inbox.resolve": "commands.schema.json#/$defs/command_inbox_resolve_request",
+      "command.workflow.start": "commands.schema.json#/$defs/command_workflow_start_request",
+      "events.subscribe": "events.schema.json#/$defs/req_events_subscribe",
+      "query.approval.get": "queries.schema.json#/$defs/req_approval_get",
+      "query.approvals.list": "queries.schema.json#/$defs/req_approvals_list",
+      "query.contract.describe": "queries.schema.json#/$defs/req_contract_describe",
+      "query.inbox.artifact": "queries.schema.json#/$defs/req_inbox_artifact",
+      "query.inbox.get": "queries.schema.json#/$defs/req_inbox_get",
+      "query.inbox.list": "queries.schema.json#/$defs/req_inbox_list",
+      "query.run.surfaces": "queries.schema.json#/$defs/req_run_surfaces",
+      "query.sandbox.mailbox": "queries.schema.json#/$defs/req_sandbox_mailbox",
+      "query.sandbox.status": "queries.schema.json#/$defs/req_sandbox_status",
+      "query.targets.list": "queries.schema.json#/$defs/req_targets_list",
+      "query.thread.events": "queries.schema.json#/$defs/req_thread_events",
+      "query.workflow.definition": "queries.schema.json#/$defs/req_workflow_definition",
+      "query.workflow.run": "queries.schema.json#/$defs/req_workflow_run",
+      "query.workflows.list": "queries.schema.json#/$defs/req_workflows_list",
+      "query.workspace.header": "queries.schema.json#/$defs/req_workspace_header",
+      "query.workspace.tree": "queries.schema.json#/$defs/req_workspace_tree"
+    },
+    "responses": {
+      "command.approval.decide": "commands.schema.json#/$defs/command_approval_decide_response",
+      "command.inbox.resolve": "commands.schema.json#/$defs/command_inbox_resolve_response",
+      "command.workflow.start": "commands.schema.json#/$defs/command_workflow_start_response",
+      "query.approval.get": "queries.schema.json#/$defs/res_approval_get",
+      "query.approvals.list": "queries.schema.json#/$defs/res_approvals_list",
+      "query.contract.describe": "queries.schema.json#/$defs/res_contract_describe",
+      "query.inbox.artifact": "queries.schema.json#/$defs/res_inbox_artifact",
+      "query.inbox.get": "queries.schema.json#/$defs/res_inbox_get",
+      "query.inbox.list": "queries.schema.json#/$defs/res_inbox_list",
+      "query.run.surfaces": "queries.schema.json#/$defs/res_run_surfaces",
+      "query.sandbox.mailbox": "queries.schema.json#/$defs/res_sandbox_mailbox",
+      "query.sandbox.status": "queries.schema.json#/$defs/res_sandbox_status",
+      "query.targets.list": "queries.schema.json#/$defs/res_targets_list",
+      "query.thread.events": "queries.schema.json#/$defs/res_thread_events",
+      "query.workflow.definition": "queries.schema.json#/$defs/res_workflow_definition",
+      "query.workflow.run": "queries.schema.json#/$defs/res_workflow_run",
+      "query.workflows.list": "queries.schema.json#/$defs/res_workflows_list",
+      "query.workspace.header": "queries.schema.json#/$defs/res_workspace_header",
+      "query.workspace.tree": "queries.schema.json#/$defs/res_workspace_tree"
+    },
+    "events": {
+      "invalidate": "events.schema.json#/$defs/ev_invalidate",
+      "session.expiring": "events.schema.json#/$defs/ev_session_expiring",
+      "session.retired": "events.schema.json#/$defs/ev_session_retired",
+      "stream.heartbeat": "events.schema.json#/$defs/ev_stream_heartbeat",
+      "stream.open": "events.schema.json#/$defs/ev_stream_open",
+      "stream.reset": "events.schema.json#/$defs/ev_stream_reset",
+      "thread.entries": "events.schema.json#/$defs/ev_thread_entries"
+    },
+    "errors": "envelope.schema.json#/$defs/error_response"
+  },
+  "limits": {
+    "request_bytes": 20480,
+    "response_bytes": 262144,
+    "event_bytes": 65536,
+    "cursor_bytes": 512,
+    "bound_view_bytes": 131072,
+    "max_depth": 16,
+    "safe_integer_max": 9007199254740991
+  },
+  "path_notation": {
+    "pointer": "RFC 6901",
+    "element_token": "*",
+    "meaning": "The token * stands for any array index. A path below an array of objects names one property of each element, for example /kind_body/runs/*/state_version. An array of scalars or of Authored values is named by the array path alone. RFC 6901 has no wildcard: the design must adopt this notation (open question).",
+    "applies_to": [
+      "x-oc-covered-not-shown",
+      "x-oc-digest-covers",
+      "x-oc-must-display"
+    ]
+  },
+  "annotations": {
+    "x-oc-authority": {
+      "where": [
+        "string_enum"
+      ],
+      "value": {
+        "type": "boolean"
+      }
+    },
+    "x-oc-covered-not-shown": {
+      "where": [
+        "bound_view"
+      ],
+      "value": {
+        "type": "array",
+        "maxItems": 64,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "reason"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 160,
+              "pattern": "^[A-Za-z0-9_/*]{2,160}$"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "format",
+                "fence",
+                "viewer",
+                "indirection"
+              ]
+            },
+            "resolves_to": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 160,
+              "pattern": "^[A-Za-z0-9_/*]{2,160}$"
+            }
+          }
+        }
+      }
+    },
+    "x-oc-deprecated": {
+      "where": [
+        "any_def"
+      ],
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "since_minor",
+          "removal"
+        ],
+        "properties": {
+          "since_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 99
+          },
+          "removal": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 99
+          }
+        }
+      }
+    },
+    "x-oc-digest-covers": {
+      "where": [
+        "bound_view"
+      ],
+      "value": {
+        "type": "object",
+        "maxProperties": 2,
+        "additionalProperties": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_/*]{2,160}$"
+          }
+        }
+      }
+    },
+    "x-oc-format": {
+      "where": [
+        "string_def"
+      ],
+      "value": {
+        "type": "string",
+        "const": "md_inert"
+      }
+    },
+    "x-oc-max-bytes": {
+      "where": [
+        "string_def"
+      ],
+      "value": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 262144
+      }
+    },
+    "x-oc-must-display": {
+      "where": [
+        "bound_view"
+      ],
+      "value": {
+        "type": "array",
+        "maxItems": 256,
+        "items": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160,
+          "pattern": "^[A-Za-z0-9_/*]{2,160}$"
+        }
+      }
+    },
+    "x-oc-topics": {
+      "where": [
+        "request_frame"
+      ],
+      "value": {
+        "type": "array",
+        "maxItems": 9,
+        "items": {
+          "type": "string",
+          "enum": [
+            "header",
+            "tree",
+            "sandbox",
+            "thread",
+            "mailbox",
+            "approvals",
+            "human_inbox",
+            "workflows",
+            "workflow_run"
+          ]
+        }
+      }
+    }
+  }
+}
