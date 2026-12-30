@@ -1050,6 +1050,28 @@ class BaselineWorkflowTests(unittest.TestCase):
                         'category: /language:${{ matrix.language }}', 'wait-for-processing: true'):
             self.assertIn(setting, codeql)
 
+    def test_codeql_init_overrides_overlay_cache_segment_timeout_for_that_step_only(self):
+        self.assertNotIn('env', self.top)
+        codeql = workflow_blocks(self.jobs['codeql'], 4)
+        self.assertNotIn('env', codeql)
+        steps = []
+        for line in codeql['steps']:
+            if line.startswith('      - '):
+                steps.append([line[8:]])
+            elif steps:
+                steps[-1].append(line)
+        init_steps = [step for step in steps if step[0].startswith('uses: github/codeql-action/init@')]
+        self.assertEqual(len(init_steps), 1)
+        init_block = workflow_blocks(init_steps[0][1:], 8)
+        self.assertEqual(stripped(init_block['env']), ["SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'"])
+        for step in steps:
+            if step is not init_steps[0]:
+                self.assertNotIn('SEGMENT_DOWNLOAD_TIMEOUT_MINS', '\n'.join(step))
+        self.assertEqual(self.text.count('SEGMENT_DOWNLOAD_TIMEOUT_MINS'), 1)
+        for workflow in sorted((ci.ROOT / '.github/workflows').glob('*.yml')):
+            if workflow.name != 'ci-baselines.yml':
+                self.assertNotIn('github/codeql-action/', workflow.read_text())
+
     def test_coverage_job_runs_the_consumers_measurement_without_a_token(self):
         coverage = stripped(self.jobs['coverage'])
         self.assertIn('name: Python coverage baseline', coverage)
