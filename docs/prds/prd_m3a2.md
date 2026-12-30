@@ -51,6 +51,10 @@ Sources: [UI SDK docs](https://ui-sdk.dev), [agent reference](https://ui-sdk.dev
 
 ### Markup rules for every dashboard view (needed even before the bridge ships)
 
+- [ ] Keep [local component interfaces](prd_p1.md#what-a-ui-component-exposes) independent
+      of bridge registration. Test the same component with the bridge absent. Agent access
+      requires a separate allowlisted projection even when a control uses an SDK primitive.
+
 - [ ] Give every interactive control a unique, stable accessible name, and label every
       region (`aria-labelledby` headings, fieldsets with legends). Repeated per-row controls
       carry row context (for example, "Revoke grants for `build-a`").
