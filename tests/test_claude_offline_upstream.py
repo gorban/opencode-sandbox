@@ -1094,7 +1094,7 @@ class _ModelFixture(unittest.TestCase):
         )
 
     def opaque(self, model):
-        return catalog.claude_opaque_model_id(self.spec.scoped_id, model, "token")
+        return catalog.claude_opaque_model_id(self.spec.scoped_id, model)
 
     def broker(self, names, *, budget=None, ledger=None):
         return session.ClaudeT2cBroker(
@@ -1375,9 +1375,7 @@ class TestClaudeModelAdmission(_ModelFixture):
         ):
             plan = self.plan(names)
             self.assertEqual(plan.initial_model, want)
-            projected = catalog._expected_config_model(
-                plan, {self.spec.scoped_id: "token"}, None, claude_agent_provider=True,
-            )
+            projected = catalog._expected_config_model(plan, None, claude_agent_provider=True)
             self.assertEqual(projected, f"claude-agent/{self.opaque(want)}")
         with self.assertRaises(catalog.LaunchRefusedError) as caught:
             self.plan((_LONG_MODEL, _PEER_MODEL))
@@ -1619,6 +1617,87 @@ class TestClaudeModelAdmission(_ModelFixture):
             with self.assertRaises(t2c_launch.T2cRefusal) as worker_refusal:
                 broker._authenticate_handshake(receiver)
         self.assertEqual(worker_refusal.exception.code, "invalid_worker_token")
+
+
+    def ids_at_a_start(self, label, token):
+        """The model IDs that a start with this token gives to OpenCode for one account."""
+        ready = replace(self.ready, spec=replace(self.spec, label=label), models=(_SHORT_MODEL,))
+        return list(self.adapter.provider_config_entry(ready, port=8401, worker_token=token)["models"])
+
+    def open_with(self, broker, opaque_id, token):
+        settings = {**self.broker_open_settings(), "argv": ["shim", f"--model={opaque_id}"]}
+        payload = json.dumps({**settings, "worker_token": token}).encode("ascii")
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            receiver.settimeout(1.0)
+            sender.sendall(session.PROOF_PREFIX + b"p" * 32 + len(payload).to_bytes(4, "big") + payload)
+            request = broker._authenticate_handshake(receiver)
+        return t2c_launch.validate_launch_inputs(
+            request["argv"], request["cwd"], request["env"],
+            expected_derived_cwd="/sandbox", allowed_opaque_models=broker._allowed_opaque,
+        )
+
+    def test_a_model_id_of_an_earlier_start_works_only_with_the_token_of_this_start(self):
+        [earlier_id] = self.ids_at_a_start("work", "earlier token")
+        [current_id] = self.ids_at_a_start("work", "token")
+        broker = self.broker((_SHORT_MODEL,))
+        broker._allowed_opaque = {current_id: _SHORT_MODEL}
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            self.open_with(broker, earlier_id, "earlier token")
+        self.assertEqual(refused.exception.code, "invalid_worker_token")
+        self.assertEqual(self.open_with(broker, earlier_id, "token").real_model_slug, _SHORT_MODEL)
+
+    def test_a_model_id_of_another_account_is_refused_even_with_the_right_token(self):
+        [own_id] = self.ids_at_a_start("work", "token")
+        [other_id] = self.ids_at_a_start("personal", "token")
+        broker = self.broker((_SHORT_MODEL,))
+        broker._allowed_opaque = {own_id: _SHORT_MODEL}
+        self.assertEqual(self.open_with(broker, own_id, "token").real_model_slug, _SHORT_MODEL)
+        with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+            self.open_with(broker, other_id, "token")
+        self.assertEqual(refused.exception.code, "unlisted_model_id")
+
+    def slot_at_a_start(self, name, *, token, account_key):
+        """Open the slot of the account that has the label "work" at this start."""
+        ready = replace(self.ready, models=(_SHORT_MODEL,), handle=replace(self.snapshot, account_hold_key=account_key))
+        budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+        return self.adapter.open_slot(
+            ready, slot_index=0, slot_root=self.base / name, port=8401, worker_token=token,
+            acknowledged_exposure_digest=None, on_revoke=lambda _: None, request_budget=budget,
+        )
+
+    def test_two_starts_at_once_share_model_ids_and_nothing_that_grants_access(self):
+        with (
+            patch.object(self.adapter, "_make_hold_store", return_value=self.store),
+            self.slot_at_a_start("one", token="token one", account_key=self.key) as one,
+            self.slot_at_a_start("two", token="token two", account_key=self.key) as two,
+        ):
+            self.assertEqual(one.broker._allowed_opaque, two.broker._allowed_opaque)
+            [opaque_id] = one.broker._allowed_opaque
+            self.assertNotEqual(one.broker._proof, two.broker._proof)
+            self.assertNotEqual(one.broker.socket_path, two.broker.socket_path)
+            two.broker._proof = b"p" * 32
+            self.assertEqual(self.open_with(two.broker, opaque_id, "token two").real_model_slug, _SHORT_MODEL)
+            with self.assertRaises(t2c_launch.T2cRefusal) as refused:
+                self.open_with(two.broker, opaque_id, "token one")
+        self.assertEqual(refused.exception.code, "invalid_worker_token")
+
+    def test_another_account_with_the_same_label_keeps_the_model_ids_and_has_its_own_hold(self):
+        other_key = derive_keyed_account_key("claude", self.store.load_or_create_scope_key(), b"another account")
+        with patch.object(self.adapter, "_make_hold_store", return_value=self.store):
+            with self.slot_at_a_start("one", token="token", account_key=self.key) as slot:
+                earlier_ids = slot.broker._allowed_opaque
+                self.assertTrue(slot.broker._latch_durable_slot_hold(_SHORT_MODEL, reason="overage_hold"))
+            with (
+                self.assertRaises(ProviderIntegrityError) as refused,
+                self.slot_at_a_start("held", token="token", account_key=self.key),
+            ):
+                self.fail("opened the slot of a held account")
+            self.assertEqual(refused.exception.code, "overage_hold")
+            with self.slot_at_a_start("two", token="token two", account_key=other_key) as slot:
+                self.assertEqual(slot.broker._allowed_opaque, earlier_ids)
+                self.assertEqual(slot.broker._snapshot.account_hold_key, other_key)
+        self.assertFalse(self.store.inspect_account(other_key).held)
 
 
     def test_broker_refuses_spawn_when_the_queue_is_full(self):
@@ -6965,7 +7044,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             }), encoding="ascii")
             self.assertEqual(t2c_shim.load_route(rt, "m1"), (8401, "tok1"))
             self.assertEqual(t2c_shim.load_route(rt, None), (8402, "tok2"))
-            with self.assertRaisesRegex(t2c_shim.ShimError, "belongs to an earlier session. Open /models"):
+            with self.assertRaisesRegex(t2c_shim.ShimError, "isn't available in this session. Open /models"):
                 t2c_shim.load_route(rt, "unknown")
             with self.assertRaises(t2c_shim.ShimError):
                 t2c_shim.load_route(rt, "bad")
@@ -7994,7 +8073,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
             pf_live = ad_live.preflight_instance(spec_work)
             tok_live = "tok-live"
-            oid_live = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_live)
+            oid_live = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             live_revoked = []
             with ad_live.open_slot(
                 pf_live, slot_index=0, slot_root=base / "slive", port=8401, worker_token=tok_live,
@@ -9638,7 +9717,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertEqual(pf.readiness, ReadinessState.READY)
 
             tok = "tok-leak"
-            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             revoked: list[int] = []
             revoke_notified = threading.Event()
 
@@ -9842,7 +9921,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 models=("claude-sonnet-4-6",),
             )
             tok = "tok-p16"
-            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
             good_open = json.dumps({
                 "worker_token": tok,
                 "argv": ["shim", f"--model={oid}"],

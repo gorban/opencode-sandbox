@@ -1888,7 +1888,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                     if self.kind == "claude":
                         from oc_providers.catalog import claude_opaque_model_id
 
-                        oid = claude_opaque_model_id(preflight.spec.scoped_id, self._model, worker_token)
+                        oid = claude_opaque_model_id(preflight.spec.scoped_id, self._model)
                         return {
                             "models": {
                                 oid: {

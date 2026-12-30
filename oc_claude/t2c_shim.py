@@ -27,7 +27,7 @@ _ENV_IGNORE_KEYS = frozenset({
 
 # OpenCode shows this text in the conversation.
 STALE_MODEL_MESSAGE = (
-    "route_not_found. This model entry belongs to an earlier session. Open /models and choose the Claude entry "
+    "route_not_found. This model isn't available in this session. Open /models and choose the Claude entry "
     "that ends with your account's name."
 )
 

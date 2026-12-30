@@ -280,7 +280,7 @@ class _FakeAdapter:
 
             return {
                 "models": {
-                    claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): {
+                    claude_opaque_model_id(preflight.spec.scoped_id, slug): {
                         "name": f"{slug} - {label}",
                         "capabilities": {"tools": preflight.spec.tools == "on", "input": ["text"], "output": ["text"]},
                         "limit": {"context": 200000, "output": 32768},
@@ -1420,7 +1420,7 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
             ReadinessState.READY, ("claude-sonnet-4-6",),
         )
         with self.assertRaises(ProviderIntegrityError):
-            _with_claude_row_names("not-a-dict", item, "work", "tok")
+            _with_claude_row_names("not-a-dict", item, "work")
 
 if __name__ == "__main__":
     unittest.main()
@@ -4928,6 +4928,93 @@ class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
 
 
 class ClaudeCatalogIntegrationTests(unittest.TestCase):
+    def claude_plan(self, labels):
+        """Two models for each account. The last account gives the start model."""
+        from oc_providers.catalog import ResolvedLaunchPlan
+
+        admitted = tuple(
+            InstancePreflight(
+                ProviderInstanceSpec(kind="claude", label=label, enabled=True, auth_mode="subscription", tools="on"),
+                ReadinessState.READY, ("claude-sonnet-4-6", "claude-opus-4-6"),
+            )
+            for label in labels
+        )
+        return ResolvedLaunchPlan(admitted, (), {}, f"claude--{labels[-1]}", "claude-opus-4-6", "full", "default")
+
+    def claude_start(self, start, *, labels=("personal", "work")):
+        """One start of these accounts: configuration and routes, with tokens of their own."""
+        from oc_claude import t2c_session_adapter
+
+        plan = self.claude_plan(labels)
+        ports = {f"claude--{label}": 8401 + index for index, label in enumerate(labels)}
+        tokens = {scoped_id: f"token of {scoped_id}, start {start}" for scoped_id in ports}
+        with tempfile.TemporaryDirectory() as folder:
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=Path(folder), sandbox_root=Path(folder) / "sandbox",
+            )
+            config = build_multi_provider_opencode_config(
+                plan=plan, adapters={"claude": adapter}, slot_ports=ports, slot_tokens=tokens,
+            )
+        routes = t2c_session_adapter.build_claude_routes_payload(plan=plan, slot_ports=ports, slot_tokens=tokens)
+        return config, routes
+
+    def test_claude_model_ids_and_start_model_stay_the_same_at_every_start(self):
+        # OpenCode keeps the model ID with each conversation. The conversation goes on only if the ID is still offered.
+        first, first_routes = self.claude_start(1)
+        second, second_routes = self.claude_start(2)
+        rows = [
+            {opaque_id: row["name"] for opaque_id, row in config["providers"]["claude-agent"]["models"].items()}
+            for config in (first, second)
+        ]
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(first["model"], second["model"])
+        self.assertEqual(set(first_routes["models"]), set(second_routes["models"]))
+
+    def test_claude_model_ids_tell_accounts_and_models_apart_and_each_start_has_its_own_tokens(self):
+        first, first_routes = self.claude_start(1)
+        second, second_routes = self.claude_start(2)
+        for config, routes in ((first, first_routes), (second, second_routes)):
+            ids = list(config["providers"]["claude-agent"]["models"])
+            self.assertEqual(len(set(ids)), 4)
+            self.assertEqual(set(ids), set(routes["models"]))
+            for opaque_id in ids:
+                self.assertRegex(opaque_id, r"\Aoc-claude-[0-9a-f]{16}\Z")
+            self.assertEqual(sorted(route["port"] for route in routes["models"].values()), [8401, 8401, 8402, 8402])
+        tokens = [
+            {route["worker_token"] for route in routes["models"].values()} for routes in (first_routes, second_routes)
+        ]
+        self.assertEqual([len(found) for found in tokens], [2, 2])
+        self.assertTrue(tokens[0].isdisjoint(tokens[1]))
+
+    def test_a_renamed_or_missing_claude_account_leaves_its_model_ids_without_a_route(self):
+        from oc_claude import t2c_shim
+
+        _, before = self.claude_start(1)
+        for labels in (("personal", "office"), ("personal",)):
+            config, routes = self.claude_start(2, labels=labels)
+            missing = set(before["models"]) - set(routes["models"])
+            self.assertEqual(len(missing), 2)
+            self.assertTrue(missing.isdisjoint(config["providers"]["claude-agent"]["models"]))
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "routes.json"
+                path.write_text(json.dumps(routes), encoding="utf-8")
+                for opaque_id in missing:
+                    with self.assertRaisesRegex(t2c_shim.ShimError, "isn't available in this session"):
+                        t2c_shim.load_route(path, opaque_id)
+
+    def test_claude_models_with_the_same_id_are_refused_before_a_route_is_replaced(self):
+        from oc_claude import t2c_session_adapter
+
+        with (
+            patch.object(t2c_session_adapter, "claude_opaque_model_id", return_value="oc-claude-0000000000000000"),
+            self.assertRaisesRegex(ProviderIntegrityError, "Two Claude models have the same model ID"),
+        ):
+            t2c_session_adapter.build_claude_routes_payload(
+                plan=self.claude_plan(("personal", "work")),
+                slot_ports={"claude--personal": 8401, "claude--work": 8402},
+                slot_tokens={"claude--personal": "token p", "claude--work": "token w"},
+            )
+
     def test_claude_multi_instance_merge_validation_and_tamper_refusal(self):
         import copy
         from oc_providers import claude_effort
@@ -5008,8 +5095,8 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
         ports = {"claude--personal": 8401, "claude--work": 8402}
         tokens = {"claude--personal": "tok-p", "claude--work": "tok-w"}
         oc_cfg = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
-        oid_p = claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", "tok-p")
-        oid_w = claude_opaque_model_id("claude--work", "claude-sonnet-4-6", "tok-w")
+        oid_p = claude_opaque_model_id("claude--personal", "claude-sonnet-4-6")
+        oid_w = claude_opaque_model_id("claude--work", "claude-sonnet-4-6")
         self.assertEqual(oc_cfg["model"], f"claude-agent/{oid_p}")
         self.assertEqual(set(oc_cfg["providers"]), {"claude-agent"})
         self.assertEqual(set(oc_cfg["providers"]["claude-agent"]["models"]), {oid_p, oid_w})

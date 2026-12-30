@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
 import hmac
 import inspect
 import re
@@ -93,14 +94,14 @@ _CLAUDE_AGENT_PROVIDER = "claude-agent"
 _PROVIDER_USE_ACTION = "provider.use"
 
 
-def claude_opaque_model_id(scoped_id: str, slug: str, worker_token: str) -> str:
-    """Derive the launch-scoped opaque model ID `oc-claude-<16hex>` for one Claude instance+model."""
-    tag = hmac.digest(
-        worker_token.encode("utf-8"),
-        f"oc-claude-opaque-model:v1\0{scoped_id}\0{slug}".encode("utf-8"),
-        "sha256",
-    )[:8].hex()
-    return f"oc-claude-{tag}"
+def claude_opaque_model_id(scoped_id: str, slug: str) -> str:
+    """Return the model ID `oc-claude-<16hex>` for one Claude account label and model.
+
+    It is the same at every start, because OpenCode keeps it with each conversation. It is a public name for lookups
+    and grants nothing: each start checks its own relay proof and worker token first.
+    """
+    name = f"oc-claude-opaque-model:v2\0{scoped_id}\0{slug}"
+    return f"oc-claude-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]}"
 
 APPROVED_OPENCODE_PACKAGES_BY_KIND: dict[str, frozenset[str]] = {
     "openai": frozenset({_PKG_OPENAI_RESPONSES}),
@@ -976,8 +977,7 @@ def _expected_policies(plan: ResolvedLaunchPlan, *, claude_agent_provider: bool 
 
 
 def _expected_config_model(
-    plan: ResolvedLaunchPlan, slot_tokens: Mapping[str, str], expected_model: str | None,
-    *, claude_agent_provider: bool = False,
+    plan: ResolvedLaunchPlan, expected_model: str | None, *, claude_agent_provider: bool = False,
 ) -> str:
     if not claude_agent_provider:
         return expected_model or f"{plan.initial_provider_id}/{plan.initial_model}"
@@ -985,10 +985,10 @@ def _expected_config_model(
     if expected_model is not None:
         prefix, sep, slug = expected_model.partition("/")
         if sep and prefix in claude_ids:
-            return f"{_CLAUDE_AGENT_PROVIDER}/{claude_opaque_model_id(prefix, slug, slot_tokens[prefix])}"
+            return f"{_CLAUDE_AGENT_PROVIDER}/{claude_opaque_model_id(prefix, slug)}"
         return expected_model
     if plan.initial_provider_id in claude_ids:
-        oid = claude_opaque_model_id(plan.initial_provider_id, plan.initial_model, slot_tokens[plan.initial_provider_id])
+        oid = claude_opaque_model_id(plan.initial_provider_id, plan.initial_model)
         return f"{_CLAUDE_AGENT_PROVIDER}/{oid}"
     return f"{plan.initial_provider_id}/{plan.initial_model}"
 
@@ -998,7 +998,6 @@ def _validate_claude_agent_entry(
     claude_items: Sequence[InstancePreflight],
     *,
     display_labels: Mapping[str, str],
-    slot_tokens: Mapping[str, str],
     proof_hardened: bool,
 ) -> None:
     if not isinstance(entry, dict) or type(entry) is not dict or set(entry) != {"models"}:
@@ -1009,7 +1008,7 @@ def _validate_claude_agent_entry(
         sid = item.spec.scoped_id
         rows = model_row_names(item, display_labels[sid])
         for slug, row_name in rows.items():
-            expected_rows[claude_opaque_model_id(sid, slug, slot_tokens[sid])] = (
+            expected_rows[claude_opaque_model_id(sid, slug)] = (
                 row_name, claude_effort.CLAUDE_MODEL_EFFORTS.get(slug, ()),
             )
     if not isinstance(models, dict) or type(models) is not dict or set(models) != set(expected_rows):
@@ -1053,7 +1052,6 @@ def _validate_config_providers_block(
             providers[_CLAUDE_AGENT_PROVIDER],
             claude_items,
             display_labels=display_labels,
-            slot_tokens=slot_tokens,
             proof_hardened=proof_hardened,
         )
 
@@ -1088,7 +1086,7 @@ def validate_opencode_config(
     if config_payload[_KEY_SCHEMA] != _OPENCODE_SCHEMA or config_payload["update"] != "disable":
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config schema or update policy mismatch.")
     target_model = _expected_config_model(
-        plan, slot_tokens, expected_model, claude_agent_provider=claude_agent_provider,
+        plan, expected_model, claude_agent_provider=claude_agent_provider,
     )
     if config_payload["model"] != target_model:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "OpenCode config initial model mismatch.")
@@ -1183,14 +1181,12 @@ CHROME_DEVTOOLS_MCP_COMMAND: tuple[str, ...] = (
 )
 
 
-def _with_claude_row_names(
-    entry: object, item: InstancePreflight, display_label: str, worker_token: str,
-) -> dict[str, dict]:
+def _with_claude_row_names(entry: object, item: InstancePreflight, display_label: str) -> dict[str, dict]:
     if not isinstance(entry, dict) or type(entry) is not dict:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model map mismatch for '{item.spec.scoped_id}'.")
     models = entry.get("models")
     rows = model_row_names(item, display_label)
-    expected = {claude_opaque_model_id(item.spec.scoped_id, slug, worker_token): row for slug, row in rows.items()}
+    expected = {claude_opaque_model_id(item.spec.scoped_id, slug): row for slug, row in rows.items()}
     if not isinstance(models, dict) or type(models) is not dict or set(models) != set(expected) or any(type(m) is not dict for m in models.values()):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Claude model map mismatch for '{item.spec.scoped_id}'.")
     return {oid: {**models[oid], "name": row} for oid, row in expected.items()}
@@ -1227,7 +1223,7 @@ def build_multi_provider_opencode_config(
                 worker_token=slot_tokens[scoped_id],
             )
         if use_claude_agent and item.spec.kind == "claude":
-            claude_models.update(_with_claude_row_names(entry, item, dlabel, slot_tokens[scoped_id]))
+            claude_models.update(_with_claude_row_names(entry, item, dlabel))
         else:
             providers_block[scoped_id] = _with_row_names(entry, item, dlabel)
     if claude_models:
@@ -1235,9 +1231,7 @@ def build_multi_provider_opencode_config(
 
     payload = {
         _KEY_SCHEMA: _OPENCODE_SCHEMA,
-        "model": _expected_config_model(
-            plan, slot_tokens, None, claude_agent_provider=use_claude_agent,
-        ),
+        "model": _expected_config_model(plan, None, claude_agent_provider=use_claude_agent),
         "update": "disable",
         "mcp": {
             "chrome-devtools": {
