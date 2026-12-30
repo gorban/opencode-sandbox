@@ -13,6 +13,7 @@ import secrets
 import shutil
 import socket
 import stat
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fixtures.seccomp_profile import hardening_spec, launcher_uses_only_home  # noqa: E402
@@ -35,7 +36,7 @@ from oc_openai.session_broker import (
     USAGE_LOG_NAME,
     generate_opencode_config,
 )
-from oc_openai.session_protocol import StreamAborted
+from oc_openai.session_protocol import MAX_SCAN_NODES, StreamAborted
 from oc_openai.session_relay import forward_stream
 
 from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
@@ -239,7 +240,7 @@ class BrokerRefusalTests(unittest.TestCase):
 
         self._assert_original_peer_refusal(actions)
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="exposure_hold_changed", usage=None,
+            model=self.model, outcome="exposure_hold_changed", usage=None, reasoning_left_out=0,
         )
         self.connect.assert_called_once()
 
@@ -306,7 +307,7 @@ class BrokerRefusalTests(unittest.TestCase):
             self.broker._handle_peer(self.peer)
 
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="exposure_hold_active", usage=None,
+            model=self.model, outcome="exposure_hold_active", usage=None, reasoning_left_out=0,
         )
         self.peer.close.assert_called_once()
         self.sock.send.assert_not_called()
@@ -585,7 +586,7 @@ class BrokerRefusalTests(unittest.TestCase):
         self.broker._send_fenced.assert_not_called()
         self.peer.sendall.assert_not_called()
         self.broker._record_usage.assert_called_once_with(
-            model=self.model, outcome="openai_operation_cancelled", usage=None,
+            model=self.model, outcome="openai_operation_cancelled", usage=None, reasoning_left_out=0,
         )
         self.assertEqual(before_retirement, [(True, 1)])
         self.assertEqual(self.peer.shutdown.call_count, 2)
@@ -2145,6 +2146,7 @@ class SessionBrokerTests(unittest.TestCase):
 
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
         writes_by_dir: dict[Path, int] = {}
+        sent_by_dir: dict[Path, list] = {}
         shared_verifier = FixtureVerifier()
 
         def _make_conn(directory: Path):
@@ -2155,6 +2157,8 @@ class SessionBrokerTests(unittest.TestCase):
 
             @contextlib.contextmanager
             def fake_responses(body, access, cancellation, dispatch, **kwargs):
+                sent_by_dir.setdefault(directory, []).append(body["input"])
+
                 def write():
                     writes_by_dir[directory] = writes_by_dir.get(directory, 0) + 1
                     return "ok"
@@ -2244,7 +2248,8 @@ class SessionBrokerTests(unittest.TestCase):
                 self.assertIn(b"401 Unauthorized", replay_resp)
                 self.assertEqual(writes_by_dir, {})
 
-                # 2. Both slots serve isolated turns; vault handle from slot A is rejected by slot B.
+                # 2. Both slots serve isolated turns; slot B never looks up a vault handle of slot A,
+                #    it leaves the item out.
                 resp_a = _send_via_relay(handle_a.job.provider_socket, handle_a.job.lease, handle_a.job.relay_proof, req_a)
                 self.assertIn(b"response.completed", resp_a)
                 marker = b'"encrypted_content":"oc_rs_'
@@ -2264,7 +2269,13 @@ class SessionBrokerTests(unittest.TestCase):
                     f"Content-Length: {len(cross_vault_body)}\r\n\r\n"
                 ).encode("ascii") + cross_vault_body
                 resp_cross = _send_via_relay(handle_b.job.provider_socket, handle_b.job.lease, handle_b.job.relay_proof, req_cross)
-                self.assertIn(b"400 Bad Request", resp_cross)
+                self.assertIn(b"response.completed", resp_cross)
+                self.assertEqual(list(sent_by_dir.values())[1:],
+                                 [[[{"type": "message", "role": "user", "content": "continue"}]]])
+                record = (prof_dir / "session_usage.jsonl").read_text()
+                self.assertEqual([json.loads(line)["reasoning_left_out"] for line in record.splitlines()], [0, 1])
+                for secret in (handle_from_a, "rs_local", "enc_"):
+                    self.assertNotIn(secret, record)
 
                 # 3. select() refused while active leases exist.
                 with self.assertRaises(RouteUnavailable):
@@ -6817,7 +6828,7 @@ class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
         ).encode("ascii") + body
 
     def _make_live_broker(self, root: Path, conn, *, hold_on_ambiguity: bool = True,
-                          authorization=None, is_selected=None, lease_ttl_s: float = 1200.0):
+                          authorization=None, is_selected=None, lease_ttl_s: float = 1200.0, proof_gate=None):
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
         sock_path = root / "broker.sock"
         usage_dir = root / "usage"
@@ -6850,12 +6861,273 @@ class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
                 authorization=authorization,
                 is_selected=is_selected,
                 request_budget=budget,
+                proof_gate=proof_gate,
                 **hold_kwargs,
             ),
         )
         broker.start()
         self.addCleanup(broker.close)
         return broker, sock_path, usage_dir, hold_dir, proof, token, lease, status, budget
+
+    @staticmethod
+    def _tls_end(kind, raw):
+        """One end of a TLS connection between two ends of ours. It needs no certificate."""
+        context = ssl.SSLContext(kind)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers("AECDH-AES256-SHA:@SECLEVEL=0")
+        return context.wrap_socket(raw, server_side=kind == ssl.PROTOCOL_TLS_SERVER, suppress_ragged_eofs=False)
+
+    def _openai_says(self, raw, parts, before_the_last, after):
+        """OpenAI reads the request, answers and closes the connection cleanly."""
+        raw.settimeout(8)
+        with raw, contextlib.suppress(OSError), self._tls_end(ssl.PROTOCOL_TLS_SERVER, raw) as tls:
+            with tls.makefile("rb") as request:
+                size = 0
+                while (line := request.readline()).strip():
+                    if line.lower().startswith(b"content-length:"):
+                        size = int(line.split(b":")[1])
+                request.read(size)
+            tls.sendall(b"".join(parts[:-1]))
+            before_the_last()
+            tls.sendall(parts[-1])
+            after(tls)
+            tls.unwrap()
+
+    def _answer_of(self, *events, http_error=None, proof_gate=None, change=lambda broker: None, times=1, goes_on=True,
+                   before_the_last=lambda: None, after=lambda tls: tls.sendall(b"0\r\n\r\n")):
+        """What OpenCode gets for this answer of OpenAI, and what is booked.
+
+        change: something to change in the broker first. goes_on: whether the next question goes through.
+        before_the_last: called before OpenAI sends its last event. after: what OpenAI does then.
+        """
+        from oc_openai.responses import Cancellation, OpenAITransport
+
+        def on_the_wire(*parts):
+            chunks = [b"data: " + json.dumps(part).encode() + b"\n\n" for part in parts]
+            return [b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    *(b"%x\r\n%b\r\n" % (len(chunk), chunk) for chunk in chunks)]
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        about = {"id": "resp_2", "status": "in_progress"}
+        usage = {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
+        good = on_the_wire(
+            {"type": "response.created", "response": about},
+            {"type": "response.completed", "response": {**about, "status": "completed", "output": [], "usage": usage}})
+        nothing = (lambda: None, lambda tls: None)
+        wires = [(on_the_wire(*events), before_the_last, after)] * times + [([*good, b"0\r\n\r\n"], *nothing)]
+        if http_error is not None:
+            body = json.dumps({"error": {"code": http_error, "message": "raw text of OpenAI"}}).encode()
+            wires[0] = ([b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%b"
+                         % (len(body), body)], *nothing)
+        openai_says, tls_end = self._openai_says, self._tls_end
+
+        class _Conn:
+            """The real transport; only OpenAI at the other end is made up."""
+
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, limits, cancelled,
+                                      **_kwargs):
+                def dispatch(write):
+                    with write_fence():
+                        before_send()
+                        return write()
+
+                here, openai = socket.socketpair()
+                peer = threading.Thread(target=openai_says, args=(openai, *wires.pop(0)))
+                peer.start()
+                here.settimeout(8)
+                try:
+                    with (tls_end(ssl.PROTOCOL_TLS_CLIENT, here) as tls,
+                          patch("oc_openai.responses._connect", lambda *_: contextlib.nullcontext(tls)),
+                          OpenAITransport().responses(  # the settings of the product
+                              body, "token", Cancellation(time.monotonic() + 8, cancelled), dispatch, limits=limits,
+                              strict_terminal=True, allow_missing_media=True, require_tls_close=True) as answer):
+                        yield answer
+                finally:
+                    here.close()
+                    peer.join(8)
+
+        broker, sock_path, _usage, holds, proof, token, lease, _status, budget = self._make_live_broker(
+            root, _Conn(), hold_on_ambiguity=False, proof_gate=proof_gate)  # no hold, as in the product
+        change(broker)
+        self.last_broker = broker
+        raw = self._raw_post(token, {
+            "model": "gpt-6-luna", "stream": True, "store": False, "input": [{"role": "user", "content": "hi"}],
+        })
+        for _ in range(times):
+            first = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+            _wait_broker_idle(broker)
+        self.last_record = json.loads((_usage / "session_usage.jsonl").read_text().splitlines()[-1])
+        noted = sorted(path.name for path in holds.rglob("*") if path.is_file() and ".lock" not in path.name)
+        charged = (budget._used, budget._uncertain_charges, budget._usage_used, budget._held_reason, noted)
+        second = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+        _wait_broker_idle(broker)
+        self.assertEqual("response.completed" in second, goes_on, second)
+        self.assertNotIn("raw text", first)
+        self.assertNotIn("resp_1", first)
+        return first, charged
+
+    CREATED = {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}
+    TOO_LONG = {"type": "response.failed", "response": {
+        "id": "resp_1", "status": "failed", "output": [], "incomplete_details": None,
+        "error": {"code": "context_length_exceeded", "message": "raw text of OpenAI"}}}
+
+    def _failed(self, **changes):
+        return {**self.TOO_LONG, "response": {**self.TOO_LONG["response"], **changes}}
+
+    def test_a_conversation_too_long_for_openai_is_said_before_the_stream(self):
+        first, charged = self._answer_of(http_error="context_length_exceeded")
+        self.assertTrue(first.startswith("HTTP/1.1 400 "), first)
+        error = json.loads(first.split("\r\n\r\n", 1)[1])["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertIn("too long for this model", error["message"])
+        self.assertEqual(charged, self._answer_of(http_error="other")[1])
+
+    def test_a_conversation_too_long_for_openai_is_said_in_the_stream(self):
+        first, charged = self._answer_of(self.CREATED, {**self.CREATED, "type": "response.in_progress"}, self.TOO_LONG)
+        self.assertTrue(first.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertTrue(first.endswith("0\r\n\r\n"), first)
+        event = json.loads(first.split("event: response.failed\ndata: ", 1)[1].split("\n", 1)[0])
+        self.assertEqual(event["response"]["error"]["code"], "context_length_exceeded")
+        self.assertIn("too long for this model", event["response"]["error"]["message"])
+        self.assertTrue(event["response"]["id"].startswith("resp_local_"))
+        self.assertEqual(self.last_record["outcome"], "chatgpt_context_too_long")
+        self.assertIsNone(self.last_record["input_tokens"])
+        self.assertEqual(charged, self._answer_of(self.CREATED, self._failed(error={"code": "server_error"}))[1])
+
+    def test_every_other_failure_in_the_stream_stays_cut_off(self):
+        error = self.TOO_LONG["response"]["error"]
+        begun = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+        said = {**begun, "content": [{"type": "output_text", "text": "half an answer"}]}
+        with_text = {**self.CREATED["response"], "output": [said]}
+        for name, *events in (
+            ("another code", self.CREATED, self._failed(error={"code": "server_error"})),
+            ("no error", self.CREATED, self._failed(error=None)),
+            ("error is a text", self.CREATED, self._failed(error=error["code"])),
+            ("another answer", self.CREATED, self._failed(id="resp_9")),
+            ("another status", self.CREATED, self._failed(status="completed")),
+            ("another event", self.CREATED, {**self.TOO_LONG, "type": "response.incomplete"}),
+            ("the event called error", self.CREATED, {"type": "error", **error}),
+            ("nothing created", self.TOO_LONG),
+            # Signs of a safety stop, anywhere in the event
+            ("a sign in the answer", self.CREATED, self._failed(is_blocked=True)),
+            ("a sign in the error", self.CREATED, self._failed(error={**error, "flagged": True})),
+            ("a sign as type of the error", self.CREATED, self._failed(error={**error, "type": "safety_buffering"})),
+            ("an error in the error", self.CREATED, self._failed(error={**error, "error": {"code": "x"}})),
+            ("an error beside the answer", self.CREATED, {**self.TOO_LONG, "error": error}),
+            ("incomplete details", self.CREATED, self._failed(incomplete_details={"reason": "content_filter"})),
+            # Something of an answer is there already
+            ("an answer has begun", self.CREATED,
+             {"type": "response.output_item.added", "output_index": 0, "item": begun}, self.TOO_LONG),
+            ("text when created", {**self.CREATED, "response": with_text}, self.TOO_LONG),
+            ("text while in progress", self.CREATED, {"type": "response.in_progress", "response": with_text},
+             self.TOO_LONG),
+            ("text in the failed answer", self.CREATED, self._failed(output=[said])),
+            ("no list of output", self.CREATED, self._failed(output=None)),
+            ("a sign deep in the error", self.CREATED, self._failed(error={**error, "more": [{"flagged": True}]})),
+            ("too much to check in both together", self.CREATED, self._failed(
+                error={**error, "more": [{}] * (MAX_SCAN_NODES // 2)}, more=[{}] * (MAX_SCAN_NODES // 2))),
+        ):
+            with self.subTest(name):
+                first, _charged = self._answer_of(*events)
+                self._assert_cut_off(first)
+
+    def _assert_cut_off(self, first):
+        self.assertTrue(first.startswith("HTTP/1.1 200 OK\r\n"), first)
+        for word in ("response.failed", "context_length_exceeded", "response.completed"):
+            self.assertNotIn(word, first)
+        self.assertFalse(first.endswith("0\r\n\r\n"))
+
+    def test_too_long_ends_the_connection_at_once_whatever_would_follow(self):
+        ended = []
+
+        def wait_for_the_end(tls):
+            try:
+                ended.append(tls.recv(1))
+            except TimeoutError:
+                ended.append("still open")
+            except OSError:
+                ended.append(b"")
+
+        def chunk(event):
+            data = b"data: " + json.dumps(event).encode() + b"\n\n"
+            return b"%x\r\n%b\r\n" % (len(data), data)
+        _first, usual = self._answer_of(self.CREATED, self._failed(error={"code": "server_error"}))
+        success = {"type": "response.completed", "response": {
+            **self.CREATED["response"], "status": "completed",
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}
+        for name, after in (
+            ("nothing", wait_for_the_end),
+            ("the same failure", lambda tls: tls.sendall(chunk(self.TOO_LONG))),
+            ("a success", lambda tls: tls.sendall(chunk(success) + b"0\r\n\r\n")),
+        ):
+            with self.subTest(name):
+                first, charged = self._answer_of(self.CREATED, self.TOO_LONG, after=after)
+                self.assertEqual(first.count("event: response.failed"), 1)
+                self.assertNotIn("response.completed", first)
+                self.assertEqual(charged, usual)
+        self.assertEqual(ended, [b""])
+
+    def test_a_question_cancelled_before_it_never_hears_that_it_is_too_long(self):
+        def cancel():
+            for cancelled in list(self.last_broker._cancels):
+                cancelled.set()
+        self._assert_cut_off(self._answer_of(self.CREATED, self.TOO_LONG, before_the_last=cancel)[0])
+
+    def test_too_long_is_booked_like_every_other_failed_answer(self):
+        from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError
+
+        def booking_fails_once(problem):
+            def change(broker):
+                store = broker._ordinary_hold_store
+                store.settle_pending_send = Mock(side_effect=[problem, *[DEFAULT] * 9], wraps=store.settle_pending_send)
+            return change
+
+        def hold_unclear_sends(broker):
+            broker._hold_on_ambiguity = True
+
+        def opencode_is_gone(broker):
+            send = broker._send_fenced
+
+            def send_or_fail(peer, data):
+                if b"response.failed" in data:
+                    raise BrokenPipeError
+                send(peer, data)
+            broker._send_fenced = send_or_fail
+        other = self._failed(error={"code": "server_error"})
+        for name, hold, options in (
+            ("three times", None, {"times": 3}),
+            ("OpenCode is gone", None, {"change": opencode_is_gone}),
+            ("an unclear send holds the account", "ambiguous_send_hold",
+             {"change": hold_unclear_sends, "goes_on": False}),
+            ("the booking fails", "hold_store_untrusted",
+             {"change": booking_fails_once(OrdinaryHoldError("hold_write_failed", "x")), "goes_on": False}),
+            ("the booking has to wait", None,
+             {"change": booking_fails_once(OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "x"))}),
+        ):
+            with self.subTest(name):
+                first, charged = self._answer_of(self.CREATED, self.TOO_LONG, **options)
+                self.assertEqual("context_length_exceeded" in first, name != "OpenCode is gone")
+                self.assertEqual(charged[:2], (options.get("times", 1),) * 2)
+                self.assertEqual(charged[3], hold)
+                _first, usual = self._answer_of(self.CREATED, other, **options)
+                self.assertEqual((charged[:4], len(charged[4])), (usual[:4], len(usual[4])))
+
+    def test_with_a_proof_gate_the_stream_is_always_cut_off(self):
+        gate = Mock(accept_with_snapshot=lambda accept: (accept(), 1))
+        gate.validate_and_canonicalize.side_effect = lambda body, **_kwargs: json.loads(body)
+        self._assert_cut_off(self._answer_of(self.CREATED, self.TOO_LONG, proof_gate=gate)[0])
+        self.assertEqual(gate.record_delivery_complete.call_count, 1)  # only for the second question
 
     def test_reasoning_effort_plan_refusal_returns_400_redacted_with_zero_hold_and_zero_strike(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -6938,6 +7210,78 @@ class OpenAIEffortAndBookingRegressionTests(unittest.TestCase):
         self.assertTrue(resp_other.startswith("HTTP/1.1 400 Bad Request\r\n"))
         self.assertEqual(budget._uncertain_charges, 1)
         self.assertEqual(len(calls), 3)
+
+    def test_a_conversation_goes_on_with_the_broker_of_a_new_start(self):
+        """All but the reasoning of the earlier start goes on to OpenAI, in its order and once per question."""
+        sent, history = [], []
+
+        class _Conn:
+            """A made-up OpenAI: it thinks and calls a tool, and after the result it thinks and answers."""
+
+            def require_active(self, _binding):
+                return None
+
+            @contextlib.contextmanager
+            def active_fence(self, _binding):
+                yield
+
+            @contextlib.contextmanager
+            def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, **_kwargs):
+                sent.append(body["input"])
+                number, told = len(sent), body["input"][-1]["type"] == "function_call_output"
+                with (write_fence or contextlib.nullcontext)():
+                    before_send()
+                text = {"type": "output_text", "text": f"answer {number}"}
+                output = [
+                    {"type": "reasoning", "id": f"rs_{number}", "summary": [], "encrypted_content": f"cipher_{number}"},
+                    {"type": "message", "id": f"msg_{number}", "role": "assistant", "content": [text]} if told else
+                    {"type": "function_call", "id": f"fc_{number}", "call_id": f"call_{number}", "name": "read",
+                     "arguments": f'{{"file":{number}}}'}]
+                about = {"id": f"resp_{number}", "status": "in_progress"}
+                yield iter([
+                    {"type": "response.created", "response": about},
+                    *({"type": f"response.output_item.{kind}", "output_index": place, "item": item}
+                      for place, item in enumerate(output) for kind in ("added", "done")),
+                    {"type": "response.completed", "response": {
+                        **about, "status": "completed", "output": output,
+                        "usage": {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10}}}])
+
+        def ask(start, item):
+            """One question or tool result in OpenCode's form; the answer joins the history as OpenCode keeps it."""
+            broker, sock_path, _usage, _holds, proof, token, lease, _status, _budget = start
+            history.append(item)
+            raw = self._raw_post(token, {
+                "model": "gpt-6-luna", "stream": True, "store": False, "input": history,
+                "tools": [{"type": "function", "name": "read", "parameters": {}}]})
+            answer = _send_via_relay(sock_path, lease, proof, raw).decode("utf-8")
+            _wait_broker_idle(broker)
+            line = answer.split("event: response.completed\ndata: ", 1)[1].split("\n", 1)[0]
+            history.extend(json.loads(line)["response"]["output"])
+            return [entry["type"] for entry in history[-2:]]
+
+        records = []
+        for name in ("first", "second"):  # each start has a broker and a store of its own
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            root.chmod(0o700)
+            start = self._make_live_broker(root, _Conn())
+            question = {"role": "user", "content": [{"type": "input_text", "text": f"question of the {name} start"}]}
+            self.assertEqual(ask(start, question), ["reasoning", "function_call"])
+            result = {"type": "function_call_output", "call_id": history[-1]["call_id"], "output": f"file {name}"}
+            self.assertEqual(ask(start, result), ["reasoning", "message"])
+            records += [json.loads(line) for line in (start[2] / "session_usage.jsonl").read_text().splitlines()]
+
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(history[1]["id"], history[7]["id"])  # both starts count from one
+        first, second = (
+            {"type": "reasoning", "id": f"rs_{number}", "summary": [], "encrypted_content": f"cipher_{number}"}
+            for number in (1, 3))
+        self.assertEqual([item for item in sent[1] if item["type"] == "reasoning"], [first])
+        self.assertEqual([item for item in sent[3] if item["type"] == "reasoning"], [second])
+        self.assertEqual([item.get("call_id") or item.get("role") or item["id"] for item in sent[3]],
+                         ["user", "call_1", "call_1", "assistant", "user", "rs_3", "call_3", "call_3"])
+        self.assertEqual([item["output"] for item in sent[3] if "output" in item], ["file first", "file second"])
+        self.assertNotIn("oc_rs_", json.dumps(sent))
+        self.assertEqual([record["reasoning_left_out"] for record in records], [0, 0, 2, 2])
 
     def test_high_effort_turn_timeout_600s_clamped_by_lease_and_relay_630s(self):
         from oc_openai import session_relay

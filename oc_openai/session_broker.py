@@ -72,7 +72,7 @@ from oc_providers.prepared_route import PreparedRouteGrant, build_prepared_worke
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
 from .connection import ConnectionError
-from .connection_state import decode_json
+from .connection_state import CONTEXT_TOO_LONG, decode_json
 from .exposure import ExposureError, ExposureLedger
 from .live import make_backend
 from .profiles import ProfileError
@@ -99,6 +99,7 @@ from .managed.runtime import (
 )
 from .responses import INTERACTIVE_STREAM_LIMITS, StreamFailure
 from .session_protocol import (
+    CONTEXT_TOO_LONG_MESSAGE,
     MAX_INTERACTIVE_BODY,
     MAX_INTERACTIVE_HEADER,
     ReasoningVault,
@@ -187,6 +188,7 @@ _ERROR_MAP = {
         "request_too_large",
         "Request exceeds the sandbox size limit after reasoning expansion. Run /compact or start a new session to shorten the conversation.",
     ),
+    "chatgpt_context_too_long": (400, CONTEXT_TOO_LONG, CONTEXT_TOO_LONG_MESSAGE),
     "chatgpt_usage_unavailable": (503, "usage_unavailable", "ChatGPT usage service is unavailable."),
     "chatgpt_unavailable": (503, "provider_unavailable", "OpenAI is temporarily unavailable."),
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
@@ -681,7 +683,8 @@ class SessionBroker:
                     break
                 self._dispatch_accepted_peer(peer, arrival)
 
-    def _record_usage(self, *, model: str | None, outcome: str, usage: tuple[int, int, int] | None = None) -> None:
+    def _record_usage(self, *, model: str | None, outcome: str, usage: tuple[int, int, int] | None = None,
+                      reasoning_left_out: int = 0) -> None:
         if self._usage_dir is None:
             return
         entry = {
@@ -691,6 +694,7 @@ class SessionBroker:
             "outcome": outcome,
             "input_tokens": usage[0] if usage else None,
             "output_tokens": usage[1] if usage else None,
+            "reasoning_left_out": reasoning_left_out,
         }
         append_session_usage(self._usage_dir, entry)
 
@@ -1155,6 +1159,13 @@ class SessionBroker:
 
         return before_write
 
+    def _project_event(self, projector: SessionStreamProjector, event: dict) -> list[bytes]:
+        with self._vault_lock:
+            frames = projector.feed(event)
+        if projector.context_too_long and self._proof_gate is not None:
+            raise StreamAborted("provider_response_failed")
+        return frames
+
     def _pump_upstream_events(
         self, peer: socket.socket, upstream_events, projector: SessionStreamProjector,
         state: dict, claim: object,
@@ -1166,10 +1177,10 @@ class SessionBroker:
         self._send_fenced(peer, headers)
         for event in upstream_events:
             self._require_turn_active()
-            with self._vault_lock:
-                frames = projector.feed(event)
-            for frame in frames:
+            for frame in self._project_event(projector, event):
                 self._send_fenced(peer, encode_chunk(frame))
+            if projector.context_too_long:
+                break  # Nothing after a failure is of use, so the connection to OpenAI ends here.
         self._require_turn_active()
         with self._vault_lock:
             tail = projector.finalize()
@@ -1249,7 +1260,8 @@ class SessionBroker:
                             streamed_text=projector.streamed_assistant_text,
                             tool_calls=projector.tool_calls,
                         )
-                    return "completed", projector.usage
+                    outcome = "chatgpt_context_too_long" if projector.context_too_long else "completed"
+                    return outcome, projector.usage
             except (ConnectionError, ProfileError) as error:
                 self._record_turn_error_flags(error, attempt_state, state, requested_effort)
                 raise
@@ -1395,11 +1407,12 @@ class SessionBroker:
 
     def _cleanup_peer(
         self, peer: socket.socket, cancel: threading.Event,
-        model: str | None, outcome: str, usage: tuple[int, int, int] | None,
+        model: str | None, outcome: str, usage: tuple[int, int, int] | None, reasoning_left_out: int = 0,
     ) -> None:
         if model is not None:
             with suppress(Exception):
-                self._record_usage(model=model, outcome=outcome, usage=usage)
+                self._record_usage(
+                    model=model, outcome=outcome, usage=usage, reasoning_left_out=reasoning_left_out)
         with self._lock:
             self._cancels.pop(cancel, None)
             self._possible_send_peers.discard(peer)
@@ -1415,7 +1428,7 @@ class SessionBroker:
         with self._lock:
             arrival = self._client_arrivals.pop(peer, None)
             self._register_peer_cancel(cancel)
-        state = {"headers_sent": False, "outcome": "error"}
+        state = {"headers_sent": False, "outcome": "error", "reasoning_left_out": 0}
         model: str | None = None
         usage = None
         try:
@@ -1440,6 +1453,7 @@ class SessionBroker:
                 state["outcome"] = "models_ok"
                 return
             model = parsed.model
+            state["reasoning_left_out"] = parsed.reasoning_left_out
             state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
         except (
             BudgetExceededError, OrdinaryHoldError, ProviderIntegrityError, RequestRefused, StreamAborted,
@@ -1447,7 +1461,7 @@ class SessionBroker:
         ) as error:
             self._handle_peer_exception(peer, cancel, state, error)
         finally:
-            self._cleanup_peer(peer, cancel, model, state["outcome"], usage)
+            self._cleanup_peer(peer, cancel, model, state["outcome"], usage, state["reasoning_left_out"])
 
     def _close_wake_pipe(self) -> None:
         for attr in ("_wake_r", "_wake_w"):

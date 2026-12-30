@@ -1185,6 +1185,26 @@ class StreamBranchTests(unittest.TestCase):
             "chatgpt_access_refused",
         )
 
+    def test_only_the_exact_code_for_a_too_long_conversation_has_its_own_error(self):
+        from oc_openai.responses import response_error
+
+        code = "context_length_exceeded"
+        self.assertEqual(response_error(400, {"error": {"code": code, "message": "raw"}}), "chatgpt_context_too_long")
+        for status, body, today in (
+            (400, {"error": {"code": "other", "message": code}}, "provider_response_failed"),
+            (400, {"error": {"code": [code]}}, "provider_response_failed"),
+            (400, {"error": {"type": code, "param": code}}, "provider_response_failed"),
+            (400, {"error": code}, "provider_response_failed"),
+            (400, {"code": code}, "provider_response_failed"),
+            (401, {"error": {"code": code}}, "chatgpt_auth_rejected"),
+            (403, {"error": {"code": code}}, "chatgpt_access_refused"),
+            (413, {"error": {"code": code}}, "provider_response_failed"),
+            (500, {"error": {"code": code}}, "provider_response_failed"),
+            (503, {"error": {"code": code}}, "chatgpt_unavailable"),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertEqual(response_error(status, body), today)
+
     def test_interactive_silent_read_survives_slice_pause_and_cancels_under_one_second(self):
         from oc_openai import responses
         from oc_openai.responses import INTERACTIVE_STREAM_LIMITS, IO_TIMEOUT, StreamLimits

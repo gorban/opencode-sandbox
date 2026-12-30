@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 
-from .connection_state import decode_json
+from .connection_state import CONTEXT_TOO_LONG, decode_json
 
 from oc_providers.contracts import VALID_REASONING_EFFORTS
 from oc_providers.launch_limits import (
@@ -27,11 +27,11 @@ MAX_INPUT_ITEMS = 512
 MAX_CONTENT_PARTS = 64
 MAX_TOOLS = 128
 MAX_VAULT_ENTRIES = 256
-MAX_HANDED_OUT_ITEMS = 4096
 MAX_SCAN_DEPTH = 32
 MAX_SCAN_NODES = 16_384
 
 HANDLE_PREFIX = "oc_rs_"
+_HANDLE_RE = re.compile(HANDLE_PREFIX + r"[A-Za-z0-9_-]{32}\Z")
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _EVENT_LABEL = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){0,4}\Z")
 _HEADER_NAME_BYTES = (
@@ -66,6 +66,9 @@ _ALLOWED_TEXT_PART_TYPES = frozenset({"input_text", "output_text", "refusal"})
 _ALLOWED_ROLES = frozenset({"user", "assistant", "developer", "system"})
 
 _EVENT_CREATED = "response.created"
+_EVENT_FAILED = "response.failed"
+_EVENT_IN_PROGRESS = "response.in_progress"
+_EVENT_QUEUED = "response.queued"
 _EVENT_ITEM_ADDED = "response.output_item.added"
 _EVENT_TEXT_DELTA = "response.output_text.delta"
 _EVENT_TEXT_DONE = "response.output_text.done"
@@ -73,7 +76,7 @@ _EVENT_COMPLETED = "response.completed"
 _DELTA_SUFFIX = ".delta"
 
 _ALLOWED_STREAM_EVENTS = frozenset({
-    _EVENT_CREATED, "response.in_progress", "response.queued",
+    _EVENT_CREATED, _EVENT_IN_PROGRESS, _EVENT_QUEUED,
     _EVENT_ITEM_ADDED, "response.output_item.done",
     "response.content_part.added", "response.content_part.done",
     _EVENT_TEXT_DELTA, _EVENT_TEXT_DONE,
@@ -98,6 +101,10 @@ _MODERATION_ENTRY_KEYS = frozenset({
 })
 _MODERATION_CLASSIFIER_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z", re.ASCII)
 MAX_BUFFERED_TOOL_BYTES = 2 * 1024 * 1024
+CONTEXT_TOO_LONG_MESSAGE = "The conversation is too long for this model. Run /compact or start a new session."
+_BEFORE_AN_ANSWER = frozenset({
+    _EVENT_CREATED, _EVENT_IN_PROGRESS, _EVENT_QUEUED, "response.metadata", "ping", "keepalive",
+})
 
 
 class RequestRefused(ValueError):
@@ -125,6 +132,7 @@ class ParsedRequest:
     model: str | None = None
     allowed_tools: frozenset[str] = frozenset()
     raw_body: bytes = b""
+    reasoning_left_out: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,8 +149,6 @@ class ReasoningVault:
     def __init__(self, *, max_entries: int = MAX_VAULT_ENTRIES):
         self._max_entries = max_entries
         self._entries: OrderedDict[str, _VaultEntry] = OrderedDict()
-        # Every item this session gave to the worker, with or without its key: local id -> (model, handle).
-        self._handed_out: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
         self._counter = 0
 
     def next_local_id(self) -> str:
@@ -152,17 +158,13 @@ class ReasoningVault:
     def make_handle(self) -> str:
         return HANDLE_PREFIX + secrets.token_urlsafe(24)
 
-    def note_handed_out(self, local_item_id: str, model: str, handle: str | None = None) -> None:
-        self._handed_out[local_item_id] = (model, handle)
-        self._handed_out.move_to_end(local_item_id)
-        while len(self._handed_out) > MAX_HANDED_OUT_ITEMS:
-            self._handed_out.popitem(last=False)
-
-    def is_keyless(self, local_item_id: str, model: str, handle: object) -> bool:
-        """True only for an item of this session and model that comes back without a key, or whose key is not kept."""
-        noted = self._handed_out.get(local_item_id)
-        return (noted is not None and noted[0] == model
-                and (handle is None or (handle == noted[1] and handle not in self._entries)))
+    def keeps(self, handle: object) -> bool:
+        """Whether this session still has what the handle stands for. A handle of a wrong form is refused."""
+        if handle is None:
+            return False
+        if type(handle) is not str or not _HANDLE_RE.fullmatch(handle):
+            raise RequestRefused(400, "invalid_reasoning_handle", "Invalid reasoning replay handle.")
+        return handle in self._entries
 
     def commit(self, local_item_id: str, upstream_item_id: str, handle: str,
                ciphertext: str, model: str) -> None:
@@ -174,10 +176,8 @@ class ReasoningVault:
             raise StreamAborted("invalid_reasoning_ciphertext")
         self._entries[handle] = _VaultEntry(ciphertext, upstream_item_id, local_item_id, model)
         self._entries.move_to_end(handle)
-        self.note_handed_out(local_item_id, model, handle)
         while len(self._entries) > self._max_entries:
-            dropped_handle, dropped = self._entries.popitem(last=False)
-            self.note_handed_out(dropped.local_item_id, dropped.model, dropped_handle)
+            self._entries.popitem(last=False)
 
     def store(self, upstream_item_id: str, ciphertext: str, model: str) -> tuple[str, str]:
         local_item_id = self.next_local_id()
@@ -275,18 +275,19 @@ def _sanitize_reasoning_item(raw: dict, model: str, vault: ReasoningVault) -> di
     for part in summary:
         _require_req(type(part) is dict and set(part) <= {"type", "text"}
                      and part.get("type") == "summary_text" and type(part.get("text")) is str)
+    status = raw.get("status")
+    _require_req(status in (None, "in_progress", "completed", "incomplete"))
     encrypted = raw.get("encrypted_content")
-    if vault.is_keyless(local_id, model, encrypted):
-        # An answer that was interrupted leaves its reasoning in OpenCode's history. The host has nothing to
-        # send for it, so the item is left out; refusing it would refuse every later question as well.
+    if not vault.keeps(encrypted):
+        # OpenCode keeps a conversation longer than this session keeps its reasoning: after an interrupted answer,
+        # a new start of oc-sandbox, or many answers. The host has nothing to send for such an item, so all of it
+        # is left out; refusing it would refuse every later question as well.
         return None
-    _require_req(encrypted is not None, 400, "invalid_reasoning_handle",
-                 "Reasoning replay requires an authenticated host handle.")
     upstream_id, ciphertext = vault.resolve(encrypted, local_id, model)
     item = {"type": "reasoning", "id": upstream_id, "summary": summary, "encrypted_content": ciphertext}
-    if "status" in raw and raw["status"] is not None:
-        _require_req(raw["status"] in ("completed",))
-        item["status"] = raw["status"]
+    if status is not None:
+        _require_req(status == "completed")
+        item["status"] = status
     return item
 
 
@@ -638,7 +639,9 @@ def parse_worker_request(raw: bytes, *, expected_token: str, allowed_models: fro
     _apply_optional_scalars(data, sanitized)
     _apply_optional_structures(data, sanitized)
     allowed_tools = _resolve_allowed_tools(sanitized)
-    return ParsedRequest(route="responses", body=sanitized, model=model, allowed_tools=allowed_tools, raw_body=body)
+    return ParsedRequest(route="responses", body=sanitized, model=model, allowed_tools=allowed_tools, raw_body=body,
+                         # Nothing but reasoning is ever left out.
+                         reasoning_left_out=len(data["input"]) - len(sanitized["input"]))
 
 
 def _check_moderation_or_metadata(low: str, value) -> None:
@@ -866,6 +869,8 @@ class SessionStreamProjector:
         self._non_tool_indices: set[int] = set()
         self._saw_refusal = False
         self._completed_seen = False
+        self._answer_begun = False
+        self.context_too_long = False
         self.tool_calls = 0
         self._streamed_text_deltas: list[str] = []
         self.completed_assistant_text: str | None = None
@@ -893,7 +898,6 @@ class SessionStreamProjector:
         if existing is not None:
             return existing
         local = self.vault.next_local_id()
-        self.vault.note_handed_out(local, self.model)
         self._reasoning_ids[upstream_id] = local
         self._item_ids[upstream_id] = local
         return local
@@ -910,7 +914,6 @@ class SessionStreamProjector:
                 raise StreamAborted("reasoning_ciphertext_mismatch")
             return prev_local, prev_handle
         handle = self.vault.make_handle()
-        self.vault.note_handed_out(local_id, self.model, handle)
         self._staged_vault[upstream_id] = (local_id, handle, ciphertext)
         return local_id, handle
 
@@ -1249,7 +1252,7 @@ class SessionStreamProjector:
         return kind
 
     def _feed_lifecycle(self, kind: str, event: dict) -> list[bytes] | None:
-        if kind in ("response.in_progress", "response.queued"):
+        if kind in (_EVENT_IN_PROGRESS, _EVENT_QUEUED):
             return self._feed_progress(kind, event)
         if kind == _EVENT_ITEM_ADDED:
             return self._feed_output_item(kind, event, allow_vault=False)
@@ -1259,16 +1262,44 @@ class SessionStreamProjector:
             return self._feed_completed(event)
         return None
 
+    def _is_context_too_long(self, event) -> bool:
+        """True only for OpenAI's own word that the conversation is too long, before anything of an answer.
+
+        The scan for safety signs refuses every error. This one is laid beside the response instead of in it, so that
+        all of the event is still scanned, in one run and within the same limits.
+        """
+        response = event.get("response") if type(event) is dict and event.get("type") == _EVENT_FAILED else None
+        error = response.get("error") if type(response) is dict else None
+        if type(error) is not dict or error.get("code") != CONTEXT_TOO_LONG or self._answer_begun:
+            return False
+        if (self.upstream_response_id is None or response.get("id") != self.upstream_response_id
+                or response.get("status") != "failed" or response.get("output", []) != []):
+            return False
+        _scan_global_safety({**event, "response": [{**response, "error": None}, error]})
+        return True
+
+    def _note_answer_begun(self, kind: str, event: dict) -> None:
+        response = event.get("response")
+        if kind not in _BEFORE_AN_ANSWER or (type(response) is dict and response.get("output", []) != []):
+            self._answer_begun = True
+
     def feed(self, event: dict) -> list[bytes]:
         """Process one upstream event; return SSE frame bytes safe to emit immediately."""
+        if self._is_context_too_long(event):
+            # A failure of its own, never a completion: OpenCode shortens the conversation when it hears this code.
+            self.context_too_long = True
+            return [sse_frame(_EVENT_FAILED, {"type": _EVENT_FAILED, "response": {
+                "id": self.local_response_id, "object": "response", "status": "failed", "output": [],
+                "error": {"code": CONTEXT_TOO_LONG, "message": CONTEXT_TOO_LONG_MESSAGE}}})]
         kind = self._validate_event_kind(event)
+        self._note_answer_begun(kind, event)
         if kind in ("ping", "keepalive"):
             return []
         if kind == "response.metadata":
             _validate_metadata_event(event, self.upstream_response_id)
             self.metadata_checked += 1
             return []
-        if kind in ("response.failed", "response.incomplete", "error"):
+        if kind in (_EVENT_FAILED, "response.incomplete", "error"):
             raise StreamAborted(f"provider_{kind.replace('.', '_')}")
         if kind.startswith(_UNSUPPORTED_EVENT_PREFIXES) or kind not in _ALLOWED_STREAM_EVENTS:
             raise StreamAborted("unsupported_event")
@@ -1372,6 +1403,8 @@ class SessionStreamProjector:
         self._verify_tool_id_consistency()
 
     def finalize(self) -> list[bytes]:
+        if self.context_too_long:
+            return []
         if not self._completed_seen:
             raise StreamAborted("missing_completed")
         self._verify_buffered_tools()
