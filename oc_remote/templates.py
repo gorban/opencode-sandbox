@@ -104,7 +104,7 @@ OPENCODE_SANDBOX_REMOTE_JSON = """\
 """
 
 CONTAINERFILE_CHROMIUM = """\
-FROM registry.fedoraproject.org/fedora:45@sha256:1bd80cd53c142fe07d25dac925494e02fa7aec33534ea30440e74f85014359a1
+FROM registry.fedoraproject.org/fedora:45@sha256:22ef789684a1f43ee802769d541d98ba68dddea25bef429d80468cf87fa798d2
 RUN dnf install -y chromium curl && dnf clean all
 # Hide the "unsupported command-line flag: --no-sandbox" bar (the container is the sandbox here).
 # This policy only affects that warning; it does not turn the Chromium sandbox back on.
